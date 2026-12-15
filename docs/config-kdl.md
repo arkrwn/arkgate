@@ -1,0 +1,179 @@
+# Policy configuration in KDL
+
+Arkgate reads policy in KDL 2.0.0, JSON, or TOML. All three map to the same model, defined in `crates/arkgate-config/src/model.rs`. This page describes the KDL shape. JSON and TOML use the field names of the model directly.
+
+Reading is strict. An unknown node, an unknown property, a repeated property, an unexpected argument, a type annotation, or a value of the wrong type is an error with a line and column. Nothing is silently ignored.
+
+## Document
+
+```kdl
+schema-version 1
+
+trust { ... }        // optional, once
+route "id" { ... }   // any number, first match wins
+rule "id" { ... }    // any number, applies to every request
+exception "id" expires="2027-01-31" owner="team" { ... }
+test "name" { ... }
+```
+
+## Trust
+
+```kdl
+trust {
+    ingress "edge" {
+        peer-cidrs "192.0.2.0/24" "2001:db8::/32"
+        mtls-required #true
+        client-ip header="CF-Connecting-IP"
+    }
+    ingress "internal-lb" {
+        peer-cidrs "198.51.100.0/24"
+        client-ip forwarded-for-hops=1
+    }
+}
+```
+
+`client-ip` takes exactly one of `header` or `forwarded-for-hops`. `mtls-required` defaults to `#false`.
+
+## Route
+
+```kdl
+route "auth-login" {
+    match host="api.example.com" method="POST" path="/v1/auth/login"
+    upstream "krakend"
+    on-engine-error "fail-closed"
+
+    body content-type="application/json" {
+        max-bytes 8192
+        max-depth 8
+        max-inspect-time "5ms"
+        on-oversize "block" status=413
+        on-unparseable "pass"
+        schema "schemas/login.json"
+    }
+
+    rule "id" { ... }
+    rate-limit "id" { ... }
+}
+```
+
+- `match` takes `host`, `method`, `path`, and `path-prefix`. For several methods, use a block: `match path="/x" { methods "GET" "POST" }`.
+- `on-engine-error` is `"fail-open"` or `"fail-closed"`.
+- `on-oversize` and `on-unparseable` are `"block" status=<code>` or `"pass"`.
+- `max-depth` and `schema` are optional.
+
+## Rule
+
+```kdl
+rule "admin-geo-ua" mode="shadow" {
+    when {
+        path prefix="/admin"
+        any {
+            not { country "ID" "SG" }
+            asn 64496 64511
+            header "User-Agent" regex="(?i)\\b(sqlmap|nikto)\\b"
+            header "User-Agent" absent=#true
+        }
+    }
+    action "divert" to="honeypot" strip-credentials=#true reason="ADMIN_GEO_UA"
+}
+```
+
+`mode` is `"enforce"` (the default) or `"shadow"`.
+
+### Conditions
+
+Two or more conditions directly under `when` must all be true.
+
+| Node | Form |
+| --- | --- |
+| `all`, `any` | A block of conditions |
+| `not` | A block with exactly one condition |
+| `ip` | One or more CIDR strings |
+| `country` | One or more ISO 3166-1 alpha-2 codes |
+| `asn` | One or more numbers |
+| `method` | One or more methods |
+| `host`, `path` | One string operator |
+| `header "<name>"`, `query "<name>"` | One string operator, or `absent=#true`, or `present=#true` |
+| `json "<pointer>"` | One string operator, `absent=#true`, `present=#true`, `gt=<number>`, `lt=<number>`, or a block `{ in <values...> }` |
+| `json-key-anywhere` | One or more keys |
+
+String operators: `exact`, `prefix`, `suffix`, `contains`, `regex`. Each condition takes exactly one operator.
+
+```kdl
+when {
+    not { json "/query/type" { in "match" "term" "range" } }
+}
+```
+
+### Action
+
+```kdl
+action "block" status=403 reason="REASON_CODE"
+action "respond" status=429 body="rate-limited" reason="REASON_CODE"
+action "divert" to="honeypot" strip-credentials=#true reason="REASON_CODE"
+```
+
+`reason` is required.
+
+## Rate limit
+
+```kdl
+rate-limit "login-per-ip" {
+    key "client-ip"
+    key "json" "/username" lowercase=#true hash=#true
+    limit 10 per="1m" burst=5
+    scope "global"
+    on-store-error "local"
+    action "block" status=429 reason="RL_LOGIN_IP"
+}
+```
+
+Each `key` node adds one part to the counter key:
+
+| Key | Form |
+| --- | --- |
+| Client address | `key "client-ip"` |
+| Client prefix | `key "client-prefix" v4=24 v6=64` |
+| Host | `key "host"` |
+| Method | `key "method"` |
+| Header | `key "header" "<name>"` |
+| JSON body value | `key "json" "<pointer>"`, with optional `lowercase=#true` and `hash=#true` |
+
+`scope` is `"local"` or `"global"`. `on-store-error` is `"local"` or `"local-full"`. `burst` defaults to 0.
+
+## Exception
+
+```kdl
+exception "vendor-pentest" expires="2027-01-31" owner="infosec" {
+    rule "admin-geo-ua"
+    when { ip "203.0.113.0/28" }
+}
+```
+
+## Test
+
+```kdl
+test "login passes" {
+    request method="POST" host="api.example.com" path="/v1/auth/login" ip="198.51.100.7" body="{\"username\":\"a\"}" {
+        header "content-type" "application/json"
+    }
+    expect "allow"
+}
+```
+
+`request` takes `method`, `host`, `path`, `ip`, `country`, `asn`, and `body`. `method` and `path` are required. `expect` is `"allow"`, `"block"`, `"respond"`, or `"divert"`, with an optional `reason`.
+
+## Differences from the sketches in DESIGN.md
+
+The design document sketched KDL before the model existed. The model is the source of truth, so these parts changed:
+
+| Sketch in the design | Actual form | Why |
+| --- | --- | --- |
+| `geo country="ID" "SG"` | `country "ID" "SG"` | One node per field, arguments for lists |
+| `ip cidr="203.0.113.0/28"` | `ip "203.0.113.0/28"` | Same |
+| `json "/p" in="a" "b"` | `json "/p" { in "a" "b" }` | A property cannot hold a list |
+| `key "client.ip"`, `key "body.json:/username" transform="lowercase"` | `key "client-ip"`, `key "json" "/username" lowercase=#true` | Key kinds are explicit instead of a string to parse |
+| `peer-cidrs list="cloudflare-ranges"` | `peer-cidrs "192.0.2.0/24" ...` | Named lists are not in the model yet |
+| `mtls ca="..." required=#true` | `mtls-required #true` | Certificate paths belong to the process configuration |
+| `action ... retry-after=#true` | Not available | Not in the model yet |
+| `test` inside a `route` | `test` at the top level | Tests exercise the whole policy |

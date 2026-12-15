@@ -1,17 +1,1676 @@
 //! Mapping between KDL 2.0.0 documents and the model.
 //!
-//! The KDL shape follows the examples in section 11 of `DESIGN.md`. JSON and
-//! TOML need no mapping because they use the serde representation.
+//! JSON and TOML need no mapping because they use the serde representation.
+//! The KDL shape is documented in `docs/config-kdl.md`.
+//!
+//! Reading is strict: an unknown node, an unknown property, a repeated
+//! property, an unexpected argument, a type annotation, or a value of the
+//! wrong type is an error with a line and column. Nothing is ignored.
+
+use ::kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 
 use crate::error::ConfigError;
-use crate::model::Policy;
+use crate::model::*;
 
 /// Parses a KDL document into a policy, with line and column on errors.
-pub fn from_str(_input: &str) -> Result<Policy, ConfigError> {
-    Err(ConfigError::NotImplemented("kdl::from_str"))
+pub fn from_str(input: &str) -> Result<Policy, ConfigError> {
+    let document = KdlDocument::parse_v2(input).map_err(|error| {
+        let (message, offset) = match error.diagnostics.first() {
+            Some(diagnostic) => {
+                let mut message = diagnostic
+                    .message
+                    .clone()
+                    .or_else(|| diagnostic.label.clone())
+                    .unwrap_or_else(|| "invalid KDL".to_string());
+                if let Some(help) = &diagnostic.help {
+                    message.push_str(" (");
+                    message.push_str(help);
+                    message.push(')');
+                }
+                (message, Some(diagnostic.span.offset()))
+            }
+            None => ("invalid KDL".to_string(), None),
+        };
+        make_error(input, offset, message)
+    })?;
+    Reader { input }.policy(&document)
 }
 
 /// Writes a policy as a KDL document that [`from_str`] parses back to an equal policy.
-pub fn to_string(_policy: &Policy) -> Result<String, ConfigError> {
-    Err(ConfigError::NotImplemented("kdl::to_string"))
+pub fn to_string(policy: &Policy) -> Result<String, ConfigError> {
+    let mut document = KdlDocument::new();
+    let nodes = document.nodes_mut();
+
+    let mut version = KdlNode::new("schema-version");
+    version.push(int(policy.schema_version));
+    nodes.push(version);
+
+    if !policy.trust.is_empty() {
+        let mut trust = KdlNode::new("trust");
+        for ingress in &policy.trust {
+            push_child(&mut trust, write_ingress(ingress));
+        }
+        nodes.push(trust);
+    }
+    nodes.extend(policy.routes.iter().map(write_route));
+    nodes.extend(policy.rules.iter().map(write_rule));
+    nodes.extend(policy.exceptions.iter().map(write_exception));
+    nodes.extend(policy.tests.iter().map(write_test));
+
+    document.autoformat();
+    Ok(document.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------
+
+fn text(value: &str) -> KdlEntry {
+    KdlEntry::new(KdlValue::String(value.to_string()))
+}
+
+fn int(value: impl Into<i128>) -> KdlEntry {
+    KdlEntry::new(KdlValue::Integer(value.into()))
+}
+
+fn number(value: f64) -> KdlValue {
+    // Whole numbers are written as integers so that `gt=100` stays readable.
+    if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+        KdlValue::Integer(value as i128)
+    } else {
+        KdlValue::Float(value)
+    }
+}
+
+fn prop(node: &mut KdlNode, key: &str, value: KdlValue) {
+    node.push(KdlEntry::new_prop(key, value));
+}
+
+fn prop_text(node: &mut KdlNode, key: &str, value: &str) {
+    prop(node, key, KdlValue::String(value.to_string()));
+}
+
+fn push_child(parent: &mut KdlNode, child: KdlNode) {
+    parent.ensure_children().nodes_mut().push(child);
+}
+
+fn leaf(name: &str, entry: KdlEntry) -> KdlNode {
+    let mut node = KdlNode::new(name);
+    node.push(entry);
+    node
+}
+
+fn list(name: &str, values: &[String]) -> KdlNode {
+    let mut node = KdlNode::new(name);
+    for value in values {
+        node.push(text(value));
+    }
+    node
+}
+
+fn write_ingress(ingress: &Ingress) -> KdlNode {
+    let mut node = leaf("ingress", text(&ingress.id));
+    push_child(&mut node, list("peer-cidrs", &ingress.peer_cidrs));
+    push_child(
+        &mut node,
+        leaf(
+            "mtls-required",
+            KdlEntry::new(KdlValue::Bool(ingress.mtls_required)),
+        ),
+    );
+    let mut client_ip = KdlNode::new("client-ip");
+    match &ingress.client_ip {
+        ClientIpSource::Header(name) => prop_text(&mut client_ip, "header", name),
+        ClientIpSource::ForwardedFor { trusted_hops } => prop(
+            &mut client_ip,
+            "forwarded-for-hops",
+            KdlValue::Integer(i128::from(*trusted_hops)),
+        ),
+    }
+    push_child(&mut node, client_ip);
+    node
+}
+
+fn write_route(route: &Route) -> KdlNode {
+    let mut node = leaf("route", text(&route.id));
+
+    let mut matcher = KdlNode::new("match");
+    if let Some(host) = &route.matcher.host {
+        prop_text(&mut matcher, "host", host);
+    }
+    if let [method] = route.matcher.methods.as_slice() {
+        prop_text(&mut matcher, "method", method);
+    }
+    if let Some(path) = &route.matcher.path {
+        prop_text(&mut matcher, "path", path);
+    }
+    if let Some(prefix) = &route.matcher.path_prefix {
+        prop_text(&mut matcher, "path-prefix", prefix);
+    }
+    if route.matcher.methods.len() > 1 {
+        push_child(&mut matcher, list("methods", &route.matcher.methods));
+    }
+    push_child(&mut node, matcher);
+
+    push_child(&mut node, leaf("upstream", text(&route.upstream)));
+    push_child(
+        &mut node,
+        leaf(
+            "on-engine-error",
+            text(match route.on_engine_error {
+                FailPolicy::FailOpen => "fail-open",
+                FailPolicy::FailClosed => "fail-closed",
+            }),
+        ),
+    );
+    if let Some(body) = &route.body {
+        push_child(&mut node, write_body(body));
+    }
+    for rule in &route.rules {
+        push_child(&mut node, write_rule(rule));
+    }
+    for limit in &route.rate_limits {
+        push_child(&mut node, write_rate_limit(limit));
+    }
+    node
+}
+
+fn write_body(body: &Body) -> KdlNode {
+    let mut node = KdlNode::new("body");
+    prop_text(&mut node, "content-type", &body.content_type);
+    push_child(&mut node, leaf("max-bytes", int(body.max_bytes)));
+    if let Some(depth) = body.max_depth {
+        push_child(&mut node, leaf("max-depth", int(depth)));
+    }
+    push_child(
+        &mut node,
+        leaf("max-inspect-time", text(&body.max_inspect_time)),
+    );
+    push_child(
+        &mut node,
+        write_body_failure("on-oversize", body.on_oversize),
+    );
+    push_child(
+        &mut node,
+        write_body_failure("on-unparseable", body.on_unparseable),
+    );
+    if let Some(schema) = &body.schema {
+        push_child(&mut node, leaf("schema", text(schema)));
+    }
+    node
+}
+
+fn write_body_failure(name: &str, failure: BodyFailure) -> KdlNode {
+    match failure {
+        BodyFailure::Pass => leaf(name, text("pass")),
+        BodyFailure::Block { status } => {
+            let mut node = leaf(name, text("block"));
+            prop(&mut node, "status", KdlValue::Integer(i128::from(status)));
+            node
+        }
+    }
+}
+
+fn write_mode(node: &mut KdlNode, mode: Mode) {
+    if mode == Mode::Shadow {
+        prop_text(node, "mode", "shadow");
+    }
+}
+
+fn write_rule(rule: &Rule) -> KdlNode {
+    let mut node = leaf("rule", text(&rule.id));
+    write_mode(&mut node, rule.mode);
+    push_child(&mut node, write_when(&rule.when));
+    push_child(&mut node, write_action(&rule.action));
+    node
+}
+
+fn write_when(condition: &Condition) -> KdlNode {
+    let mut node = KdlNode::new("when");
+    match condition {
+        // Two or more children directly under `when` mean "all of them".
+        Condition::All(children) if children.len() >= 2 => {
+            for child in children {
+                push_child(&mut node, write_condition(child));
+            }
+        }
+        other => push_child(&mut node, write_condition(other)),
+    }
+    node
+}
+
+fn write_condition(condition: &Condition) -> KdlNode {
+    match condition {
+        Condition::All(children) => group("all", children),
+        Condition::Any(children) => group("any", children),
+        Condition::Not(child) => {
+            let mut node = KdlNode::new("not");
+            push_child(&mut node, write_condition(child));
+            node
+        }
+        Condition::Ip(cidrs) => list("ip", cidrs),
+        Condition::Country(codes) => list("country", codes),
+        Condition::Asn(numbers) => {
+            let mut node = KdlNode::new("asn");
+            for value in numbers {
+                node.push(int(*value));
+            }
+            node
+        }
+        Condition::Host(matcher) => {
+            let mut node = KdlNode::new("host");
+            write_str_match(&mut node, matcher);
+            node
+        }
+        Condition::Path(matcher) => {
+            let mut node = KdlNode::new("path");
+            write_str_match(&mut node, matcher);
+            node
+        }
+        Condition::Method(methods) => list("method", methods),
+        Condition::Header { name, matcher } => {
+            let mut node = leaf("header", text(name));
+            write_value_match(&mut node, matcher);
+            node
+        }
+        Condition::Query { name, matcher } => {
+            let mut node = leaf("query", text(name));
+            write_value_match(&mut node, matcher);
+            node
+        }
+        Condition::Json { pointer, matcher } => {
+            let mut node = leaf("json", text(pointer));
+            match matcher {
+                JsonMatch::Absent => prop(&mut node, "absent", KdlValue::Bool(true)),
+                JsonMatch::Present => prop(&mut node, "present", KdlValue::Bool(true)),
+                JsonMatch::Gt(value) => prop(&mut node, "gt", number(*value)),
+                JsonMatch::Lt(value) => prop(&mut node, "lt", number(*value)),
+                JsonMatch::Exact(value) => prop_text(&mut node, "exact", value),
+                JsonMatch::Prefix(value) => prop_text(&mut node, "prefix", value),
+                JsonMatch::Suffix(value) => prop_text(&mut node, "suffix", value),
+                JsonMatch::Contains(value) => prop_text(&mut node, "contains", value),
+                JsonMatch::Regex(value) => prop_text(&mut node, "regex", value),
+                JsonMatch::In(values) => {
+                    let mut allowed = KdlNode::new("in");
+                    for value in values {
+                        allowed.push(KdlEntry::new(match value {
+                            Scalar::Bool(value) => KdlValue::Bool(*value),
+                            Scalar::Number(value) => number(*value),
+                            Scalar::String(value) => KdlValue::String(value.clone()),
+                        }));
+                    }
+                    push_child(&mut node, allowed);
+                }
+            }
+            node
+        }
+        Condition::JsonKeyAnywhere(keys) => list("json-key-anywhere", keys),
+    }
+}
+
+fn group(name: &str, children: &[Condition]) -> KdlNode {
+    let mut node = KdlNode::new(name);
+    node.ensure_children();
+    for child in children {
+        push_child(&mut node, write_condition(child));
+    }
+    node
+}
+
+fn write_str_match(node: &mut KdlNode, matcher: &StrMatch) {
+    let (key, value) = match matcher {
+        StrMatch::Exact(value) => ("exact", value),
+        StrMatch::Prefix(value) => ("prefix", value),
+        StrMatch::Suffix(value) => ("suffix", value),
+        StrMatch::Contains(value) => ("contains", value),
+        StrMatch::Regex(value) => ("regex", value),
+    };
+    prop_text(node, key, value);
+}
+
+fn write_value_match(node: &mut KdlNode, matcher: &ValueMatch) {
+    match matcher {
+        ValueMatch::Absent => prop(node, "absent", KdlValue::Bool(true)),
+        ValueMatch::Present => prop(node, "present", KdlValue::Bool(true)),
+        ValueMatch::Exact(value) => prop_text(node, "exact", value),
+        ValueMatch::Prefix(value) => prop_text(node, "prefix", value),
+        ValueMatch::Suffix(value) => prop_text(node, "suffix", value),
+        ValueMatch::Contains(value) => prop_text(node, "contains", value),
+        ValueMatch::Regex(value) => prop_text(node, "regex", value),
+    }
+}
+
+fn write_action(action: &Action) -> KdlNode {
+    let mut node = leaf(
+        "action",
+        text(match action.kind {
+            ActionKind::Block => "block",
+            ActionKind::Respond => "respond",
+            ActionKind::Divert => "divert",
+        }),
+    );
+    if let Some(status) = action.status {
+        prop(&mut node, "status", KdlValue::Integer(i128::from(status)));
+    }
+    if let Some(body) = &action.body {
+        prop_text(&mut node, "body", body);
+    }
+    if let Some(to) = &action.to {
+        prop_text(&mut node, "to", to);
+    }
+    if let Some(strip) = action.strip_credentials {
+        prop(&mut node, "strip-credentials", KdlValue::Bool(strip));
+    }
+    prop_text(&mut node, "reason", &action.reason);
+    node
+}
+
+fn write_rate_limit(limit: &RateLimit) -> KdlNode {
+    let mut node = leaf("rate-limit", text(&limit.id));
+    write_mode(&mut node, limit.mode);
+    for part in &limit.key {
+        let key = match part {
+            KeyPart::ClientIp => leaf("key", text("client-ip")),
+            KeyPart::ClientPrefix { v4, v6 } => {
+                let mut key = leaf("key", text("client-prefix"));
+                prop(&mut key, "v4", KdlValue::Integer(i128::from(*v4)));
+                prop(&mut key, "v6", KdlValue::Integer(i128::from(*v6)));
+                key
+            }
+            KeyPart::Host => leaf("key", text("host")),
+            KeyPart::Method => leaf("key", text("method")),
+            KeyPart::Header(name) => {
+                let mut key = leaf("key", text("header"));
+                key.push(text(name));
+                key
+            }
+            KeyPart::Json {
+                pointer,
+                lowercase,
+                hash,
+            } => {
+                let mut key = leaf("key", text("json"));
+                key.push(text(pointer));
+                if *lowercase {
+                    prop(&mut key, "lowercase", KdlValue::Bool(true));
+                }
+                if *hash {
+                    prop(&mut key, "hash", KdlValue::Bool(true));
+                }
+                key
+            }
+        };
+        push_child(&mut node, key);
+    }
+    let mut rate = leaf("limit", int(limit.limit));
+    prop_text(&mut rate, "per", &limit.per);
+    prop(
+        &mut rate,
+        "burst",
+        KdlValue::Integer(i128::from(limit.burst)),
+    );
+    push_child(&mut node, rate);
+    push_child(
+        &mut node,
+        leaf(
+            "scope",
+            text(match limit.scope {
+                LimitScope::Local => "local",
+                LimitScope::Global => "global",
+            }),
+        ),
+    );
+    push_child(
+        &mut node,
+        leaf(
+            "on-store-error",
+            text(match limit.on_store_error {
+                StoreErrorPolicy::Local => "local",
+                StoreErrorPolicy::LocalFull => "local-full",
+            }),
+        ),
+    );
+    push_child(&mut node, write_action(&limit.action));
+    node
+}
+
+fn write_exception(exception: &Exception) -> KdlNode {
+    let mut node = leaf("exception", text(&exception.id));
+    prop_text(&mut node, "expires", &exception.expires);
+    prop_text(&mut node, "owner", &exception.owner);
+    push_child(&mut node, leaf("rule", text(&exception.rule)));
+    push_child(&mut node, write_when(&exception.when));
+    node
+}
+
+fn write_test(test: &TestCase) -> KdlNode {
+    let mut node = leaf("test", text(&test.name));
+    let request = &test.request;
+    let mut req = KdlNode::new("request");
+    prop_text(&mut req, "method", &request.method);
+    if let Some(host) = &request.host {
+        prop_text(&mut req, "host", host);
+    }
+    prop_text(&mut req, "path", &request.path);
+    if let Some(ip) = &request.ip {
+        prop_text(&mut req, "ip", ip);
+    }
+    if let Some(country) = &request.country {
+        prop_text(&mut req, "country", country);
+    }
+    if let Some(asn) = request.asn {
+        prop(&mut req, "asn", KdlValue::Integer(i128::from(asn)));
+    }
+    if let Some(body) = &request.body {
+        prop_text(&mut req, "body", body);
+    }
+    for (name, value) in &request.headers {
+        let mut header = leaf("header", text(name));
+        header.push(text(value));
+        push_child(&mut req, header);
+    }
+    push_child(&mut node, req);
+
+    let mut expect = leaf(
+        "expect",
+        text(match test.expect.action {
+            ExpectAction::Allow => "allow",
+            ExpectAction::Block => "block",
+            ExpectAction::Respond => "respond",
+            ExpectAction::Divert => "divert",
+        }),
+    );
+    if let Some(reason) = &test.expect.reason {
+        prop_text(&mut expect, "reason", reason);
+    }
+    push_child(&mut node, expect);
+    node
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+type Res<T> = Result<T, ConfigError>;
+
+fn make_error(input: &str, offset: Option<usize>, message: String) -> ConfigError {
+    let position = offset.map(|offset| {
+        let offset = offset.min(input.len());
+        let before = &input.as_bytes()[..offset];
+        let line = before.iter().filter(|byte| **byte == b'\n').count() + 1;
+        let start = before
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |position| position + 1);
+        let column = String::from_utf8_lossy(&before[start..]).chars().count() + 1;
+        (
+            u32::try_from(line).unwrap_or(u32::MAX),
+            u32::try_from(column).unwrap_or(u32::MAX),
+        )
+    });
+    ConfigError::Invalid {
+        message,
+        line: position.map(|(line, _)| line),
+        column: position.map(|(_, column)| column),
+    }
+}
+
+struct Reader<'a> {
+    input: &'a str,
+}
+
+/// The validated arguments and properties of one node.
+struct Entries<'n> {
+    args: Vec<&'n KdlEntry>,
+    props: Vec<(&'n str, &'n KdlEntry)>,
+}
+
+impl Reader<'_> {
+    fn at_node<T>(&self, node: &KdlNode, message: impl Into<String>) -> Res<T> {
+        Err(make_error(
+            self.input,
+            Some(node.span().offset()),
+            message.into(),
+        ))
+    }
+
+    fn at_entry<T>(&self, entry: &KdlEntry, message: impl Into<String>) -> Res<T> {
+        Err(make_error(
+            self.input,
+            Some(entry.span().offset()),
+            message.into(),
+        ))
+    }
+
+    /// Splits a node into arguments and properties and rejects anything unexpected.
+    fn entries<'n>(
+        &self,
+        node: &'n KdlNode,
+        min_args: usize,
+        max_args: usize,
+        allowed_props: &[&str],
+    ) -> Res<Entries<'n>> {
+        let name = node.name().value();
+        if node.ty().is_some() {
+            return self.at_node(node, format!("`{name}` must not have a type annotation"));
+        }
+        let mut args = Vec::new();
+        let mut props: Vec<(&str, &KdlEntry)> = Vec::new();
+        for entry in node.entries() {
+            if entry.ty().is_some() {
+                return self.at_entry(entry, "type annotations are not supported");
+            }
+            match entry.name() {
+                None => args.push(entry),
+                Some(key) => {
+                    let key = key.value();
+                    if !allowed_props.contains(&key) {
+                        return self
+                            .at_entry(entry, format!("unknown property `{key}` on `{name}`"));
+                    }
+                    if props.iter().any(|(seen, _)| *seen == key) {
+                        return self
+                            .at_entry(entry, format!("property `{key}` is set more than once"));
+                    }
+                    props.push((key, entry));
+                }
+            }
+        }
+        if args.len() < min_args || args.len() > max_args {
+            let expected = if min_args == max_args {
+                format!("{min_args}")
+            } else if max_args == usize::MAX {
+                format!("at least {min_args}")
+            } else {
+                format!("{min_args} to {max_args}")
+            };
+            return self.at_node(
+                node,
+                format!(
+                    "`{name}` takes {expected} argument(s), found {}",
+                    args.len()
+                ),
+            );
+        }
+        Ok(Entries { args, props })
+    }
+
+    fn no_children(&self, node: &KdlNode) -> Res<()> {
+        match node.children() {
+            Some(_) => self.at_node(
+                node,
+                format!("`{}` must not have a block", node.name().value()),
+            ),
+            None => Ok(()),
+        }
+    }
+
+    fn children<'n>(&self, node: &'n KdlNode) -> Res<&'n [KdlNode]> {
+        match node.children() {
+            Some(document) => Ok(document.nodes()),
+            None => self.at_node(node, format!("`{}` needs a block", node.name().value())),
+        }
+    }
+
+    fn string(&self, entry: &KdlEntry) -> Res<String> {
+        match entry.value() {
+            KdlValue::String(value) => Ok(value.clone()),
+            _ => self.at_entry(entry, "expected a string"),
+        }
+    }
+
+    fn boolean(&self, entry: &KdlEntry) -> Res<bool> {
+        match entry.value() {
+            KdlValue::Bool(value) => Ok(*value),
+            _ => self.at_entry(entry, "expected #true or #false"),
+        }
+    }
+
+    fn integer<T: TryFrom<i128>>(&self, entry: &KdlEntry) -> Res<T> {
+        match entry.value() {
+            KdlValue::Integer(value) => match T::try_from(*value) {
+                Ok(value) => Ok(value),
+                Err(_) => self.at_entry(entry, format!("number {value} is out of range")),
+            },
+            _ => self.at_entry(entry, "expected an integer"),
+        }
+    }
+
+    fn float(&self, entry: &KdlEntry) -> Res<f64> {
+        match entry.value() {
+            KdlValue::Integer(value) => Ok(*value as f64),
+            KdlValue::Float(value) if value.is_finite() => Ok(*value),
+            _ => self.at_entry(entry, "expected a finite number"),
+        }
+    }
+
+    fn strings(&self, entries: &[&KdlEntry]) -> Res<Vec<String>> {
+        entries.iter().map(|entry| self.string(entry)).collect()
+    }
+
+    /// A node with exactly one string argument and nothing else.
+    fn single_string(&self, node: &KdlNode) -> Res<String> {
+        let entries = self.entries(node, 1, 1, &[])?;
+        self.no_children(node)?;
+        self.string(entries.args[0])
+    }
+
+    /// A node with one or more string arguments and nothing else.
+    fn string_list(&self, node: &KdlNode) -> Res<Vec<String>> {
+        let entries = self.entries(node, 1, usize::MAX, &[])?;
+        self.no_children(node)?;
+        self.strings(&entries.args)
+    }
+
+    fn set_once<T>(&self, slot: &mut Option<T>, node: &KdlNode, value: T) -> Res<()> {
+        if slot.is_some() {
+            return self.at_node(
+                node,
+                format!("`{}` is set more than once", node.name().value()),
+            );
+        }
+        *slot = Some(value);
+        Ok(())
+    }
+
+    fn require<T>(&self, slot: Option<T>, parent: &KdlNode, name: &str) -> Res<T> {
+        match slot {
+            Some(value) => Ok(value),
+            None => self.at_node(
+                parent,
+                format!("`{}` is missing `{name}`", parent.name().value()),
+            ),
+        }
+    }
+
+    fn unknown<T>(&self, node: &KdlNode, parent: &str) -> Res<T> {
+        self.at_node(
+            node,
+            format!("unknown node `{}` in `{parent}`", node.name().value()),
+        )
+    }
+
+    fn policy(&self, document: &KdlDocument) -> Res<Policy> {
+        let mut policy = Policy::default();
+        let mut version = None;
+        let mut trust_seen = false;
+        for node in document.nodes() {
+            match node.name().value() {
+                "schema-version" => {
+                    let entries = self.entries(node, 1, 1, &[])?;
+                    self.no_children(node)?;
+                    let value = self.integer::<u32>(entries.args[0])?;
+                    self.set_once(&mut version, node, value)?;
+                }
+                "trust" => {
+                    if trust_seen {
+                        return self.at_node(node, "`trust` is set more than once");
+                    }
+                    trust_seen = true;
+                    self.entries(node, 0, 0, &[])?;
+                    for child in self.children(node)? {
+                        match child.name().value() {
+                            "ingress" => policy.trust.push(self.ingress(child)?),
+                            _ => return self.unknown(child, "trust"),
+                        }
+                    }
+                }
+                "route" => policy.routes.push(self.route(node)?),
+                "rule" => policy.rules.push(self.rule(node)?),
+                "exception" => policy.exceptions.push(self.exception(node)?),
+                "test" => policy.tests.push(self.test(node)?),
+                other => {
+                    return self.at_node(node, format!("unknown top-level node `{other}`"));
+                }
+            }
+        }
+        match version {
+            Some(version) => policy.schema_version = version,
+            None => {
+                return Err(make_error(
+                    self.input,
+                    None,
+                    "the document is missing `schema-version`".to_string(),
+                ));
+            }
+        }
+        Ok(policy)
+    }
+
+    fn ingress(&self, node: &KdlNode) -> Res<Ingress> {
+        let entries = self.entries(node, 1, 1, &[])?;
+        let id = self.string(entries.args[0])?;
+        let (mut peer_cidrs, mut mtls_required, mut client_ip) = (None, None, None);
+        for child in self.children(node)? {
+            match child.name().value() {
+                "peer-cidrs" => {
+                    let value = self.string_list(child)?;
+                    self.set_once(&mut peer_cidrs, child, value)?;
+                }
+                "mtls-required" => {
+                    let entries = self.entries(child, 1, 1, &[])?;
+                    self.no_children(child)?;
+                    let value = self.boolean(entries.args[0])?;
+                    self.set_once(&mut mtls_required, child, value)?;
+                }
+                "client-ip" => {
+                    let entries = self.entries(child, 0, 0, &["header", "forwarded-for-hops"])?;
+                    self.no_children(child)?;
+                    let source = match entries.props.as_slice() {
+                        [("header", entry)] => ClientIpSource::Header(self.string(entry)?),
+                        [("forwarded-for-hops", entry)] => ClientIpSource::ForwardedFor {
+                            trusted_hops: self.integer(entry)?,
+                        },
+                        _ => {
+                            return self.at_node(
+                                child,
+                                "`client-ip` needs exactly one of `header` or `forwarded-for-hops`",
+                            );
+                        }
+                    };
+                    self.set_once(&mut client_ip, child, source)?;
+                }
+                _ => return self.unknown(child, "ingress"),
+            }
+        }
+        Ok(Ingress {
+            id,
+            peer_cidrs: self.require(peer_cidrs, node, "peer-cidrs")?,
+            mtls_required: mtls_required.unwrap_or(false),
+            client_ip: self.require(client_ip, node, "client-ip")?,
+        })
+    }
+
+    fn route(&self, node: &KdlNode) -> Res<Route> {
+        let entries = self.entries(node, 1, 1, &[])?;
+        let id = self.string(entries.args[0])?;
+        let (mut matcher, mut upstream, mut on_engine_error, mut body) = (None, None, None, None);
+        let (mut rules, mut rate_limits) = (Vec::new(), Vec::new());
+        for child in self.children(node)? {
+            match child.name().value() {
+                "match" => {
+                    let value = self.route_match(child)?;
+                    self.set_once(&mut matcher, child, value)?;
+                }
+                "upstream" => {
+                    let value = self.single_string(child)?;
+                    self.set_once(&mut upstream, child, value)?;
+                }
+                "on-engine-error" => {
+                    let value = match self.single_string(child)?.as_str() {
+                        "fail-open" => FailPolicy::FailOpen,
+                        "fail-closed" => FailPolicy::FailClosed,
+                        other => {
+                            return self.at_node(
+                                child,
+                                format!(
+                                    "expected \"fail-open\" or \"fail-closed\", found \"{other}\""
+                                ),
+                            );
+                        }
+                    };
+                    self.set_once(&mut on_engine_error, child, value)?;
+                }
+                "body" => {
+                    let value = self.body(child)?;
+                    self.set_once(&mut body, child, value)?;
+                }
+                "rule" => rules.push(self.rule(child)?),
+                "rate-limit" => rate_limits.push(self.rate_limit(child)?),
+                _ => return self.unknown(child, "route"),
+            }
+        }
+        Ok(Route {
+            id,
+            matcher: self.require(matcher, node, "match")?,
+            upstream: self.require(upstream, node, "upstream")?,
+            on_engine_error: self.require(on_engine_error, node, "on-engine-error")?,
+            body,
+            rules,
+            rate_limits,
+        })
+    }
+
+    fn route_match(&self, node: &KdlNode) -> Res<RouteMatch> {
+        let entries = self.entries(node, 0, 0, &["host", "method", "path", "path-prefix"])?;
+        let mut matcher = RouteMatch::default();
+        for (key, entry) in &entries.props {
+            let value = self.string(entry)?;
+            match *key {
+                "host" => matcher.host = Some(value),
+                "method" => matcher.methods = vec![value],
+                "path" => matcher.path = Some(value),
+                _ => matcher.path_prefix = Some(value),
+            }
+        }
+        if let Some(children) = node.children() {
+            for child in children.nodes() {
+                match child.name().value() {
+                    "methods" => {
+                        if !matcher.methods.is_empty() {
+                            return self.at_node(child, "methods are set more than once");
+                        }
+                        matcher.methods = self.string_list(child)?;
+                    }
+                    _ => return self.unknown(child, "match"),
+                }
+            }
+        }
+        Ok(matcher)
+    }
+
+    fn body(&self, node: &KdlNode) -> Res<Body> {
+        let entries = self.entries(node, 0, 0, &["content-type"])?;
+        let content_type = match entries.props.as_slice() {
+            [(_, entry)] => self.string(entry)?,
+            _ => return self.at_node(node, "`body` is missing `content-type`"),
+        };
+        let (mut max_bytes, mut max_depth, mut max_inspect_time) = (None, None, None);
+        let (mut on_oversize, mut on_unparseable, mut schema) = (None, None, None);
+        for child in self.children(node)? {
+            match child.name().value() {
+                "max-bytes" => {
+                    let entries = self.entries(child, 1, 1, &[])?;
+                    self.no_children(child)?;
+                    let value = self.integer::<u64>(entries.args[0])?;
+                    self.set_once(&mut max_bytes, child, value)?;
+                }
+                "max-depth" => {
+                    let entries = self.entries(child, 1, 1, &[])?;
+                    self.no_children(child)?;
+                    let value = self.integer::<u16>(entries.args[0])?;
+                    self.set_once(&mut max_depth, child, value)?;
+                }
+                "max-inspect-time" => {
+                    let value = self.single_string(child)?;
+                    self.set_once(&mut max_inspect_time, child, value)?;
+                }
+                "on-oversize" => {
+                    let value = self.body_failure(child)?;
+                    self.set_once(&mut on_oversize, child, value)?;
+                }
+                "on-unparseable" => {
+                    let value = self.body_failure(child)?;
+                    self.set_once(&mut on_unparseable, child, value)?;
+                }
+                "schema" => {
+                    let value = self.single_string(child)?;
+                    self.set_once(&mut schema, child, value)?;
+                }
+                _ => return self.unknown(child, "body"),
+            }
+        }
+        Ok(Body {
+            content_type,
+            max_bytes: self.require(max_bytes, node, "max-bytes")?,
+            max_depth,
+            max_inspect_time: self.require(max_inspect_time, node, "max-inspect-time")?,
+            on_oversize: self.require(on_oversize, node, "on-oversize")?,
+            on_unparseable: self.require(on_unparseable, node, "on-unparseable")?,
+            schema,
+        })
+    }
+
+    fn body_failure(&self, node: &KdlNode) -> Res<BodyFailure> {
+        let entries = self.entries(node, 1, 1, &["status"])?;
+        self.no_children(node)?;
+        let status = entries.props.first().map(|(_, entry)| *entry);
+        match (self.string(entries.args[0])?.as_str(), status) {
+            ("pass", None) => Ok(BodyFailure::Pass),
+            ("pass", Some(entry)) => self.at_entry(entry, "\"pass\" does not take a status"),
+            ("block", Some(entry)) => Ok(BodyFailure::Block {
+                status: self.integer(entry)?,
+            }),
+            ("block", None) => self.at_node(node, "\"block\" needs a `status`"),
+            (other, _) => self.at_node(
+                node,
+                format!("expected \"block\" or \"pass\", found \"{other}\""),
+            ),
+        }
+    }
+
+    fn mode(&self, entries: &Entries<'_>) -> Res<Mode> {
+        match entries.props.iter().find(|(key, _)| *key == "mode") {
+            None => Ok(Mode::Enforce),
+            Some((_, entry)) => match self.string(entry)?.as_str() {
+                "enforce" => Ok(Mode::Enforce),
+                "shadow" => Ok(Mode::Shadow),
+                other => self.at_entry(
+                    entry,
+                    format!("expected \"enforce\" or \"shadow\", found \"{other}\""),
+                ),
+            },
+        }
+    }
+
+    fn rule(&self, node: &KdlNode) -> Res<Rule> {
+        let entries = self.entries(node, 1, 1, &["mode"])?;
+        let id = self.string(entries.args[0])?;
+        let mode = self.mode(&entries)?;
+        let (mut when, mut action) = (None, None);
+        for child in self.children(node)? {
+            match child.name().value() {
+                "when" => {
+                    let value = self.when(child)?;
+                    self.set_once(&mut when, child, value)?;
+                }
+                "action" => {
+                    let value = self.action(child)?;
+                    self.set_once(&mut action, child, value)?;
+                }
+                _ => return self.unknown(child, "rule"),
+            }
+        }
+        Ok(Rule {
+            id,
+            mode,
+            when: self.require(when, node, "when")?,
+            action: self.require(action, node, "action")?,
+        })
+    }
+
+    fn when(&self, node: &KdlNode) -> Res<Condition> {
+        self.entries(node, 0, 0, &[])?;
+        let mut conditions = self.conditions(self.children(node)?)?;
+        match conditions.len() {
+            0 => self.at_node(node, "`when` needs at least one condition"),
+            1 => Ok(conditions.remove(0)),
+            _ => Ok(Condition::All(conditions)),
+        }
+    }
+
+    fn conditions(&self, nodes: &[KdlNode]) -> Res<Vec<Condition>> {
+        nodes.iter().map(|node| self.condition(node)).collect()
+    }
+
+    fn condition(&self, node: &KdlNode) -> Res<Condition> {
+        const STR_OPS: [&str; 5] = ["exact", "prefix", "suffix", "contains", "regex"];
+        const VALUE_OPS: [&str; 7] = [
+            "absent", "present", "exact", "prefix", "suffix", "contains", "regex",
+        ];
+        const JSON_OPS: [&str; 9] = [
+            "absent", "present", "gt", "lt", "exact", "prefix", "suffix", "contains", "regex",
+        ];
+        let name = node.name().value();
+        match name {
+            "all" | "any" => {
+                self.entries(node, 0, 0, &[])?;
+                let children = self.conditions(self.children(node)?)?;
+                Ok(if name == "all" {
+                    Condition::All(children)
+                } else {
+                    Condition::Any(children)
+                })
+            }
+            "not" => {
+                self.entries(node, 0, 0, &[])?;
+                let mut children = self.conditions(self.children(node)?)?;
+                if children.len() != 1 {
+                    return self.at_node(node, "`not` takes exactly one condition");
+                }
+                Ok(Condition::Not(Box::new(children.remove(0))))
+            }
+            "ip" => Ok(Condition::Ip(self.string_list(node)?)),
+            "country" => Ok(Condition::Country(self.string_list(node)?)),
+            "method" => Ok(Condition::Method(self.string_list(node)?)),
+            "json-key-anywhere" => Ok(Condition::JsonKeyAnywhere(self.string_list(node)?)),
+            "asn" => {
+                let entries = self.entries(node, 1, usize::MAX, &[])?;
+                self.no_children(node)?;
+                let numbers = entries
+                    .args
+                    .iter()
+                    .map(|entry| self.integer::<u32>(entry))
+                    .collect::<Res<_>>()?;
+                Ok(Condition::Asn(numbers))
+            }
+            "host" | "path" => {
+                let entries = self.entries(node, 0, 0, &STR_OPS)?;
+                self.no_children(node)?;
+                let (key, entry) = self.one_operator(node, &entries)?;
+                let matcher = self.str_match(key, entry)?;
+                Ok(if name == "host" {
+                    Condition::Host(matcher)
+                } else {
+                    Condition::Path(matcher)
+                })
+            }
+            "header" | "query" => {
+                let entries = self.entries(node, 1, 1, &VALUE_OPS)?;
+                self.no_children(node)?;
+                let field = self.string(entries.args[0])?;
+                let (key, entry) = self.one_operator(node, &entries)?;
+                let matcher = match key {
+                    "absent" => {
+                        self.flag(entry)?;
+                        ValueMatch::Absent
+                    }
+                    "present" => {
+                        self.flag(entry)?;
+                        ValueMatch::Present
+                    }
+                    _ => match self.str_match(key, entry)? {
+                        StrMatch::Exact(value) => ValueMatch::Exact(value),
+                        StrMatch::Prefix(value) => ValueMatch::Prefix(value),
+                        StrMatch::Suffix(value) => ValueMatch::Suffix(value),
+                        StrMatch::Contains(value) => ValueMatch::Contains(value),
+                        StrMatch::Regex(value) => ValueMatch::Regex(value),
+                    },
+                };
+                Ok(if name == "header" {
+                    Condition::Header {
+                        name: field,
+                        matcher,
+                    }
+                } else {
+                    Condition::Query {
+                        name: field,
+                        matcher,
+                    }
+                })
+            }
+            "json" => {
+                let entries = self.entries(node, 1, 1, &JSON_OPS)?;
+                let pointer = self.string(entries.args[0])?;
+                let matcher = match node.children() {
+                    Some(children) => {
+                        if !entries.props.is_empty() {
+                            return self
+                                .at_node(node, "`json` takes one operator, found a block as well");
+                        }
+                        match children.nodes() {
+                            [only] if only.name().value() == "in" => {
+                                let values = self.entries(only, 1, usize::MAX, &[])?;
+                                self.no_children(only)?;
+                                JsonMatch::In(
+                                    values
+                                        .args
+                                        .iter()
+                                        .map(|entry| self.scalar(entry))
+                                        .collect::<Res<_>>()?,
+                                )
+                            }
+                            _ => {
+                                return self
+                                    .at_node(node, "a `json` block takes exactly one `in` node");
+                            }
+                        }
+                    }
+                    None => {
+                        let (key, entry) = self.one_operator(node, &entries)?;
+                        match key {
+                            "absent" => {
+                                self.flag(entry)?;
+                                JsonMatch::Absent
+                            }
+                            "present" => {
+                                self.flag(entry)?;
+                                JsonMatch::Present
+                            }
+                            "gt" => JsonMatch::Gt(self.float(entry)?),
+                            "lt" => JsonMatch::Lt(self.float(entry)?),
+                            _ => match self.str_match(key, entry)? {
+                                StrMatch::Exact(value) => JsonMatch::Exact(value),
+                                StrMatch::Prefix(value) => JsonMatch::Prefix(value),
+                                StrMatch::Suffix(value) => JsonMatch::Suffix(value),
+                                StrMatch::Contains(value) => JsonMatch::Contains(value),
+                                StrMatch::Regex(value) => JsonMatch::Regex(value),
+                            },
+                        }
+                    }
+                };
+                Ok(Condition::Json { pointer, matcher })
+            }
+            other => self.at_node(node, format!("unknown condition `{other}`")),
+        }
+    }
+
+    fn one_operator<'n>(
+        &self,
+        node: &KdlNode,
+        entries: &Entries<'n>,
+    ) -> Res<(&'n str, &'n KdlEntry)> {
+        match entries.props.as_slice() {
+            [(key, entry)] => Ok((*key, *entry)),
+            [] => self.at_node(node, format!("`{}` needs an operator", node.name().value())),
+            _ => self.at_node(
+                node,
+                format!("`{}` takes exactly one operator", node.name().value()),
+            ),
+        }
+    }
+
+    fn flag(&self, entry: &KdlEntry) -> Res<()> {
+        if self.boolean(entry)? {
+            Ok(())
+        } else {
+            self.at_entry(entry, "this flag can only be #true")
+        }
+    }
+
+    fn str_match(&self, key: &str, entry: &KdlEntry) -> Res<StrMatch> {
+        let value = self.string(entry)?;
+        Ok(match key {
+            "exact" => StrMatch::Exact(value),
+            "prefix" => StrMatch::Prefix(value),
+            "suffix" => StrMatch::Suffix(value),
+            "contains" => StrMatch::Contains(value),
+            _ => StrMatch::Regex(value),
+        })
+    }
+
+    fn scalar(&self, entry: &KdlEntry) -> Res<Scalar> {
+        match entry.value() {
+            KdlValue::String(value) => Ok(Scalar::String(value.clone())),
+            KdlValue::Bool(value) => Ok(Scalar::Bool(*value)),
+            KdlValue::Integer(_) | KdlValue::Float(_) => Ok(Scalar::Number(self.float(entry)?)),
+            KdlValue::Null => self.at_entry(entry, "#null is not allowed here"),
+        }
+    }
+
+    fn action(&self, node: &KdlNode) -> Res<Action> {
+        let entries = self.entries(
+            node,
+            1,
+            1,
+            &["status", "body", "to", "strip-credentials", "reason"],
+        )?;
+        self.no_children(node)?;
+        let kind = match self.string(entries.args[0])?.as_str() {
+            "block" => ActionKind::Block,
+            "respond" => ActionKind::Respond,
+            "divert" => ActionKind::Divert,
+            other => {
+                return self.at_entry(
+                    entries.args[0],
+                    format!("expected \"block\", \"respond\", or \"divert\", found \"{other}\""),
+                );
+            }
+        };
+        let mut action = Action {
+            kind,
+            status: None,
+            body: None,
+            to: None,
+            strip_credentials: None,
+            reason: String::new(),
+        };
+        let mut reason = None;
+        for (key, entry) in &entries.props {
+            match *key {
+                "status" => action.status = Some(self.integer(entry)?),
+                "body" => action.body = Some(self.string(entry)?),
+                "to" => action.to = Some(self.string(entry)?),
+                "strip-credentials" => action.strip_credentials = Some(self.boolean(entry)?),
+                _ => reason = Some(self.string(entry)?),
+            }
+        }
+        action.reason = self.require(reason, node, "reason")?;
+        Ok(action)
+    }
+
+    fn rate_limit(&self, node: &KdlNode) -> Res<RateLimit> {
+        let entries = self.entries(node, 1, 1, &["mode"])?;
+        let id = self.string(entries.args[0])?;
+        let mode = self.mode(&entries)?;
+        let mut key = Vec::new();
+        let (mut limit, mut scope, mut on_store_error, mut action) = (None, None, None, None);
+        for child in self.children(node)? {
+            match child.name().value() {
+                "key" => key.push(self.key_part(child)?),
+                "limit" => {
+                    let entries = self.entries(child, 1, 1, &["per", "burst"])?;
+                    self.no_children(child)?;
+                    let count = self.integer::<u32>(entries.args[0])?;
+                    let (mut per, mut burst) = (None, 0);
+                    for (key, entry) in &entries.props {
+                        match *key {
+                            "per" => per = Some(self.string(entry)?),
+                            _ => burst = self.integer::<u32>(entry)?,
+                        }
+                    }
+                    let per = self.require(per, child, "per")?;
+                    self.set_once(&mut limit, child, (count, per, burst))?;
+                }
+                "scope" => {
+                    let value = match self.single_string(child)?.as_str() {
+                        "local" => LimitScope::Local,
+                        "global" => LimitScope::Global,
+                        other => {
+                            return self.at_node(
+                                child,
+                                format!("expected \"local\" or \"global\", found \"{other}\""),
+                            );
+                        }
+                    };
+                    self.set_once(&mut scope, child, value)?;
+                }
+                "on-store-error" => {
+                    let value = match self.single_string(child)?.as_str() {
+                        "local" => StoreErrorPolicy::Local,
+                        "local-full" => StoreErrorPolicy::LocalFull,
+                        other => {
+                            return self.at_node(
+                                child,
+                                format!("expected \"local\" or \"local-full\", found \"{other}\""),
+                            );
+                        }
+                    };
+                    self.set_once(&mut on_store_error, child, value)?;
+                }
+                "action" => {
+                    let value = self.action(child)?;
+                    self.set_once(&mut action, child, value)?;
+                }
+                _ => return self.unknown(child, "rate-limit"),
+            }
+        }
+        let (limit, per, burst) = self.require(limit, node, "limit")?;
+        Ok(RateLimit {
+            id,
+            mode,
+            key,
+            limit,
+            per,
+            burst,
+            scope: self.require(scope, node, "scope")?,
+            on_store_error: self.require(on_store_error, node, "on-store-error")?,
+            action: self.require(action, node, "action")?,
+        })
+    }
+
+    fn key_part(&self, node: &KdlNode) -> Res<KeyPart> {
+        let entries = self.entries(node, 1, 2, &["v4", "v6", "lowercase", "hash"])?;
+        self.no_children(node)?;
+        let kind = self.string(entries.args[0])?;
+        let extra = entries.args.get(1).copied();
+        let prop = |name: &str| {
+            entries
+                .props
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, entry)| *entry)
+        };
+        let only_props = |allowed: &[&str]| -> Res<()> {
+            match entries.props.iter().find(|(key, _)| !allowed.contains(key)) {
+                Some((key, entry)) => self.at_entry(
+                    entry,
+                    format!("property `{key}` does not apply to key \"{kind}\""),
+                ),
+                None => Ok(()),
+            }
+        };
+        let no_extra = || -> Res<()> {
+            match extra {
+                Some(entry) => {
+                    self.at_entry(entry, format!("key \"{kind}\" takes no second argument"))
+                }
+                None => Ok(()),
+            }
+        };
+        match kind.as_str() {
+            "client-ip" | "host" | "method" => {
+                no_extra()?;
+                only_props(&[])?;
+                Ok(match kind.as_str() {
+                    "client-ip" => KeyPart::ClientIp,
+                    "host" => KeyPart::Host,
+                    _ => KeyPart::Method,
+                })
+            }
+            "client-prefix" => {
+                no_extra()?;
+                only_props(&["v4", "v6"])?;
+                match (prop("v4"), prop("v6")) {
+                    (Some(v4), Some(v6)) => Ok(KeyPart::ClientPrefix {
+                        v4: self.integer(v4)?,
+                        v6: self.integer(v6)?,
+                    }),
+                    _ => self.at_node(node, "key \"client-prefix\" needs `v4` and `v6`"),
+                }
+            }
+            "header" => {
+                only_props(&[])?;
+                match extra {
+                    Some(entry) => Ok(KeyPart::Header(self.string(entry)?)),
+                    None => self.at_node(node, "key \"header\" needs a header name"),
+                }
+            }
+            "json" => {
+                only_props(&["lowercase", "hash"])?;
+                let flag = |name: &str| -> Res<bool> {
+                    prop(name).map_or(Ok(false), |entry| self.boolean(entry))
+                };
+                match extra {
+                    Some(entry) => Ok(KeyPart::Json {
+                        pointer: self.string(entry)?,
+                        lowercase: flag("lowercase")?,
+                        hash: flag("hash")?,
+                    }),
+                    None => self.at_node(node, "key \"json\" needs a JSON Pointer"),
+                }
+            }
+            other => self.at_entry(entries.args[0], format!("unknown key kind \"{other}\"")),
+        }
+    }
+
+    fn exception(&self, node: &KdlNode) -> Res<Exception> {
+        let entries = self.entries(node, 1, 1, &["expires", "owner"])?;
+        let id = self.string(entries.args[0])?;
+        let (mut expires, mut owner) = (None, None);
+        for (key, entry) in &entries.props {
+            match *key {
+                "expires" => expires = Some(self.string(entry)?),
+                _ => owner = Some(self.string(entry)?),
+            }
+        }
+        let (mut rule, mut when) = (None, None);
+        for child in self.children(node)? {
+            match child.name().value() {
+                "rule" => {
+                    let value = self.single_string(child)?;
+                    self.set_once(&mut rule, child, value)?;
+                }
+                "when" => {
+                    let value = self.when(child)?;
+                    self.set_once(&mut when, child, value)?;
+                }
+                _ => return self.unknown(child, "exception"),
+            }
+        }
+        Ok(Exception {
+            id,
+            rule: self.require(rule, node, "rule")?,
+            when: self.require(when, node, "when")?,
+            expires: self.require(expires, node, "expires")?,
+            owner: self.require(owner, node, "owner")?,
+        })
+    }
+
+    fn test(&self, node: &KdlNode) -> Res<TestCase> {
+        let entries = self.entries(node, 1, 1, &[])?;
+        let name = self.string(entries.args[0])?;
+        let (mut request, mut expect) = (None, None);
+        for child in self.children(node)? {
+            match child.name().value() {
+                "request" => {
+                    let value = self.test_request(child)?;
+                    self.set_once(&mut request, child, value)?;
+                }
+                "expect" => {
+                    let entries = self.entries(child, 1, 1, &["reason"])?;
+                    self.no_children(child)?;
+                    let action = match self.string(entries.args[0])?.as_str() {
+                        "allow" => ExpectAction::Allow,
+                        "block" => ExpectAction::Block,
+                        "respond" => ExpectAction::Respond,
+                        "divert" => ExpectAction::Divert,
+                        other => {
+                            return self.at_entry(
+                                entries.args[0],
+                                format!("unknown expected action \"{other}\""),
+                            );
+                        }
+                    };
+                    let reason = match entries.props.first() {
+                        Some((_, entry)) => Some(self.string(entry)?),
+                        None => None,
+                    };
+                    self.set_once(&mut expect, child, Expect { action, reason })?;
+                }
+                _ => return self.unknown(child, "test"),
+            }
+        }
+        Ok(TestCase {
+            name,
+            request: self.require(request, node, "request")?,
+            expect: self.require(expect, node, "expect")?,
+        })
+    }
+
+    fn test_request(&self, node: &KdlNode) -> Res<TestRequest> {
+        let entries = self.entries(
+            node,
+            0,
+            0,
+            &["method", "host", "path", "ip", "country", "asn", "body"],
+        )?;
+        let mut request = TestRequest::default();
+        let (mut method, mut path) = (None, None);
+        for (key, entry) in &entries.props {
+            match *key {
+                "method" => method = Some(self.string(entry)?),
+                "path" => path = Some(self.string(entry)?),
+                "host" => request.host = Some(self.string(entry)?),
+                "ip" => request.ip = Some(self.string(entry)?),
+                "country" => request.country = Some(self.string(entry)?),
+                "asn" => request.asn = Some(self.integer(entry)?),
+                _ => request.body = Some(self.string(entry)?),
+            }
+        }
+        request.method = self.require(method, node, "method")?;
+        request.path = self.require(path, node, "path")?;
+        if let Some(children) = node.children() {
+            for child in children.nodes() {
+                match child.name().value() {
+                    "header" => {
+                        let entries = self.entries(child, 2, 2, &[])?;
+                        self.no_children(child)?;
+                        request
+                            .headers
+                            .push((self.string(entries.args[0])?, self.string(entries.args[1])?));
+                    }
+                    _ => return self.unknown(child, "request"),
+                }
+            }
+        }
+        Ok(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::tests::full_policy;
+
+    fn error_of(input: &str) -> (String, Option<u32>, Option<u32>) {
+        match from_str(input) {
+            Err(ConfigError::Invalid {
+                message,
+                line,
+                column,
+            }) => (message, line, column),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn full_policy_round_trips() {
+        let policy = full_policy();
+        let text = to_string(&policy).unwrap();
+        assert_eq!(from_str(&text), Ok(policy), "{text}");
+    }
+
+    #[test]
+    fn edge_shapes_round_trip() {
+        let mut policy = full_policy();
+        let rule = &mut policy.rules[0];
+        rule.when = Condition::Any(vec![
+            Condition::All(vec![]),
+            Condition::All(vec![Condition::Method(vec!["GET".into()])]),
+            Condition::Any(vec![]),
+            Condition::Json {
+                pointer: "/n".into(),
+                matcher: JsonMatch::Lt(0.5),
+            },
+            Condition::Json {
+                pointer: "".into(),
+                matcher: JsonMatch::Regex("a\"b\\c\n".into()),
+            },
+            Condition::Header {
+                name: "x".into(),
+                matcher: ValueMatch::Exact("true".into()),
+            },
+            Condition::Header {
+                name: "x".into(),
+                matcher: ValueMatch::Contains("#null 1 {}".into()),
+            },
+        ]);
+        policy.routes[0].matcher.methods = vec!["GET".into(), "POST".into()];
+        policy.routes[0].matcher.path = None;
+        policy.routes[0].matcher.path_prefix = Some("/v1/".into());
+        policy.routes[0].matcher.host = None;
+        policy.routes[0].body = None;
+        policy.routes[0].rules.clear();
+        policy.routes[0].rate_limits.clear();
+
+        let text = to_string(&policy).unwrap();
+        assert_eq!(from_str(&text), Ok(policy), "{text}");
+    }
+
+    #[test]
+    fn minimal_document() {
+        assert_eq!(
+            from_str("schema-version 1\n"),
+            Ok(Policy {
+                schema_version: 1,
+                ..Policy::default()
+            })
+        );
+    }
+
+    #[test]
+    fn several_conditions_under_when_mean_all() {
+        let input = r#"
+schema-version 1
+rule "r" {
+    when {
+        path prefix="/admin"
+        not { country "ID" "SG" }
+    }
+    action "block" status=403 reason="ADMIN"
+}
+"#;
+        let policy = from_str(input).unwrap();
+        assert_eq!(
+            policy.rules[0].when,
+            Condition::All(vec![
+                Condition::Path(StrMatch::Prefix("/admin".into())),
+                Condition::Not(Box::new(Condition::Country(vec!["ID".into(), "SG".into()]))),
+            ])
+        );
+        assert_eq!(policy.rules[0].mode, Mode::Enforce);
+    }
+
+    #[test]
+    fn missing_schema_version_is_an_error() {
+        let (message, line, _) = error_of("");
+        assert!(message.contains("schema-version"), "{message}");
+        assert_eq!(line, None);
+    }
+
+    #[test]
+    fn syntax_error_has_a_position() {
+        let (_, line, column) = error_of("schema-version 1\nroute \"a\" {\n");
+        assert!(line.is_some() && column.is_some());
+    }
+
+    #[test]
+    fn kdl_version_1_syntax_is_rejected() {
+        // Bare `true` is KDL 1 syntax. KDL 2 writes it as `#true`.
+        let input = "schema-version 1\ntrust {\n  ingress \"a\" {\n    peer-cidrs \"192.0.2.0/24\"\n    mtls-required true\n    client-ip header=\"x\"\n  }\n}\n";
+        assert!(from_str(input).is_err());
+    }
+
+    #[test]
+    fn strictness() {
+        let cases: [(&str, &str, u32); 14] = [
+            (
+                "schema-version 1\nsurprise 1\n",
+                "unknown top-level node",
+                2,
+            ),
+            ("schema-version 1\nschema-version 1\n", "more than once", 2),
+            ("schema-version \"1\"\n", "expected an integer", 1),
+            ("schema-version 1 2\n", "argument", 1),
+            ("schema-version -1\n", "out of range", 1),
+            ("schema-version (u8)1\n", "type annotation", 1),
+            (
+                "schema-version 1\nrule \"r\" colour=\"red\" {\n}\n",
+                "unknown property `colour`",
+                2,
+            ),
+            (
+                "schema-version 1\nrule \"r\" {\n  when { path prefix=\"/a\" }\n}\n",
+                "missing `action`",
+                2,
+            ),
+            (
+                "schema-version 1\nrule \"r\" {\n  when { path prefix=\"/a\" suffix=\"b\" }\n  action \"block\" status=403 reason=\"X\"\n}\n",
+                "exactly one operator",
+                3,
+            ),
+            (
+                "schema-version 1\nrule \"r\" {\n  when { teapot \"x\" }\n  action \"block\" status=403 reason=\"X\"\n}\n",
+                "unknown condition `teapot`",
+                3,
+            ),
+            (
+                "schema-version 1\nrule \"r\" {\n  when { header \"a\" present=#false }\n  action \"block\" status=403 reason=\"X\"\n}\n",
+                "only be #true",
+                3,
+            ),
+            (
+                "schema-version 1\nrule \"r\" {\n  when { not { ip \"a\"; ip \"b\" } }\n  action \"block\" status=403 reason=\"X\"\n}\n",
+                "exactly one condition",
+                3,
+            ),
+            (
+                "schema-version 1\nrule \"r\" {\n  when { ip \"a\" }\n  action \"explode\" reason=\"X\"\n}\n",
+                "expected \"block\"",
+                4,
+            ),
+            (
+                "schema-version 1\nrule \"r\" {\n  when { ip \"a\" }\n  action \"block\" status=99999 reason=\"X\"\n}\n",
+                "out of range",
+                4,
+            ),
+        ];
+        for (input, fragment, expected_line) in cases {
+            let (message, line, column) = error_of(input);
+            assert!(message.contains(fragment), "{input}\n-> {message}");
+            assert_eq!(line, Some(expected_line), "{input}\n-> {message}");
+            assert!(column.is_some(), "{input}");
+        }
+    }
+
+    #[test]
+    fn duplicate_property_is_an_error() {
+        let input = "schema-version 1\nrule \"r\" mode=\"shadow\" mode=\"enforce\" {\n  when { ip \"a\" }\n  action \"block\" status=403 reason=\"X\"\n}\n";
+        let (message, line, _) = error_of(input);
+        assert!(message.contains("more than once"), "{message}");
+        assert_eq!(line, Some(2));
+    }
+
+    #[test]
+    fn key_parts_are_checked() {
+        let limit = |key: &str| {
+            format!(
+                "schema-version 1\nroute \"a\" {{\n  match path=\"/\"\n  upstream \"u\"\n  on-engine-error \"fail-open\"\n  rate-limit \"l\" {{\n    {key}\n    limit 1 per=\"1s\"\n    scope \"local\"\n    on-store-error \"local\"\n    action \"block\" status=429 reason=\"X\"\n  }}\n}}\n"
+            )
+        };
+        assert!(from_str(&limit("key \"client-ip\"")).is_ok());
+        for (key, fragment) in [
+            ("key \"client-ip\" \"extra\"", "no second argument"),
+            ("key \"client-ip\" hash=#true", "does not apply"),
+            ("key \"client-prefix\" v4=24", "needs `v4` and `v6`"),
+            ("key \"header\"", "needs a header name"),
+            ("key \"json\"", "needs a JSON Pointer"),
+            ("key \"cookie\" \"sid\"", "unknown key kind"),
+        ] {
+            let (message, line, _) = error_of(&limit(key));
+            assert!(message.contains(fragment), "{key} -> {message}");
+            assert_eq!(line, Some(7), "{key}");
+        }
+    }
 }
