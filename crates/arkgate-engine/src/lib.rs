@@ -9,6 +9,7 @@
 //! task that implements it.
 
 pub mod body;
+pub mod crs;
 pub mod decision;
 pub mod error;
 pub mod eval;
