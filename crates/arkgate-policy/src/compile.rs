@@ -1,16 +1,1089 @@
 //! Validation and compilation of the configuration model.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::net::IpAddr;
+use std::path::{Component, Path};
 
-use arkgate_config::model::Policy;
-use arkgate_engine::CompiledPolicy;
+use arkgate_config::model as m;
+use arkgate_engine::decision::{Action, Mode, ReasonCode};
+use arkgate_engine::matcher::Matcher;
+use arkgate_engine::{CompiledPolicy, EngineError, ir};
+use ipnet::IpNet;
+use serde_json::Value;
 
-use crate::error::PolicyError;
+use crate::error::{Diagnostic, PolicyError};
+
+/// Depth used when a body section does not set `max-depth`.
+pub const DEFAULT_MAX_DEPTH: u16 = 32;
+
+/// Largest schema file that is read, in bytes.
+pub const MAX_SCHEMA_BYTES: u64 = 1 << 20;
+
+/// Deepest nesting accepted inside a schema file.
+pub const MAX_SCHEMA_DEPTH: usize = 32;
 
 /// Validates a policy and compiles it to the engine representation.
 ///
 /// `base_dir` is the directory that relative schema paths resolve against.
 /// All problems are collected and returned together.
-pub fn compile(_policy: &Policy, _base_dir: &Path) -> Result<CompiledPolicy, PolicyError> {
-    Err(PolicyError::NotImplemented("compile::compile"))
+pub fn compile(policy: &m::Policy, base_dir: &Path) -> Result<CompiledPolicy, PolicyError> {
+    let mut c = Compiler {
+        base_dir,
+        diagnostics: Vec::new(),
+    };
+    let compiled = c.policy(policy);
+    if c.diagnostics.is_empty() {
+        Ok(compiled)
+    } else {
+        Err(PolicyError::Invalid(c.diagnostics))
+    }
+}
+
+/// Parses a duration such as `"5ms"`, `"30s"`, `"1m"`, or `"2h"` into milliseconds.
+pub fn parse_duration_ms(text: &str) -> Result<u64, String> {
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (digits, unit) = text.split_at(split);
+    let factor: u64 = match unit {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        _ => {
+            return Err(format!(
+                "invalid duration `{text}`, expected a whole number followed by ms, s, m, or h"
+            ));
+        }
+    };
+    let value: u64 = digits.parse().map_err(|_| {
+        format!("invalid duration `{text}`, expected a whole number before the unit")
+    })?;
+    let ms = value
+        .checked_mul(factor)
+        .ok_or_else(|| format!("duration `{text}` is too large"))?;
+    if ms == 0 {
+        return Err(format!("duration `{text}` must be greater than zero"));
+    }
+    Ok(ms)
+}
+
+/// Converts a `YYYY-MM-DD` date into the Unix time at which that day ends in UTC.
+pub fn parse_expiry(text: &str) -> Result<u64, String> {
+    let invalid = || format!("invalid date `{text}`, expected YYYY-MM-DD");
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Err(invalid());
+    }
+    let number = |range: std::ops::Range<usize>| -> Result<i64, String> {
+        let part = &text[range];
+        if part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse().map_err(|_| invalid())
+        } else {
+            Err(invalid())
+        }
+    };
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(invalid()),
+    };
+    if year < 1970 || day < 1 || day > days_in_month {
+        return Err(invalid());
+    }
+    // Days since 1970-01-01, from the civil calendar.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let year_of_era = y.rem_euclid(400);
+    let shifted_month = (month + 9) % 12;
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Ok(((days + 1) * 86_400) as u64)
+}
+
+struct Compiler<'a> {
+    base_dir: &'a Path,
+    diagnostics: Vec<Diagnostic>,
+}
+
+/// What a condition may refer to in its position.
+#[derive(Clone, Copy, PartialEq)]
+enum BodyAccess {
+    Available,
+    /// The route has no body section.
+    NoBodySection,
+    /// Global rules and exceptions are evaluated without a parsed body.
+    NotInThisPosition,
+}
+
+impl Compiler<'_> {
+    fn error(&mut self, location: &str, message: impl Into<String>) {
+        self.diagnostics.push(Diagnostic {
+            location: location.to_string(),
+            message: message.into(),
+        });
+    }
+
+    fn unique(&mut self, seen: &mut HashSet<String>, kind: &str, id: &str, location: &str) {
+        if id.is_empty() {
+            self.error(location, format!("{kind} identifier must not be empty"));
+        } else if !seen.insert(id.to_string()) {
+            self.error(location, format!("duplicate {kind} identifier `{id}`"));
+        }
+    }
+
+    fn policy(&mut self, policy: &m::Policy) -> CompiledPolicy {
+        if policy.schema_version != arkgate_config::SCHEMA_VERSION {
+            self.error(
+                "schema-version",
+                format!(
+                    "unsupported schema-version {}, this build reads schema-version {}",
+                    policy.schema_version,
+                    arkgate_config::SCHEMA_VERSION
+                ),
+            );
+        }
+
+        let mut ingress_ids = HashSet::new();
+        let trust = policy
+            .trust
+            .iter()
+            .map(|ingress| {
+                let location = format!("trust[{}]", ingress.id);
+                self.unique(&mut ingress_ids, "ingress", &ingress.id, &location);
+                self.ingress(ingress, &location)
+            })
+            .collect();
+
+        let (mut route_ids, mut rule_ids, mut limit_ids) =
+            (HashSet::new(), HashSet::new(), HashSet::new());
+
+        let rules = policy
+            .rules
+            .iter()
+            .map(|rule| {
+                let location = format!("rules[{}]", rule.id);
+                self.unique(&mut rule_ids, "rule", &rule.id, &location);
+                self.rule(rule, &location, BodyAccess::NotInThisPosition)
+            })
+            .collect();
+
+        let routes = policy
+            .routes
+            .iter()
+            .map(|route| {
+                let location = format!("routes[{}]", route.id);
+                self.unique(&mut route_ids, "route", &route.id, &location);
+                self.route(route, &location, &mut rule_ids, &mut limit_ids)
+            })
+            .collect();
+
+        let mut exception_ids = HashSet::new();
+        let exceptions = policy
+            .exceptions
+            .iter()
+            .map(|exception| {
+                let location = format!("exceptions[{}]", exception.id);
+                self.unique(&mut exception_ids, "exception", &exception.id, &location);
+                if !rule_ids.contains(&exception.rule) {
+                    self.error(
+                        &format!("{location}.rule"),
+                        format!("rule `{}` does not exist", exception.rule),
+                    );
+                }
+                if exception.owner.trim().is_empty() {
+                    self.error(&format!("{location}.owner"), "owner must not be empty");
+                }
+                let expires_at = match parse_expiry(&exception.expires) {
+                    Ok(value) => value,
+                    Err(message) => {
+                        self.error(&format!("{location}.expires"), message);
+                        0
+                    }
+                };
+                ir::Exception {
+                    id: exception.id.clone(),
+                    rule: exception.rule.clone(),
+                    when: self.condition(
+                        &exception.when,
+                        &format!("{location}.when"),
+                        BodyAccess::NotInThisPosition,
+                    ),
+                    expires_at,
+                    owner: exception.owner.clone(),
+                }
+            })
+            .collect();
+
+        CompiledPolicy {
+            schema_version: policy.schema_version,
+            trust,
+            routes,
+            rules,
+            exceptions,
+        }
+    }
+
+    fn cidrs(&mut self, values: &[String], location: &str) -> Vec<IpNet> {
+        if values.is_empty() {
+            self.error(location, "at least one network is required");
+        }
+        values
+            .iter()
+            .filter_map(|text| {
+                let parsed = text
+                    .parse::<IpNet>()
+                    .ok()
+                    .or_else(|| text.parse::<IpAddr>().ok().map(IpNet::from));
+                if parsed.is_none() {
+                    self.error(location, format!("invalid network `{text}`"));
+                }
+                parsed.map(|net| net.trunc())
+            })
+            .collect()
+    }
+
+    fn header_name(&mut self, name: &str, location: &str) -> String {
+        let valid = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+        if !valid {
+            self.error(location, format!("invalid header name `{name}`"));
+        }
+        name.to_ascii_lowercase()
+    }
+
+    fn methods(&mut self, values: &[String], location: &str) -> Vec<String> {
+        values
+            .iter()
+            .map(|method| {
+                if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    self.error(location, format!("invalid method `{method}`"));
+                }
+                method.to_ascii_uppercase()
+            })
+            .collect()
+    }
+
+    fn pointer(&mut self, pointer: &str, location: &str) {
+        let mut valid = pointer.is_empty() || pointer.starts_with('/');
+        let mut chars = pointer.chars();
+        while let Some(c) = chars.next() {
+            if c == '~' && !matches!(chars.next(), Some('0' | '1')) {
+                valid = false;
+            }
+        }
+        if !valid {
+            self.error(location, format!("invalid JSON Pointer `{pointer}`"));
+        }
+    }
+
+    fn status(&mut self, status: u16, range: std::ops::RangeInclusive<u16>, location: &str) {
+        if !range.contains(&status) {
+            self.error(
+                location,
+                format!(
+                    "status {status} is outside {} to {}",
+                    range.start(),
+                    range.end()
+                ),
+            );
+        }
+    }
+
+    fn duration(&mut self, text: &str, location: &str) -> u64 {
+        parse_duration_ms(text).unwrap_or_else(|message| {
+            self.error(location, message);
+            1
+        })
+    }
+
+    fn pattern(&mut self, source: &str, location: &str) -> ir::Pattern {
+        let pattern = ir::Pattern {
+            source: source.to_string(),
+        };
+        match Matcher::new(&ir::StrMatch::Regex(pattern.clone())) {
+            Ok(_) => {}
+            Err(EngineError::InvalidPattern { message, .. }) => {
+                self.error(location, format!("invalid pattern `{source}`: {message}"));
+            }
+            Err(other) => self.error(location, other.to_string()),
+        }
+        pattern
+    }
+
+    fn ingress(&mut self, ingress: &m::Ingress, location: &str) -> ir::Ingress {
+        ir::Ingress {
+            id: ingress.id.clone(),
+            peer_cidrs: self.cidrs(&ingress.peer_cidrs, &format!("{location}.peer-cidrs")),
+            mtls_required: ingress.mtls_required,
+            client_ip: match &ingress.client_ip {
+                m::ClientIpSource::Header(name) => ir::ClientIpSource::Header {
+                    name: self.header_name(name, &format!("{location}.client-ip")),
+                },
+                m::ClientIpSource::ForwardedFor { trusted_hops } => {
+                    ir::ClientIpSource::ForwardedFor {
+                        trusted_hops: *trusted_hops,
+                    }
+                }
+            },
+        }
+    }
+
+    fn route(
+        &mut self,
+        route: &m::Route,
+        location: &str,
+        rule_ids: &mut HashSet<String>,
+        limit_ids: &mut HashSet<String>,
+    ) -> ir::Route {
+        let match_location = format!("{location}.match");
+        let path = match (&route.matcher.path, &route.matcher.path_prefix) {
+            (Some(_), Some(_)) => {
+                self.error(&match_location, "set only one of `path` and `path-prefix`");
+                ir::PathMatch::Any
+            }
+            (Some(path), None) => {
+                self.route_path(path, &match_location);
+                ir::PathMatch::Exact(path.clone())
+            }
+            (None, Some(prefix)) => {
+                self.route_path(prefix, &match_location);
+                ir::PathMatch::Prefix(prefix.clone())
+            }
+            (None, None) => ir::PathMatch::Any,
+        };
+        if let Some(host) = &route.matcher.host
+            && (host.is_empty() || host.contains(['/', ' ', '@']))
+        {
+            self.error(&match_location, format!("invalid host `{host}`"));
+        }
+        if route.upstream.trim().is_empty() {
+            self.error(
+                &format!("{location}.upstream"),
+                "upstream must not be empty",
+            );
+        }
+
+        let body = route
+            .body
+            .as_ref()
+            .map(|body| self.body(body, &format!("{location}.body")));
+        let access = if body.is_some() {
+            BodyAccess::Available
+        } else {
+            BodyAccess::NoBodySection
+        };
+
+        let rules = route
+            .rules
+            .iter()
+            .map(|rule| {
+                let rule_location = format!("{location}.rules[{}]", rule.id);
+                self.unique(rule_ids, "rule", &rule.id, &rule_location);
+                self.rule(rule, &rule_location, access)
+            })
+            .collect();
+        let rate_limits = route
+            .rate_limits
+            .iter()
+            .map(|limit| {
+                let limit_location = format!("{location}.rate-limits[{}]", limit.id);
+                self.unique(limit_ids, "rate limit", &limit.id, &limit_location);
+                self.rate_limit(limit, &limit_location, access)
+            })
+            .collect();
+
+        ir::Route {
+            id: route.id.clone(),
+            matcher: ir::RouteMatch {
+                host: route.matcher.host.as_ref().map(|h| h.to_ascii_lowercase()),
+                methods: self.methods(&route.matcher.methods, &match_location),
+                path,
+            },
+            upstream: route.upstream.clone(),
+            on_engine_error: match route.on_engine_error {
+                m::FailPolicy::FailOpen => ir::FailPolicy::FailOpen,
+                m::FailPolicy::FailClosed => ir::FailPolicy::FailClosed,
+            },
+            body,
+            rules,
+            rate_limits,
+        }
+    }
+
+    fn route_path(&mut self, path: &str, location: &str) {
+        if !path.starts_with('/') {
+            self.error(location, format!("path `{path}` must start with `/`"));
+        }
+    }
+
+    fn body(&mut self, body: &m::Body, location: &str) -> ir::BodyPolicy {
+        let content_type = body.content_type.trim().to_ascii_lowercase();
+        if content_type.is_empty() || content_type.contains(';') || !content_type.contains('/') {
+            self.error(
+                &format!("{location}.content-type"),
+                format!(
+                    "invalid media type `{}`, write it without parameters",
+                    body.content_type
+                ),
+            );
+        }
+        if body.max_bytes == 0 {
+            self.error(
+                &format!("{location}.max-bytes"),
+                "must be greater than zero",
+            );
+        }
+        let inspect_location = format!("{location}.max-inspect-time");
+        let inspect_ms = self.duration(&body.max_inspect_time, &inspect_location);
+        let max_inspect_ms = u32::try_from(inspect_ms).unwrap_or_else(|_| {
+            self.error(&inspect_location, "duration is too large");
+            1
+        });
+        ir::BodyPolicy {
+            content_type,
+            max_bytes: body.max_bytes,
+            max_depth: body.max_depth.unwrap_or(DEFAULT_MAX_DEPTH),
+            max_inspect_ms,
+            on_oversize: self.body_failure(body.on_oversize, &format!("{location}.on-oversize")),
+            on_unparseable: self
+                .body_failure(body.on_unparseable, &format!("{location}.on-unparseable")),
+            schema: body
+                .schema
+                .as_ref()
+                .map(|path| self.schema_file(path, &format!("{location}.schema"))),
+        }
+    }
+
+    fn body_failure(&mut self, failure: m::BodyFailure, location: &str) -> ir::BodyFailure {
+        match failure {
+            m::BodyFailure::Pass => ir::BodyFailure::Pass,
+            m::BodyFailure::Block { status } => {
+                self.status(status, 400..=599, location);
+                ir::BodyFailure::Block { status }
+            }
+        }
+    }
+
+    fn schema_file(&mut self, relative: &str, location: &str) -> ir::Schema {
+        let path = Path::new(relative);
+        let stays_inside = path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+        if relative.is_empty() || !stays_inside {
+            self.error(
+                location,
+                format!(
+                    "schema path `{relative}` must be relative and stay inside the policy directory"
+                ),
+            );
+            return ir::Schema::Any;
+        }
+        let full = self.base_dir.join(path);
+        match std::fs::metadata(&full) {
+            Ok(meta) if meta.len() > MAX_SCHEMA_BYTES => {
+                self.error(
+                    location,
+                    format!("schema file `{relative}` is larger than {MAX_SCHEMA_BYTES} bytes"),
+                );
+                return ir::Schema::Any;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.error(
+                    location,
+                    format!("cannot read schema file `{relative}`: {error}"),
+                );
+                return ir::Schema::Any;
+            }
+        }
+        let text = match std::fs::read_to_string(&full) {
+            Ok(text) => text,
+            Err(error) => {
+                self.error(
+                    location,
+                    format!("cannot read schema file `{relative}`: {error}"),
+                );
+                return ir::Schema::Any;
+            }
+        };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(value) => self.schema(&value, &format!("{location}#"), 0),
+            Err(error) => {
+                self.error(
+                    location,
+                    format!("schema file `{relative}` is not valid JSON: {error}"),
+                );
+                ir::Schema::Any
+            }
+        }
+    }
+
+    /// Converts the supported subset of JSON Schema. Unknown keywords are errors.
+    fn schema(&mut self, value: &Value, location: &str, depth: usize) -> ir::Schema {
+        const ANNOTATIONS: [&str; 4] = ["$schema", "$id", "title", "description"];
+        if depth > MAX_SCHEMA_DEPTH {
+            self.error(location, "schema is nested too deeply");
+            return ir::Schema::Any;
+        }
+        let object = match value {
+            Value::Bool(true) => return ir::Schema::Any,
+            Value::Object(object) => object,
+            _ => {
+                self.error(location, "a schema must be an object or `true`");
+                return ir::Schema::Any;
+            }
+        };
+        let kind = match object.get("type") {
+            Some(Value::String(kind)) => kind.as_str(),
+            Some(_) => {
+                self.error(location, "`type` must be a single string");
+                return ir::Schema::Any;
+            }
+            None => {
+                if let Some(key) = object.keys().find(|k| !ANNOTATIONS.contains(&k.as_str())) {
+                    self.error(location, format!("`type` is required when `{key}` is used"));
+                }
+                return ir::Schema::Any;
+            }
+        };
+        let allowed: &[&str] = match kind {
+            "null" | "boolean" => &[],
+            "number" | "integer" => &["minimum", "maximum"],
+            "string" => &["minLength", "maxLength", "pattern", "enum"],
+            "array" => &["items", "maxItems"],
+            "object" => &["properties", "required", "additionalProperties"],
+            other => {
+                self.error(location, format!("unsupported type `{other}`"));
+                return ir::Schema::Any;
+            }
+        };
+        for key in object.keys() {
+            let key = key.as_str();
+            if key != "type" && !ANNOTATIONS.contains(&key) && !allowed.contains(&key) {
+                self.error(
+                    location,
+                    format!("unsupported keyword `{key}` for type `{kind}`"),
+                );
+            }
+        }
+
+        let float = |c: &mut Self, key: &str| -> Option<f64> {
+            let value = object.get(key)?;
+            let number = value.as_f64();
+            if number.is_none() {
+                c.error(location, format!("`{key}` must be a number"));
+            }
+            number
+        };
+        match kind {
+            "null" => ir::Schema::Null,
+            "boolean" => ir::Schema::Boolean,
+            "number" | "integer" => ir::Schema::Number {
+                minimum: float(self, "minimum"),
+                maximum: float(self, "maximum"),
+                integer: kind == "integer",
+            },
+            "string" => {
+                let length = |c: &mut Self, key: &str| -> Option<u32> {
+                    let value = object.get(key)?;
+                    let number = value.as_u64().and_then(|n| u32::try_from(n).ok());
+                    if number.is_none() {
+                        c.error(location, format!("`{key}` must be a non-negative integer"));
+                    }
+                    number
+                };
+                let min_length = length(self, "minLength");
+                let max_length = length(self, "maxLength");
+                let pattern = match object.get("pattern") {
+                    Some(Value::String(source)) => Some(self.pattern(source, location)),
+                    Some(_) => {
+                        self.error(location, "`pattern` must be a string");
+                        None
+                    }
+                    None => None,
+                };
+                let one_of = match object.get("enum") {
+                    Some(Value::Array(items)) if !items.is_empty() => items
+                        .iter()
+                        .filter_map(|item| match item {
+                            Value::String(text) => Some(text.clone()),
+                            _ => {
+                                self.error(location, "`enum` values must be strings");
+                                None
+                            }
+                        })
+                        .collect(),
+                    Some(_) => {
+                        self.error(location, "`enum` must be a non-empty array of strings");
+                        Vec::new()
+                    }
+                    None => Vec::new(),
+                };
+                ir::Schema::String {
+                    min_length,
+                    max_length,
+                    pattern,
+                    one_of,
+                }
+            }
+            "array" => {
+                let items = match object.get("items") {
+                    Some(items) => self.schema(items, &format!("{location}/items"), depth + 1),
+                    None => ir::Schema::Any,
+                };
+                let max_items = match object.get("maxItems") {
+                    Some(value) => {
+                        let number = value.as_u64().and_then(|n| u32::try_from(n).ok());
+                        if number.is_none() {
+                            self.error(location, "`maxItems` must be a non-negative integer");
+                        }
+                        number
+                    }
+                    None => None,
+                };
+                ir::Schema::Array {
+                    items: Box::new(items),
+                    max_items,
+                }
+            }
+            _ => {
+                let properties = match object.get("properties") {
+                    Some(Value::Object(properties)) => properties
+                        .iter()
+                        .map(|(name, schema)| {
+                            let child = format!("{location}/properties/{name}");
+                            (name.clone(), self.schema(schema, &child, depth + 1))
+                        })
+                        .collect(),
+                    Some(_) => {
+                        self.error(location, "`properties` must be an object");
+                        Vec::new()
+                    }
+                    None => Vec::new(),
+                };
+                let required = match object.get("required") {
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .filter_map(|item| match item {
+                            Value::String(name) => Some(name.clone()),
+                            _ => {
+                                self.error(location, "`required` entries must be strings");
+                                None
+                            }
+                        })
+                        .collect(),
+                    Some(_) => {
+                        self.error(location, "`required` must be an array of strings");
+                        Vec::new()
+                    }
+                    None => Vec::new(),
+                };
+                let additional_properties = match object.get("additionalProperties") {
+                    Some(Value::Bool(allowed)) => *allowed,
+                    Some(_) => {
+                        self.error(location, "`additionalProperties` must be true or false");
+                        true
+                    }
+                    None => true,
+                };
+                ir::Schema::Object {
+                    properties,
+                    required,
+                    additional_properties,
+                }
+            }
+        }
+    }
+
+    fn rule(&mut self, rule: &m::Rule, location: &str, access: BodyAccess) -> ir::Rule {
+        let (action, reason) = self.action(&rule.action, &format!("{location}.action"));
+        ir::Rule {
+            id: rule.id.clone(),
+            mode: mode(rule.mode),
+            when: self.condition(&rule.when, &format!("{location}.when"), access),
+            action,
+            reason,
+        }
+    }
+
+    fn needs_body(&mut self, access: BodyAccess, location: &str) {
+        match access {
+            BodyAccess::Available => {}
+            BodyAccess::NoBodySection => self.error(
+                location,
+                "this refers to the JSON body, but the route has no `body` section",
+            ),
+            BodyAccess::NotInThisPosition => self.error(
+                location,
+                "the JSON body can only be used inside a route that has a `body` section",
+            ),
+        }
+    }
+
+    fn non_empty<T>(&mut self, values: &[T], location: &str) {
+        if values.is_empty() {
+            self.error(location, "at least one value is required");
+        }
+    }
+
+    fn condition(
+        &mut self,
+        condition: &m::Condition,
+        location: &str,
+        access: BodyAccess,
+    ) -> ir::Condition {
+        use ir::Predicate as P;
+        let group = |c: &mut Self, name: &str, children: &[m::Condition]| -> Vec<ir::Condition> {
+            children
+                .iter()
+                .enumerate()
+                .map(|(index, child)| {
+                    c.condition(child, &format!("{location}.{name}[{index}]"), access)
+                })
+                .collect()
+        };
+        match condition {
+            m::Condition::All(children) => ir::Condition::All(group(self, "all", children)),
+            m::Condition::Any(children) => ir::Condition::Any(group(self, "any", children)),
+            m::Condition::Not(child) => ir::Condition::Not(Box::new(self.condition(
+                child,
+                &format!("{location}.not"),
+                access,
+            ))),
+            m::Condition::Ip(cidrs) => ir::Condition::Test(P::Ip {
+                cidrs: self.cidrs(cidrs, &format!("{location}.ip")),
+            }),
+            m::Condition::Country(codes) => {
+                let location = format!("{location}.country");
+                self.non_empty(codes, &location);
+                let codes = codes
+                    .iter()
+                    .map(|code| {
+                        if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_alphabetic()) {
+                            self.error(&location, format!("invalid country code `{code}`"));
+                        }
+                        code.to_ascii_uppercase()
+                    })
+                    .collect();
+                ir::Condition::Test(P::Country { codes })
+            }
+            m::Condition::Asn(numbers) => {
+                self.non_empty(numbers, &format!("{location}.asn"));
+                ir::Condition::Test(P::Asn {
+                    numbers: numbers.clone(),
+                })
+            }
+            m::Condition::Host(matcher) => ir::Condition::Test(P::Host {
+                matcher: self.str_match(matcher, &format!("{location}.host")),
+            }),
+            m::Condition::Path(matcher) => ir::Condition::Test(P::Path {
+                matcher: self.str_match(matcher, &format!("{location}.path")),
+            }),
+            m::Condition::Method(methods) => {
+                let location = format!("{location}.method");
+                self.non_empty(methods, &location);
+                ir::Condition::Test(P::Method {
+                    methods: self.methods(methods, &location),
+                })
+            }
+            m::Condition::Header { name, matcher } => {
+                let location = format!("{location}.header[{name}]");
+                ir::Condition::Test(P::Header {
+                    name: self.header_name(name, &location),
+                    matcher: self.value_match(matcher, &location),
+                })
+            }
+            m::Condition::Query { name, matcher } => {
+                let location = format!("{location}.query[{name}]");
+                if name.is_empty() {
+                    self.error(&location, "query parameter name must not be empty");
+                }
+                ir::Condition::Test(P::Query {
+                    name: name.clone(),
+                    matcher: self.value_match(matcher, &location),
+                })
+            }
+            m::Condition::Json { pointer, matcher } => {
+                let location = format!("{location}.json[{pointer}]");
+                self.needs_body(access, &location);
+                self.pointer(pointer, &location);
+                let text =
+                    |c: &mut Self, m: m::StrMatch| ir::JsonMatch::Str(c.str_match(&m, &location));
+                let matcher = match matcher {
+                    m::JsonMatch::Absent => ir::JsonMatch::Absent,
+                    m::JsonMatch::Present => ir::JsonMatch::Present,
+                    m::JsonMatch::Gt(value) => ir::JsonMatch::Gt(*value),
+                    m::JsonMatch::Lt(value) => ir::JsonMatch::Lt(*value),
+                    m::JsonMatch::In(values) => {
+                        self.non_empty(values, &location);
+                        ir::JsonMatch::In(
+                            values
+                                .iter()
+                                .map(|value| match value {
+                                    m::Scalar::Bool(v) => ir::JsonScalar::Bool(*v),
+                                    m::Scalar::Number(v) => ir::JsonScalar::Number(*v),
+                                    m::Scalar::String(v) => ir::JsonScalar::String(v.clone()),
+                                })
+                                .collect(),
+                        )
+                    }
+                    m::JsonMatch::Exact(v) => text(self, m::StrMatch::Exact(v.clone())),
+                    m::JsonMatch::Prefix(v) => text(self, m::StrMatch::Prefix(v.clone())),
+                    m::JsonMatch::Suffix(v) => text(self, m::StrMatch::Suffix(v.clone())),
+                    m::JsonMatch::Contains(v) => text(self, m::StrMatch::Contains(v.clone())),
+                    m::JsonMatch::Regex(v) => text(self, m::StrMatch::Regex(v.clone())),
+                };
+                if let ir::JsonMatch::Gt(value) | ir::JsonMatch::Lt(value) = &matcher
+                    && !value.is_finite()
+                {
+                    self.error(&location, "the number must be finite");
+                }
+                ir::Condition::Test(P::Json {
+                    pointer: pointer.clone(),
+                    matcher,
+                })
+            }
+            m::Condition::JsonKeyAnywhere(keys) => {
+                let location = format!("{location}.json-key-anywhere");
+                self.needs_body(access, &location);
+                self.non_empty(keys, &location);
+                ir::Condition::Test(P::JsonKeyAnywhere { keys: keys.clone() })
+            }
+        }
+    }
+
+    fn str_match(&mut self, matcher: &m::StrMatch, location: &str) -> ir::StrMatch {
+        match matcher {
+            m::StrMatch::Exact(value) => ir::StrMatch::Exact(value.clone()),
+            m::StrMatch::Prefix(value) => ir::StrMatch::Prefix(value.clone()),
+            m::StrMatch::Suffix(value) => ir::StrMatch::Suffix(value.clone()),
+            m::StrMatch::Contains(value) => ir::StrMatch::Contains(value.clone()),
+            m::StrMatch::Regex(source) => ir::StrMatch::Regex(self.pattern(source, location)),
+        }
+    }
+
+    fn value_match(&mut self, matcher: &m::ValueMatch, location: &str) -> ir::ValueMatch {
+        let text = |c: &mut Self, m: m::StrMatch| ir::ValueMatch::Value(c.str_match(&m, location));
+        match matcher {
+            m::ValueMatch::Absent => ir::ValueMatch::Absent,
+            m::ValueMatch::Present => ir::ValueMatch::Present,
+            m::ValueMatch::Exact(v) => text(self, m::StrMatch::Exact(v.clone())),
+            m::ValueMatch::Prefix(v) => text(self, m::StrMatch::Prefix(v.clone())),
+            m::ValueMatch::Suffix(v) => text(self, m::StrMatch::Suffix(v.clone())),
+            m::ValueMatch::Contains(v) => text(self, m::StrMatch::Contains(v.clone())),
+            m::ValueMatch::Regex(v) => text(self, m::StrMatch::Regex(v.clone())),
+        }
+    }
+
+    fn action(&mut self, action: &m::Action, location: &str) -> (Action, ReasonCode) {
+        let reason = ReasonCode::new(action.reason.clone()).unwrap_or_else(|_| {
+            self.error(
+                &format!("{location}.reason"),
+                format!(
+                    "invalid reason code `{}`, use 1 to 64 characters of A-Z, 0-9, and _, starting with a letter",
+                    action.reason
+                ),
+            );
+            ReasonCode::new("INVALID").expect("constant is a valid reason code")
+        });
+        let unused = |c: &mut Self, set: bool, name: &str, kind: &str| {
+            if set {
+                c.error(location, format!("`{name}` does not apply to \"{kind}\""));
+            }
+        };
+        let compiled = match action.kind {
+            m::ActionKind::Block => {
+                unused(self, action.body.is_some(), "body", "block");
+                unused(self, action.to.is_some(), "to", "block");
+                unused(
+                    self,
+                    action.strip_credentials.is_some(),
+                    "strip-credentials",
+                    "block",
+                );
+                Action::Block {
+                    status: self.required_status(action.status, 400..=599, location),
+                }
+            }
+            m::ActionKind::Respond => {
+                unused(self, action.to.is_some(), "to", "respond");
+                unused(
+                    self,
+                    action.strip_credentials.is_some(),
+                    "strip-credentials",
+                    "respond",
+                );
+                let body = action.body.clone().unwrap_or_else(|| {
+                    self.error(location, "\"respond\" needs a `body`");
+                    String::new()
+                });
+                Action::Respond {
+                    status: self.required_status(action.status, 200..=599, location),
+                    body,
+                }
+            }
+            m::ActionKind::Divert => {
+                unused(self, action.status.is_some(), "status", "divert");
+                unused(self, action.body.is_some(), "body", "divert");
+                let upstream = match &action.to {
+                    Some(to) if !to.trim().is_empty() => to.clone(),
+                    _ => {
+                        self.error(location, "\"divert\" needs `to`");
+                        String::new()
+                    }
+                };
+                Action::Divert {
+                    upstream,
+                    strip_credentials: action.strip_credentials.unwrap_or(true),
+                }
+            }
+        };
+        (compiled, reason)
+    }
+
+    fn required_status(
+        &mut self,
+        status: Option<u16>,
+        range: std::ops::RangeInclusive<u16>,
+        location: &str,
+    ) -> u16 {
+        match status {
+            Some(status) => {
+                self.status(status, range, location);
+                status
+            }
+            None => {
+                self.error(location, "a `status` is required");
+                *range.start()
+            }
+        }
+    }
+
+    fn rate_limit(
+        &mut self,
+        limit: &m::RateLimit,
+        location: &str,
+        access: BodyAccess,
+    ) -> ir::RateLimit {
+        let key_location = format!("{location}.key");
+        if limit.key.is_empty() {
+            self.error(&key_location, "at least one key part is required");
+        }
+        let key = limit
+            .key
+            .iter()
+            .map(|part| match part {
+                m::KeyPart::ClientIp => ir::KeyPart::ClientIp,
+                m::KeyPart::ClientPrefix { v4, v6 } => {
+                    if *v4 > 32 || *v6 > 128 {
+                        self.error(&key_location, "prefix length is out of range");
+                    }
+                    ir::KeyPart::ClientPrefix { v4: *v4, v6: *v6 }
+                }
+                m::KeyPart::Host => ir::KeyPart::Host,
+                m::KeyPart::Method => ir::KeyPart::Method,
+                m::KeyPart::Header(name) => ir::KeyPart::Header {
+                    name: self.header_name(name, &key_location),
+                },
+                m::KeyPart::Json {
+                    pointer,
+                    lowercase,
+                    hash,
+                } => {
+                    self.needs_body(access, &key_location);
+                    self.pointer(pointer, &key_location);
+                    ir::KeyPart::Json {
+                        pointer: pointer.clone(),
+                        lowercase: *lowercase,
+                        hash: *hash,
+                    }
+                }
+            })
+            .collect();
+        if limit.limit == 0 {
+            self.error(&format!("{location}.limit"), "must be greater than zero");
+        }
+        let (action, reason) = self.action(&limit.action, &format!("{location}.action"));
+        ir::RateLimit {
+            id: limit.id.clone(),
+            mode: mode(limit.mode),
+            key,
+            limit: limit.limit,
+            per_ms: self.duration(&limit.per, &format!("{location}.per")),
+            burst: limit.burst,
+            scope: match limit.scope {
+                m::LimitScope::Local => ir::LimitScope::Local,
+                m::LimitScope::Global => ir::LimitScope::Global,
+            },
+            on_store_error: match limit.on_store_error {
+                m::StoreErrorPolicy::Local => ir::StoreErrorPolicy::Local,
+                m::StoreErrorPolicy::LocalFull => ir::StoreErrorPolicy::LocalFull,
+            },
+            action,
+            reason,
+        }
+    }
+}
+
+fn mode(mode: m::Mode) -> Mode {
+    match mode {
+        m::Mode::Enforce => Mode::Enforce,
+        m::Mode::Shadow => Mode::Shadow,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration_ms("5ms"), Ok(5));
+        assert_eq!(parse_duration_ms("30s"), Ok(30_000));
+        assert_eq!(parse_duration_ms("1m"), Ok(60_000));
+        assert_eq!(parse_duration_ms("2h"), Ok(7_200_000));
+        for bad in [
+            "",
+            "5",
+            "ms",
+            "5 ms",
+            "1.5s",
+            "-1s",
+            "5d",
+            "0s",
+            "99999999999999999999s",
+            "18446744073709551615h",
+        ] {
+            assert!(parse_duration_ms(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn expiry_is_the_end_of_the_day_in_utc() {
+        assert_eq!(parse_expiry("1970-01-01"), Ok(86_400));
+        assert_eq!(parse_expiry("2000-02-29"), Ok(951_868_800));
+        assert_eq!(parse_expiry("2027-01-31"), Ok(1_801_440_000));
+        for bad in [
+            "",
+            "2027-1-31",
+            "2027-13-01",
+            "2027-02-29",
+            "2027-00-10",
+            "2027-04-31",
+            "1969-12-31",
+            "2027/01/31",
+            "20270131",
+            "abcd-ef-gh",
+        ] {
+            assert!(parse_expiry(bad).is_err(), "{bad}");
+        }
+    }
 }

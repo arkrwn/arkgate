@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "properties": {
+    "a": { "type": "string", "format": "email" },
+    "b": { "oneOf": [] },
+    "c": { "type": "tuple" },
+    "d": { "type": "string", "pattern": "(unclosed" }
+  }
+}
