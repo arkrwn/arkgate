@@ -985,6 +985,13 @@ fn link(
         return Err("missing target".into());
     }
     let operand = operator(&statement.operator, ctx)?;
+    // A fact that lets the evaluator skip the expression on ordinary values.
+    let required = match &operand.operator {
+        Operator::Rx(pattern) if !operand.negated => {
+            arkgate_engine::crs::analysis::required_bytes(pattern)
+        }
+        _ => vec![],
+    };
     Ok(Built {
         link: Link {
             include,
@@ -996,6 +1003,7 @@ fn link(
             removals: vec![],
             derive: vec![],
             operand_header: operand.header,
+            required,
         },
         needs,
         producer,

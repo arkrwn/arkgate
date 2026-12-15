@@ -304,3 +304,59 @@ fn exact_names_differ_from_upstream_only_on_longer_names() {
     }
     assert!(!is_xss_with(b"plain text", Names::Exact));
 }
+
+#[test]
+fn nothing_without_an_angle_bracket_or_equals_sign_is_reported() {
+    use arkgate_engine::xss::{Names, REQUIRED, is_xss, is_xss_with};
+    // Pieces that the detector looks for, joined in many orders by a small
+    // deterministic generator. None of them holds a required byte.
+    let pieces: [&[u8]; 24] = [
+        b"onerror",
+        b"onload",
+        b"javascript:",
+        b"data:",
+        b"style",
+        b"xmlns",
+        b"xlink:href",
+        b"script",
+        b"iframe",
+        b"svg",
+        b"!doctype",
+        b"!--",
+        b"--",
+        b"alert(1)",
+        b"\"",
+        b"'",
+        b"`",
+        b" ",
+        b">",
+        b"/",
+        b"\t",
+        b"\0",
+        b"&#x3c;",
+        b"&lt;",
+    ];
+    assert!(
+        pieces
+            .iter()
+            .all(|p| !p.iter().any(|b| REQUIRED.contains(b)))
+    );
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move |limit: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % limit as u64) as usize
+    };
+    for _ in 0..60_000 {
+        let mut input = Vec::new();
+        for _ in 0..1 + next(8) {
+            input.extend_from_slice(pieces[next(pieces.len())]);
+        }
+        assert!(!is_xss(&input), "{:?}", String::from_utf8_lossy(&input));
+        assert!(!is_xss_with(&input, Names::Exact));
+    }
+    // With a required byte the same pieces are reported.
+    assert!(is_xss(b"\" onerror=alert(1)"));
+    assert!(is_xss(b"<script"));
+}

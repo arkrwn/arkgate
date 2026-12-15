@@ -654,6 +654,11 @@ fn is_black_tag(s: &[u8]) -> bool {
     head.eq_ignore_ascii_case(b"SVG") || head.eq_ignore_ascii_case(b"XSL")
 }
 
+/// Every input that the detector reports contains at least one of these
+/// bytes. A tag, a comment and a doctype start with `<`. An attribute is
+/// only judged by its value, and a value follows `=`.
+pub const REQUIRED: [u8; 2] = *b"<=";
+
 /// How event handler and namespace attribute names are compared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Names {

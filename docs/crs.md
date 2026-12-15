@@ -42,6 +42,14 @@ one byte. An expression that still does not compile skips its rule.
 The two tokenizer operators use [Rust ports](adr/0008-rust-sqli-xss-tokenizers.md)
 of libinjection 4.0.3. Each port runs the upstream test corpus in CI.
 
+For each expression the importer also works out a set of bytes of which
+every matching value contains at least one, when such a set exists. It
+walks the automaton of the expression, first over letters and digits
+only, then with common punctuation added one byte at a time. The
+evaluator skips a rule when no value of its targets holds any of those
+bytes. The fact is stored in the program as `required`. An import takes
+a few seconds longer because of this.
+
 ## What is not translated
 
 - `TX` variables that are not filled by the previous condition of the same rule, and operands that compare two captures
