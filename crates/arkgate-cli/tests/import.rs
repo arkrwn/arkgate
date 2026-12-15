@@ -306,13 +306,71 @@ fn chains_read_matches_captures_setup_values_and_headers() {
 }
 
 #[test]
+fn multipart_uploads_and_variables_filled_by_an_earlier_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let filler = "SecRule MULTIPART_PART_HEADERS \"@rx ^content-type\\s*:\\s*(.*)$\" \\\n    \
+                  \"id:50,phase:2,pass,capture,t:none,t:lowercase,nolog,\\\n    \
+                  setvar:'tx.part_types_%{tx.part_counter}=%{tx.1}',\\\n    \
+                  setvar:'tx.part_counter=+1'\"";
+    let rules = [
+        filler.to_string(),
+        rule(
+            401,
+            "FILES|REQUEST_HEADERS:X-Filename",
+            r"@rx \.php$",
+            "t:lowercase,",
+        ),
+        rule(402, "FILES_NAMES|ARGS", "@contains bad", ""),
+        rule(403, "TX:/PART_TYPES_*/", "!@rx ^text/", ""),
+        rule(404, "TX:/OTHER_*/", "@rx a", ""),
+    ];
+    let report = import(dir.path(), &rules, &[]);
+    for id in [401, 402, 403] {
+        assert_eq!(outcome(&report, id), "translated", "{id}");
+    }
+    assert_eq!(outcome(&report, 404), "unsupported variable TX");
+
+    let part = |name: &str, file: Option<&str>, media: &str, data: &str| {
+        let file = file.map_or(String::new(), |f| format!("; filename=\"{f}\""));
+        format!(
+            "--b\r\nContent-Disposition: form-data; name=\"{name}\"{file}\r\n\
+             Content-Type: {media}\r\n\r\n{data}\r\n"
+        )
+    };
+    let hit = |parts: &[String]| {
+        let body = format!("{}--b--\r\n", parts.concat());
+        let headers = [("Content-Type", "multipart/form-data; boundary=b")];
+        matched(&report, "/", &headers, Some(&body))
+    };
+    assert!(hit(&[part("up", Some("notes.txt"), "text/plain", "x.php")]).is_empty());
+    assert_eq!(
+        hit(&[part("up", Some("Shell.PHP"), "text/plain", "x")]),
+        [401]
+    );
+    // A field value is an argument. File content is not.
+    assert_eq!(hit(&[part("note", None, "text/plain", "bad")]), [402]);
+    assert!(hit(&[part("up", Some("a.txt"), "text/plain", "bad")]).is_empty());
+    assert_eq!(hit(&[part("bad", Some("a.txt"), "text/plain", "x")]), [402]);
+    // Each part type is read from the variable that rule 50 fills.
+    let mixed = [
+        part("a", None, "Text/Plain", "x"),
+        part("b", None, "image/png", "x"),
+    ];
+    assert_eq!(hit(&mixed), [403]);
+    assert_eq!(
+        matched(&report, "/", &[("X-Filename", "a.php")], None),
+        [401]
+    );
+}
+
+#[test]
 fn unsupported_rules_are_skipped_whole_with_a_reason() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("secret.data"), "x\n").unwrap();
     let base = |id| rule(id, "ARGS", "@rx a", "");
     let rules = [
         base(201),
-        rule(202, "ARGS|FILES", "@rx a", ""),
+        rule(202, "ARGS|REMOTE_ADDR", "@rx a", ""),
         rule(203, "ARGS", "@rx a", "t:sha1,"),
         rule(204, "ARGS", "@detectSQLi", ""),
         rule(205, "ARGS", "@rx (", ""),
@@ -329,7 +387,7 @@ fn unsupported_rules_are_skipped_whole_with_a_reason() {
     ];
     let report = import(dir.path(), &rules, &[]);
     let expected = [
-        (202, "unsupported variable FILES"),
+        (202, "unsupported variable REMOTE_ADDR"),
         (203, "unsupported transformation sha1"),
         (204, "tokenizer parity pending"),
         (205, "unsupported or oversized expression"),

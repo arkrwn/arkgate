@@ -74,6 +74,9 @@ struct Context<'a> {
     settings: &'a HashMap<String, String>,
     /// Requests whose media type the built in rules add to the allowed list.
     exemptions: &'a [Vec<Link>],
+    /// Variables that an earlier rule fills from each of its matches, by
+    /// lowercase name, with the condition that fills them.
+    producers: &'a [(String, Link)],
 }
 
 /// What a control rule does to the rules it covers.
@@ -304,6 +307,7 @@ pub fn compile(
     let mut controls: Vec<Control> = Vec::new();
     let mut settings: HashMap<String, String> = HashMap::new();
     let mut exemptions: Vec<Vec<Link>> = Vec::new();
+    let mut producers: Vec<(String, Link)> = Vec::new();
     for (name, text) in files {
         let entry = |line, id, phase, outcome| Entry {
             file: name.clone(),
@@ -392,6 +396,7 @@ pub fn compile(
                 data: &load,
                 settings: &settings,
                 exemptions: &exemptions,
+                producers: &producers,
             };
             // Two built in rules extend the allowed media types for a request.
             if matches!(id.get(), 901360 | 901370)
@@ -420,6 +425,19 @@ pub fn compile(
                     .collect();
                 let result = translate(id, phase, &rule, &ctx)
                     .and_then(|rule| constrain(rule, &tags, &controls));
+                // A rule that only fills a variable from its matches. A later
+                // rule that reads the variable gets this condition in front.
+                let filled = match rule.as_slice() {
+                    [only] if only.has("pass") => exposed(only)
+                        .zip(link(only, effective, &ctx, None).ok())
+                        .filter(|(_, built)| built.needs.is_none() && built.producer.is_none()),
+                    _ => None,
+                };
+                let produced = filled.map(|((name, pieces), built)| {
+                    let mut link = built.link;
+                    link.derive = pieces;
+                    (name, link)
+                });
                 if controlling {
                     // A scoring rule that also skips later rules when it matches.
                     let effect = match &result {
@@ -444,7 +462,10 @@ pub fn compile(
                         report.program.rules.push(rule);
                         Outcome::Translated
                     }
-                    Err(reason) => skipped(reason),
+                    Err(reason) => {
+                        producers.extend(produced);
+                        skipped(reason)
+                    }
                 }
             };
             report
@@ -582,6 +603,10 @@ fn variable(name: &str) -> Option<Variable> {
         "REQUEST_BODY" => Variable::RequestBody,
         "REQBODY_PROCESSOR" => Variable::ReqbodyProcessor,
         "REQUEST_BODY_LENGTH" => Variable::RequestBodyLength,
+        "FILES" => Variable::Files,
+        "FILES_NAMES" => Variable::FilesNames,
+        "FILES_COMBINED_SIZE" => Variable::FilesCombinedSize,
+        "MULTIPART_PART_HEADERS" => Variable::MultipartPartHeaders,
         "RESPONSE_STATUS" => Variable::ResponseStatus,
         "RESPONSE_HEADERS" => Variable::ResponseHeaders,
         "RESPONSE_BODY" => Variable::ResponseBody,
@@ -775,6 +800,7 @@ fn operator(text: &str, ctx: &Context) -> Result<Operand, String> {
         "@le" => Operator::Le(number(operand)?),
         "@validateByteRange" => Operator::ValidateByteRange(byte_ranges(operand)?),
         "@validateUtf8Encoding" => Operator::ValidateUtf8Encoding,
+        "@unconditionalMatch" => Operator::UnconditionalMatch,
         "@detectSQLi" | "@detectXSS" => return Err("tokenizer parity pending".into()),
         other => return Err(format!("unsupported operator {other}")),
     };
@@ -798,33 +824,25 @@ fn template(text: &str) -> Option<Vec<Piece>> {
             out.push(Piece::Text(rest[..at].to_string()));
         }
         let (name, tail) = rest[at + 2..].split_once('}')?;
-        let digit = name
-            .to_ascii_lowercase()
-            .strip_prefix("tx.")?
-            .parse::<u8>()
-            .ok()?;
-        out.push(Piece::Group(digit));
+        let name = name.to_ascii_lowercase();
+        out.push(match name.strip_prefix("tx.") {
+            Some(group) => Piece::Group(group.parse::<u8>().ok().filter(|g| *g <= 9)?),
+            None if name == "matched_var" => Piece::Value,
+            None => return None,
+        });
         rest = tail;
     }
     if !rest.is_empty() {
         out.push(Piece::Text(rest.to_string()));
     }
-    let groups: Vec<u8> = out
-        .iter()
-        .filter_map(|piece| match piece {
-            Piece::Group(index) => Some(*index),
-            Piece::Text(_) => None,
-        })
-        .collect();
-    (!groups.is_empty() && groups.iter().all(|index| *index <= 9)).then_some(out)
+    out.iter()
+        .any(|piece| !matches!(piece, Piece::Text(_)))
+        .then_some(out)
 }
 
-/// A `tx` variable that a directive fills from its captures, as a name and
-/// the value it stores.
+/// A `tx` variable that a directive fills from each match, as a lowercase
+/// name and the value it stores. Capture groups need the `capture` action.
 fn exposed(statement: &Statement) -> Option<(String, Vec<Piece>)> {
-    if !statement.has("capture") {
-        return None;
-    }
     statement
         .actions
         .iter()
@@ -832,8 +850,54 @@ fn exposed(statement: &Statement) -> Option<(String, Vec<Piece>)> {
         .find_map(|(_, value)| {
             let (name, stored) = value.split_once('=')?;
             let name = name.to_ascii_lowercase().strip_prefix("tx.")?.to_string();
-            Some((name, template(stored)?))
+            let pieces = template(stored)?;
+            let groups = pieces.iter().any(|p| matches!(p, Piece::Group(_)));
+            (!groups || statement.has("capture")).then_some((name, pieces))
         })
+}
+
+/// True for `tx.counter=+1` when the counter only numbers another variable
+/// that the same directive sets.
+fn numbering(statement: &Statement, value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    let Some(counter) = lower.strip_suffix("=+1") else {
+        return false;
+    };
+    let reference = format!("%{{{counter}}}");
+    statement.actions.iter().any(|(name, other)| {
+        name == "setvar"
+            && other
+                .to_ascii_lowercase()
+                .split_once('=')
+                .is_some_and(|(target, _)| target.contains(&reference))
+    })
+}
+
+/// True when a `TX` key selects the variable `name`. An expression key is
+/// read as a literal with an optional `^` and an optional trailing `*`.
+fn selects(key: &str, name: &str) -> bool {
+    let Some(body) = key.strip_prefix('/').and_then(|k| k.strip_suffix('/')) else {
+        return key.eq_ignore_ascii_case(name);
+    };
+    let (anchored, body) = match body.strip_prefix('^') {
+        Some(rest) => (true, rest),
+        None => (false, body),
+    };
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let end = body.find(|c| !word(c)).unwrap_or(body.len());
+    let mut literal = body[..end].to_ascii_lowercase();
+    match &body[end..] {
+        "" => {}
+        // The star makes the character before it optional.
+        "*" => drop(literal.pop()),
+        _ => return false,
+    }
+    !literal.is_empty()
+        && if anchored {
+            name.starts_with(&literal)
+        } else {
+            name.contains(&literal)
+        }
 }
 
 /// Resolves a `TX:key` target against what the previous directive stored.
@@ -843,17 +907,7 @@ fn derived(key: &str, previous: Option<&Statement>) -> Option<Vec<Piece>> {
         return (group <= 9 && previous.has("capture")).then(|| vec![Piece::Group(group)]);
     }
     let (name, stored) = exposed(previous)?;
-    let same = match key.strip_prefix("/^").and_then(|k| k.strip_suffix('/')) {
-        // A name that embeds a capture is selected by its literal prefix.
-        Some(prefix) => {
-            let literal = prefix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
-            literal && !prefix.is_empty() && name.starts_with(&prefix.to_ascii_lowercase())
-        }
-        None => key.eq_ignore_ascii_case(&name),
-    };
-    same.then_some(stored)
+    selects(key, &name).then_some(stored)
 }
 
 /// The condition of one directive, with the value it needs the previous
@@ -861,6 +915,8 @@ fn derived(key: &str, previous: Option<&Statement>) -> Option<Vec<Piece>> {
 struct Built {
     link: Link,
     needs: Option<Vec<Piece>>,
+    /// The condition of an earlier rule that fills the variable read here.
+    producer: Option<Link>,
     content_types: bool,
 }
 
@@ -891,13 +947,22 @@ fn link(
     let mut include = Vec::new();
     let mut exclude = Vec::new();
     let mut needs: Option<Vec<Piece>> = None;
+    let mut producer: Option<Link> = None;
     for target in targets(&statement.variables) {
         if let Some(key) = target.strip_prefix("TX:") {
-            let found = derived(key, previous).ok_or("unsupported variable TX")?;
-            if needs.as_ref().is_some_and(|earlier| *earlier != found) {
-                return Err("unsupported variable TX".into());
+            let unsupported = || "unsupported variable TX".to_string();
+            if needs.is_some() || producer.is_some() {
+                return Err(unsupported());
             }
-            needs = Some(found);
+            match derived(key, previous) {
+                Some(found) => needs = Some(found),
+                // Only the first condition of a rule can read another rule's variable.
+                None if previous.is_none() => {
+                    let found = ctx.producers.iter().find(|(name, _)| selects(key, name));
+                    producer = Some(found.ok_or_else(unsupported)?.1.clone());
+                }
+                None => return Err(unsupported()),
+            }
             include.push(chained(Variable::Derived));
             continue;
         }
@@ -932,6 +997,7 @@ fn link(
             operand_header: operand.header,
         },
         needs,
+        producer,
         content_types: operand.content_types,
     })
 }
@@ -947,6 +1013,7 @@ fn chain_links(chain: &[Statement], phase: u8, ctx: &Context) -> Result<(Vec<Lin
         if let (Some(pieces), Some(earlier)) = (built.needs, links.last_mut()) {
             earlier.derive = pieces;
         }
+        links.extend(built.producer);
         content_types |= built.content_types;
         links.push(built.link);
     }
@@ -1024,7 +1091,7 @@ fn translate(
                             .map(|v| v.0)
                             == Some(name.as_str())
                     });
-                    if !reporting && !logged && !carried {
+                    if !reporting && !logged && !carried && !numbering(statement, value) {
                         return Err("unsupported variable update".into());
                     }
                 }

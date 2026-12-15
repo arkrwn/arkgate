@@ -70,3 +70,10 @@ path = "fuzz_targets/crs_request.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "multipart_parse"
+path = "fuzz_targets/multipart_parse.rs"
+test = false
+doc = false
+bench = false

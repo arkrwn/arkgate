@@ -48,6 +48,13 @@ pub enum Variable {
     RequestBodyLength,
     XmlText,
     XmlAttributes,
+    /// File names of uploads in a multipart body, keyed by field name.
+    Files,
+    FilesNames,
+    /// The total size of uploaded file contents.
+    FilesCombinedSize,
+    /// Header lines of multipart parts, keyed by field name.
+    MultipartPartHeaders,
     ResponseStatus,
     ResponseHeaders,
     ResponseBody,
@@ -80,6 +87,10 @@ impl Variable {
                 | Self::RequestBodyLength
                 | Self::XmlText
                 | Self::XmlAttributes
+                | Self::Files
+                | Self::FilesNames
+                | Self::FilesCombinedSize
+                | Self::MultipartPartHeaders
                 | Self::ResponseBody
         )
     }
@@ -96,6 +107,9 @@ impl Variable {
                 | Self::RequestCookiesNames
                 | Self::RequestHeaders
                 | Self::RequestHeadersNames
+                | Self::Files
+                | Self::FilesNames
+                | Self::MultipartPartHeaders
                 | Self::ResponseHeaders
         )
     }
@@ -140,6 +154,8 @@ pub enum Operator {
     ValidateByteRange(Vec<(u8, u8)>),
     /// The value is not valid UTF-8.
     ValidateUtf8Encoding,
+    /// Every value matches.
+    UnconditionalMatch,
 }
 
 /// One condition. A rule matches when every link of its chain matches.
@@ -169,6 +185,8 @@ pub enum Piece {
     Text(String),
     /// A capture group of the expression, or nothing when it did not take part.
     Group(u8),
+    /// The whole value in the form that matched.
+    Value,
 }
 
 /// Drops every selector of `variable` while all of `when` match.
@@ -345,6 +363,7 @@ impl Test {
                 .iter()
                 .any(|b| !ranges.iter().any(|(low, high)| (low..=high).contains(&b))),
             Operator::ValidateUtf8Encoding => std::str::from_utf8(value).is_err(),
+            Operator::UnconditionalMatch => true,
             Operator::Rx(_) | Operator::Pm(_) => false,
         }
     }
@@ -381,6 +400,7 @@ impl PreparedLink {
                     let group = captures.as_ref().and_then(|c| c.get(usize::from(*index)));
                     out.extend_from_slice(group.map_or(&[], |m| m.as_bytes()));
                 }
+                Piece::Value => out.extend_from_slice(transformed),
             }
         }
         out
@@ -507,7 +527,8 @@ fn prepare_links(
             return Err(EngineError::Rejected("CRS derived value without a source"));
         }
         let rx = matches!(link.operator, Operator::Rx(_)) && !link.negated;
-        if !link.derive.is_empty() && !rx {
+        let groups = link.derive.iter().any(|p| matches!(p, Piece::Group(_)));
+        if groups && !rx {
             return Err(EngineError::Rejected(
                 "CRS derived value without an expression",
             ));

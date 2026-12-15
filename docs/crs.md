@@ -18,10 +18,10 @@ Nothing is approximated.
 | Part | Supported |
 | --- | --- |
 | Level and phase | Rules tagged `paranoia-level/1` in phases 1 to 4 with `block` and a severity |
-| Request variables | `ARGS`, `ARGS_NAMES`, `ARGS_GET`, `ARGS_GET_NAMES`, `REQUEST_COOKIES`, `REQUEST_COOKIES_NAMES`, `REQUEST_HEADERS`, `REQUEST_HEADERS_NAMES`, `REQUEST_FILENAME`, `REQUEST_BASENAME`, `REQUEST_URI`, `REQUEST_URI_RAW`, `REQUEST_LINE`, `REQUEST_METHOD`, `REQUEST_PROTOCOL`, `QUERY_STRING`, `REQUEST_BODY`, `REQBODY_PROCESSOR`, `XML:/*`, `XML://@*` |
+| Request variables | `ARGS`, `ARGS_NAMES`, `ARGS_GET`, `ARGS_GET_NAMES`, `REQUEST_COOKIES`, `REQUEST_COOKIES_NAMES`, `REQUEST_HEADERS`, `REQUEST_HEADERS_NAMES`, `REQUEST_FILENAME`, `REQUEST_BASENAME`, `REQUEST_URI`, `REQUEST_URI_RAW`, `REQUEST_LINE`, `REQUEST_METHOD`, `REQUEST_PROTOCOL`, `QUERY_STRING`, `REQUEST_BODY`, `REQUEST_BODY_LENGTH`, `REQBODY_PROCESSOR`, `XML:/*`, `XML://@*`, `FILES`, `FILES_NAMES`, `FILES_COMBINED_SIZE`, `MULTIPART_PART_HEADERS` |
 | Response variables | `RESPONSE_STATUS`, `RESPONSE_HEADERS`, `RESPONSE_BODY` |
 | Selectors | A literal name, a `/expression/` name, `!` exclusions and `&` counts |
-| Operators | `@rx`, `@pm`, `@pmFromFile`, `@streq`, `@contains`, `@beginsWith`, `@endsWith`, `@within`, `@eq`, `@gt`, `@ge`, `@lt`, `@le`, `@validateByteRange`, `@validateUtf8Encoding`, each with optional negation |
+| Operators | `@rx`, `@pm`, `@pmFromFile`, `@streq`, `@contains`, `@beginsWith`, `@endsWith`, `@within`, `@eq`, `@gt`, `@ge`, `@lt`, `@le`, `@validateByteRange`, `@validateUtf8Encoding`, `@unconditionalMatch`, each with optional negation |
 | Transformations | The [engine list](../crates/arkgate-engine/src/crs/transform.rs) |
 | Chain values | `MATCHED_VARS`, a numbered capture such as `TX:1`, and a `tx` variable that the previous condition fills from its captures |
 | Operand macros | A setup value with a default in the initialization rules, such as `%{tx.allowed_methods}`, and a request header as the whole operand |
@@ -43,7 +43,6 @@ one byte. An expression that still does not compile skips its rule.
 
 - `TX` variables that are not filled by the previous condition of the same rule, and operands that compare two captures
 - Rules that only act when an operator sets an optional limit, such as the argument length checks
-- `FILES`, `FILES_NAMES`, `MULTIPART_PART_HEADERS` and any multipart parsing
 - `@detectSQLi` and `@detectXSS` until the [tokenizers](adr/0008-rust-sqli-xss-tokenizers.md) pass their corpus
 - Rules above paranoia level 1, persistent collections and phase 5
 
@@ -62,6 +61,10 @@ a new import.
 Two initialization rules add a JSON media type to the allowed list for
 the request that carries it. A rule that reads the allowed list is
 skipped for such a request.
+
+A rule that does not score can fill a numbered `tx` variable from each
+of its matches. A later rule whose first condition reads that variable is
+translated with the filling condition in front of its own.
 
 Rules run by phase, then in file order.
 
@@ -101,8 +104,9 @@ The engine builds the values a rule inspects from complete request parts.
 - A form body fills the argument collections and `REQUEST_BODY`
 - A JSON body fills arguments named by their path, such as `json.user.name`
 - An XML body fills the two XML collections under the [XML decision](adr/0011-crs-mixed-targets.md)
+- A multipart body fills arguments from its fields and the file collections from its uploads under the [multipart decision](adr/0012-bounded-multipart.md). File content is not inspected
 - Any other body is exposed as `REQUEST_BODY` only
-- A multipart body, malformed JSON or XML outside the parser limits marks
+- Malformed JSON, and XML or multipart outside the parser limits, mark
   the request as incompletely inspected
 
 The proxy does not call the imported program yet.

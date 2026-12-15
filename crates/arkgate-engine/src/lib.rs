@@ -15,6 +15,7 @@ pub mod error;
 pub mod eval;
 pub mod ir;
 pub mod matcher;
+pub mod multipart;
 pub mod normalize;
 pub mod request;
 pub mod xml;

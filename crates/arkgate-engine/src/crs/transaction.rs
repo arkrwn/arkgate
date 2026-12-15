@@ -6,7 +6,7 @@
 
 use super::Variable;
 use super::transform::{hex_pair, url_decode};
-use crate::xml;
+use crate::{multipart, xml};
 
 /// A named value. Scalars use an empty name.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -37,6 +37,9 @@ pub struct Transaction {
     args_post: Vec<Item>,
     xml_text: Vec<Item>,
     xml_attributes: Vec<Item>,
+    files: Vec<Item>,
+    files_size: usize,
+    part_headers: Vec<Item>,
     incomplete: Option<&'static str>,
 }
 
@@ -174,12 +177,13 @@ impl Transaction {
 
     /// The declared media type selects the parser even without a body.
     fn read_body(&mut self, body: &[u8], limits: xml::Limits) {
-        let media = self
+        let declared = self
             .headers
             .iter()
             .find(|h| h.name.eq_ignore_ascii_case(b"content-type"))
-            .map(|h| h.value.trim_ascii().to_ascii_lowercase())
+            .map(|h| h.value.trim_ascii().to_vec())
             .unwrap_or_default();
+        let media = declared.to_ascii_lowercase();
         let is = |prefix: &[u8]| media.starts_with(prefix);
         // Structured syntax suffixes such as `application/problem+json`.
         let essence = media.split(|&b| b == b';').next().unwrap_or_default();
@@ -207,7 +211,24 @@ impl Transaction {
             }
             "MULTIPART" => {
                 self.hidden = Some(body.to_vec());
-                self.incomplete = Some("multipart body");
+                match multipart::parse(&declared, body, multipart::Limits::default()) {
+                    Ok(parts) => {
+                        for part in parts {
+                            for line in &part.headers {
+                                self.part_headers.push(item(&part.name, line));
+                            }
+                            match &part.filename {
+                                // File content is not an argument and is not inspected.
+                                Some(filename) => {
+                                    self.files.push(item(&part.name, filename));
+                                    self.files_size += part.data.len();
+                                }
+                                None => self.args_post.push(item(&part.name, &part.data)),
+                            }
+                        }
+                    }
+                    Err(_) => self.incomplete = Some("multipart body outside parser limits"),
+                }
             }
             "XML" => {
                 self.hidden = Some(body.to_vec());
@@ -285,6 +306,10 @@ impl Transaction {
             RequestCookiesNames => each(&self.cookies, true, &mut visit),
             RequestHeaders | ResponseHeaders => values(&self.headers),
             RequestHeadersNames => each(&self.headers, true, &mut visit),
+            Files => values(&self.files),
+            FilesNames => each(&self.files, true, &mut visit),
+            FilesCombinedSize => visit(b"", self.files_size.to_string().as_bytes()),
+            MultipartPartHeaders => values(&self.part_headers),
             XmlText => values(&self.xml_text),
             XmlAttributes => values(&self.xml_attributes),
             ReqbodyProcessor => visit(b"", self.processor.as_bytes()),
@@ -482,12 +507,48 @@ mod tests {
     }
 
     #[test]
+    fn multipart_fields_become_arguments_and_uploads_become_files() {
+        let body = "--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\na%20b\r\n--b\r\n\
+                    Content-Disposition: form-data; name=\"up\"; filename=\"x.php\"\r\n\
+                    Content-Type: text/plain\r\n\r\n<?php\r\n--b--\r\n";
+        let tx = request(
+            "/?q=1",
+            &[("Content-Type", "multipart/form-data; boundary=b")],
+            Some(body),
+        );
+        assert!(tx.incomplete().is_none());
+        let pair = |n: &str, v: &str| (n.to_string(), v.to_string());
+        // Field values are not percent decoded, and file content is not an argument.
+        assert_eq!(
+            collect(&tx, Variable::Args),
+            [pair("q", "1"), pair("note", "a%20b")]
+        );
+        assert_eq!(collect(&tx, Variable::Files), [pair("up", "x.php")]);
+        assert_eq!(values(&tx, Variable::FilesNames), ["up"]);
+        assert_eq!(values(&tx, Variable::FilesCombinedSize), ["5"]);
+        assert_eq!(
+            collect(&tx, Variable::MultipartPartHeaders),
+            [
+                pair("note", "Content-Disposition: form-data; name=\"note\""),
+                pair(
+                    "up",
+                    "Content-Disposition: form-data; name=\"up\"; filename=\"x.php\""
+                ),
+                pair("up", "Content-Type: text/plain"),
+            ]
+        );
+        assert_eq!(values(&tx, Variable::ReqbodyProcessor), ["MULTIPART"]);
+        assert!(values(&tx, Variable::RequestBody).is_empty());
+    }
+
+    #[test]
     fn unreadable_bodies_mark_the_transaction_incomplete() {
         for (media, body) in [
             ("application/xml", "<a>"),
             ("application/soap+xml", "<!DOCTYPE a><a/>"),
             ("application/json", "{oops"),
-            ("multipart/form-data; boundary=x", "--x--"),
+            ("multipart/form-data; boundary=x", "--x"),
+            ("multipart/form-data", "--x--"),
         ] {
             let tx = request("/", &[("Content-Type", media)], Some(body));
             assert!(tx.incomplete().is_some(), "{media}");
