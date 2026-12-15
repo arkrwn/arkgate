@@ -9,8 +9,8 @@ Order matters: the path that replaces an existing WAF (M1 to M5) comes before th
 | Milestone | State |
 | --- | --- |
 | M0 Design and repository | Done, one validation item open |
-| M1 Engine and policy | Done except fuzzing |
-| M2 Proxy | Not started |
+| M1 Engine and policy | Done |
+| M2 Proxy | Done |
 | M3 Rate limit, body, identity | Not started |
 | M4 CRS and benchmark | Not started |
 | M5 Shadow and cutover | Not started |
@@ -20,41 +20,53 @@ Order matters: the path that replaces an existing WAF (M1 to M5) comes before th
 
 ## Where things stand
 
-Last updated at the end of M1.
+Updated 2026-12-15 at the end of M2. M3 has not started.
 
-What exists on `main`:
+### Run a local pilot
 
-- `arkgate-engine`: normalization, string matching, bounded JSON body parsing with schema validation, and policy evaluation
-- `arkgate-config`: the configuration model with KDL, JSON, and TOML serialization
-- `arkgate-policy`: validation, compilation, the policy hash, and the embedded test runner
-- `arkgate-cli`: the `arkgate` binary with `check`, `test`, and `explain`
-- Three example policies in every format and a golden corpus, all checked in CI
+Use the [dev profile](deploy/compose/README.md) with synthetic traffic and isolated mock services.
+For a native build, install Rust stable (1.95 or newer), CMake, a C/C++ toolchain, pkg-config and OpenSSL development files.
+Run `cargo build --locked -p arkgate-cli`, then `target/debug/arkgate serve <process-file>`.
+The [example process file](deploy/compose/config/arkgate.kdl) uses container addresses.
+For native testing, replace them with loopback addresses and use a private writable state directory.
 
-What does not exist yet: any network code. There is no proxy, no listener, and no rate limit enforcement.
+The process file selects listeners, upstreams, metrics, policy and state paths.
+KDL, JSON and TOML map to one model. Paths resolve relative to the process file.
+A process configuration change needs a restart. File policy changes are checked every second.
+The compiler validates and runs embedded tests before publishing a generation.
+Each request holds its snapshot until completion. Two signed generations are kept on disk.
+
+### Verification
+
+| Check | Evidence |
+| --- | --- |
+| M1 parser and normalizer fuzzing | [Six local runs of 63 seconds each](https://github.com/arkrwn/arkgate/pull/31), PR smoke runs and a scheduled workflow |
+| HTTP framing and trusted identity | [Raw framing checks](crates/arkgate-proxy/src/strict.rs) and [identity tests](crates/arkgate-proxy/src/identity.rs) |
+| Block before upstream selection | [Peer authorization test](crates/arkgate-proxy/src/enforce.rs) and [loopback ID comparison](crates/arkgate-cli/tests/proxy.rs) |
+| Three modes, redaction and replay | [Binary integration test](crates/arkgate-cli/tests/proxy.rs) with two recording mocks and planted markers |
+| Reload under traffic and recovery | [Four workers making 400 requests and two restart cases](https://github.com/arkrwn/arkgate/pull/51) plus [signed snapshot tests](crates/arkgate-proxy/src/snapshot.rs) |
+| Local deployment | [Compose smoke test](deploy/compose/smoke.py) and [local results](https://github.com/arkrwn/arkgate/pull/52) |
+| Named ingress ranges | [Format and hash equivalence tests](crates/arkgate-policy/tests/compile/main.rs) |
+
+Run `cargo test --workspace --locked` for the complete Rust suite.
+Run `cargo test --locked -p arkgate-cli --test proxy` for the listener and recovery checks.
+
+### Pilot boundaries
+
+- Use local fixtures only. No production traffic, benchmark or CRS parity claim.
+- The file compiler and proxy run together. The local signing key and snapshots share a trusted state directory. Managed distribution, separate signing authority and the admin API belong to M5a.
+- Pingora 0.9.1 retains up to 64 KiB for request replay. Truncation returns 413 instead of sending a partial body. Diversion drops query and supplied headers and falls back to a block for requests with bodies.
+- The proxy emits JSON lines to stdout and Prometheus metrics on a separate loopback endpoint. Audit events omit raw identity headers, arbitrary header values and bodies. The score is unset until scoring exists.
+- Public listener addresses require mutual TLS. The loopback tests use HTTP and do not validate a certificate deployment. Upstreams use HTTP socket addresses.
+- The dev store is available for later work. The proxy does not enforce rate limits.
 
 ### Next steps for the captain
 
-1. Assign task #27 (fuzz targets). It is the only open item of M1.
-2. Validate the one open item of M0: how the existing WAF is deployed today.
-3. Start M2. Land the contracts first, in a captain pull request: the `arkgate-proxy` crate skeleton, the Pingora dependency, the adapter trait between Pingora and the engine, and the audit log record type. Then split the rest into tasks with separate paths.
+1. Confirm the Coraza deployment assumptions A1 and A2 with the owner. This M0 item remains open.
+2. Start M3 only after owner direction. Prepare contracts before dependent tasks.
+3. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
 
-Suggested M2 task split, each with its own paths:
-
-| Task | Paths |
-| --- | --- |
-| Strict HTTP validation in the adapter | `crates/arkgate-proxy/src/strict.rs` |
-| Trusted ingress and client identity | `crates/arkgate-proxy/src/identity.rs` |
-| Request view construction and early body buffering | `crates/arkgate-proxy/src/request.rs` |
-| Decision enforcement: block, respond, divert | `crates/arkgate-proxy/src/enforce.rs` |
-| Audit log with redaction | `crates/arkgate-proxy/src/audit.rs` |
-| Metrics | `crates/arkgate-proxy/src/metrics.rs` |
-| Policy snapshot loading, hot reload, last known good | `crates/arkgate-proxy/src/snapshot.rs` |
-| Integration tests with a mock upstream | `crates/arkgate-proxy/tests/` |
-| Docker Compose `dev` profile | `deploy/compose/` |
-
-### Known gaps in what M1 delivered
-
-These are deliberate and belong to later milestones. None is a bug.
+### Remaining gaps
 
 | Gap | Where it shows | Planned in |
 | --- | --- | --- |
@@ -62,10 +74,8 @@ These are deliberate and belong to later milestones. None is a bug.
 | Only `application/json` bodies are parsed. A route with another media type returns `NotImplemented` | `body::parse` | M3 |
 | The design mentions a limit on the number of keys in a body. `BodyPolicy` has no such field | `ir::BodyPolicy` | M3 |
 | Compile errors carry a model location, not a line and column in the source file | `arkgate check` | Later |
-| Named lists such as a shared set of ingress ranges are not in the model | `model::Ingress` | M2 |
 | `retry-after` on a rate limit response is not in the model | `model::Action` | M3 |
 | Regular expression size limits are starting values and have not been tuned against real rule sets | `matcher.rs` | M4 |
-| `not { country ... }` matches when the country is unknown, because an unknown country never matches | `eval.rs` | Decide in M2, when geo lookups exist |
 
 ## M0 Design and repository
 
@@ -88,19 +98,19 @@ Scope: `arkgate-engine`, `arkgate-config`, `arkgate-policy`, and the CLI command
 - [x] The golden corpus of valid and invalid configurations passes
 - [x] Invalid configuration is rejected with a message that points to the location
 - [x] The engine crate has no dependency on Pingora and contains no `unsafe`
-- [ ] Fuzzing of the configuration parsers and the normalizer runs without a crash (task #27)
+- [x] Fuzzing of the configuration parsers and the normalizer runs without a crash (task #27)
 
 ## M2 Proxy
 
 Scope: Pingora adapter, three listener modes, trusted ingress and identity, the five decision types, audit log, metrics, hot reload, last known good snapshot, Docker Compose `dev`.
 
-- [ ] An integration test proves that blocked requests and requests seen by the upstream do not overlap
-- [ ] Identity headers from an untrusted peer are ignored and stripped
-- [ ] Ambiguous requests are rejected before the engine runs
-- [ ] The log redaction test finds no planted secret in any log output
-- [ ] Hot reload under load completes without errors
-- [ ] Startup with a broken snapshot falls back to the last known good snapshot
-- [ ] Each listener mode has an end to end test
+- [x] An integration test proves that blocked requests and requests seen by the upstream do not overlap
+- [x] Identity headers from an untrusted peer are ignored and stripped
+- [x] Ambiguous requests are rejected before the engine runs
+- [x] The log redaction test finds no planted secret in any log output
+- [x] Hot reload under load completes without errors
+- [x] Startup with a broken snapshot falls back to the last known good snapshot
+- [x] Each listener mode has an end to end test
 
 ## M3 Rate limit, body, identity
 

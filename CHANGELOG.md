@@ -10,6 +10,12 @@ No release yet.
 
 ### Added
 
+- `arkgate serve` with Pingora listeners in `waf`, `waf+gateway` and `gateway` modes
+- Strict request validation, trusted ingress resolution, shared CIDR lists and controlled upstream identity headers
+- Early body inspection, local block and custom responses, shadow decisions and isolated diversion
+- JSON audit events, Prometheus metrics, file policy reload and signed local recovery snapshots
+- [Local Docker Compose pilot](deploy/compose/README.md) and loopback tests for non-forwarding, redaction, reload and recovery
+- Six fuzz targets with bounded pull request and scheduled runs
 - Engine: path and query normalization, linear time string matching, bounded JSON body parsing with duplicate key rejection, JSON Schema subset validation, and policy evaluation with shadow mode and expiring exceptions
 - Configuration: one model serialized as KDL 2.0.0, JSON, or TOML, with strict parsing and line and column on errors
 - Policy compiler: validation that reports every problem with its location, compilation to the engine representation, and a content hash that is identical across formats
