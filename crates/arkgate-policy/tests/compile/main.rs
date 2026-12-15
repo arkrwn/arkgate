@@ -1,0 +1,652 @@
+//! Tests for policy validation, compilation, and hashing.
+
+use std::path::{Path, PathBuf};
+
+use arkgate_config::model::*;
+use arkgate_engine::decision::Action as CompiledAction;
+use arkgate_engine::ir;
+use arkgate_policy::PolicyError;
+use arkgate_policy::compile::{DEFAULT_MAX_DEPTH, compile};
+use arkgate_policy::hash::policy_hash;
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compile/fixtures")
+}
+
+fn block(status: u16, reason: &str) -> Action {
+    Action {
+        kind: ActionKind::Block,
+        status: Some(status),
+        body: None,
+        to: None,
+        strip_credentials: None,
+        reason: reason.into(),
+    }
+}
+
+fn rule(id: &str, when: Condition) -> Rule {
+    Rule {
+        id: id.into(),
+        mode: Mode::Enforce,
+        when,
+        action: block(403, "TEST_RULE"),
+    }
+}
+
+fn get() -> Condition {
+    Condition::Method(vec!["GET".into()])
+}
+
+fn body() -> Body {
+    Body {
+        content_type: "Application/JSON".into(),
+        max_bytes: 65536,
+        max_depth: None,
+        max_inspect_time: "5ms".into(),
+        on_oversize: BodyFailure::Block { status: 413 },
+        on_unparseable: BodyFailure::Pass,
+        schema: None,
+    }
+}
+
+fn route(id: &str) -> Route {
+    Route {
+        id: id.into(),
+        matcher: RouteMatch {
+            host: Some("API.Example.com".into()),
+            methods: vec!["post".into()],
+            path: Some("/v1/search".into()),
+            path_prefix: None,
+        },
+        upstream: "krakend".into(),
+        on_engine_error: FailPolicy::FailOpen,
+        body: Some(body()),
+        rules: Vec::new(),
+        rate_limits: Vec::new(),
+    }
+}
+
+fn limit(id: &str) -> RateLimit {
+    RateLimit {
+        id: id.into(),
+        mode: Mode::Enforce,
+        key: vec![KeyPart::ClientIp],
+        limit: 10,
+        per: "1m".into(),
+        burst: 5,
+        scope: LimitScope::Global,
+        on_store_error: StoreErrorPolicy::Local,
+        action: block(429, "RL_TEST"),
+    }
+}
+
+fn policy() -> Policy {
+    Policy {
+        schema_version: 1,
+        routes: vec![route("search")],
+        ..Policy::default()
+    }
+}
+
+/// Compiles and returns every diagnostic as `location: message`.
+fn problems(policy: &Policy) -> Vec<String> {
+    match compile(policy, &fixtures()) {
+        Ok(_) => Vec::new(),
+        Err(PolicyError::Invalid(diagnostics)) => diagnostics
+            .into_iter()
+            .map(|d| format!("{}: {}", d.location, d.message))
+            .collect(),
+        Err(other) => panic!("unexpected error: {other:?}"),
+    }
+}
+
+fn assert_problem(policy: &Policy, location: &str, fragment: &str) {
+    let found = problems(policy);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.starts_with(location) && p.contains(fragment)),
+        "expected {location:?} with {fragment:?}, found {found:#?}"
+    );
+}
+
+#[test]
+fn valid_policy_compiles_and_normalizes() {
+    let mut p = policy();
+    p.trust.push(Ingress {
+        id: "edge".into(),
+        peer_cidrs: vec!["192.0.2.77/24".into(), "198.51.100.9".into()],
+        mtls_required: true,
+        client_ip: ClientIpSource::Header("CF-Connecting-IP".into()),
+    });
+    p.routes[0].rules.push(rule(
+        "r1",
+        Condition::All(vec![
+            Condition::Country(vec!["id".into()]),
+            Condition::Method(vec!["get".into()]),
+            Condition::Header {
+                name: "User-Agent".into(),
+                matcher: ValueMatch::Regex("(?i)sqlmap".into()),
+            },
+            Condition::Json {
+                pointer: "/query/type".into(),
+                matcher: JsonMatch::Exact("match".into()),
+            },
+        ]),
+    ));
+    p.routes[0].rate_limits.push(limit("l1"));
+
+    let compiled = compile(&p, &fixtures()).unwrap();
+    assert_eq!(
+        compiled.trust[0].peer_cidrs,
+        vec![
+            "192.0.2.0/24".parse().unwrap(),
+            "198.51.100.9/32".parse().unwrap()
+        ]
+    );
+    assert_eq!(
+        compiled.trust[0].client_ip,
+        ir::ClientIpSource::Header {
+            name: "cf-connecting-ip".into()
+        }
+    );
+    let route = &compiled.routes[0];
+    assert_eq!(route.matcher.host.as_deref(), Some("api.example.com"));
+    assert_eq!(route.matcher.methods, vec!["POST"]);
+    assert_eq!(
+        route.matcher.path,
+        ir::PathMatch::Exact("/v1/search".into())
+    );
+    let body = route.body.as_ref().unwrap();
+    assert_eq!(body.content_type, "application/json");
+    assert_eq!(body.max_depth, DEFAULT_MAX_DEPTH);
+    assert_eq!(body.max_inspect_ms, 5);
+    assert_eq!(route.rate_limits[0].per_ms, 60_000);
+    assert_eq!(route.rules[0].action, CompiledAction::Block { status: 403 });
+    assert_eq!(route.rules[0].reason.as_str(), "TEST_RULE");
+    match &route.rules[0].when {
+        ir::Condition::All(children) => {
+            assert_eq!(
+                children[0],
+                ir::Condition::Test(ir::Predicate::Country {
+                    codes: vec!["ID".into()]
+                })
+            );
+            assert_eq!(
+                children[1],
+                ir::Condition::Test(ir::Predicate::Method {
+                    methods: vec!["GET".into()]
+                })
+            );
+            assert!(matches!(
+                &children[2],
+                ir::Condition::Test(ir::Predicate::Header { name, .. }) if name == "user-agent"
+            ));
+        }
+        other => panic!("unexpected condition: {other:?}"),
+    }
+}
+
+#[test]
+fn every_problem_is_reported_together() {
+    let mut p = policy();
+    p.schema_version = 9;
+    p.routes[0].upstream = " ".into();
+    p.routes[0].rate_limits.push(RateLimit {
+        limit: 0,
+        per: "soon".into(),
+        ..limit("l1")
+    });
+    let found = problems(&p);
+    assert!(found.len() >= 4, "{found:#?}");
+    assert_problem(&p, "schema-version", "unsupported");
+    assert_problem(&p, "routes[search].upstream", "empty");
+    assert_problem(
+        &p,
+        "routes[search].rate-limits[l1].limit",
+        "greater than zero",
+    );
+    assert_problem(&p, "routes[search].rate-limits[l1].per", "invalid duration");
+}
+
+#[test]
+fn networks_are_validated() {
+    let mut p = policy();
+    p.rules.push(rule(
+        "ok",
+        Condition::Ip(vec!["203.0.113.0/24".into(), "2001:db8::1".into()]),
+    ));
+    assert!(problems(&p).is_empty());
+    p.rules.push(rule(
+        "bad",
+        Condition::Ip(vec!["203.0.113.0/33".into(), "nope".into()]),
+    ));
+    assert_problem(&p, "rules[bad].when.ip", "invalid network `203.0.113.0/33`");
+    assert_problem(&p, "rules[bad].when.ip", "invalid network `nope`");
+    p.rules.push(rule("empty", Condition::Ip(vec![])));
+    assert_problem(&p, "rules[empty].when.ip", "at least one");
+}
+
+#[test]
+fn country_codes_methods_and_headers_are_validated() {
+    let mut p = policy();
+    p.rules
+        .push(rule("c", Condition::Country(vec!["IDN".into()])));
+    p.rules
+        .push(rule("m", Condition::Method(vec!["GE T".into()])));
+    p.rules.push(rule(
+        "h",
+        Condition::Header {
+            name: "bad name".into(),
+            matcher: ValueMatch::Present,
+        },
+    ));
+    p.rules.push(rule("a", Condition::Asn(vec![])));
+    assert_problem(&p, "rules[c].when.country", "invalid country code");
+    assert_problem(&p, "rules[m].when.method", "invalid method");
+    assert_problem(&p, "rules[h].when.header[bad name]", "invalid header name");
+    assert_problem(&p, "rules[a].when.asn", "at least one");
+}
+
+#[test]
+fn reason_codes_and_statuses_are_validated() {
+    let mut p = policy();
+    let mut bad_reason = rule("r", get());
+    bad_reason.action.reason = "not ok".into();
+    let mut bad_status = rule("s", get());
+    bad_status.action.status = Some(200);
+    let mut no_status = rule("n", get());
+    no_status.action.status = None;
+    p.rules = vec![bad_reason, bad_status, no_status];
+    p.routes[0].body.as_mut().unwrap().on_oversize = BodyFailure::Block { status: 302 };
+    assert_problem(&p, "rules[r].action.reason", "invalid reason code");
+    assert_problem(&p, "rules[s].action", "status 200 is outside 400 to 599");
+    assert_problem(&p, "rules[n].action", "`status` is required");
+    assert_problem(&p, "routes[search].body.on-oversize", "status 302");
+}
+
+#[test]
+fn actions_are_checked_per_kind() {
+    let action = |kind, status, body: Option<&str>, to: Option<&str>| Action {
+        kind,
+        status,
+        body: body.map(Into::into),
+        to: to.map(Into::into),
+        strip_credentials: None,
+        reason: "X".into(),
+    };
+    let mut p = policy();
+    p.rules = vec![
+        Rule {
+            action: action(ActionKind::Respond, Some(200), Some("page"), None),
+            ..rule("respond-ok", get())
+        },
+        Rule {
+            action: action(ActionKind::Divert, None, None, Some("honeypot")),
+            ..rule("divert-ok", get())
+        },
+    ];
+    let compiled = compile(&p, &fixtures()).unwrap();
+    assert_eq!(
+        compiled.rules[0].action,
+        CompiledAction::Respond {
+            status: 200,
+            body: "page".into()
+        }
+    );
+    assert_eq!(
+        compiled.rules[1].action,
+        CompiledAction::Divert {
+            upstream: "honeypot".into(),
+            strip_credentials: true
+        }
+    );
+
+    p.rules = vec![
+        Rule {
+            action: action(ActionKind::Respond, Some(200), None, None),
+            ..rule("respond-no-body", get())
+        },
+        Rule {
+            action: action(ActionKind::Divert, None, None, None),
+            ..rule("divert-no-to", get())
+        },
+        Rule {
+            action: action(ActionKind::Divert, Some(403), None, Some("h")),
+            ..rule("divert-status", get())
+        },
+        Rule {
+            action: action(ActionKind::Block, Some(403), None, Some("h")),
+            ..rule("block-to", get())
+        },
+    ];
+    assert_problem(&p, "rules[respond-no-body].action", "needs a `body`");
+    assert_problem(&p, "rules[divert-no-to].action", "needs `to`");
+    assert_problem(&p, "rules[divert-status].action", "`status` does not apply");
+    assert_problem(&p, "rules[block-to].action", "`to` does not apply");
+}
+
+#[test]
+fn json_pointers_are_validated() {
+    let json = |pointer: &str| Condition::Json {
+        pointer: pointer.into(),
+        matcher: JsonMatch::Present,
+    };
+    let mut p = policy();
+    p.routes[0].rules = vec![rule("ok", json("/a~1b/~0c")), rule("root", json(""))];
+    assert!(problems(&p).is_empty());
+    p.routes[0].rules = vec![
+        rule("no-slash", json("a/b")),
+        rule("bad-escape", json("/a~2")),
+    ];
+    assert_problem(
+        &p,
+        "routes[search].rules[no-slash].when.json[a/b]",
+        "invalid JSON Pointer",
+    );
+    assert_problem(
+        &p,
+        "routes[search].rules[bad-escape].when.json[/a~2]",
+        "invalid JSON Pointer",
+    );
+}
+
+#[test]
+fn json_conditions_need_a_body_section() {
+    let json = || Condition::Json {
+        pointer: "/a".into(),
+        matcher: JsonMatch::Present,
+    };
+    let mut p = policy();
+    p.routes[0].rules = vec![rule("in-route", json())];
+    assert!(problems(&p).is_empty());
+
+    p.routes[0].body = None;
+    assert_problem(
+        &p,
+        "routes[search].rules[in-route].when.json[/a]",
+        "no `body` section",
+    );
+
+    let mut p = policy();
+    p.rules = vec![rule(
+        "global",
+        Condition::Not(Box::new(Condition::JsonKeyAnywhere(vec!["script".into()]))),
+    )];
+    assert_problem(
+        &p,
+        "rules[global].when.not.json-key-anywhere",
+        "only be used inside a route",
+    );
+
+    let mut p = policy();
+    p.routes[0].body = None;
+    p.routes[0].rate_limits = vec![RateLimit {
+        key: vec![KeyPart::Json {
+            pointer: "/username".into(),
+            lowercase: true,
+            hash: true,
+        }],
+        ..limit("l")
+    }];
+    assert_problem(&p, "routes[search].rate-limits[l].key", "no `body` section");
+}
+
+#[test]
+fn identifiers_must_be_unique() {
+    let mut p = policy();
+    p.routes.push(route("search"));
+    p.rules = vec![rule("same", get())];
+    p.routes[0].rules = vec![rule("same", get())];
+    p.routes[0].rate_limits = vec![limit("l"), limit("l")];
+    p.rules.push(rule("", get()));
+    assert_problem(&p, "routes[search]", "duplicate route identifier");
+    assert_problem(
+        &p,
+        "routes[search].rules[same]",
+        "duplicate rule identifier",
+    );
+    assert_problem(
+        &p,
+        "routes[search].rate-limits[l]",
+        "duplicate rate limit identifier",
+    );
+    assert_problem(&p, "rules[]", "must not be empty");
+}
+
+#[test]
+fn exceptions_are_validated() {
+    let exception = |id: &str, rule: &str, expires: &str, owner: &str| Exception {
+        id: id.into(),
+        rule: rule.into(),
+        when: Condition::Ip(vec!["203.0.113.0/28".into()]),
+        expires: expires.into(),
+        owner: owner.into(),
+    };
+    let mut p = policy();
+    p.rules = vec![rule(
+        "admin",
+        Condition::Path(StrMatch::Prefix("/admin".into())),
+    )];
+    p.exceptions = vec![exception("ok", "admin", "2027-01-31", "infosec")];
+    let compiled = compile(&p, &fixtures()).unwrap();
+    assert_eq!(compiled.exceptions[0].expires_at, 1_801_440_000);
+
+    p.exceptions = vec![
+        exception("ghost", "missing", "2027-01-31", "infosec"),
+        exception("date", "admin", "31-01-2027", "infosec"),
+        exception("owner", "admin", "2027-01-31", " "),
+    ];
+    assert_problem(&p, "exceptions[ghost].rule", "does not exist");
+    assert_problem(&p, "exceptions[date].expires", "invalid date");
+    assert_problem(&p, "exceptions[owner].owner", "must not be empty");
+}
+
+#[test]
+fn route_match_is_validated() {
+    let mut p = policy();
+    p.routes[0].matcher.path_prefix = Some("/v1".into());
+    assert_problem(&p, "routes[search].match", "only one of");
+    p.routes[0].matcher.path_prefix = None;
+    p.routes[0].matcher.path = Some("v1/search".into());
+    assert_problem(&p, "routes[search].match", "must start with `/`");
+
+    let mut p = policy();
+    p.routes[0].matcher = RouteMatch::default();
+    let compiled = compile(&p, &fixtures()).unwrap();
+    assert_eq!(compiled.routes[0].matcher.path, ir::PathMatch::Any);
+    assert_eq!(compiled.routes[0].matcher.host, None);
+}
+
+#[test]
+fn rate_limit_keys_are_validated() {
+    let mut p = policy();
+    p.routes[0].rate_limits = vec![
+        RateLimit {
+            key: vec![],
+            ..limit("empty")
+        },
+        RateLimit {
+            key: vec![KeyPart::ClientPrefix { v4: 33, v6: 64 }],
+            ..limit("prefix")
+        },
+        RateLimit {
+            key: vec![KeyPart::Header("X Tenant".into())],
+            ..limit("header")
+        },
+    ];
+    assert_problem(
+        &p,
+        "routes[search].rate-limits[empty].key",
+        "at least one key part",
+    );
+    assert_problem(&p, "routes[search].rate-limits[prefix].key", "out of range");
+    assert_problem(
+        &p,
+        "routes[search].rate-limits[header].key",
+        "invalid header name",
+    );
+}
+
+#[test]
+fn patterns_are_checked_at_compile_time() {
+    let mut p = policy();
+    p.rules = vec![
+        rule(
+            "good",
+            Condition::Path(StrMatch::Regex("^/v[0-9]+/".into())),
+        ),
+        rule("bad", Condition::Path(StrMatch::Regex("(unclosed".into()))),
+        rule(
+            "lookahead",
+            Condition::Host(StrMatch::Regex("a(?=b)".into())),
+        ),
+    ];
+    let found = problems(&p);
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert_problem(&p, "rules[bad].when.path", "invalid pattern `(unclosed`");
+    assert_problem(&p, "rules[lookahead].when.host", "invalid pattern");
+}
+
+#[test]
+fn schema_file_is_converted() {
+    let mut p = policy();
+    p.routes[0].body.as_mut().unwrap().schema = Some("search.json".into());
+    let compiled = compile(&p, &fixtures()).unwrap();
+    let schema = compiled.routes[0]
+        .body
+        .as_ref()
+        .unwrap()
+        .schema
+        .as_ref()
+        .unwrap();
+    let ir::Schema::Object {
+        properties,
+        required,
+        additional_properties,
+    } = schema
+    else {
+        panic!("expected an object schema, got {schema:?}");
+    };
+    assert_eq!(required, &vec!["query".to_string()]);
+    assert!(!additional_properties);
+    let property = |name: &str| &properties.iter().find(|(n, _)| n == name).unwrap().1;
+    assert_eq!(
+        property("size"),
+        &ir::Schema::Number {
+            minimum: Some(1.0),
+            maximum: Some(100.0),
+            integer: true
+        }
+    );
+    assert_eq!(
+        property("fields"),
+        &ir::Schema::Array {
+            items: Box::new(ir::Schema::String {
+                min_length: None,
+                max_length: None,
+                pattern: None,
+                one_of: vec![]
+            }),
+            max_items: Some(10)
+        }
+    );
+    assert_eq!(property("exact"), &ir::Schema::Boolean);
+    assert_eq!(property("cursor"), &ir::Schema::Null);
+    assert_eq!(property("extra"), &ir::Schema::Any);
+    let ir::Schema::Object {
+        properties: query,
+        additional_properties: open,
+        ..
+    } = property("query")
+    else {
+        panic!("expected an object");
+    };
+    assert!(open);
+    assert!(query.iter().any(|(name, schema)| name == "type"
+        && matches!(schema, ir::Schema::String { one_of, .. } if one_of.len() == 3)));
+}
+
+#[test]
+fn unsupported_schema_keywords_are_errors() {
+    let mut p = policy();
+    p.routes[0].body.as_mut().unwrap().schema = Some("unsupported.json".into());
+    let location = "routes[search].body.schema#/properties/";
+    assert_problem(&p, &format!("{location}a"), "unsupported keyword `format`");
+    assert_problem(
+        &p,
+        &format!("{location}b"),
+        "`type` is required when `oneOf` is used",
+    );
+    assert_problem(&p, &format!("{location}c"), "unsupported type `tuple`");
+    assert_problem(&p, &format!("{location}d"), "invalid pattern");
+}
+
+#[test]
+fn schema_path_is_confined() {
+    for (path, fragment) in [
+        ("missing.json", "cannot read schema file"),
+        ("broken.json", "not valid JSON"),
+        (
+            "../compile/fixtures/search.json",
+            "must be relative and stay inside",
+        ),
+        ("/etc/hostname", "must be relative and stay inside"),
+        ("", "must be relative and stay inside"),
+    ] {
+        let mut p = policy();
+        p.routes[0].body.as_mut().unwrap().schema = Some(path.into());
+        assert_problem(&p, "routes[search].body.schema", fragment);
+    }
+}
+
+#[test]
+fn body_section_is_validated() {
+    let mut p = policy();
+    {
+        let body = p.routes[0].body.as_mut().unwrap();
+        body.content_type = "application/json; charset=utf-8".into();
+        body.max_bytes = 0;
+        body.max_inspect_time = "fast".into();
+    }
+    assert_problem(&p, "routes[search].body.content-type", "without parameters");
+    assert_problem(&p, "routes[search].body.max-bytes", "greater than zero");
+    assert_problem(
+        &p,
+        "routes[search].body.max-inspect-time",
+        "invalid duration",
+    );
+}
+
+#[test]
+fn hash_is_stable_and_sensitive() {
+    let mut p = policy();
+    p.routes[0].rate_limits.push(limit("l1"));
+    let first = policy_hash(&compile(&p, &fixtures()).unwrap()).unwrap();
+    let again = policy_hash(&compile(&p, &fixtures()).unwrap()).unwrap();
+    assert_eq!(first, again);
+    assert_eq!(first.len(), 64);
+    assert!(
+        first
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
+
+    p.routes[0].rate_limits[0].limit = 11;
+    let changed = policy_hash(&compile(&p, &fixtures()).unwrap()).unwrap();
+    assert_ne!(first, changed);
+}
+
+#[test]
+fn hash_ignores_spelling_that_compiles_to_the_same_policy() {
+    let a = policy();
+    let mut b = policy();
+    b.routes[0].matcher.host = Some("api.example.com".into());
+    b.routes[0].matcher.methods = vec!["POST".into()];
+    b.routes[0].body.as_mut().unwrap().content_type = "application/json".into();
+    b.routes[0].body.as_mut().unwrap().max_depth = Some(DEFAULT_MAX_DEPTH);
+    assert_eq!(
+        policy_hash(&compile(&a, &fixtures()).unwrap()).unwrap(),
+        policy_hash(&compile(&b, &fixtures()).unwrap()).unwrap()
+    );
+}
