@@ -22,6 +22,7 @@ for path in sorted(pathlib.Path("corpus/rules").glob("*.conf")):
         if number and level:
             levels[int(number[1])] = int(level[1])
 
+empty_files = []
 cases = []
 pending = []
 inputs = [json.dumps(imported["program"])]
@@ -74,6 +75,9 @@ def evaluate(case, test):
 root = pathlib.Path("corpus/tests/regression/tests")
 for path in sorted(root.rglob("*.y*ml")):
     doc = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+    if doc is None:
+        empty_files.append(str(path.relative_to(root)))
+        continue
     rid = int(doc["rule_id"])
     family = path.parent.name
     for index, test in enumerate(doc["tests"], 1):
@@ -95,6 +99,7 @@ for (case, expected), line in zip(pending, result.stdout.splitlines(), strict=Tr
 
 if not pending or not all(c["status"] == "passed" or c["reason"] for c in cases):
     raise ValueError("missing evaluations or incomplete accounting")
+(reports / "empty-files.json").write_text(json.dumps(empty_files, indent=2))
 (reports / "cases.json").write_text(json.dumps(cases, indent=2))
 totals = collections.defaultdict(collections.Counter)
 for case in cases:
@@ -109,6 +114,7 @@ summary = [
     "",
     f"PL1 request cases passed: {passed}/{len(request)} ({passed/len(request):.2%}).",
     f"Unclassified cases: {unknown}. Total cases: {len(cases)}.",
+    f"Files without YAML documents: {len(empty_files)}. See empty-files.json.",
     "Gate incomplete. No verified rule claims or differential results.",
     "",
     "| Family | Phase | PL | Passed | Failed | Skipped |",
