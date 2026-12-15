@@ -158,7 +158,9 @@ pub enum Operator {
     UnconditionalMatch,
     /// The SQL injection tokenizer reports a known fingerprint.
     DetectSqli,
-    /// The XSS tokenizer reports a dangerous tag, attribute or URL.
+    /// The XSS tokenizer reports a dangerous tag, attribute or URL. Event
+    /// handler and namespace attribute names are compared exactly, as the
+    /// reference engine does.
     DetectXss,
 }
 
@@ -372,7 +374,7 @@ impl Test {
             Operator::ValidateUtf8Encoding => std::str::from_utf8(value).is_err(),
             Operator::UnconditionalMatch => true,
             Operator::DetectSqli => crate::sqli::detect(value).is_some(),
-            Operator::DetectXss => crate::xss::is_xss(value),
+            Operator::DetectXss => crate::xss::is_xss_with(value, crate::xss::Names::Exact),
             Operator::Rx(_) | Operator::Pm(_) => false,
         }
     }
@@ -1053,6 +1055,13 @@ mod tests {
             [2]
         );
         assert!(ids(&engine, &request("/?q=a+plain+sentence", &[], None)).is_empty());
+        // A namespace declaration is not an attack by itself, as in the reference engine.
+        let namespace = "/?q=%3Cx:meta+xmlns:x=%22adobe:ns:meta/%22%3E";
+        assert!(ids(&engine, &request(namespace, &[], None)).is_empty());
+        assert_eq!(
+            ids(&engine, &request("/?q=%3Ca+onclick=x%3E", &[], None)),
+            [2]
+        );
     }
 
     #[test]

@@ -654,10 +654,44 @@ fn is_black_tag(s: &[u8]) -> bool {
     head.eq_ignore_ascii_case(b"SVG") || head.eq_ignore_ascii_case(b"XSL")
 }
 
+/// How event handler and namespace attribute names are compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Names {
+    /// As the upstream C code: a name that starts with a listed event
+    /// handler, with `xmlns` or with `xlink` is dangerous.
+    Prefix,
+    /// As the Go port used by Coraza: only the exact names are dangerous.
+    Exact,
+}
+
+/// The exact name comparison of the Go port: NUL bytes are dropped and
+/// ASCII case is ignored.
+fn is_black_attr_exact(s: &[u8]) -> Option<AttrKind> {
+    let name: Vec<u8> = s
+        .iter()
+        .filter(|&&b| b != 0)
+        .map(u8::to_ascii_uppercase)
+        .collect();
+    if name.len() < 5 {
+        return None;
+    }
+    let event = name.strip_prefix(b"ON");
+    let listed = event.is_some_and(|rest| BLACK_ATTR_EVENTS.contains(&rest));
+    (listed || name == b"XMLNS" || name == b"XLINK").then_some(AttrKind::Black)
+}
+
 /// `is_black_attr`.
-fn is_black_attr(s: &[u8]) -> AttrKind {
+fn is_black_attr(s: &[u8], names: Names) -> AttrKind {
     if s.len() < 2 {
         return AttrKind::None;
+    }
+    if names == Names::Exact {
+        return is_black_attr_exact(s).unwrap_or_else(|| {
+            BLACK_ATTRS
+                .iter()
+                .find(|(name, _)| eq_ignore_case_and_nul(name, s))
+                .map_or(AttrKind::None, |&(_, kind)| kind)
+        });
     }
 
     if s.len() >= 5 {
@@ -738,6 +772,11 @@ fn is_black_comment(token: &[u8]) -> bool {
 
 /// `libinjection_is_xss`: checks the input in one parsing context.
 pub fn is_xss_in_context(input: &[u8], context: Context) -> bool {
+    is_xss_in_context_with(input, context, Names::Prefix)
+}
+
+/// Like [`is_xss_in_context`], with a choice of name comparison.
+pub fn is_xss_in_context_with(input: &[u8], context: Context, names: Names) -> bool {
     let mut h5 = Tokenizer::new(input, context);
     let mut attr = AttrKind::None;
     while h5.next_token() {
@@ -751,7 +790,7 @@ pub fn is_xss_in_context(input: &[u8], context: Context) -> bool {
             TokenType::Doctype => true,
             TokenType::TagNameOpen => is_black_tag(token),
             TokenType::AttrName => {
-                attr = is_black_attr(token);
+                attr = is_black_attr(token, names);
                 false
             }
             TokenType::AttrValue => {
@@ -762,7 +801,7 @@ pub fn is_xss_in_context(input: &[u8], context: Context) -> bool {
                     AttrKind::Black | AttrKind::Style => true,
                     AttrKind::Url => is_black_url(token),
                     // An attribute name is given in a value.
-                    AttrKind::Indirect => is_black_attr(token) != AttrKind::None,
+                    AttrKind::Indirect => is_black_attr(token, names) != AttrKind::None,
                 }
             }
             TokenType::TagComment => is_black_comment(token),
@@ -781,4 +820,11 @@ pub fn is_xss(input: &[u8]) -> bool {
     Context::ALL
         .iter()
         .any(|&context| is_xss_in_context(input, context))
+}
+
+/// Like [`is_xss`], with a choice of name comparison.
+pub fn is_xss_with(input: &[u8], names: Names) -> bool {
+    Context::ALL
+        .iter()
+        .any(|&context| is_xss_in_context_with(input, context, names))
 }
