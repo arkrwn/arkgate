@@ -71,6 +71,16 @@ impl Transform {
         self.keeps_with(Summary::of(input), input)
     }
 
+    /// True when the transformation leaves every value with these byte
+    /// classes as it is, whatever the value.
+    pub fn keeps_classes(self, summary: Summary) -> bool {
+        match self {
+            // These also depend on where a byte stands in the value.
+            Self::Trim | Self::NormalizePath | Self::NormalizePathWin => false,
+            other => other.keeps_with(summary, b""),
+        }
+    }
+
     /// Like [`Self::keeps`], with the summary of `input` already at hand.
     pub fn keeps_with(self, summary: Summary, input: &[u8]) -> bool {
         let none = |classes: u16| summary.0 & classes == 0;
@@ -197,10 +207,15 @@ const CLASSES: [u16; 256] = {
 
 /// Which classes of bytes a value contains. One pass over the value answers
 /// the unchanged check of every transformation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Summary(u16);
 
 impl Summary {
+    /// The classes of two values together.
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     pub fn of(input: &[u8]) -> Self {
         Self(
             input

@@ -143,6 +143,7 @@ dependencies = [
  "aho-corasick",
  "ipnet",
  "regex",
+ "regex-automata",
  "roxmltree",
  "serde",
  "serde_json",

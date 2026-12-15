@@ -4,6 +4,7 @@
 //! compiles every expression once. Evaluation takes one complete
 //! [`Transaction`] and scores each rule at most once.
 // contract
+pub mod analysis;
 pub mod transaction;
 pub mod transform;
 
@@ -187,6 +188,10 @@ pub struct Link {
     /// Read the text operand from the first value of this request header.
     /// A missing header gives an empty operand.
     pub operand_header: Option<String>,
+    /// A fact from the importer about an expression: every value it matches
+    /// contains at least one of these bytes. Empty when nothing is known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required: Vec<u8>,
 }
 
 /// One part of a derived value.
@@ -269,6 +274,11 @@ struct PreparedLink {
     pipeline: usize,
     /// One pass over all values of a selector can rule a match out.
     screen: bool,
+    /// Bytes of which a matching value has at least one, as a bit per byte.
+    required: Option<[u64; 4]>,
+    /// The operator reads a value as a whole, so the joined text cannot be
+    /// scanned. The screen then only looks at the required bytes.
+    whole_values: bool,
     /// For each included selector, its position among the distinct
     /// combinations of a selector and the exclusions that apply to it.
     sources: Vec<usize>,
@@ -292,7 +302,47 @@ fn transformed(transforms: &[Transform], value: &[u8]) -> Vec<u8> {
 /// Transformed values, by address, length and transformation list.
 type Values = HashMap<(usize, usize, usize), Rc<Vec<u8>>>;
 /// Texts of all values of a selector, by selector and transformation list.
-type Lines = HashMap<(usize, usize), Rc<Vec<u8>>>;
+type Lines = HashMap<(usize, usize), Rc<Text>>;
+
+/// All values of a selector on separate lines, and which bytes occur.
+#[derive(Default)]
+struct Text {
+    bytes: Vec<u8>,
+    /// One bit per byte value that occurs. The line feed that ends each
+    /// value counts, so a fact that names the line feed never skips a scan.
+    present: [u64; 4],
+}
+
+impl Text {
+    fn new(bytes: Vec<u8>) -> Self {
+        let mut seen = [false; 256];
+        for &byte in &bytes {
+            seen[usize::from(byte)] = true;
+        }
+        let mut present = [0u64; 4];
+        for byte in 0..=255u8 {
+            if seen[usize::from(byte)] {
+                let (word, mask) = bit(byte);
+                present[word] |= mask;
+            }
+        }
+        Self { bytes, present }
+    }
+}
+
+/// The untransformed values of a selector and the byte classes they hold.
+#[derive(Default)]
+struct Base {
+    text: Rc<Text>,
+    /// The classes of each value, in visiting order.
+    summaries: Vec<transform::Summary>,
+    /// The classes of all values together.
+    all: transform::Summary,
+}
+
+fn bit(byte: u8) -> (usize, u64) {
+    (usize::from(byte >> 6), 1 << (byte & 63))
+}
 
 /// Work that many rules share while one message is evaluated.
 #[derive(Default)]
@@ -302,8 +352,8 @@ struct Cache {
     /// All transformed values of one selector on separate lines, by selector
     /// with its exclusions and transformation list.
     lines: RefCell<Lines>,
-    /// The byte classes of each value of one selector, in visiting order.
-    summaries: RefCell<HashMap<usize, Rc<Vec<transform::Summary>>>>,
+    /// The untransformed values of one selector.
+    bases: RefCell<HashMap<usize, Rc<Base>>>,
 }
 
 /// What one link of a chain hands to the next.
@@ -495,24 +545,60 @@ impl PreparedLink {
     /// call per value. A match here proves nothing and the values are then
     /// tested one by one. Rules that share a selector and a transformation
     /// list share the text.
-    fn lines(
-        &self,
-        tx: &Transaction,
-        at: usize,
-        cache: &Cache,
-        stage: (usize, usize),
-    ) -> Rc<Vec<u8>> {
+    /// The untransformed values of one selector, with the byte classes of each.
+    fn base(&self, tx: &Transaction, at: usize, cache: &Cache) -> Rc<Base> {
+        let source = self.sources[at];
+        if let Some(known) = cache.bases.borrow().get(&source) {
+            return known.clone();
+        }
+        let selector = &self.include[at];
+        let mut base = Base::default();
+        let mut bytes = Vec::new();
+        tx.any(selector.variable, |name, value| {
+            let excluded = self
+                .exclude
+                .iter()
+                .any(|e| e.variable == selector.variable && e.selects(name));
+            if !excluded && selector.selects(name) {
+                let summary = transform::Summary::of(value);
+                base.all = base.all.union(summary);
+                base.summaries.push(summary);
+                bytes.extend_from_slice(value);
+                bytes.push(b'\n');
+            }
+            false
+        });
+        base.text = Rc::new(Text::new(bytes));
+        let base = Rc::new(base);
+        cache.bases.borrow_mut().insert(source, base.clone());
+        base
+    }
+
+    fn lines(&self, tx: &Transaction, at: usize, cache: &Cache, stage: (usize, usize)) -> Rc<Text> {
         let source = self.sources[at];
         if let Some(known) = cache.lines.borrow().get(&(source, stage.0)) {
             return known.clone();
         }
+        let base = self.base(tx, at, cache);
+        // When no value has a byte that these transformations act on, the
+        // untransformed text is the answer and nothing is copied.
+        let untouched = |length: usize| {
+            self.transforms[..length]
+                .iter()
+                .all(|t| t.keeps_classes(base.all))
+        };
+        if untouched(stage.1) {
+            let mut lines = cache.lines.borrow_mut();
+            for (pipeline, length) in &self.stages {
+                if untouched(*length) {
+                    lines.insert((source, *pipeline), base.text.clone());
+                }
+            }
+            return base.text.clone();
+        }
         // One pass fills every stage of this link, each from the one before.
         let selector = &self.include[at];
         let mut texts = vec![Vec::new(); self.stages.len()];
-        // The byte classes of each value are found once and shared by every
-        // transformation list that reads this selector.
-        let known = cache.summaries.borrow().get(&source).cloned();
-        let mut fresh = Vec::new();
         let mut position = 0;
         tx.any(selector.variable, |name, value| {
             let excluded = self
@@ -522,13 +608,7 @@ impl PreparedLink {
             if excluded || !selector.selects(name) {
                 return false;
             }
-            let mut summary = match &known {
-                Some(list) => list[position],
-                None => {
-                    fresh.push(transform::Summary::of(value));
-                    fresh[position]
-                }
-            };
+            let mut summary = base.summaries[position];
             position += 1;
             let mut current = std::borrow::Cow::Borrowed(value);
             let mut done = 0;
@@ -545,12 +625,9 @@ impl PreparedLink {
             }
             false
         });
-        if known.is_none() {
-            cache.summaries.borrow_mut().insert(source, Rc::new(fresh));
-        }
         let mut wanted = None;
-        for (text, (pipeline, _)) in texts.into_iter().zip(&self.stages) {
-            let text = Rc::new(text);
+        for (bytes, (pipeline, _)) in texts.into_iter().zip(&self.stages) {
+            let text = Rc::new(Text::new(bytes));
             if *pipeline == stage.0 {
                 wanted = Some(text.clone());
             }
@@ -589,8 +666,15 @@ impl PreparedLink {
         if self.screen
             && !self.stages.iter().any(|stage| {
                 (0..self.include.len()).any(|at| {
-                    !removed.contains(&self.include[at].variable)
-                        && self.test.matches(&self.lines(tx, at, cache, *stage), None)
+                    if removed.contains(&self.include[at].variable) {
+                        return false;
+                    }
+                    let text = self.lines(tx, at, cache, *stage);
+                    // Without any byte that a match needs there is nothing to scan.
+                    let possible = self.required.is_none_or(|required| {
+                        required.iter().zip(text.present).any(|(r, p)| r & p != 0)
+                    });
+                    possible && (self.whole_values || self.test.matches(&text.bytes, None))
                 })
             })
         {
@@ -678,12 +762,46 @@ fn intern(pipelines: &mut Vec<Vec<Transform>>, transforms: &[Transform]) -> usiz
         })
 }
 
+/// The bytes of which a matching value has at least one, when that is known.
+///
+/// For an expression the importer supplies the fact. For a phrase list it
+/// follows from the phrases. Letters are left out because phrases match
+/// without regard to case.
+fn required(link: &Link) -> Option<[u64; 4]> {
+    let mut mask = [0u64; 4];
+    let mut add = |byte: u8| {
+        let (word, bits) = bit(byte);
+        mask[word] |= bits;
+    };
+    match &link.operator {
+        Operator::Rx(_) if !link.required.is_empty() => link.required.iter().for_each(|b| add(*b)),
+        // The tokenizer only reports a tag, a comment, a doctype or an
+        // attribute with a value. The first three need `<`, the last `=`.
+        Operator::DetectXss => crate::xss::REQUIRED.iter().for_each(|b| add(*b)),
+        Operator::Pm(phrases) => {
+            // Pick the rarest kind of byte that every phrase has.
+            let kinds: [fn(&u8) -> bool; 2] = [
+                |b| !b.is_ascii_alphanumeric() && !b" ._-,@:/".contains(b),
+                |b| !b.is_ascii_alphabetic(),
+            ];
+            let kind = kinds
+                .iter()
+                .find(|kind| phrases.iter().all(|p| p.bytes().any(|b| kind(&b))))?;
+            (0..=255u8).filter(kind).for_each(add);
+        }
+        _ => return None,
+    }
+    Some(mask)
+}
+
 /// True when one pass over all values of the link can rule a match out.
 ///
 /// That needs a plain positive expression or phrase list over message
 /// values, and an expression whose anchors all work per line.
 fn screens(link: &Link) -> bool {
     let per_line = match &link.operator {
+        // Never scanned as one text. Only the required bytes are checked.
+        Operator::DetectXss => true,
         Operator::Pm(phrases) => phrases.iter().all(|p| !p.contains('\n')),
         Operator::Rx(pattern) => {
             let source = &pattern.source;
@@ -792,6 +910,8 @@ fn prepare_links(
             operand_header: link.operand_header.as_ref().map(|n| n.as_bytes().to_vec()),
             collect,
             screen: screens(link),
+            required: required(link),
+            whole_values: matches!(link.operator, Operator::DetectXss),
             sources: link
                 .include
                 .iter()
@@ -936,6 +1056,7 @@ mod tests {
             removals: vec![],
             derive: vec![],
             operand_header: None,
+            required: vec![],
         }
     }
 
@@ -1333,6 +1454,21 @@ mod tests {
         assert_eq!(hit("z=only"), [4]);
         // Two values next to each other do not form a match together.
         assert!(hit("a=ev&b=il").is_empty());
+
+        // A required byte fact skips the scan and never hides a match.
+        let mut hinted = link(vec![sel(Variable::ArgsGet)], rx("<b>|^c;$"));
+        hinted.required = vec![b'<', b';'];
+        let words = link(
+            vec![sel(Variable::ArgsGet)],
+            Operator::Pm(vec!["a(b".into(), "x$".into()]),
+        );
+        let engine = program(vec![rule(6, vec![hinted]), rule(7, vec![words])]);
+        let hit = |tail: &str| ids(&engine, &request(&format!("/?{query}{tail}"), &[], None));
+        assert!(hit("z=plain").is_empty());
+        assert_eq!(hit("z=%3Cb%3E"), [6]);
+        assert_eq!(hit("z=c;"), [6]);
+        assert!(hit("z=c;d").is_empty());
+        assert_eq!(hit("z=A(B"), [7]);
 
         // A multi match link is screened at every stage.
         let mut staged = link(vec![sel(Variable::ArgsGet)], rx("^(?:A%20B|a b)$"));
