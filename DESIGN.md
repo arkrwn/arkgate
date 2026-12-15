@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Status | Draft v0.1, keputusan review pertama sudah masuk (bagian 25). Belum ada kode. |
+| Status | Draft v0.2, keputusan review pertama dan kedua sudah masuk (bagian 25). Belum ada kode. |
 | Tanggal | 2026-12-15 |
 | Lisensi | Apache-2.0 |
 | Cakupan dokumen | Arsitektur, policy, CRS, benchmark, milestone, keputusan terbuka |
@@ -62,11 +62,14 @@ Brief awal bilang fokus WAF, routing secukupnya. Pesan berikutnya minta semua ke
 | `waf+gateway` | Aktif | Penuh | Langsung di depan service, tanpa gateway lain |
 | `gateway` | Mati, kecuali validasi HTTP ketat dan resolve identitas | Penuh | Jalur internal yang tidak butuh inspeksi |
 
-Yang tetap gue pertahankan sebagai pagar:
+**Diputuskan pada review kedua:** verifikasi JWT, agregasi dan transformasi, inspeksi respons, dan cache semuanya masuk MVP. Dengan itu mode `gateway` memang bisa menggantikan KrakenD. Desainnya ada di bagian 14.
 
-- Mode `gateway` berarti routing, load balancing, health check, retry, timeout, TLS, rewrite header dan path, serta CORS. Agregasi beberapa backend jadi satu respons dan transformasi body respons tidak masuk sampai ada kebutuhan yang ditulis. Jadi "menggantikan KrakenD" hanya berlaku untuk endpoint yang tidak memakai fitur itu, dan itu harus dicek per endpoint sebelum migrasi.
+Pagar yang tetap berlaku:
+
 - Validasi HTTP ketat dan resolve identitas tidak bisa dimatikan di mode mana pun. Keduanya bukan fitur WAF, keduanya syarat keamanan proxy.
-- Cache tetap ditunda. Cache di jalur WAF membuka kelas bug sendiri (cache poisoning, cache deception).
+- Engine WAF selalu berjalan sebelum cache dan sebelum agregasi. Respons dari cache tidak pernah melewati keputusan WAF.
+- Agregasi dan transformasi bersifat deklaratif. Tidak ada scripting yang dieksekusi di jalur request.
+- Urutan kerja tetap menaruh jalur ganti Coraza lebih dulu (bagian 24). Fitur gateway tidak boleh menunda paritas.
 
 ### 3.2 "Engine dibangun sendiri" tidak berlaku untuk parser HTTP, dan itu justru titik rawannya
 
@@ -92,9 +95,9 @@ Usul awal gue adalah KDL saja dengan UI ditunda. **Diputuskan:** KDL, JSON, TOML
 1. **Satu model, banyak pintu.** Hanya ada satu skema konfigurasi (`arkgate-config`). KDL, JSON, dan TOML hanyalah tiga serialisasi dari model yang sama. Tidak ada fitur yang hanya ada di satu format. Tes round-trip di CI menjaga ketiganya setara.
 2. **Satu compiler.** File dan UI masuk ke jalur validasi, compile, dan tes yang sama. UI tidak punya jalan pintas ke proses yang berjalan.
 3. **Satu sumber aktif per deployment.** `source "file"` berarti file (biasanya dari git) adalah kebenaran, dan UI hanya bisa melihat serta mengekspor usulan perubahan. `source "managed"` berarti admin API adalah kebenaran, dan file hanya untuk impor serta ekspor. Dua sumber tulis sekaligus tidak didukung.
-4. **Admin plane diperlakukan sebagai target utama serangan.** Listener terpisah dan tidak pernah di port publik, autentikasi wajib (OIDC atau mTLS), peran minimal `viewer`, `editor`, `approver`, perubahan enforce butuh approver yang berbeda dari penulisnya, dan semua aksi admin masuk audit log tersendiri.
+4. **Admin plane diperlakukan sebagai target utama serangan.** Listener terpisah dan tidak pernah di port publik, autentikasi wajib (OIDC untuk produksi, akun lokal dengan password ter-hash untuk instalasi tanpa IdP), peran minimal `viewer`, `editor`, `approver`, perubahan enforce butuh approver yang berbeda dari penulisnya, dan semua aksi admin masuk audit log tersendiri.
 
-Konsekuensi yang harus diterima: UI tulis ditambah banyak replica berarti butuh distribusi policy. Itu sebabnya rekomendasi desain bergeser dari proxy murni ke satu binary dengan peran `proxy` dan `admin` (bagian 5), dan ada satu milestone tambahan (bagian 24).
+Konsekuensi yang harus diterima: UI tulis ditambah banyak replica berarti butuh distribusi policy. Itu sebabnya rekomendasi desain bergeser dari proxy murni ke satu binary dengan peran `proxy` dan `admin` (bagian 5), dan ada milestone tersendiri untuk itu (bagian 24).
 
 ### 3.5 "Testing static saja" bertabrakan dengan benchmark dan bukti non-forwarding
 
@@ -106,7 +109,7 @@ Bukti bahwa request yang diblokir tidak sampai upstream tidak bisa didapat dari 
 
 Kalau Arkgate memakai klaim JWT atau header tenant sebagai key rate limit tanpa memverifikasi tanda tangan, penyerang tinggal mengganti nilainya tiap request dan selalu dapat bucket baru.
 
-**[USUL]** Aturan keras: **identitas yang belum diverifikasi hanya boleh memperketat, tidak pernah melonggarkan.** Limit per akun selalu tambahan di atas limit per IP, bukan pengganti. Verifikasi JWT (tanda tangan dan `exp` lewat JWKS, tanpa otorisasi) masuk fase berikutnya. MVP memakai hash kredensial sebagai key tambahan.
+**Diputuskan:** verifikasi JWT masuk MVP (bagian 14). Aturan kerasnya tetap: **identitas yang belum diverifikasi hanya boleh memperketat, tidak pernah melonggarkan.** Klaim dari token yang lolos verifikasi boleh dipakai sebagai key akun atau tenant dan boleh membawa limit yang lebih longgar. Token yang gagal verifikasi diperlakukan sebagai tidak ada identitas.
 
 ### 3.7 Divert ke honeypot bisa membocorkan kredensial user sah
 
@@ -132,8 +135,8 @@ Non-tujuan:
 
 - Pengganti otorisasi aplikasi. WAF tidak tahu siapa pemilik objek.
 - Pengganti pembatasan query dan privilege di Elasticsearch atau backend lain.
-- Agregasi dan transformasi respons ala API gateway penuh (lihat 3.1).
-- Inspeksi respons di MVP.
+- Penyerapan serangan volumetrik di lapisan jaringan (L3 dan L4). Itu kerja CDN atau load balancer di depan.
+- Scripting atau plugin yang dieksekusi di jalur request.
 - Bot management berbasis JavaScript challenge.
 
 ## 5. Perbandingan desain
@@ -547,26 +550,61 @@ Kontrak yang tidak boleh dilanggar:
 - Provider di balik trait `Judge` dengan respons bertipe (label, skor, confidence). Model keputusan bertipe seperti Clef atau Jev cocok dengan bentuk ini, dan urutan fallback antar provider diatur di konfigurasi.
 - Semua penilaian AI dicatat berdampingan dengan keputusan lokal supaya tingkat setuju dan tidak setuju bisa diukur sebelum ada yang di-enforce.
 
-## 14. Routing dan fitur Pingora
+## 14. Routing dan fitur gateway
 
 | Fitur | Mode `waf` | Mode `waf+gateway` dan `gateway` |
 | --- | --- | --- |
 | Upstream tetap dan upstream honeypot | MVP | MVP |
 | Route berdasarkan host, path, method, header | Hanya untuk memilih policy | MVP |
 | Load balancing, health check, retry dan failover saat gagal konek | MVP | MVP |
-| Timeout per upstream, connection pool | MVP | MVP |
+| Circuit breaker per upstream dan pengeluaran peer yang sering gagal | MVP | MVP |
+| Timeout per upstream, connection pool bersama antar thread | MVP | MVP |
 | TLS termination, mTLS downstream, TLS ke upstream | MVP | MVP |
 | HTTP/1.1 dan HTTP/2 | MVP | MVP |
 | gRPC dan WebSocket | Passthrough, inspeksi hanya pada header dan handshake | Sama |
 | Graceful upgrade tanpa putus koneksi | MVP | MVP |
+| Verifikasi JWT | MVP | MVP |
+| Inspeksi respons | MVP, opt-in per route | MVP, opt-in per route |
 | Rewrite header dan path, CORS | Tidak berlaku | MVP |
+| Agregasi backend dan transformasi body | Tidak berlaku | MVP |
+| Cache | Tidak berlaku | MVP, opt-in per route |
 | Traffic split berbobot | Tidak berlaku | Berikutnya |
-| Verifikasi JWT | Berikutnya | Berikutnya |
 | Kompresi respons | Berikutnya | Berikutnya |
-| Cache | Di luar scope sampai ada kebutuhan yang ditulis | Sama |
-| Agregasi backend dan transformasi body respons | Di luar scope | Di luar scope sampai ada kebutuhan yang ditulis |
 
 Catatan: WebSocket dan stream gRPC setelah handshake tidak diinspeksi. Itu batasan yang harus tertulis di dokumentasi operator.
+
+### 14.1 Verifikasi JWT
+
+- Memeriksa tanda tangan, `exp`, `nbf`, `iss`, dan `aud`. Algoritma harus ada di allowlist per issuer. `none` dan algoritma yang tidak cocok dengan tipe kunci selalu ditolak.
+- Kunci diambil dari JWKS di background dan di-cache. Jalur request tidak pernah menunggu pengambilan JWKS.
+- JWKS tidak terjangkau: kunci terakhir tetap dipakai sampai umur maksimum, setelah itu ikut kebijakan gagal route.
+- Ini autentikasi token, bukan otorisasi. Arkgate tidak memutuskan siapa boleh mengakses objek apa.
+- Operasi kriptografi memakai library yang sudah diaudit luas. Tidak ada kriptografi yang ditulis sendiri.
+
+### 14.2 Inspeksi respons
+
+- Header respons selalu bisa diperiksa. Body respons hanya di-buffer di route yang memintanya, sampai batas ukuran.
+- Konsekuensi yang harus diketahui operator: route dengan inspeksi body respons kehilangan streaming dan waktu ke byte pertama naik. Respons lewat batas ukuran diteruskan tanpa inspeksi atau diblokir, sesuai pilihan eksplisit di route.
+- Respons yang diblokir diganti respons error lokal. Tidak ada sebagian body yang sudah terkirim ke client.
+- Ini membuka rule CRS fase respons (bagian 18).
+
+### 14.3 Agregasi dan transformasi
+
+- Satu endpoint bisa memanggil beberapa backend secara paralel, masing-masing dengan timeout, lalu menggabungkan hasil JSON.
+- Kebijakan respons parsial dipilih per endpoint: gagal semua kalau satu backend gagal, atau kembalikan yang ada dengan penanda.
+- Transformasi deklaratif: allowlist dan denylist field, ganti nama, bungkus, dan pindah field. Tidak ada scripting.
+- Request client diinspeksi WAF satu kali sebelum fan-out. Sub-request disusun Arkgate dari template, bukan diteruskan mentah.
+- Ukuran respons gabungan dan jumlah backend per endpoint dibatasi.
+
+### 14.4 Cache
+
+- Mati secara default, dinyalakan per route.
+- Urutan tetap: validasi HTTP, identitas, WAF, baru lookup cache. Request yang diblokir tidak pernah menyentuh cache.
+- Key cache: host, path ternormalisasi, query ternormalisasi, dan header `Vary` yang didaftarkan. Header yang tidak masuk key tidak boleh memengaruhi respons yang di-cache.
+- Request ber-`Authorization` atau ber-cookie tidak di-cache kecuali route menyatakan sebaliknya dan identitas masuk ke key.
+- Menghormati `Cache-Control` dari upstream. Respons dengan `Set-Cookie` tidak di-cache.
+- Penjaga cache deception: respons yang tipe kontennya tidak cocok dengan pola route tidak di-cache.
+- Penyimpanan MVP: memori dengan batas ukuran. Kematangan `pingora-cache` harus dinilai di awal milestone gateway. Kalau belum layak, cache ditulis di balik trait sendiri.
 
 ## 15. Matriks kegagalan
 
@@ -614,21 +652,45 @@ Aturan yang berlaku di semua target:
 - Admin API dan UI tidak pernah di listener yang sama dengan traffic publik.
 - `proxy` hanya menerima snapshot yang tanda tangannya valid.
 
-Target skala: jutaan request bersamaan pada level produksi. **[ASUMSI: angka ini adalah total seluruh cluster, bukan satu replica.]** Belum ada angka kapasitas per replica sampai benchmark jalan, jadi dokumen ini tidak mengklaim apa pun. Yang ditetapkan di sini adalah aturan desain supaya target itu bisa dicapai dengan menambah replica, dan cara membuktikannya.
+Target skala: jutaan request bersamaan pada level produksi. Belum ada angka kapasitas per replica sampai benchmark jalan, jadi dokumen ini tidak mengklaim apa pun. Yang ditetapkan di sini adalah pilihan desain dan cara membuktikannya.
 
-Aturan desain untuk skala:
+Cara proxy lain menangani skala, dan apa yang diambil. Ringkasan ini dari dokumentasi dan tulisan publik masing-masing proyek (lihat Sumber).
 
-| Area | Aturan |
+| Sistem | Cara kerjanya | Kelemahan yang dihindari | Yang diambil Arkgate |
+| --- | --- | --- | --- |
+| NGINX | Beberapa proses worker, tiap worker satu event loop non-blocking. Rate limit di shared memory | Connection pool ke upstream terpisah per worker, jadi reuse koneksi turun saat worker banyak. Satu request berat menahan worker-nya | I/O non-blocking berbasis event. Counter di memori lokal |
+| Envoy | Tiap thread worker punya event loop, konfigurasi disalin ke tiap thread dan diganti tanpa lock. Overload manager dan circuit breaker bawaan | Rate limit global memanggil layanan eksternal di jalur request, jadi latensi dan ketersediaannya ikut layanan itu | Snapshot konfigurasi tanpa lock. Overload manager bertingkat. Circuit breaker dan pengeluaran peer buruk |
+| Kong | NGINX + Lua. Mode hybrid memisah control plane dan data plane, data plane tetap jalan saat control plane mati | Plugin Lua di jalur request menambah biaya per request | Pemisahan peran `admin` dan `proxy`, data plane mandiri |
+| KrakenD | Stateless, tanpa koordinasi antar node, konfigurasi tidak berubah saat jalan | Limit per instance tanpa koordinasi tidak akurat secara global | Replica identik tanpa state bersama yang wajib, skala linear dengan menambah node |
+| Cloudflare (WAF dan Pingora) | Rule dikompilasi jadi rencana eksekusi. Runtime multi-thread dengan connection pool bersama. Counter rate limit dihitung async dan hasil mitigasi di-cache | Counter bersifat per lokasi, bukan global persis | Kompilasi rule. Pool koneksi bersama. Hitung async dan cache verdict |
+
+Pilihan Arkgate, dengan tambahan di atas pola yang diambil:
+
+| Area | Pilihan |
 | --- | --- |
+| Model eksekusi | Runtime multi-thread Pingora dengan connection pool ke upstream yang dipakai bersama semua thread. Mode tanpa work-stealing ikut diuji di benchmark, yang lebih baik jadi default. |
 | Jalur request | Tidak ada lock global, tidak ada I/O ke store, tidak ada parsing konfigurasi. Snapshot policy dibaca lewat pointer atomik. |
-| Counter | Struktur ter-shard per core. Sync ke store dikirim per batch tiap interval, biayanya mengikuti jumlah key aktif, bukan jumlah request. |
+| Evaluasi rule | Rule dikompilasi jadi rencana eksekusi. Tambahan: rule diindeks per field supaya request hanya mengevaluasi rule yang mungkin cocok, satu lintasan multi-pola sebagai prefilter, field diekstrak hanya kalau ada rule yang memakainya, dan pengecekan murah dijalankan lebih dulu. |
+| Counter | Ter-shard per core. Sync ke store per batch tiap interval, biayanya mengikuti jumlah key aktif, bukan jumlah request. |
+| Verdict | Tambahan: begitu sebuah key melewati limit, verdict ber-expiry disimpan sehingga request berikutnya ditolak lewat satu lookup. Verdict disebar ke replica lain lewat kanal prioritas, terpisah dari sync counter, supaya propagasi block lebih cepat daripada propagasi hitungan. |
 | Memori per koneksi | Dibatasi dan diukur. Koneksi idle harus murah supaya jutaan koneksi keep-alive tidak menghabiskan memori. |
-| Buffer body | Ada anggaran memori global untuk body yang sedang diinspeksi. Kalau anggaran habis, request baru ke route ber-body ditolak dengan 503, bukan menumpuk sampai proses mati. |
-| Kardinalitas key | Tiap rule punya batas jumlah key dan eviksi. Serangan dengan jutaan IP berbeda tidak boleh menumbuhkan memori tanpa batas. |
+| Buffer body | Anggaran memori global untuk body yang sedang diinspeksi. Kalau habis, request baru ke route ber-body ditolak dengan 503. |
+| Kardinalitas key | Tiap rule punya batas jumlah key dan eviksi. Jutaan IP berbeda tidak boleh menumbuhkan memori tanpa batas. |
 | Audit log | Tulis async dengan buffer terbatas. Catatan allow boleh di-sampling, catatan block tidak. |
-| Perlindungan beban berlebih | Batas koneksi dan stream HTTP/2 per client, timeout baca header dan body terhadap client lambat, load shedding lebih awal saat antrean penuh, dan batas koneksi ke tiap upstream supaya Arkgate tidak ikut menjatuhkan backend. |
-| Skala horizontal | Replica `proxy` identik dan bisa ditambah kapan saja. HPA memakai CPU dan jumlah koneksi aktif. Load balancer L4 di depan menyebar koneksi. |
-| Shutdown | Drain: berhenti menerima koneksi baru, selesaikan yang berjalan sampai batas waktu, baru keluar. Rolling update tidak boleh memutus request. |
+| Beban berlebih | Overload manager bertingkat berdasarkan memori, koneksi, dan antrean: pertama matikan keep-alive dan persingkat timeout, lalu tolak request ber-body, lalu tolak koneksi baru. Ditambah batas koneksi dan stream HTTP/2 per client serta timeout terhadap client lambat. |
+| Perlindungan upstream | Batas koneksi dan request tertunda per upstream, circuit breaker, dan pengeluaran peer yang sering gagal, supaya Arkgate tidak ikut menjatuhkan backend. |
+| Skala horizontal | Replica `proxy` identik. HPA memakai CPU dan jumlah koneksi aktif. Load balancer L4 di depan menyebar koneksi. |
+| Shutdown | Drain: berhenti menerima koneksi baru, selesaikan yang berjalan sampai batas waktu, baru keluar. |
+
+Definisi target, tiga ukuran yang diuji terpisah karena batasnya berbeda:
+
+| Ukuran | Dibatasi oleh | Target |
+| --- | --- | --- |
+| Request per detik | CPU | Ukuran utama untuk menghitung jumlah replica. Kapasitas per core diukur dengan p99 di dalam anggaran. |
+| Koneksi terbuka | Memori dan file descriptor | Memori per koneksi idle diukur, lalu batas koneksi per replica ditetapkan dari situ. |
+| Request yang sedang diproses | Kecepatan backend dan batas upstream | Dibatasi secara eksplisit oleh overload manager, tidak dibiarkan tumbuh. |
+
+**[ASUMSI A10]** Target cluster awal: satu juta request per detik dan satu juta koneksi terbuka, dicapai dengan menambah replica. Jumlah replica dihitung dari hasil ukur, ditambah cadangan untuk kehilangan satu zona. Serangan volumetrik L3 dan L4 tetap harus diserap di depan Arkgate.
 
 Cara membuktikan, semuanya syarat sebelum cutover produksi:
 
@@ -651,13 +713,13 @@ Canary dan rollback:
 | --- | --- | --- | --- |
 | Keputusan | allow, shadow, block, respons kustom, divert | Throttle (delay) | JavaScript challenge, CAPTCHA |
 | Rate limit | GCRA lokal, sync global async, per host, method, route, IP, key dari body | Key akun terverifikasi JWT, baseline adaptif | Kuota billing |
-| Rule | IP, CIDR, geo, ASN, host, path, method, header, query, body JSON dan form | Multipart, XML, dekompresi | Inspeksi respons, DLP |
-| Identitas | Ingress terpercaya, mTLS, XFF berbasis hop | Verifikasi JWT, PROXY protocol | Autentikasi dan otorisasi user |
+| Rule | IP, CIDR, geo, ASN, host, path, method, header, query, body JSON dan form, inspeksi respons | Multipart, XML, dekompresi | DLP penuh |
+| Identitas | Ingress terpercaya, mTLS, XFF berbasis hop, verifikasi JWT | PROXY protocol | Otorisasi user, penerbitan token |
 | Adaptif | Brute force, probing | Skor gabungan, sinyal akses objek | Deteksi yang butuh data kepemilikan |
 | AI | Trait dan skema payload saja | Penilaian async dalam shadow | Inline, enforce dari AI |
-| CRS | Importer subset request-side, PL1 | PL2, libinjection, lebih banyak operator | Klaim kompatibel penuh sebelum syarat terpenuhi |
-| Routing | Tiga mode, lihat bagian 14 | Traffic split, kompresi, verifikasi JWT | Cache, agregasi, transformasi body respons |
-| Konfigurasi | KDL, JSON, TOML dari satu model. CLI, hot reload, LKG. Admin API dan web UI tulis dengan autentikasi, peran, dan approval | Riwayat dan diff visual di UI, usulan perubahan sebagai PR git | UI yang menulis langsung ke proses tanpa compile |
+| CRS | Importer subset PL1 fase request dan respons, `@detectSQLi` dan `@detectXSS` ditulis ulang di Rust | PL2 ke atas, lebih banyak operator | Klaim kompatibel penuh sebelum syarat terpenuhi |
+| Routing | Tiga mode, agregasi, transformasi, cache, lihat bagian 14 | Traffic split, kompresi | Scripting dan plugin di jalur request |
+| Konfigurasi | KDL, JSON, TOML dari satu model, satu sumber tulis aktif per deployment. CLI, hot reload, LKG. Admin API dan web UI tulis dengan OIDC atau akun lokal, peran, dan approval | Riwayat dan diff visual di UI, usulan perubahan sebagai PR git | UI yang menulis langsung ke proses tanpa compile |
 | Deployment | Docker Compose `dev` dan `prod`, Helm chart | Operator Kubernetes, CRD | Multi-tenant SaaS |
 | Operasional | Audit log, audit admin, metrik, canary manual | Auto-rollback berbasis guard metrik | |
 
@@ -668,15 +730,15 @@ Posisi: Arkgate **tidak** menjalankan SecLang saat runtime. `arkgate import-crs`
 Titik awal **[USUL]**:
 
 - Pin ke CRS LTS 4.25.x supaya target tidak bergerak.
-- Paranoia level 1, fase request saja.
+- Paranoia level 1, fase request dan fase respons.
 - Model anomaly scoring CRS dipetakan ke skor Arkgate, termasuk ambang inbound.
 
 Yang belum didukung di awal dan harus tertulis di laporan importer:
 
 | Fitur CRS atau SecLang | Status awal |
 | --- | --- |
-| Rule fase respons (keluarga 95x) | Tidak didukung |
-| `@detectSQLi` dan `@detectXSS` (libinjection) | Tidak didukung di MVP. Rule yang memakainya dilewati dan dihitung. |
+| Rule fase respons (keluarga 95x) | Didukung di route yang mengaktifkan inspeksi respons |
+| `@detectSQLi` dan `@detectXSS` (libinjection) | Ditulis ulang di Rust, tanpa binding C. Diuji dengan korpus tes libinjection dan dibandingkan dengan hasil Coraza. Sampai lulus, rule yang memakainya dilewati dan dihitung. |
 | Aksi `ctl` yang mengubah engine saat runtime | Sebagian, dipetakan ke pengecualian statis |
 | Koleksi persisten (`IP`, `SESSION`) dan `initcol` | Tidak didukung, digantikan limiter Arkgate |
 | Paranoia level 2 sampai 4 | Tidak didukung di awal |
@@ -684,11 +746,11 @@ Yang belum didukung di awal dan harus tertulis di laporan importer:
 | Plugin CRS | Tidak didukung |
 | Pola regex di luar kemampuan engine linear | Ditolak per rule, dilaporkan |
 
-Konsekuensi yang harus diterima terbuka: tanpa libinjection, sebagian rule SQLi dan XSS paling efektif di CRS tidak ikut. Artinya **paritas dengan Coraza belum tercapai di MVP**, dan cutover penuh baru boleh setelah milestone yang menutup celah itu.
+Konsekuensi yang harus diterima terbuka: sampai tokenizer SQLi dan XSS versi Rust lulus korpusnya, sebagian rule paling efektif di CRS tidak ikut. Cutover dari Coraza baru boleh setelah itu lulus.
 
 Syarat sebelum boleh menyebut "kompatibel CRS":
 
-1. Versi CRS dan paranoia level disebut eksplisit. Klaimnya selalu "kompatibel dengan CRS X pada PL Y, fase request".
+1. Versi CRS dan paranoia level disebut eksplisit. Klaimnya selalu "kompatibel dengan CRS X pada PL Y" beserta fase yang dicakup.
 2. Suite regresi resmi CRS untuk versi itu dijalankan di CI, dan angka lulus dipublikasikan per keluarga rule.
 3. Semua tes yang gagal atau dilewati terdaftar satu per satu dengan alasan. Tidak ada yang diabaikan diam-diam.
 4. Ambang lulus **[ASUMSI: ≥ 95% tes PL1 fase request, 100% untuk rule yang diklaim didukung]** disetujui sebelum hasil keluar, bukan sesudahnya.
@@ -780,7 +842,7 @@ Proses engineering:
 | Hal | Aturan |
 | --- | --- |
 | Branching | Trunk-based. `main` selalu bisa dirilis dan dilindungi. Kerja di branch pendek: `feat/`, `fix/`, `docs/`, `chore/`, `release/`. |
-| Pull request | Semua perubahan ke `main` lewat PR dengan CI hijau. Squash merge, satu PR satu perubahan logis. |
+| Pull request | Semua perubahan ke `main` lewat PR dengan CI hijau, termasuk dokumen desain pertama. Squash merge, satu PR satu perubahan logis. |
 | Commit | Conventional Commits, bahasa Inggris. |
 | Versi | Semantic Versioning 2.0.0. Selama `0.y.z`, perubahan yang memutus kompatibilitas menaikkan `y`. Skema konfigurasi punya nomor versinya sendiri. |
 | Rilis | Tag `vX.Y.Z` memicu CI yang membangun binary, image container, checksum, dan SBOM. `CHANGELOG.md` mengikuti format Keep a Changelog. |
@@ -803,7 +865,7 @@ Dokumen repo yang disiapkan di M0: `README.md` (apa itu Arkgate, status proyek y
 | A7 | Coraza produksi setara CRS LTS 4.25.x pada PL1 tanpa rule kustom yang berarti | Ekspor konfigurasi Coraza: versi CRS, paranoia level, pengecualian, rule kustom. Wajib sebelum M5. |
 | A8 | Store bersama yang tersedia (misalnya layanan kompatibel Redis yang dikelola) | Konfirmasi dengan tim platform |
 | A9 | Ambang lulus regresi CRS 95% | Disetujui sebelum M4 dimulai |
-| A10 | "Jutaan request bersamaan" berarti total cluster. Belum jelas apakah itu koneksi terbuka, request yang sedang diproses, atau request per detik | Ambil puncak koneksi dan request per detik dari metrik ingress, lalu tetapkan tiga angka target terpisah sebelum M4 |
+| A10 | Target cluster awal satu juta request per detik dan satu juta koneksi terbuka, dicapai lewat skala horizontal | Bandingkan dengan puncak nyata dari metrik ingress, lalu koreksi angka target sebelum M4. Kapasitas per replica dari benchmark menentukan jumlah replica. |
 
 A7 paling penting. Sampai tervalidasi, "paritas dengan Coraza" berarti paritas terhadap asumsi ini, bukan terhadap produksi.
 
@@ -816,7 +878,8 @@ A7 paling penting. Sampai tervalidasi, "paritas dengan Coraza" berarti paritas t
 | R3 | Bus factor dan beban pemeliharaan | WAF produksi tanpa pemelihara | Scope MVP ketat, runbook rollback ke Coraza tetap hidup, dokumentasi lewat ADR |
 | R4 | False positive saat enforce | Transaksi sah gagal | Shadow wajib, tes tertanam, canary, rollback satu perintah, pengecualian ber-expiry |
 | R5 | Arkgate sendiri jadi permukaan serangan | DoS lewat body besar, regex, atau ledakan key | Batas di semua parser, regex linear, eviksi counter, fuzzing, engine tanpa `unsafe` |
-| R6 | Scope MVP sekarang memuat tiga mode, tiga format, dan UI tulis | MVP jauh lebih lama, paritas dengan Coraza tertunda | Urutan milestone menaruh jalur ganti Coraza (M1 sampai M4) lebih dulu, admin dan UI di milestone tersendiri, fitur gateway di luar daftar bagian 14 butuh ADR |
+| R6 | Scope MVP sekarang memuat tiga mode, tiga format, UI tulis, JWT, inspeksi respons, agregasi, transformasi, dan cache | MVP jauh lebih lama, paritas dengan Coraza tertunda | Urutan milestone menaruh jalur ganti Coraza (M1 sampai M5) lebih dulu, admin, UI, dan fitur gateway di milestone tersendiri sesudahnya, fitur di luar daftar bagian 14 butuh ADR |
+| R10 | Cache atau agregasi membuka jalan melewati WAF | Respons terlarang tersaji dari cache, atau sub-request membawa input yang belum diperiksa | WAF selalu sebelum cache dan fan-out, aturan key cache di 14.4, tes khusus cache poisoning dan cache deception dengan fixture lokal |
 | R8 | Admin plane diambil alih | Penyerang mematikan WAF atau memasang pengecualian | Listener terpisah, autentikasi wajib, approval dua orang untuk enforce, audit admin, snapshot bertanda tangan, NetworkPolicy |
 | R9 | Target skala tidak tercapai atau proses mati saat beban berlebih | Arkgate jadi titik gagal tunggal untuk semua traffic | Aturan desain skala di bagian 16, anggaran memori eksplisit, uji soak dan beban berlebih sebagai syarat cutover, Coraza tetap siap sebagai rollback |
 | R7 | Pingora pra-1.0 berubah | Biaya upgrade berulang | Adapter tipis, engine bebas dari Pingora |
@@ -828,11 +891,12 @@ A7 paling penting. Sampai tervalidasi, "paritas dengan Coraza" berarti paritas t
 | M0 Desain dan repo | Dokumen ini disetujui, ADR awal, README dan dokumen repo, kerangka CI, perlindungan branch | Dokumen repo di bagian 21 ada. CI statik hijau. Asumsi A1 dan A2 tervalidasi. |
 | M1 Engine dan policy | `arkgate-engine`, `arkgate-config`, `arkgate-policy`, CLI `check`, `test`, `explain`. Belum ada jaringan. | Tiga contoh di bagian 11 lolos compile dan tes tertanamnya dalam KDL, JSON, dan TOML dengan hash IR yang sama. Korpus golden lulus. Konfigurasi tidak valid ditolak dengan pesan yang menunjuk lokasi. Fuzz parser berjalan tanpa crash. |
 | M2 Proxy | Adapter Pingora, tiga mode listener, trust dan identitas, lima jenis keputusan, audit log, metrik, hot reload, LKG, Compose `dev` | Tes integrasi membuktikan irisan request diblokir dan request di upstream kosong. Header identitas palsu dari peer tidak terpercaya diabaikan. Tes redaksi lulus. Reload di bawah beban tanpa error. Boot dengan snapshot rusak jatuh ke LKG. |
-| M3 Rate limit dan body | GCRA lokal dan global, inspeksi JSON dan form, validator skema, geo dan ASN | Deteksi burst lokal < 1 detik di tes. Limiter tetap jalan saat store dimatikan. Body lewat batas dan gagal parse mengikuti policy. Semua batas parser punya tes. |
-| M3b Admin dan UI | Peran `admin`, admin API, autentikasi dan peran, approval, audit admin, `SnapshotStore`, web UI tulis, Compose `prod`, Helm chart | Tes end-to-end Compose lulus: perubahan lewat UI sampai ke dua replica. Semua endpoint admin menolak permintaan tanpa kredensial. Enforce tanpa approver kedua ditolak. Snapshot bertanda tangan salah ditolak `proxy`. `proxy` tetap melayani saat `admin` dimatikan. Lint chart lulus. |
-| M4 CRS dan benchmark | Importer subset, harness regresi, benchmark resmi | Laporan importer terbit. Angka regresi CRS per keluarga rule terbit. Laporan benchmark T0 sampai T2 terbit dengan data mentah, termasuk kapasitas per replica, uji koneksi bersamaan, soak 24 jam, beban berlebih, dan skala horizontal. Jumlah replica untuk target produksi dihitung dari hasil itu. Tidak ada klaim performa di README tanpa tautan ke laporan itu. |
-| M5 Shadow dan cutover | libinjection atau penggantinya, shadow di depan Coraza, canary, runbook rollback, deteksi adaptif dasar | Diferensial keputusan dengan Coraza ditinjau selama periode yang disepakati. False positive di bawah ambang yang disepakati. Latihan rollback ke Coraza berhasil. Uji kegagalan di bawah beban sesuai matriks bagian 15. Baru setelah itu Coraza dilepas dari jalur. |
-| M6 Lanjutan | Verifikasi JWT, skor gabungan, AI async dalam shadow, traffic split | Ditetapkan ulang setelah M5 berdasarkan data. |
+| M3 Rate limit, body, identitas | GCRA lokal dan global, cache verdict, inspeksi JSON dan form, validator skema, geo dan ASN, verifikasi JWT | Deteksi burst lokal < 1 detik di tes. Limiter tetap jalan saat store dimatikan. Body lewat batas dan gagal parse mengikuti policy. Semua batas parser punya tes. |
+| M4 CRS dan benchmark | Importer subset, inspeksi respons, tokenizer SQLi dan XSS di Rust, harness regresi, benchmark resmi, Compose `prod` dan Helm chart untuk peran `proxy` | Laporan importer terbit. Angka regresi CRS per keluarga rule terbit. Laporan benchmark T0 sampai T2 terbit dengan data mentah, termasuk kapasitas per replica, uji koneksi bersamaan, soak 24 jam, beban berlebih, dan skala horizontal. Jumlah replica untuk target produksi dihitung dari hasil itu. Tidak ada klaim performa di README tanpa tautan ke laporan itu. |
+| M5 Shadow dan cutover | Shadow di depan Coraza, canary, runbook rollback, deteksi adaptif dasar | Diferensial keputusan dengan Coraza ditinjau selama periode yang disepakati. False positive di bawah ambang yang disepakati. Latihan rollback ke Coraza berhasil. Uji kegagalan di bawah beban sesuai matriks bagian 15. Baru setelah itu Coraza dilepas dari jalur. |
+| M5a Admin dan UI | Peran `admin`, admin API, autentikasi dan peran, approval, audit admin, `SnapshotStore`, web UI tulis, peran `admin` di Compose `prod` dan Helm chart | Tes end-to-end Compose lulus: perubahan lewat UI sampai ke dua replica. Semua endpoint admin menolak permintaan tanpa kredensial. Enforce tanpa approver kedua ditolak. Snapshot bertanda tangan salah ditolak `proxy`. `proxy` tetap melayani saat `admin` dimatikan. Lint chart lulus. |
+| M5b Gateway | Agregasi, transformasi, cache, rewrite, CORS | Tes end-to-end Compose untuk tiap fitur. Request yang diblokir tidak pernah menyentuh cache atau memicu fan-out. Tes cache poisoning dan cache deception lulus. Batas ukuran dan jumlah backend ditegakkan. |
+| M6 Lanjutan | Skor gabungan, AI async dalam shadow, traffic split | Ditetapkan ulang setelah M5 berdasarkan data. |
 
 ## 25. Catatan keputusan
 
@@ -851,6 +915,19 @@ Diputuskan pada review pertama, 2026-12-15.
 | 10 | Skala | Target jutaan request bersamaan pada level produksi, dicapai lewat skala horizontal dan dibuktikan dengan uji di bagian 16 dan 19. Tidak ada klaim sebelum hasil ada. |
 | 9 | Target paritas | Konfigurasi Coraza produksi belum tersedia. Sementara memakai asumsi CRS LTS 4.25.x pada PL1 (A7), dikoreksi begitu konfigurasi asli ada. |
 
+Diputuskan pada review kedua, 2026-12-15.
+
+| # | Topik | Keputusan |
+| --- | --- | --- |
+| 11 | Definisi skala | Ambil pola terbaik dari NGINX, Envoy, Kong, KrakenD, dan Cloudflare lalu tambah (bagian 16). Tiga ukuran diuji terpisah. |
+| 12 | Fitur MVP | Verifikasi JWT, agregasi dan transformasi, inspeksi respons, dan cache masuk MVP. |
+| 13 | Urutan | Jalur ganti Coraza lebih dulu, lalu admin dan UI, lalu fitur gateway. |
+| 14 | Autentikasi admin | OIDC ditambah akun lokal. |
+| 15 | SQLi dan XSS | Tokenizer ditulis ulang di Rust, tanpa binding C. |
+| 16 | Sumber tulis | Satu sumber aktif per deployment: file atau admin API. |
+| 17 | Alur push | PR lalu squash merge, termasuk untuk dokumen ini. |
+| 18 | Atribusi | Aturan tanpa atribusi alat bantu berlaku untuk repo ini. |
+
 Masih terbuka: tidak ada keputusan baru yang menghalangi M0. Asumsi di bagian 22 tetap harus divalidasi sebelum milestone yang bergantung padanya.
 
 ## Sumber
@@ -865,3 +942,13 @@ Diverifikasi 2026-12-15.
 - OWASP CRS, rilis: https://github.com/coreruleset/coreruleset/releases
 - CRS 4.25 LTS: https://coreruleset.org/20260321/announcing-crs-v4-25-lts/
 - Coraza, rilis: https://github.com/corazawaf/coraza/releases
+
+Rujukan untuk perbandingan skala di bagian 16. Halaman dicek bisa diakses pada 2026-12-15, isinya dirangkum dari pemahaman umum atas dokumen tersebut dan perlu dibaca ulang saat menulis ADR terkait.
+
+- Pingora, latar belakang dan model koneksi: https://blog.cloudflare.com/how-we-built-pingora-the-proxy-that-connects-cloudflare-to-the-internet/
+- Cloudflare, penghitungan rate limit: https://blog.cloudflare.com/counting-things-a-lot-of-different-things/
+- Cloudflare, eksekusi rule firewall: https://blog.cloudflare.com/building-fast-interpreters-in-rust/
+- Envoy, overload manager: https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/operations/overload_manager
+- Kong, mode hybrid: https://docs.konghq.com/gateway/latest/production/deployment-topologies/hybrid-mode/
+- KrakenD, throttling: https://www.krakend.io/docs/throttling/
+- NGINX, limit_req: https://nginx.org/en/docs/http/ngx_http_limit_req_module.html
