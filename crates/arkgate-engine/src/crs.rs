@@ -11,7 +11,12 @@ use crate::{EngineError, ir::Pattern};
 use aho_corasick::AhoCorasick;
 use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, num::NonZeroU32};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    num::NonZeroU32,
+    rc::Rc,
+};
 
 pub use transaction::Transaction;
 pub use transform::Transform;
@@ -260,6 +265,37 @@ struct PreparedLink {
     operand_header: Option<Vec<u8>>,
     /// Visit every value because the next link reads what matched here.
     collect: bool,
+    /// Position of the transformation list among the distinct lists of the program.
+    pipeline: usize,
+    /// Position of the target list among the distinct lists of the program,
+    /// when one pass over all values can rule a match out.
+    screen: Option<usize>,
+}
+
+/// Applies a transformation list, skipping steps that change nothing.
+fn transformed(transforms: &[Transform], value: &[u8]) -> Vec<u8> {
+    let mut current = value.to_vec();
+    for transform in transforms {
+        if !transform.keeps(&current) {
+            current = transform.apply(&current);
+        }
+    }
+    current
+}
+
+/// Transformed values, by address, length and transformation list.
+type Values = HashMap<(usize, usize, usize), Rc<Vec<u8>>>;
+/// Joined texts, by target list, transformation list and removed variables.
+type Joined = HashMap<(usize, usize, u64), Rc<Vec<u8>>>;
+
+/// Work that many rules share while one message is evaluated.
+#[derive(Default)]
+struct Cache {
+    /// Transformed values, by address, length and transformation list.
+    values: RefCell<Values>,
+    /// All transformed values of a target list on separate lines, by target
+    /// list, transformation list and the variables that were removed.
+    joined: RefCell<Joined>,
 }
 
 /// What one link of a chain hands to the next.
@@ -381,21 +417,47 @@ impl Test {
 }
 
 impl PreparedLink {
-    /// Returns the transformed value that satisfied the operator.
-    fn hit(&self, value: &[u8], dynamic: Option<&[u8]>) -> Option<Vec<u8>> {
+    /// Returns the transformed value that satisfied the operator. The value
+    /// is only filled in when the next link reads it.
+    ///
+    /// `cache` holds transformed forms of values that live as long as the
+    /// transaction. Many rules share a transformation list, so each form
+    /// is computed once per message.
+    fn hit(&self, value: &[u8], dynamic: Option<&[u8]>, cache: Option<&Cache>) -> Option<Vec<u8>> {
         let test = |v: &[u8]| self.test.matches(v, dynamic) != self.negated;
-        if self.multi_match && test(value) {
-            return Some(value.to_vec());
-        }
-        let mut current = value.to_vec();
-        for transform in &self.transforms {
-            let next = transform.apply(&current);
-            if self.multi_match && next != current && test(&next) {
-                return Some(next);
+        let keep = |v: &[u8]| if self.collect { v.to_vec() } else { Vec::new() };
+        if self.multi_match {
+            if test(value) {
+                return Some(keep(value));
             }
-            current = next;
+            let mut current = value.to_vec();
+            for transform in &self.transforms {
+                let next = transform.apply(&current);
+                if next != current && test(&next) {
+                    return Some(keep(&next));
+                }
+                current = next;
+            }
+            return None;
         }
-        (!self.multi_match && test(&current)).then_some(current)
+        // Ordinary values pass through most transformations unchanged.
+        if self.transforms.iter().all(|t| t.keeps(value)) {
+            return test(value).then(|| keep(value));
+        }
+        let apply = || Rc::new(transformed(&self.transforms, value));
+        let transformed = match cache {
+            Some(cache) => {
+                let key = (value.as_ptr() as usize, value.len(), self.pipeline);
+                let known = cache.values.borrow().get(&key).cloned();
+                known.unwrap_or_else(|| {
+                    let fresh = apply();
+                    cache.values.borrow_mut().insert(key, fresh.clone());
+                    fresh
+                })
+            }
+            None => apply(),
+        };
+        test(&transformed).then(|| keep(&transformed))
     }
 
     fn derived(&self, transformed: &[u8]) -> Vec<u8> {
@@ -417,12 +479,64 @@ impl PreparedLink {
         out
     }
 
+    /// Every selected value in its transformed form, one per line.
+    ///
+    /// An expression or phrase that matches one value also matches this
+    /// text at the same place, because anchors match at every line. So no
+    /// match here means no match in any value, and one pass replaces one
+    /// call per value. A match here proves nothing and the values are then
+    /// tested one by one.
+    fn joined(
+        &self,
+        tx: &Transaction,
+        targets: usize,
+        removed: &[Variable],
+        cache: &Cache,
+    ) -> Rc<Vec<u8>> {
+        let mask = removed.iter().fold(0u64, |mask, v| mask | 1 << (*v as u8));
+        let key = (targets, self.pipeline, mask);
+        if let Some(known) = cache.joined.borrow().get(&key) {
+            return known.clone();
+        }
+        let mut text = Vec::new();
+        for selector in self
+            .include
+            .iter()
+            .filter(|s| !removed.contains(&s.variable))
+        {
+            tx.any(selector.variable, |name, value| {
+                let excluded = self
+                    .exclude
+                    .iter()
+                    .any(|e| e.variable == selector.variable && e.selects(name));
+                if !excluded && selector.selects(name) {
+                    if self.transforms.iter().all(|t| t.keeps(value)) {
+                        text.extend_from_slice(value);
+                    } else {
+                        text.extend_from_slice(&transformed(&self.transforms, value));
+                    }
+                    text.push(b'\n');
+                }
+                false
+            });
+        }
+        let text = Rc::new(text);
+        cache.joined.borrow_mut().insert(key, text.clone());
+        text
+    }
+
     /// Returns what this link hands on, or `None` when it does not match.
-    fn run(&self, tx: &Transaction, previous: &Carry, forced: bool) -> Option<Carry> {
+    fn run(
+        &self,
+        tx: &Transaction,
+        previous: &Carry,
+        forced: bool,
+        cache: &Cache,
+    ) -> Option<Carry> {
         let removed: Vec<Variable> = self
             .removals
             .iter()
-            .filter(|(_, when)| chain(when, tx, forced))
+            .filter(|(_, when)| chain(when, tx, forced, cache))
             .map(|(variable, _)| *variable)
             .collect();
         let dynamic = self.operand_header.as_ref().map(|wanted| {
@@ -437,6 +551,13 @@ impl PreparedLink {
             found
         });
         let dynamic = dynamic.as_deref();
+        if let Some(targets) = self.screen
+            && !self
+                .test
+                .matches(&self.joined(tx, targets, &removed, cache), None)
+        {
+            return None;
+        }
         let mut carry = Carry::default();
         let mut any = false;
         for selector in &self.include {
@@ -444,6 +565,8 @@ impl PreparedLink {
                 continue;
             }
             let mut count = 0usize;
+            // Values handed on by the previous link do not outlive it.
+            let stable = !selector.variable.is_chain();
             let mut visit = |name: &[u8], value: &[u8]| {
                 let excluded = self
                     .exclude
@@ -456,7 +579,7 @@ impl PreparedLink {
                 if selector.count {
                     return false;
                 }
-                let Some(transformed) = self.hit(value, dynamic) else {
+                let Some(transformed) = self.hit(value, dynamic, stable.then_some(cache)) else {
                     return false;
                 };
                 any = true;
@@ -479,7 +602,7 @@ impl PreparedLink {
             };
             if selector.count {
                 let text = count.to_string();
-                if self.hit(text.as_bytes(), dynamic).is_some() {
+                if self.hit(text.as_bytes(), dynamic, None).is_some() {
                     any = true;
                     if self.collect {
                         carry.matched.push(text.into_bytes());
@@ -495,15 +618,40 @@ impl PreparedLink {
 }
 
 /// True when every link matches, each reading what the one before handed on.
-fn chain(links: &[PreparedLink], tx: &Transaction, forced: bool) -> bool {
+fn chain(links: &[PreparedLink], tx: &Transaction, forced: bool, cache: &Cache) -> bool {
     let mut carry = Carry::default();
     for link in links {
-        match link.run(tx, &carry, forced) {
+        match link.run(tx, &carry, forced, cache) {
             Some(next) => carry = next,
             None => return false,
         }
     }
     true
+}
+
+/// True when one pass over all values of the link can rule a match out.
+///
+/// That needs a plain positive expression or phrase list over message
+/// values, and an expression whose anchors all work per line.
+fn screens(link: &Link) -> bool {
+    let per_line = match &link.operator {
+        Operator::Pm(phrases) => phrases.iter().all(|p| !p.contains('\n')),
+        Operator::Rx(pattern) => {
+            let source = &pattern.source;
+            !["\\A", "\\z", "\\Z", "(?-", "(?s-", "(?i-"]
+                .iter()
+                .any(|absolute| source.contains(absolute))
+        }
+        _ => false,
+    };
+    per_line
+        && !link.negated
+        && !link.multi_match
+        && link.operand_header.is_none()
+        && link
+            .include
+            .iter()
+            .all(|s| !s.count && !s.variable.is_chain())
 }
 
 /// Conditions nest through removals. Real rule sets use one level.
@@ -513,6 +661,8 @@ fn prepare_links(
     links: &[Link],
     response: bool,
     depth: u8,
+    pipelines: &mut Vec<Vec<Transform>>,
+    targets: &mut Vec<(Vec<Selector>, Vec<Selector>)>,
 ) -> Result<Vec<PreparedLink>, EngineError> {
     if links.is_empty() {
         return Err(EngineError::Rejected("CRS rule without a condition"));
@@ -577,7 +727,7 @@ fn prepare_links(
         };
         let mut removals = Vec::with_capacity(link.removals.len());
         for removal in &link.removals {
-            let when = prepare_links(&removal.when, response, depth + 1)?;
+            let when = prepare_links(&removal.when, response, depth + 1, pipelines, targets)?;
             removals.push((removal.variable, when));
         }
         out.push(PreparedLink {
@@ -591,6 +741,23 @@ fn prepare_links(
             derive: link.derive.clone(),
             operand_header: link.operand_header.as_ref().map(|n| n.as_bytes().to_vec()),
             collect,
+            screen: screens(link).then(|| {
+                let wanted = (link.include.clone(), link.exclude.clone());
+                targets
+                    .iter()
+                    .position(|known| *known == wanted)
+                    .unwrap_or_else(|| {
+                        targets.push(wanted);
+                        targets.len() - 1
+                    })
+            }),
+            pipeline: match pipelines.iter().position(|known| *known == link.transforms) {
+                Some(at) => at,
+                None => {
+                    pipelines.push(link.transforms.clone());
+                    pipelines.len() - 1
+                }
+            },
         });
     }
     Ok(out)
@@ -599,6 +766,8 @@ fn prepare_links(
 impl Program {
     pub fn prepare(self) -> Result<Prepared, EngineError> {
         let mut seen = HashSet::new();
+        let mut pipelines = Vec::new();
+        let mut targets = Vec::new();
         let mut rules = Vec::with_capacity(self.rules.len());
         for rule in &self.rules {
             if !seen.insert(rule.id) {
@@ -611,11 +780,17 @@ impl Program {
             };
             let mut unless = Vec::with_capacity(rule.unless.len());
             for condition in &rule.unless {
-                unless.push(prepare_links(condition, response, 1)?);
+                unless.push(prepare_links(
+                    condition,
+                    response,
+                    1,
+                    &mut pipelines,
+                    &mut targets,
+                )?);
             }
             rules.push(PreparedRule {
                 response,
-                links: prepare_links(&rule.links, response, 0)?,
+                links: prepare_links(&rule.links, response, 0, &mut pipelines, &mut targets)?,
                 unless,
             });
         }
@@ -644,11 +819,12 @@ impl Prepared {
         let mut points = 0u32;
         let mut matched = Vec::new();
         let mut forced = false;
+        let cache = Cache::default();
         for &at in &self.order {
             let (rule, prepared) = (&self.program.rules[at], &self.rules[at]);
             if prepared.response == tx.is_response()
-                && chain(&prepared.links, tx, forced)
-                && !prepared.unless.iter().any(|c| chain(c, tx, forced))
+                && chain(&prepared.links, tx, forced, &cache)
+                && !prepared.unless.iter().any(|c| chain(c, tx, forced, &cache))
             {
                 points = points.saturating_add(rule.points.get());
                 matched.push(rule.id);
@@ -1062,6 +1238,39 @@ mod tests {
             ids(&engine, &request("/?q=%3Ca+onclick=x%3E", &[], None)),
             [2]
         );
+    }
+
+    #[test]
+    fn a_screen_over_all_values_never_hides_a_match() {
+        // Many values, one of which matches only as a whole value.
+        let query: String = (0..300).map(|i| format!("k{i}=plain{i}&")).collect();
+        let anchored = rule(1, vec![link(vec![sel(Variable::ArgsGet)], rx("^evil$"))]);
+        let mut lowered = link(
+            vec![sel(Variable::ArgsGet), sel(Variable::ArgsGetNames)],
+            rx("^bad"),
+        );
+        lowered.transforms = vec![Transform::Lowercase];
+        let phrase = link(
+            vec![sel(Variable::ArgsGet)],
+            Operator::Pm(vec!["needle".into()]),
+        );
+        let absolute = rule(4, vec![link(vec![sel(Variable::ArgsGet)], rx(r"\Aonly"))]);
+        let engine = program(vec![
+            anchored,
+            rule(2, vec![lowered]),
+            rule(3, vec![phrase]),
+            absolute,
+        ]);
+        let hit = |tail: &str| ids(&engine, &request(&format!("/?{query}{tail}"), &[], None));
+        assert!(hit("z=fine").is_empty());
+        assert_eq!(hit("z=evil"), [1]);
+        // A value that only contains the word does not match the anchored rule.
+        assert!(hit("z=notevil").is_empty());
+        assert_eq!(hit("BADname=1"), [2]);
+        assert_eq!(hit("z=a+NEEDLE+b"), [3]);
+        assert_eq!(hit("z=only"), [4]);
+        // Two values next to each other do not form a match together.
+        assert!(hit("a=ev&b=il").is_empty());
     }
 
     #[test]

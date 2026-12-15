@@ -65,6 +65,30 @@ impl Transform {
         })
     }
 
+    /// True when the transformation certainly leaves `input` as it is. A
+    /// cheap scan that lets ordinary values skip the work and the copy.
+    pub fn keeps(self, input: &[u8]) -> bool {
+        let none = |unwanted: fn(&u8) -> bool| !input.iter().any(unwanted);
+        match self {
+            Self::Lowercase => none(u8::is_ascii_uppercase),
+            Self::Uppercase => none(u8::is_ascii_lowercase),
+            Self::UrlDecode | Self::UrlDecodeUni => none(|b| matches!(b, b'%' | b'+')),
+            Self::HtmlEntityDecode => none(|b| *b == b'&'),
+            Self::JsDecode | Self::CssDecode => none(|b| *b == b'\\'),
+            Self::RemoveNulls | Self::ReplaceNulls => none(|b| *b == 0),
+            Self::Utf8ToUnicode => input.is_ascii(),
+            Self::RemoveWhitespace | Self::CompressWhitespace => none(|b| is_space(*b)),
+            Self::CmdLine => none(|b| b.is_ascii_uppercase() || b"\"'\\^ ,;\t\r\n/(".contains(b)),
+            Self::ReplaceComments => !input.windows(2).any(|pair| pair == b"/*"),
+            Self::RemoveCommentsChar => none(|b| matches!(b, b'*' | b'-' | b'#')),
+            Self::Trim => {
+                let edge = |b: Option<&u8>| b.is_none_or(|b| !matches!(b, 9..=13 | b' '));
+                edge(input.first()) && edge(input.last())
+            }
+            _ => false,
+        }
+    }
+
     pub fn apply(self, input: &[u8]) -> Vec<u8> {
         match self {
             Self::Base64Decode => base64_decode(input),
@@ -610,6 +634,63 @@ mod tests {
         assert_eq!(run(Length, b"abcd"), b"4");
         assert_eq!(run(Lowercase, b"AbC\xc9"), b"abc\xc9");
         assert_eq!(run(Uppercase, b"abc"), b"ABC");
+    }
+
+    #[test]
+    fn the_unchanged_check_is_never_wrong() {
+        const NAMES: [&str; 23] = [
+            "base64Decode",
+            "cmdLine",
+            "compressWhitespace",
+            "cssDecode",
+            "hexEncode",
+            "htmlEntityDecode",
+            "jsDecode",
+            "length",
+            "lowercase",
+            "normalizePath",
+            "normalizePathWin",
+            "removeCommentsChar",
+            "removeNulls",
+            "removeWhitespace",
+            "replaceComments",
+            "replaceNulls",
+            "trim",
+            "trimLeft",
+            "trimRight",
+            "uppercase",
+            "urlDecode",
+            "urlDecodeUni",
+            "utf8toUnicode",
+        ];
+        let samples: [&[u8]; 14] = [
+            b"",
+            b"plain",
+            b"Mixed Case",
+            b"a%20b",
+            b"a+b",
+            b"&lt;",
+            b"a\\x41",
+            b"a\0b",
+            b"caf\xc3\xa9",
+            b" padded ",
+            b"a/*c*/b",
+            b"a--b#c",
+            b"x,y;z",
+            b"item number 12",
+        ];
+        let mut kept = 0;
+        for name in NAMES {
+            let transform = Transform::from_seclang(name).unwrap();
+            for sample in samples {
+                if transform.keeps(sample) {
+                    kept += 1;
+                    assert_eq!(transform.apply(sample), sample, "{name} {sample:?}");
+                }
+            }
+        }
+        // The check has to be useful as well as safe.
+        assert!(kept > 80, "{kept}");
     }
 
     #[test]

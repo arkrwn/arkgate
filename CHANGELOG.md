@@ -14,6 +14,10 @@ No release yet.
 - Responses to requests with shadow matches are inspected when the route inspects responses
 - `@detectXSS` compares event handler and namespace attribute names exactly, as Coraza does, so XML namespace declarations no longer match rule 941100
 
+### Changed
+
+- CRS evaluation computes each transformed value once per message, skips transformations that cannot change a value, and rules out most rules with one pass over all values of a target list
+
 ### Added
 
 - CI replay of every CRS fixture request through a local listener, with matches read from the audit log
