@@ -149,21 +149,27 @@ limits. Importing a CRS file does not activate it.
 
 Arkgate supports a documented subset of OWASP CRS 4.25.2 at paranoia
 level 1. The [offline importer](docs/crs.md) translates the rules, and a
-route can [run them on requests](docs/config-kdl.md#crs-rules) in enforce
-or shadow mode. A
-[CI inventory](https://github.com/arkrwn/arkgate/actions/runs/49564042065)
+route can [run them](docs/config-kdl.md#crs-rules) on requests and
+responses in enforce or shadow mode. A
+[CI inventory](https://github.com/arkrwn/arkgate/actions/runs/49597065136)
 on the official fixtures recorded:
 
 - 2,749 of 2,813 PL1 request cases passing, 0 failing, 64 skipped with a reason
 - 72 of 77 PL1 response cases passing, 0 failing
-- 2,818 of 2,821 messages with the same matched rules as Coraza 3.8.1, and
-  3 with one [documented difference](docs/crs.md#differential-against-coraza)
+- 2,821 of 2,821 messages with the same matched rules as Coraza 3.8.1
+- 2,702 requests and 72 responses passing when replayed through a local
+  listener, 0 failing. The strict HTTP validation answered 47 requests
+  before the rules, and 5 were not fully inspected
 
-These results come from offline evaluation of rule matches. The fixtures
-are not replayed through the proxy yet, and response rules are not
-enforced by the proxy yet. The
+The comparison uses the official test setup with stock Coraza, not a
+production configuration. The
 [regression gate](docs/adr/0010-crs-gate-and-pilot.md) stays open until
 the project owner closes it.
+
+A [bounded benchmark](docs/benchmark.md) runs in CI and publishes its
+report and raw data. It is a short run on a shared runner. It makes no
+claim about production capacity or about speed relative to another
+engine.
 
 Read the [latest inventory](https://github.com/arkrwn/arkgate/actions/workflows/crs.yml)
 and download `crs-coverage` for individual outcomes. A green inventory job
