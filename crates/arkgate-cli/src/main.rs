@@ -26,6 +26,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Translate local SecRule files and print a JSON program and report.
+    ImportCrs {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// Run listeners from a process file, reloading the referenced policy.
     Serve {
         file: PathBuf,
@@ -47,6 +52,7 @@ struct Failed(u8);
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
+        Command::ImportCrs { files } => import_crs(files),
         Command::Serve { file, role } => serve(file, role),
         Command::Check { file } => check(file),
         Command::Test { file } => test(file),
@@ -56,6 +62,19 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failed(code)) => ExitCode::from(code),
     }
+}
+
+fn import_crs(paths: &[PathBuf]) -> Result<(), Failed> {
+    let mut files = Vec::new();
+    for path in paths {
+        let text = std::fs::read_to_string(path).map_err(|_| {
+            eprintln!("error: cannot read CRS file {}", path.display());
+            Failed(EXIT_USAGE)
+        })?;
+        files.push((path.display().to_string(), text));
+    }
+    let report = arkgate_policy::crs::import::compile(&files);
+    serde_json::to_writer(std::io::stdout().lock(), &report).map_err(|_| Failed(EXIT_USAGE))
 }
 
 fn serve(file: &Path, role: &str) -> Result<(), Failed> {
