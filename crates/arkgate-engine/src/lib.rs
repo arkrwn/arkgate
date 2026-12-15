@@ -17,6 +17,7 @@ pub mod ir;
 pub mod matcher;
 pub mod normalize;
 pub mod request;
+pub mod xml;
 
 pub use decision::{Action, Decision, Mode, ReasonCode};
 pub use error::EngineError;
