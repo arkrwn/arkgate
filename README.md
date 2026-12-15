@@ -165,6 +165,8 @@ This project makes no performance claim and no OWASP CRS compatibility claim unt
 | [BUILD.md](BUILD.md) | Milestones and acceptance criteria |
 | [docs/adr/](docs/adr/) | Architecture decision records |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Branching, commits, pull requests, and release rules |
+| [AGENTS.md](AGENTS.md) | Task workflow for automated contributors and the captain's merge rules |
+| [MAINTAINERS.md](MAINTAINERS.md) | Who owns the project and who merges |
 | [SECURITY.md](SECURITY.md) | How to report a vulnerability |
 | [CHANGELOG.md](CHANGELOG.md) | Release notes |
 

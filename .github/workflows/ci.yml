@@ -13,6 +13,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  pr-rules:
+    name: PR rules
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    env:
+      PR_TITLE: ${{ github.event.pull_request.title }}
+      PR_BRANCH: ${{ github.head_ref }}
+    steps:
+      - name: Check branch name
+        run: |
+          if ! printf '%s' "$PR_BRANCH" | grep -Eq '^(feat|fix|docs|chore|release)/[a-z0-9][a-z0-9.-]*$'; then
+            echo "Branch name must look like <type>/<short-name>, with type feat, fix, docs, chore, or release."
+            exit 1
+          fi
+      - name: Check title
+        run: |
+          if ! printf '%s' "$PR_TITLE" | grep -Eq '^(feat|fix|docs|chore|refactor|test|perf|build|ci|revert)(\([a-z0-9-]+\))?!?: .+'; then
+            echo "Title must follow Conventional Commits, for example: feat(engine): add GCRA limiter"
+            exit 1
+          fi
+
   docs:
     name: Docs
     runs-on: ubuntu-latest
