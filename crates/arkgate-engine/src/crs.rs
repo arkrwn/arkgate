@@ -276,10 +276,13 @@ pub struct Prepared {
     order: Vec<usize>,
 }
 
+/// Compiles an expression the way the reference engines do: on bytes, with
+/// a dot that matches a line feed and anchors that match at every line.
 fn regex(pattern: &Pattern) -> Result<Regex, EngineError> {
     RegexBuilder::new(&pattern.source)
         .unicode(false)
         .dot_matches_new_line(true)
+        .multi_line(true)
         .size_limit(REGEX_SIZE_LIMIT)
         .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
         .build()
@@ -1021,6 +1024,16 @@ mod tests {
         assert!(ids(&program(vec![rule(1, vec![body()])]), &tx).is_empty());
         // The phase 1 rule runs first even though it is listed second.
         assert_eq!(ids(&program(vec![reader, forcing]), &tx), [2, 1]);
+    }
+
+    #[test]
+    fn anchors_match_at_every_line() {
+        let engine = program(vec![rule(
+            1,
+            vec![link(vec![sel(Variable::ArgsGet)], rx("^b.c$"))],
+        )]);
+        assert_eq!(ids(&engine, &request("/?x=a%0Ab%0Ac%0Ad", &[], None)), [1]);
+        assert!(ids(&engine, &request("/?x=ab%0Ac", &[], None)).is_empty());
     }
 
     #[test]
