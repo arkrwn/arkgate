@@ -32,6 +32,7 @@ pub async fn apply(
         .map(|v| v.as_str().to_owned())
         .collect();
     a.matched = d.matched;
+    a.score = d.score;
     let (status, body) = match d.action {
         Action::Block { status } => (status, String::new()),
         Action::Respond { status, body } => {

@@ -22,6 +22,9 @@ pub struct CompiledPolicy {
     /// Rules that apply to every request, evaluated before route rules.
     pub rules: Vec<Rule>,
     pub exceptions: Vec<Exception>,
+    /// An imported CRS program that routes can turn on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs: Option<crate::crs::Program>,
 }
 
 /// A peer that is allowed to state the client address.
@@ -51,6 +54,20 @@ pub struct Route {
     pub body: Option<BodyPolicy>,
     pub rules: Vec<Rule>,
     pub rate_limits: Vec<RateLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs: Option<CrsRoute>,
+}
+
+/// How a route applies the imported CRS program to requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrsRoute {
+    pub mode: Mode,
+    /// Largest body that is buffered for inspection.
+    pub max_bytes: u64,
+    pub max_inspect_ms: u32,
+    /// What to do when a body is too large or cannot be parsed, so that
+    /// the request was not fully inspected.
+    pub on_incomplete: BodyFailure,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,9 +375,11 @@ mod tests {
                     action: Action::Block { status: 429 },
                     reason: ReasonCode::new("RL_LOGIN_IP").unwrap(),
                 }],
+                crs: None,
             }],
             rules: Vec::new(),
             exceptions: Vec::new(),
+            crs: None,
         };
 
         let json = serde_json::to_string(&policy).unwrap();

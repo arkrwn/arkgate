@@ -12,6 +12,10 @@ pub struct RequestView<'a> {
     pub host: &'a str,
     pub path: &'a str,
     pub raw_path: &'a str,
+    /// The query string as received, without the question mark.
+    pub raw_query: Option<&'a str>,
+    /// The protocol of the request line, such as `HTTP/1.1`.
+    pub protocol: &'a str,
     /// Query pairs after one percent-decoding pass, duplicates preserved in order.
     pub query: &'a [(String, String)],
     /// Header pairs with lowercase names, duplicates preserved in order.

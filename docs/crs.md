@@ -111,7 +111,10 @@ The engine builds the values a rule inspects from complete request parts.
 - Malformed JSON, and XML or multipart outside the parser limits, mark
   the request as incompletely inspected
 
-The proxy does not call the imported program yet.
+A route runs the imported program on requests when the policy names the
+report and the route has a [`crs` setting](config-kdl.md#crs-rules). See
+[ADR 0013](adr/0013-crs-request-enforcement.md). Response rules are not
+enforced yet.
 
 ## Regression inventory
 

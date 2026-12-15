@@ -28,6 +28,10 @@ pub struct Policy {
     pub rules: Vec<Rule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exceptions: Vec<Exception>,
+    /// Path to an `arkgate import-crs` report, relative to the policy file.
+    /// Routes turn the imported rules on with their own `crs` setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs: Option<String>,
     /// Tests that must pass before the policy can become active.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<TestCase>,
@@ -79,6 +83,21 @@ pub struct Route {
     pub rules: Vec<Rule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rate_limits: Vec<RateLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs: Option<Crs>,
+}
+
+/// Applies the imported CRS rules to requests on a route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Crs {
+    #[serde(default)]
+    pub mode: Mode,
+    pub max_bytes: u64,
+    /// A duration such as `"20ms"`.
+    pub max_inspect_time: String,
+    /// What to do with a request that could not be inspected in full.
+    pub on_incomplete: BodyFailure,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -406,6 +425,7 @@ mod tests {
                     },
                 }],
                 rate_limits: Vec::new(),
+                crs: None,
             }],
             ..Policy::default()
         }

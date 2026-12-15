@@ -202,6 +202,7 @@ pub(crate) mod tests {
                     on_store_error: StoreErrorPolicy::Local,
                     action: action(ActionKind::Block, Some(429), "RL_LOGIN_IP"),
                 }],
+                crs: None,
             }],
             rules: vec![Rule {
                 id: "admin-geo-ua".into(),
@@ -264,6 +265,7 @@ pub(crate) mod tests {
                     reason: None,
                 },
             }],
+            crs: None,
         }
     }
 

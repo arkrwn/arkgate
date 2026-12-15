@@ -240,3 +240,41 @@ or a configured file is invalid or expired. The running process retains
 its last valid generation. Keep matching files available for recovery on
 restart. Monitor `arkgate_geo_age_seconds` for the oldest active database.
 Offline policy tests can still supply synthetic client properties.
+
+## CRS rules
+
+A policy can run rules imported with `arkgate import-crs`. Name the
+import report at the top level. The path is relative to the policy file
+and must stay inside its directory.
+
+```kdl
+crs "crs/report.json"
+
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    crs mode="shadow" {
+        max-bytes 65536
+        max-inspect-time "50ms"
+        on-incomplete "block" status=400
+    }
+}
+```
+
+| Node | Meaning |
+| --- | --- |
+| `crs "path"` at the top level | The import report. Its program becomes part of the compiled policy and of the policy hash |
+| `crs` in a route | Runs the program on requests of this route. `mode` is `"enforce"` (default) or `"shadow"` |
+| `max-bytes` | Largest body that is buffered. A larger body is not inspected |
+| `max-inspect-time` | Time limit for reading the body |
+| `on-incomplete` | `"block" status=...` or `"pass"` for a request that could not be inspected in full |
+
+An enforcing route answers 403 with the reason `CRS_ANOMALY_SCORE` when
+the anomaly score reaches the threshold of the program. A shadow route
+records the reason and forwards the request. A request that is not fully
+inspected gets the reason `CRS_INCOMPLETE`. A route cannot have both
+`body` and `crs`. JSON and TOML use the same names: `crs` at the top
+level, and `crs` with `mode`, `max-bytes`, `max-inspect-time` and
+`on-incomplete` in a route.
+
