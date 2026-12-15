@@ -36,3 +36,20 @@ upstream name="app" address="192.0.2.10:8080" honeypot=#false
     std::fs::write(&path, rendered.replace(r#" ca="/tls/ca.crt""#, "")).unwrap();
     assert!(Config::load(&path).is_err());
 }
+
+#[test]
+fn worker_threads_are_configurable_and_positive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("arkgate.kdl");
+    let base = "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"127.0.0.1:9090\"\n\
+                listener bind=\"127.0.0.1:8080\" mode=\"waf\" fixed=\"app\"\n\
+                upstream name=\"app\" address=\"192.0.2.10:8080\"\n";
+    std::fs::write(&path, base).unwrap();
+    assert_eq!(Config::load(&path).unwrap().threads, None);
+    std::fs::write(&path, format!("{base}threads 6\n")).unwrap();
+    assert_eq!(Config::load(&path).unwrap().threads, Some(6));
+    std::fs::write(&path, format!("{base}threads 0\n")).unwrap();
+    assert!(Config::load(&path).is_err());
+    std::fs::write(&path, format!("{base}threads 2\nthreads 3\n")).unwrap();
+    assert!(Config::load(&path).is_err());
+}

@@ -21,6 +21,9 @@ pub struct Config {
     pub metrics: SocketAddr,
     pub store: Option<SocketAddr>,
     pub replicas: Option<u32>,
+    /// Worker threads of each listener. The default is one per available CPU.
+    #[serde(default)]
+    pub threads: Option<u32>,
     pub listeners: Vec<Listener>,
     pub upstreams: Vec<Upstream>,
 }
@@ -65,7 +68,7 @@ fn kdl_config(text: &str) -> Result<Config> {
             let value = match entry.value() {
                 kdl::KdlValue::String(s) => Value::String(s.clone()),
                 kdl::KdlValue::Integer(i)
-                    if name == "replicas"
+                    if matches!(name, "replicas" | "threads")
                         || (matches!(name, "jwt" | "geo") && key == "max_age") =>
                 {
                     Value::from(u32::try_from(*i)?)
@@ -84,15 +87,14 @@ fn kdl_config(text: &str) -> Result<Config> {
             "jwt" => jwt.push(Value::Object(fields)),
             "listener" => listeners.push(Value::Object(fields)),
             "upstream" => upstreams.push(Value::Object(fields)),
-            "replicas" if node.entries().len() == 1 && node.entries()[0].name().is_none() => {
+            "replicas" | "threads"
+                if node.entries().len() == 1 && node.entries()[0].name().is_none() =>
+            {
                 if object
-                    .insert(
-                        name.into(),
-                        fields.remove("").ok_or("expected replica count")?,
-                    )
+                    .insert(name.into(), fields.remove("").ok_or("expected a count")?)
                     .is_some()
                 {
-                    return Err("repeated replicas".into());
+                    return Err("repeated replicas or threads".into());
                 }
             }
             "store" | "metrics" | "state" | "policy" if fields.len() == 1 => {
@@ -152,6 +154,9 @@ impl Config {
             Format::Json => serde_json::from_str(text)?,
             Format::Toml => toml::from_str(text)?,
         };
+        if cfg.threads == Some(0) {
+            return Err("threads must be positive".into());
+        }
         if cfg.replicas == Some(0) || cfg.store.is_some_and(|s| s.port() == 0 || !private(s.ip())) {
             return Err("invalid private store or replica count".into());
         }

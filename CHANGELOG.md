@@ -10,6 +10,7 @@ No release yet.
 
 ### Fixed
 
+- A listener ran on one worker thread whatever the machine had. It now uses one thread per available CPU, or the `threads` setting of the process file
 - A request target with a scheme and host is rejected by the strict HTTP check. It was accepted and its original form was lost
 - Responses to requests with shadow matches are inspected when the route inspects responses
 - `@detectXSS` compares event handler and namespace attribute names exactly, as Coraza does, so XML namespace declarations no longer match rule 941100

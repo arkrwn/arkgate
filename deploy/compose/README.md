@@ -63,6 +63,8 @@ ARKGATE_TLS=/path/to/tls docker compose -f prod.yaml --profile prod up -d --buil
 | `ARKGATE_CONFIG` | `./prod` | Directory with `arkgate.kdl` and `policy.kdl` |
 | `ARKGATE_BIND`, `ARKGATE_PORT` | `0.0.0.0`, `8443` | Host address and port |
 | `ARKGATE_MEMORY` | `1g` | Memory limit of the container |
+
+A listener uses one worker thread per CPU that the container can see. Add `threads <n>` to the process file to set the number yourself.
 | `ARKGATE_IMAGE` | `arkgate:local` | Image name to build or pull |
 
 Audit records go to the container log as JSON lines. Metrics listen on

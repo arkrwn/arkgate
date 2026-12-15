@@ -434,7 +434,16 @@ pub fn serve(config: Config) -> Startup<()> {
         &live.get().version,
     );
     let audit = Audit::new(std::io::stdout(), metrics.clone())?;
-    let mut server = Server::new(None)?;
+    // The framework default is one worker thread per listener, which caps a
+    // process at one CPU however many it has.
+    let conf = pingora::server::configuration::ServerConf {
+        threads: match cfg.threads {
+            Some(threads) => threads as usize,
+            None => std::thread::available_parallelism().map_or(1, usize::from),
+        },
+        ..Default::default()
+    };
+    let mut server = Server::new_with_opt_and_conf(None, conf);
     server.bootstrap();
     let mut exporter = Service::new("metrics".into(), metrics.clone());
     exporter.add_tcp(&cfg.metrics.to_string());
