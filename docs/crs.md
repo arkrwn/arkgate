@@ -21,7 +21,7 @@ Nothing is approximated.
 | Request variables | `ARGS`, `ARGS_NAMES`, `ARGS_GET`, `ARGS_GET_NAMES`, `REQUEST_COOKIES`, `REQUEST_COOKIES_NAMES`, `REQUEST_HEADERS`, `REQUEST_HEADERS_NAMES`, `REQUEST_FILENAME`, `REQUEST_BASENAME`, `REQUEST_URI`, `REQUEST_URI_RAW`, `REQUEST_LINE`, `REQUEST_METHOD`, `REQUEST_PROTOCOL`, `QUERY_STRING`, `REQUEST_BODY`, `REQUEST_BODY_LENGTH`, `REQBODY_PROCESSOR`, `XML:/*`, `XML://@*`, `FILES`, `FILES_NAMES`, `FILES_COMBINED_SIZE`, `MULTIPART_PART_HEADERS` |
 | Response variables | `RESPONSE_STATUS`, `RESPONSE_HEADERS`, `RESPONSE_BODY` |
 | Selectors | A literal name, a `/expression/` name, `!` exclusions and `&` counts |
-| Operators | `@rx`, `@pm`, `@pmFromFile`, `@streq`, `@contains`, `@beginsWith`, `@endsWith`, `@within`, `@eq`, `@gt`, `@ge`, `@lt`, `@le`, `@validateByteRange`, `@validateUtf8Encoding`, `@unconditionalMatch`, each with optional negation |
+| Operators | `@rx`, `@pm`, `@pmFromFile`, `@streq`, `@contains`, `@beginsWith`, `@endsWith`, `@within`, `@eq`, `@gt`, `@ge`, `@lt`, `@le`, `@validateByteRange`, `@validateUtf8Encoding`, `@unconditionalMatch`, `@detectSQLi`, `@detectXSS`, each with optional negation |
 | Transformations | The [engine list](../crates/arkgate-engine/src/crs/transform.rs) |
 | Chain values | `MATCHED_VARS`, a numbered capture such as `TX:1`, and a `tx` variable that the previous condition fills from its captures |
 | Operand macros | A setup value with a default in the initialization rules, such as `%{tx.allowed_methods}`, and a request header as the whole operand |
@@ -39,11 +39,13 @@ escapes that the engine reads differently from the source dialect:
 `\<`, `\>` and `\_` become literals, and a braced code below 256 becomes
 one byte. An expression that still does not compile skips its rule.
 
+The two tokenizer operators use [Rust ports](adr/0008-rust-sqli-xss-tokenizers.md)
+of libinjection 4.0.3. Each port runs the upstream test corpus in CI.
+
 ## What is not translated
 
 - `TX` variables that are not filled by the previous condition of the same rule, and operands that compare two captures
 - Rules that only act when an operator sets an optional limit, such as the argument length checks
-- `@detectSQLi` and `@detectXSS` until the [tokenizers](adr/0008-rust-sqli-xss-tokenizers.md) pass their corpus
 - Rules above paranoia level 1, persistent collections and phase 5
 
 The per category score counters such as `tx.rce_score` are accepted and
@@ -145,7 +147,15 @@ the same set of translated rules, not only the rule under test. The
 summary lists the counts and every rule that only one side matched, and
 `differential.json` in the artifact holds each differing message.
 
-The job fails when a case fails or when the two engines differ.
+The job fails when a case fails or when the two engines differ in a way
+that is not on the list of accepted differences in the report script.
+
+One difference is accepted. The upstream C tokenizer treats an attribute
+name that starts with `xmlns` or `xlink` as dangerous, and the Rust port
+follows it. The Go port inside Coraza only treats the exact names that
+way. Rule 941100 therefore matches some XML namespace declarations in
+Arkgate that Coraza lets through. Expect this on requests that carry XML
+fragments as plain arguments.
 
 The comparison covers the fixture messages only. It says nothing about
 traffic that the fixtures do not contain, about rules that were not

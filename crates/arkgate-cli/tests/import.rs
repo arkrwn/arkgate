@@ -372,7 +372,7 @@ fn unsupported_rules_are_skipped_whole_with_a_reason() {
         base(201),
         rule(202, "ARGS|REMOTE_ADDR", "@rx a", ""),
         rule(203, "ARGS", "@rx a", "t:sha1,"),
-        rule(204, "ARGS", "@detectSQLi", ""),
+        rule(204, "ARGS", "@ipMatch 192.0.2.1", ""),
         rule(205, "ARGS", "@rx (", ""),
         base(206).replace("level/1", "level/2"),
         base(201),
@@ -389,7 +389,7 @@ fn unsupported_rules_are_skipped_whole_with_a_reason() {
     let expected = [
         (202, "unsupported variable REMOTE_ADDR"),
         (203, "unsupported transformation sha1"),
-        (204, "tokenizer parity pending"),
+        (204, "unsupported operator @ipMatch"),
         (205, "unsupported or oversized expression"),
         (206, "outside explicit PL1"),
         (207, "macro in operand"),

@@ -801,7 +801,8 @@ fn operator(text: &str, ctx: &Context) -> Result<Operand, String> {
         "@validateByteRange" => Operator::ValidateByteRange(byte_ranges(operand)?),
         "@validateUtf8Encoding" => Operator::ValidateUtf8Encoding,
         "@unconditionalMatch" => Operator::UnconditionalMatch,
-        "@detectSQLi" | "@detectXSS" => return Err("tokenizer parity pending".into()),
+        "@detectSQLi" => Operator::DetectSqli,
+        "@detectXSS" => Operator::DetectXss,
         other => return Err(format!("unsupported operator {other}")),
     };
     if matches!(&found, Operator::Pm(phrases) if phrases.is_empty()) {
