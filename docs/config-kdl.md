@@ -200,3 +200,25 @@ requests per second across N replicas, budget roughly N × R × 0.2 extra
 admissions per sync interval plus concurrent bursts and store delay. This
 estimate does not bound outages. Watch `arkgate_store_up` and
 `arkgate_limit_evictions`. A failed exchange can lose unacknowledged deltas.
+
+### Route JWT authentication
+
+Add one entry per protected route to the process file. JSON and TOML use a
+`jwt` array. Authentication applies to matched routes in all listener modes.
+
+```kdl
+jwt route="orders" issuer="https://id.example" audience="api" jwks="keys.json" algorithm="RS256" max_age=600
+```
+
+Supply a local RSA verification JWKS relative to the process file. Refresh
+it atomically before its modification time is `max_age` seconds old.
+Startup requires a fresh file. The background loader retries every second,
+retaining the previous keys until expiry. An empty keys array revokes all
+keys. Stale keys cause a 503 unless the route explicitly fails open, in
+which case inspection continues without verified identity. Use fail closed
+for routes requiring authentication even during an outage.
+
+A single bearer token must have a matching key ID, signature, issuer,
+audience and unexpired expiration time. A future not-before time is rejected.
+Invalid credentials return 401 before peer selection. Claims do not grant
+permissions or relax rate limits.
