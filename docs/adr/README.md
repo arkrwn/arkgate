@@ -1,0 +1,29 @@
+# Architecture Decision Records
+
+Each record captures one decision that is expensive to reverse. An accepted record is not edited. A later decision supersedes it with a new record.
+
+| Record | Title | Status |
+| --- | --- | --- |
+| [0001](0001-deployment-modes.md) | Deployment modes per listener | Accepted |
+| [0002](0002-engine-independent-of-proxy.md) | WAF engine independent of the proxy framework | Accepted |
+| [0003](0003-single-config-model.md) | One configuration model, three formats, one active write source | Accepted |
+| [0004](0004-proxy-and-admin-roles.md) | Proxy and admin roles in one binary | Accepted |
+| [0005](0005-crs-compile-time-importer.md) | OWASP CRS support through a compile time importer | Accepted |
+| [0006](0006-local-first-rate-limit-state.md) | Local first rate limit state with asynchronous sync | Accepted |
+| [0007](0007-failure-policy-per-route.md) | Failure policy per route | Accepted |
+| [0008](0008-rust-sqli-xss-tokenizers.md) | SQL injection and XSS tokenizers written in Rust | Accepted |
+
+## Template
+
+```markdown
+# NNNN. Title
+
+- Status: Proposed | Accepted | Superseded by NNNN
+- Date: YYYY-MM-DD
+
+## Context
+
+## Decision
+
+## Consequences
+```
