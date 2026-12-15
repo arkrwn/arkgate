@@ -123,8 +123,14 @@ The adapter builds each single stage request the way the reference test
 client does, including default headers and form encoding. It evaluates
 the imported program offline and compares the match of the rule under
 test with the fixture's log assertion. It never connects to a fixture
-address. Cases that need a status assertion, a raw encoded request or a
-response count as skips. A request that was not fully inspected can
+address. Cases that need a status assertion or a raw encoded request
+count as skips.
+
+Response fixtures tell a reflecting backend which status, headers and
+body to return. The adapter reads that instruction and evaluates the
+response it describes. It does not model headers that a real server adds
+or a response body type filter. A fixture for any other backend path is
+skipped. A request that was not fully inspected can
 confirm a match. It cannot confirm the absence of one. PL comes from the
 rule tag. Cases without a known PL are reported separately and keep the
 gate incomplete.
