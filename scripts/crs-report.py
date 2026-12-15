@@ -29,6 +29,12 @@ empty_files = []
 cases = []
 pending = []
 CORAZA = "target/coraza-diff"
+# Differences that are understood and kept. Any other difference fails the job.
+ACCEPTED = {
+    ("Arkgate only", 941100): "The upstream C tokenizer treats an attribute name that starts "
+                              "with xmlns or xlink as dangerous. The Go port in the reference "
+                              "engine only treats the exact names that way.",
+}
 BODY_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 inputs = [json.dumps(imported["program"])]
 
@@ -169,8 +175,12 @@ for (case, expected), line, theirs in zip(pending, result.stdout.splitlines(), r
             agreement["not compared"] += 1
         elif ours == found:
             agreement["same"] += 1
+        elif all(("Arkgate only", r) in ACCEPTED for r in ours - found) and all(
+                ("Coraza only", r) in ACCEPTED for r in found - ours):
+            agreement["accepted"] += 1
         else:
             agreement["different"] += 1
+        if ours != found and not (theirs["error"] or outcome["incomplete"]):
             differences.append(dict(file=case["file"], index=case["index"],
                                     rule=case["rule"], only_arkgate=sorted(ours - found),
                                     only_reference=sorted(found - ours)))
@@ -228,7 +238,7 @@ if agreement:
     for item in differences:
         by_rule.update(("Arkgate only", rule) for rule in item["only_arkgate"])
         by_rule.update(("Coraza only", rule) for rule in item["only_reference"])
-    compared = agreement["same"] + agreement["different"]
+    compared = agreement["same"] + agreement["different"] + agreement["accepted"]
     agree = sum(1 for case, _ in pending if case.get("reference") is not None
                 and case["status"] != "skipped"
                 and (case["status"] == "passed") == (case["reference"] == _))
@@ -238,6 +248,7 @@ if agreement:
         "A message counts as the same when both report the same set of translated rules.",
         "",
         f"Messages compared: {compared}. Same: {agreement['same']}. "
+        f"Accepted differences: {agreement['accepted']}. "
         f"Different: {agreement['different']}. Not compared: {agreement['not compared']}.",
         f"Cases where both engines agree with each other on the rule under test: {agree}.",
         f"Cases where Coraza meets the fixture expectation: "
@@ -245,6 +256,8 @@ if agreement:
         "", "| Side | Rule | Messages |", "| --- | --- | --- |",
     ]
     summary += [f"| {side} | {rule} | {count} |" for (side, rule), count in by_rule.most_common(40)]
+    summary += ["", "Accepted differences:", ""]
+    summary += [f"- {side}, rule {rule}: {why}" for (side, rule), why in ACCEPTED.items()]
 else:
     summary += ["", "## Differential against Coraza", "", "Not run. The reference adapter was not built."]
 (reports / "summary.md").write_text("\n".join(summary) + "\n")

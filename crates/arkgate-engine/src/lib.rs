@@ -18,6 +18,7 @@ pub mod matcher;
 pub mod multipart;
 pub mod normalize;
 pub mod request;
+pub mod sqli;
 pub mod xml;
 pub mod xss;
 

@@ -156,6 +156,10 @@ pub enum Operator {
     ValidateUtf8Encoding,
     /// Every value matches.
     UnconditionalMatch,
+    /// The SQL injection tokenizer reports a known fingerprint.
+    DetectSqli,
+    /// The XSS tokenizer reports a dangerous tag, attribute or URL.
+    DetectXss,
 }
 
 /// One condition. A rule matches when every link of its chain matches.
@@ -367,6 +371,8 @@ impl Test {
                 .any(|b| !ranges.iter().any(|(low, high)| (low..=high).contains(&b))),
             Operator::ValidateUtf8Encoding => std::str::from_utf8(value).is_err(),
             Operator::UnconditionalMatch => true,
+            Operator::DetectSqli => crate::sqli::detect(value).is_some(),
+            Operator::DetectXss => crate::xss::is_xss(value),
             Operator::Rx(_) | Operator::Pm(_) => false,
         }
     }
@@ -1024,6 +1030,29 @@ mod tests {
         assert!(ids(&program(vec![rule(1, vec![body()])]), &tx).is_empty());
         // The phase 1 rule runs first even though it is listed second.
         assert_eq!(ids(&program(vec![reader, forcing]), &tx), [2, 1]);
+    }
+
+    #[test]
+    fn tokenizer_operators() {
+        let engine = program(vec![
+            rule(
+                1,
+                vec![link(vec![sel(Variable::ArgsGet)], Operator::DetectSqli)],
+            ),
+            rule(
+                2,
+                vec![link(vec![sel(Variable::ArgsGet)], Operator::DetectXss)],
+            ),
+        ]);
+        assert_eq!(ids(&engine, &request("/?q=1'+OR+'1'='1", &[], None)), [1]);
+        assert_eq!(
+            ids(
+                &engine,
+                &request("/?q=%3Cscript%3Ealert(1)%3C/script%3E", &[], None)
+            ),
+            [2]
+        );
+        assert!(ids(&engine, &request("/?q=a+plain+sentence", &[], None)).is_empty());
     }
 
     #[test]
