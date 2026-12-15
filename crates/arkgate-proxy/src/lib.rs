@@ -6,6 +6,7 @@ pub mod geo;
 pub mod identity;
 pub mod limits;
 pub mod metrics;
+pub mod pool;
 pub mod request;
 pub mod service;
 pub mod snapshot;

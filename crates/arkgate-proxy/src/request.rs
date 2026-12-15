@@ -30,6 +30,92 @@ struct Buffering {
     max_inspect_ms: u32,
 }
 
+/// Bodies from this size on are inspected on a worker thread.
+const LARGE_BODY: usize = 2048;
+
+/// How long a request without an inspection time limit waits for a worker.
+const WORKER_BUDGET: Duration = Duration::from_secs(10);
+
+/// A copy of a request that can move to a worker thread.
+struct Owned {
+    method: String,
+    host: String,
+    path: String,
+    raw_path: String,
+    raw_query: Option<String>,
+    protocol: &'static str,
+    query: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
+    ip: std::net::IpAddr,
+    ingress: Option<String>,
+    country: Option<String>,
+    asn: Option<u32>,
+    content_type: String,
+    body: Option<Vec<u8>>,
+    oversize: bool,
+}
+
+impl Owned {
+    fn from(view: &RequestView<'_>) -> Self {
+        let (content_type, body, oversize) = match view.body {
+            BodyView::Bytes { content_type, data } => {
+                (content_type.to_owned(), Some(data.to_vec()), false)
+            }
+            BodyView::Absent => (String::new(), None, false),
+            BodyView::Oversize => (String::new(), None, true),
+        };
+        Self {
+            method: view.method.to_owned(),
+            host: view.host.to_owned(),
+            path: view.path.to_owned(),
+            raw_path: view.raw_path.to_owned(),
+            raw_query: view.raw_query.map(str::to_owned),
+            protocol: match view.protocol {
+                "HTTP/1.0" => "HTTP/1.0",
+                "HTTP/2.0" => "HTTP/2.0",
+                "HTTP/3.0" => "HTTP/3.0",
+                _ => "HTTP/1.1",
+            },
+            query: view.query.to_vec(),
+            headers: view.headers.to_vec(),
+            ip: view.client.ip,
+            ingress: view.client.ingress.map(str::to_owned),
+            country: view.client.country.map(str::to_owned),
+            asn: view.client.asn,
+            content_type,
+            body,
+            oversize,
+        }
+    }
+
+    fn view(&self) -> RequestView<'_> {
+        RequestView {
+            method: &self.method,
+            host: &self.host,
+            path: &self.path,
+            raw_path: &self.raw_path,
+            raw_query: self.raw_query.as_deref(),
+            protocol: self.protocol,
+            query: &self.query,
+            headers: &self.headers,
+            client: ClientIdentity {
+                ip: self.ip,
+                ingress: self.ingress.as_deref(),
+                country: self.country.as_deref(),
+                asn: self.asn,
+            },
+            body: match &self.body {
+                Some(data) => BodyView::Bytes {
+                    content_type: &self.content_type,
+                    data,
+                },
+                None if self.oversize => BodyView::Oversize,
+                None => BodyView::Absent,
+            },
+        }
+    }
+}
+
 fn local(status: u16, reason: &str, route: Option<String>) -> Decision {
     let mut decision = Decision::allow(route);
     decision.action = Action::Block { status };
@@ -68,6 +154,7 @@ impl Adapter for Inspection {
     }
 
     async fn inspect(&self, s: &mut Session, audit: &mut AuditRecord) -> pingora::Result<Decision> {
+        let began = Instant::now();
         let Some(target) = strict::validate(s.req_header(), &s.to_h1_raw()) else {
             return Ok(local(400, "INVALID_HTTP", None));
         };
@@ -219,11 +306,33 @@ impl Adapter for Inspection {
                 asn,
             },
         };
+        // A large body is inspected on a worker thread, within what is left
+        // of the route's inspection time. A small one costs less than the
+        // hand over and stays here.
+        let large = matches!(view.body, BodyView::Bytes { data, .. } if data.len() >= LARGE_BODY);
         let start = Instant::now();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.evaluate(&view, audit.timestamp)
-        }));
-        let elapsed = start.elapsed();
+        let (result, elapsed) = match crate::pool::shared().filter(|_| large) {
+            Some(pool) => {
+                let budget =
+                    deadline.map_or(WORKER_BUDGET, |total| total.saturating_sub(began.elapsed()));
+                let owned = Owned::from(&view);
+                let snapshot = self.snapshot.clone();
+                let now = audit.timestamp;
+                let work = move || snapshot.engine.evaluate(&owned.view(), now);
+                match pool.run(budget, work).await {
+                    crate::pool::Outcome::Done(result, ran) => (Ok(result), ran),
+                    crate::pool::Outcome::Failed => (Err("ENGINE_ERROR"), start.elapsed()),
+                    crate::pool::Outcome::Timeout => (Err("INSPECT_TIMEOUT"), start.elapsed()),
+                    crate::pool::Outcome::Overload => (Err("INSPECT_OVERLOAD"), start.elapsed()),
+                }
+            }
+            None => {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.evaluate(&view, audit.timestamp)
+                }));
+                (result.map_err(|_| "ENGINE_ERROR"), start.elapsed())
+            }
+        };
         audit.engine_us = (elapsed.as_micros() as u64).max(1);
         let mut decision = match result {
             Ok(Ok(d)) if d.stops_request() => d,
@@ -231,7 +340,8 @@ impl Adapter for Inspection {
                 failure(fail, id, "INSPECT_TIMEOUT")
             }
             Ok(Ok(d)) => d,
-            _ => failure(fail, id, "ENGINE_ERROR"),
+            Ok(Err(_)) => failure(fail, id, "ENGINE_ERROR"),
+            Err(reason) => failure(fail, id, reason),
         };
         if let (Some(governor), Some(route)) = (&self.governor, route)
             && let Some(seconds) = governor.enforce(route, &view, &mut decision)

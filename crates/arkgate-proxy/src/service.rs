@@ -443,6 +443,7 @@ pub fn serve(config: Config) -> Startup<()> {
         },
         ..Default::default()
     };
+    crate::pool::start(conf.threads);
     let mut server = Server::new_with_opt_and_conf(None, conf);
     server.bootstrap();
     let mut exporter = Service::new("metrics".into(), metrics.clone());
