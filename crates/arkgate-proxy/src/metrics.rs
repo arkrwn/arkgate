@@ -7,6 +7,8 @@ use prometheus::{
 #[derive(Clone)]
 pub struct Metrics {
     registry: Registry,
+    store_up: prometheus::IntGauge,
+    evicted: prometheus::IntGauge,
     decisions: IntCounterVec,
     dropped: IntCounterVec,
     reloads: IntCounterVec,
@@ -48,7 +50,17 @@ impl Metrics {
         registry.register(Box::new(active.clone()))?;
         registry.register(Box::new(engine.clone()))?;
         registry.register(Box::new(total.clone()))?;
+        let store_up = prometheus::IntGauge::new(
+            "arkgate_store_up",
+            "Last counter synchronization succeeded",
+        )?;
+        let evicted =
+            prometheus::IntGauge::new("arkgate_limit_evictions", "Cumulative counter evictions")?;
+        registry.register(Box::new(store_up.clone()))?;
+        registry.register(Box::new(evicted.clone()))?;
         Ok(Self {
+            store_up,
+            evicted,
             registry,
             decisions,
             dropped,
@@ -57,6 +69,10 @@ impl Metrics {
             engine,
             total,
         })
+    }
+    pub fn store(&self, online: bool, evicted: u64) {
+        self.store_up.set(i64::from(online));
+        self.evicted.set(evicted as i64);
     }
     pub fn reload(&self, result: &'static str, version: &str) {
         self.reloads.with_label_values(&[result]).inc();

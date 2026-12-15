@@ -140,9 +140,12 @@ pub fn serve(config: Config) -> Startup<()> {
         &cfg.state,
         Arc::new(move |p| check.check_policy(p)),
     )?);
-    let governor = Arc::new(crate::limits::Governor::new(1));
+    let governor = Arc::new(crate::limits::Governor::new(cfg.replicas.unwrap_or(1)));
     governor.retain(live.get().engine.policy());
     let metrics = Metrics::new()?;
+    if let Some(addr) = cfg.store {
+        crate::sync::start(addr, &governor, metrics.clone())?;
+    }
     if live.recovered {
         eprintln!("using last known good policy");
     }
