@@ -11,7 +11,7 @@ Order matters: the path that replaces an existing WAF (M1 to M5) comes before th
 | M0 Design and repository | Done, one validation item open |
 | M1 Engine and policy | Done |
 | M2 Proxy | Done |
-| M3 Rate limit, body, identity | In progress |
+| M3 Rate limit, body, identity | Done |
 | M4 CRS and benchmark | Not started |
 | M5 Shadow and cutover | Not started |
 | M5a Admin and UI | Not started |
@@ -20,15 +20,15 @@ Order matters: the path that replaces an existing WAF (M1 to M5) comes before th
 
 ## Where things stand
 
-M2 is complete. M3 is in progress, starting with the local GCRA and synchronization contracts.
+M3 is complete. [GitHub Actions](https://github.com/arkrwn/arkgate/actions/runs/49531678774) passed 167 workspace tests. M4 awaits agreement on the regression threshold (A9). The admin API and browser pilot are still pending.
 
-### Run a local pilot
+### Synthetic fixture environment
 
-Use the [dev profile](deploy/compose/README.md) with synthetic traffic and isolated mock services.
+On a GitHub Actions runner, use the [dev profile](deploy/compose/README.md) with synthetic traffic and isolated mock services.
 For a native build, install Rust stable (1.95 or newer), CMake, a C/C++ toolchain, pkg-config and OpenSSL development files.
 Run `cargo build --locked -p arkgate-cli`, then `target/debug/arkgate serve <process-file>`.
 The [example process file](deploy/compose/config/arkgate.kdl) uses container addresses.
-For native testing, replace them with loopback addresses and use a private writable state directory.
+For a native job, replace them with loopback addresses and use a private writable state directory.
 
 The process file selects listeners, upstreams, metrics, policy and state paths.
 KDL, JSON and TOML map to one model. Paths resolve relative to the process file.
@@ -46,6 +46,11 @@ Each request holds its snapshot until completion. Two signed generations are kep
 | Three modes, redaction and replay | [Binary integration test](crates/arkgate-cli/tests/proxy.rs) with two recording mocks and planted markers |
 | Reload under traffic and recovery | [Four workers making 400 requests and two restart cases](https://github.com/arkrwn/arkgate/pull/51) plus [signed snapshot tests](crates/arkgate-proxy/src/snapshot.rs) |
 | Local deployment | [Compose smoke test](deploy/compose/smoke.py) and [local results](https://github.com/arkrwn/arkgate/pull/52) |
+| Burst under one second, rotating untrusted headers and no forwarding on denial | [Listener assertions](crates/arkgate-cli/tests/proxy.rs) |
+| Local fallback after stopping Redis | [Two replicas on loopback](crates/arkgate-proxy/tests/store.rs) |
+| Body size, parse errors, depth, keys and inspection time | [Body tests](crates/arkgate-engine/src/body.rs), [inspection deadline](crates/arkgate-proxy/src/request.rs) and the workspace run above |
+| JWT rejection and key rotation | [Ephemeral RSA keys and invalid tokens](crates/arkgate-proxy/src/auth.rs) |
+| Database validation and lookup | [Synthetic MMDB tests](crates/arkgate-proxy/src/geo.rs) |
 | Named ingress ranges | [Format and hash equivalence tests](crates/arkgate-policy/tests/compile/main.rs) |
 
 GitHub Actions runs `cargo test --workspace --locked`, including the listener and recovery checks. See [ADR 0009](docs/adr/0009-ci-only-verification.md).
@@ -57,23 +62,20 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 - Pingora 0.9.1 retains up to 64 KiB for request replay. Truncation returns 413 instead of sending a partial body. Diversion drops query and supplied headers and falls back to a block for requests with bodies.
 - The proxy emits JSON lines to stdout and Prometheus metrics on a separate loopback endpoint. Audit events omit raw identity headers, arbitrary header values and bodies. The score is unset until scoring exists.
 - Public listener addresses require mutual TLS. The loopback tests use HTTP and do not validate a certificate deployment. Upstreams use HTTP socket addresses.
-- The dev store is available for later work. The proxy does not enforce rate limits.
+- The proxy enforces limits across WAF listeners. The offline engine has no shared counters. Asynchronous coordination permits overshoot. See [store behavior](docs/config-kdl.md#global-limit-synchronization).
+- Supply local key files and operator MMDB data for protected routes and geographic rules. Verified JWT claims do not yet relax quotas. Unknown countries can satisfy a negated country check.
 
 ### Next steps for the captain
 
 1. Confirm the Coraza deployment assumptions A1 and A2 with the owner. This M0 item remains open.
-2. Complete the M3 tasks sequentially and verify the criteria below.
+2. Agree on A9 before starting M4. Use bounded GitHub Actions jobs for T0 to T2 and preserve raw results per ADR 0009.
 3. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
 
 ### Remaining gaps
 
 | Gap | Where it shows | Planned in |
 | --- | --- | --- |
-| Rate limits compile but are not evaluated | `Engine::evaluate` | M3 |
-| Only `application/json` bodies are parsed. A route with another media type returns `NotImplemented` | `body::parse` | M3 |
-| The design mentions a limit on the number of keys in a body. `BodyPolicy` has no such field | `ir::BodyPolicy` | M3 |
 | Compile errors carry a model location, not a line and column in the source file | `arkgate check` | Later |
-| `retry-after` on a rate limit response is not in the model | `model::Action` | M3 |
 | Regular expression size limits are starting values and have not been tuned against real rule sets | `matcher.rs` | M4 |
 
 ## M0 Design and repository
@@ -115,12 +117,12 @@ Scope: Pingora adapter, three listener modes, trusted ingress and identity, the 
 
 Scope: local and global GCRA, verdict cache, JSON and form inspection, schema validator, geo and ASN lookups, JWT verification.
 
-- [ ] A local burst is detected and enforced in under one second in a test
-- [ ] The limiter keeps working when the shared store is stopped
-- [ ] Oversized and unparseable bodies follow the route policy
-- [ ] Every parser limit has a test
-- [ ] A token with a bad signature, a disallowed algorithm, or an expired claim is rejected
-- [ ] An unverified identity can tighten a limit but cannot loosen one
+- [x] A local burst is detected and enforced in under one second in a test
+- [x] The limiter keeps working when the shared store is stopped
+- [x] Oversized and unparseable bodies follow the route policy
+- [x] Every parser limit has a test
+- [x] A token with a bad signature, a disallowed algorithm, or an expired claim is rejected
+- [x] An unverified identity can tighten a limit but cannot loosen one
 
 ## M4 CRS and benchmark
 

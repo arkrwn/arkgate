@@ -10,6 +10,10 @@ No release yet.
 
 ### Added
 
+- Local GCRA rate limits, automatic Retry-After on throttling, asynchronous Redis synchronization and local fallback
+- Bounded form inspection and configurable key limits for JSON and form data
+- Route JWT verification with rotating local JWKS and issuer-specific RS256 validation
+- Country and ASN lookups from operator MMDB files bound to signed snapshots
 - `arkgate serve` with Pingora listeners in `waf`, `waf+gateway` and `gateway` modes
 - Strict request validation, trusted ingress resolution, shared CIDR lists and controlled upstream identity headers
 - Early body inspection, local block and custom responses, shadow decisions and isolated diversion
