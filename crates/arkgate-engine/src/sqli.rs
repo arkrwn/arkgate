@@ -1520,11 +1520,7 @@ impl<'a> State<'a> {
             }
         }
 
-        if s.contains(&CHAR_DOUBLE) && self.check(FLAG_QUOTE_DOUBLE | FLAG_SQL_MYSQL) {
-            return true;
-        }
-
-        false
+        s.contains(&CHAR_DOUBLE) && self.check(FLAG_QUOTE_DOUBLE | FLAG_SQL_MYSQL)
     }
 }
 
