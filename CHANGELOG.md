@@ -21,6 +21,7 @@ No release yet.
 
 ### Added
 
+- A policy wide CRS setting that covers every route, with a per route override and `crs "off"`. A route can now combine a body policy with CRS
 - Bounded benchmark workflow with an open loop load generator, a Coraza reverse proxy as reference and a published report
 - Helm chart for the proxy role with a values schema, and a Compose `prod` profile, both validated in CI
 - CI replay of every CRS fixture request through a local listener, with matches read from the audit log

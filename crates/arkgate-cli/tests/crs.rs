@@ -23,8 +23,14 @@ fn rule(id: u32, variables: &str, operator: &str) -> String {
     )
 }
 
+// The policy wide setting covers the last route. One route turns it off and
+// the others set their own.
 const POLICY: &str = r#"schema-version 1
-crs "crs.json"
+crs "crs.json" {
+    max-bytes 4096
+    max-inspect-time "1000ms"
+    on-incomplete "block" status=400
+}
 route "shadow" {
     match path-prefix="/shadow"
     upstream "app"
@@ -61,16 +67,12 @@ route "open" {
     match path-prefix="/open"
     upstream "app"
     on-engine-error "fail-closed"
+    crs "off"
 }
 route "app" {
     match path-prefix="/"
     upstream "app"
     on-engine-error "fail-closed"
-    crs {
-        max-bytes 4096
-        max-inspect-time "1000ms"
-        on-incomplete "block" status=400
-    }
 }
 "#;
 

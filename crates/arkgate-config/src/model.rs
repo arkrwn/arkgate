@@ -32,6 +32,9 @@ pub struct Policy {
     /// Routes turn the imported rules on with their own `crs` setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crs: Option<String>,
+    /// The CRS setting of every route that does not set its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs_default: Option<Crs>,
     /// Tests that must pass before the policy can become active.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<TestCase>,
@@ -85,6 +88,9 @@ pub struct Route {
     pub rate_limits: Vec<RateLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crs: Option<Crs>,
+    /// Do not apply the policy wide CRS setting to this route.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub crs_off: bool,
 }
 
 /// Applies the imported CRS rules to requests on a route.
@@ -429,6 +435,7 @@ mod tests {
                 }],
                 rate_limits: Vec::new(),
                 crs: None,
+                crs_off: false,
             }],
             ..Policy::default()
         }
