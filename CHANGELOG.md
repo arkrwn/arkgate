@@ -10,6 +10,7 @@ No release yet.
 
 ### Fixed
 
+- An expression on `REQUEST_BODY` did not see a body that an earlier rule had forced open
 - A listener ran on one worker thread whatever the machine had. It now uses one thread per available CPU, or the `threads` setting of the process file
 - A request target with a scheme and host is rejected by the strict HTTP check. It was accepted and its original form was lost
 - Responses to requests with shadow matches are inspected when the route inspects responses
@@ -17,6 +18,7 @@ No release yet.
 
 ### Changed
 
+- The CRS evaluator remembers values that no rule matched, per selector, and skips them in later messages. The set holds the values themselves and is bounded
 - Large request bodies are inspected on bounded worker threads. A request is answered at its inspection time limit, and a full queue is refused at once with `INSPECT_OVERLOAD`
 - The importer records for each expression which bytes a matching value must contain, and the evaluator skips rules, and the XSS tokenizer, when no value holds such a byte
 - A response refused by the response rules is replaced by an empty 502. It was cut off after the upstream status line

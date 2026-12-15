@@ -57,7 +57,7 @@ POLICY["t2"] = POLICY["t1"].replace('    crs {', '''    rule "bench-deny" {
     }
     rate-limit "per-client" {
         key "client-ip"
-        limit 100000000 per="1m"
+        limit 100000000 per="1m" burst=1000000
         scope "local"
         on-store-error "local"
         action "block" status=429 reason="BENCH_LIMIT"
@@ -138,12 +138,14 @@ def coraza(tier, app):
                     "--upstream", f"127.0.0.1:{app.port}", "--rules", str(RULES)], port)
 
 
-def load(targets, rate, seconds, attacks, watch=None):
+def load(targets, rate, seconds, attacks, watch=None, novel=False):
     """Run the load generator. Sample `watch` once a second while it runs."""
     args = [BIN / "bench", "load", "--targets", ",".join(f"127.0.0.1:{t.port}" for t in targets),
             "--rate", str(rate), "--seconds", str(seconds)]
     if attacks:
         args.append("--attacks")
+    if novel:
+        args.append("--novel")
     print("load", *args[3:], file=sys.stderr, flush=True)
     process = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
     samples = []
@@ -197,17 +199,21 @@ def main():
     imported = len(json.loads((WORK / "import.json").read_text())["program"]["rules"])
 
     rows, forwarding, capacity = [], [], []
-    makers = [("direct", None, lambda tier, app: app)]
+    makers = [("direct", None, lambda tier, app: app, False)]
     for tier in ("t0", "t1", "t2"):
-        makers.append(("arkgate", tier, arkgate))
-        makers.append(("coraza", tier, coraza))
-    for system, tier, make in makers:
+        makers.append(("arkgate", tier, arkgate, False))
+        makers.append(("coraza", tier, coraza, False))
+    # The same tier with values that no earlier request carried.
+    makers.append(("arkgate", "t1", arkgate, True))
+    makers.append(("coraza", "t1", coraza, True))
+    for system, tier, make, novel in makers:
         app = upstream()
         target = make(tier, app)
         attacks = tier in ("t1", "t2")
-        label = system if tier is None else f"{system}-{tier}"
+        label = system if tier is None else f"{system}-{tier}" + ("-novel" if novel else "")
         for rate in RATES:
-            result = save(f"{label}-rate-{rate}", load([target], rate, SECONDS, attacks, target))
+            result = save(f"{label}-rate-{rate}",
+                          load([target], rate, SECONDS, attacks, target, novel))
             stopped, passed = blocked(result)
             rows.append((label, rate, result, stopped, passed))
         if attacks:
@@ -215,7 +221,8 @@ def main():
             forwarding.append((label, sum(reached.values())))
         best = 0
         for rate in LADDER:
-            result = save(f"{label}-ladder-{rate}", load([target], rate, 6 if not QUICK else 3, False))
+            result = save(f"{label}-ladder-{rate}",
+                          load([target], rate, 6 if not QUICK else 3, False, None, novel))
             if result["no_answer"] or result["p99_ms"] > P99_LIMIT_MS or result["statuses"].get("200", 0) != result["sent"]:
                 break
             best = rate
@@ -284,6 +291,9 @@ def main():
         f"- Load: open loop, constant arrival rate, {SECONDS} s per rate, latency from the scheduled send time",
         "- Mix (an assumption): 70% GET, 20% POST 1 KiB, 8% POST 16 KiB, 2% POST 60 KiB JSON.",
         "  Tiers T1 and T2 add 5% requests from the public CRS fixtures that must be blocked",
+        "- Rows marked novel give every request JSON values and a query value that were never sent",
+        "  before. Field names repeat. The other rows send the same bodies again and again, which",
+        "  is the best case for anything the target remembers between requests",
         "- T0 has no rules. T1 has the CRS rules. T2 adds one custom rule, and for Arkgate one rate limit",
         "  that never triggers. Coraza has no equivalent rate limit",
         "", "## Latency at fixed rates", "",
@@ -305,10 +315,12 @@ def main():
               "| Target | Attack requests seen by the upstream |", "| --- | --- |"]
     lines += [f"| {label} | {count} |" for label, count in forwarding]
     o, rec, st = overload, recovery, stability
+    not_sent = o.get("not_sent", 0)
     lines += [
         "", "## Arkgate with the imported rules, one replica", "",
         f"- Overload at {o['rate']} requests per second for {o['seconds']} s: {o['answered']} answered, "
-        f"{o['no_answer']} without an answer in 2 s, statuses {o['statuses']}",
+        f"{o['no_answer'] - not_sent} without an answer in 2 s, {not_sent} not sent because 1000 were already "
+        f"in flight, statuses {o['statuses']}",
         f"- Recovery right after, at {rec['rate']} per second: p99 {rec['p99_ms']:.2f} ms, {rec['no_answer']} without an answer",
         f"- Stability sample, {st['seconds']} s at {st['rate']} per second: p99 {st['p99_ms']:.2f} ms, "
         f"resident memory {st['target']['rss_first_kib'] // 1024} MiB at the start and {st['target']['rss_last_kib'] // 1024} MiB at the end, "
