@@ -1,0 +1,68 @@
+// Geo and header filtering for an admin area.
+//
+// A request to /admin is diverted to an isolated honeypot when it comes from
+// outside the allowed countries, from a listed network, with a scanner user
+// agent, or with no user agent at all. Credentials are stripped before the
+// request is diverted.
+
+schema-version 1
+
+rule "admin-geo-ua" {
+    when {
+        path prefix="/admin"
+        any {
+            not {
+                country "ID" "SG"
+            }
+            asn 64496 64511
+            header "User-Agent" regex="(?i)\\b(sqlmap|nikto|masscan)\\b"
+            header "User-Agent" absent=#true
+        }
+    }
+    action "divert" to="honeypot" strip-credentials=#true reason="ADMIN_GEO_UA"
+}
+
+exception "vendor-pentest" expires="2027-01-31" owner="infosec" {
+    rule "admin-geo-ua"
+    when {
+        ip "203.0.113.0/28"
+    }
+}
+
+test "an admin from an allowed country passes" {
+    request method="GET" path="/admin/users" country="ID" {
+        header "user-agent" "Mozilla/5.0"
+    }
+    expect "allow"
+}
+
+test "an admin request from another country is diverted" {
+    request method="GET" path="/admin/users" country="US" {
+        header "user-agent" "Mozilla/5.0"
+    }
+    expect "divert" reason="ADMIN_GEO_UA"
+}
+
+test "a scanner is diverted even from an allowed country" {
+    request method="GET" path="/admin" country="SG" {
+        header "user-agent" "sqlmap/1.7"
+    }
+    expect "divert" reason="ADMIN_GEO_UA"
+}
+
+test "a request without a user agent is diverted" {
+    request method="GET" path="/admin" country="ID"
+    expect "divert" reason="ADMIN_GEO_UA"
+}
+
+test "an encoded path does not slip past the rule" {
+    request method="GET" path="/public/../%61dmin/users" country="US" {
+        header "user-agent" "Mozilla/5.0"
+    }
+    expect "divert" reason="ADMIN_GEO_UA"
+}
+
+test "other paths are not affected" {
+    request method="GET" path="/products" country="US"
+    expect "allow"
+}

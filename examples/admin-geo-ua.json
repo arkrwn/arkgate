@@ -1,0 +1,165 @@
+{
+  "schema-version": 1,
+  "rules": [
+    {
+      "id": "admin-geo-ua",
+      "mode": "enforce",
+      "when": {
+        "all": [
+          {
+            "path": {
+              "prefix": "/admin"
+            }
+          },
+          {
+            "any": [
+              {
+                "not": {
+                  "country": [
+                    "ID",
+                    "SG"
+                  ]
+                }
+              },
+              {
+                "asn": [
+                  64496,
+                  64511
+                ]
+              },
+              {
+                "header": {
+                  "name": "User-Agent",
+                  "matcher": {
+                    "regex": "(?i)\\b(sqlmap|nikto|masscan)\\b"
+                  }
+                }
+              },
+              {
+                "header": {
+                  "name": "User-Agent",
+                  "matcher": "absent"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "action": {
+        "kind": "divert",
+        "to": "honeypot",
+        "strip-credentials": true,
+        "reason": "ADMIN_GEO_UA"
+      }
+    }
+  ],
+  "exceptions": [
+    {
+      "id": "vendor-pentest",
+      "rule": "admin-geo-ua",
+      "when": {
+        "ip": [
+          "203.0.113.0/28"
+        ]
+      },
+      "expires": "2027-01-31",
+      "owner": "infosec"
+    }
+  ],
+  "tests": [
+    {
+      "name": "an admin from an allowed country passes",
+      "request": {
+        "method": "GET",
+        "path": "/admin/users",
+        "country": "ID",
+        "headers": [
+          [
+            "user-agent",
+            "Mozilla/5.0"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "allow"
+      }
+    },
+    {
+      "name": "an admin request from another country is diverted",
+      "request": {
+        "method": "GET",
+        "path": "/admin/users",
+        "country": "US",
+        "headers": [
+          [
+            "user-agent",
+            "Mozilla/5.0"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "divert",
+        "reason": "ADMIN_GEO_UA"
+      }
+    },
+    {
+      "name": "a scanner is diverted even from an allowed country",
+      "request": {
+        "method": "GET",
+        "path": "/admin",
+        "country": "SG",
+        "headers": [
+          [
+            "user-agent",
+            "sqlmap/1.7"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "divert",
+        "reason": "ADMIN_GEO_UA"
+      }
+    },
+    {
+      "name": "a request without a user agent is diverted",
+      "request": {
+        "method": "GET",
+        "path": "/admin",
+        "country": "ID"
+      },
+      "expect": {
+        "action": "divert",
+        "reason": "ADMIN_GEO_UA"
+      }
+    },
+    {
+      "name": "an encoded path does not slip past the rule",
+      "request": {
+        "method": "GET",
+        "path": "/public/../%61dmin/users",
+        "country": "US",
+        "headers": [
+          [
+            "user-agent",
+            "Mozilla/5.0"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "divert",
+        "reason": "ADMIN_GEO_UA"
+      }
+    },
+    {
+      "name": "other paths are not affected",
+      "request": {
+        "method": "GET",
+        "path": "/products",
+        "country": "US"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    }
+  ]
+}

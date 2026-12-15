@@ -1,0 +1,78 @@
+// JSON body validation for a search endpoint in front of Elasticsearch.
+//
+// The body must match a schema, the query type must be on an allowlist, keys
+// that run code on the backend are forbidden at any depth, and the page size
+// is capped. This is a first layer only: the backend still needs its own
+// query limits and least privilege roles.
+
+schema-version 1
+
+route "search" {
+    match host="api.example.com" method="POST" path="/v1/search"
+    upstream "krakend"
+    on-engine-error "fail-open"
+
+    body content-type="application/json" {
+        max-bytes 65536
+        max-depth 8
+        max-inspect-time "5ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+        schema "schemas/search.v1.json"
+    }
+
+    rule "es-forbidden-keys" {
+        when {
+            json-key-anywhere "script" "runtime_mappings"
+        }
+        action "block" status=422 reason="ES_FORBIDDEN_KEY"
+    }
+
+    rule "es-query-allowlist" {
+        when {
+            not {
+                json "/query/type" {
+                    in "match" "term" "range"
+                }
+            }
+        }
+        action "block" status=422 reason="ES_QUERY_TYPE"
+    }
+
+    rule "es-page-size" {
+        when {
+            json "/size" gt=100
+        }
+        action "block" status=422 reason="ES_PAGE_SIZE"
+    }
+}
+
+test "a simple search passes" {
+    request method="POST" host="api.example.com" path="/v1/search" body="{\"query\":{\"type\":\"match\",\"text\":\"shoes\"},\"size\":20}"
+    expect "allow"
+}
+
+test "a script is rejected at any depth" {
+    request method="POST" host="api.example.com" path="/v1/search" body="{\"query\":{\"type\":\"match\",\"filter\":[{\"script\":{\"source\":\"1\"}}]}}"
+    expect "block" reason="ES_FORBIDDEN_KEY"
+}
+
+test "an unlisted query type is rejected" {
+    request method="POST" host="api.example.com" path="/v1/search" body="{\"query\":{\"type\":\"fuzzy\"}}"
+    expect "block" reason="ES_QUERY_TYPE"
+}
+
+test "a large page is rejected" {
+    request method="POST" host="api.example.com" path="/v1/search" body="{\"query\":{\"type\":\"term\"},\"size\":500}"
+    expect "block" reason="ES_PAGE_SIZE"
+}
+
+test "an unknown top-level field fails the schema" {
+    request method="POST" host="api.example.com" path="/v1/search" body="{\"query\":{\"type\":\"term\"},\"explain\":true}"
+    expect "block" reason="BODY_SCHEMA"
+}
+
+test "a search without a body is rejected by the allowlist" {
+    request method="POST" host="api.example.com" path="/v1/search"
+    expect "block" reason="ES_QUERY_TYPE"
+}

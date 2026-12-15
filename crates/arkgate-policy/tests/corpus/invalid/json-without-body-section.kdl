@@ -1,0 +1,11 @@
+schema-version 1
+
+route "a" {
+    match path="/a"
+    upstream "u"
+    on-engine-error "fail-open"
+    rule "r" {
+        when { json-key-anywhere "script" }
+        action "block" status=403 reason="X"
+    }
+}
