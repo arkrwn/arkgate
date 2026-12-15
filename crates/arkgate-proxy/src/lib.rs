@@ -1,11 +1,16 @@
 pub mod audit;
+pub mod auth;
+pub mod config;
 pub mod enforce;
+pub mod geo;
 pub mod identity;
+pub mod limits;
 pub mod metrics;
 pub mod request;
 pub mod service;
 pub mod snapshot;
 pub mod strict;
+pub mod sync;
 
 // contract
 use arkgate_engine::{Decision, EngineError, RequestView};
@@ -73,4 +78,3 @@ fn modes_use_the_listener_contract() {
     }
     assert!(serde_json::from_str::<ListenerMode>(r#""off""#).is_err());
 }
-pub mod config;
