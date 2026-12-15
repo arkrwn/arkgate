@@ -12,6 +12,7 @@ publish.workspace = true
 aho-corasick.workspace = true
 ipnet.workspace = true
 regex.workspace = true
+roxmltree = "0.21.3"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

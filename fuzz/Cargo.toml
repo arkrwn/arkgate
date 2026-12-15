@@ -56,3 +56,10 @@ path = "fuzz_targets/body_parse.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "xml_parse"
+path = "fuzz_targets/xml_parse.rs"
+test = false
+doc = false
+bench = false
