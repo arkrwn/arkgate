@@ -20,7 +20,7 @@ docker compose --profile dev logs proxy
 On the first two ports, GET /deny returns 403, /reply returns 429 with the body slow,
 /watch reaches the application and /trap goes to the isolated honeypot.
 On port 18082, /deny reaches the application. Both mocks return only their own name.
-The Redis-compatible store is reserved for M3. No rate limit is enforced.
+The fixture starts a Redis-compatible store. Its sample policy has no rate limits and the process file does not enable synchronization.
 The all role runs the file compiler and proxy in one process. No admin API is exposed.
 
 The configuration directory is mounted read-only. Edit config/policy.kdl on the host

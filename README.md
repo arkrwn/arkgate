@@ -1,213 +1,190 @@
-# Arkgate
+<p align="center">
+  <a href="docs/assets/arkgate-logo.jpeg"><img src="docs/assets/arkgate-logo.jpeg" width="480" alt="Arkgate"></a>
+</p>
 
-Arkgate is an open source web application firewall and gateway written in Rust on top of [Pingora](https://github.com/cloudflare/pingora). It is designed to run as a standalone middleware in front of any HTTP backend, with or without a CDN or another gateway around it.
+<p align="center"><strong>Open source HTTP firewall and gateway built with Rust and Pingora</strong></p>
 
-> **Project status: early development.** The policy tooling works: you can write a policy, validate it, and run its embedded tests. There is no proxy yet, so Arkgate cannot filter traffic. Do not plan a deployment around this repository until a release exists. Progress is tracked in [BUILD.md](BUILD.md).
+<p align="center">
+  <a href="https://github.com/arkrwn/arkgate/actions/workflows/ci.yml"><img src="https://github.com/arkrwn/arkgate/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://github.com/arkrwn/arkgate/actions/workflows/fuzz.yml"><img src="https://github.com/arkrwn/arkgate/actions/workflows/fuzz.yml/badge.svg" alt="Fuzz checks"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.95%2B-1b2738" alt="Rust 1.95 or newer"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-d94e3d" alt="Apache License 2.0"></a>
+</p>
 
-## Try the policy tooling
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#write-a-policy">Policy example</a> ·
+  <a href="docs/config-kdl.md">Configuration</a> ·
+  <a href="BUILD.md">Roadmap</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
-You need a recent stable Rust toolchain.
+Arkgate sits between an HTTP client and your services. Run it in front of an
+existing gateway or let it select the upstream for each route. You can observe
+a rule in shadow mode, inspect its matches in the audit log, then enforce it.
+**A blocked request receives a local response before the proxy selects an upstream.**
 
-```bash
+> [!IMPORTANT]
+> **Pre-release.** The proxy and policy CLI are available from source. M3 is
+> complete and M4 is in progress. The admin API, browser UI and production
+> cutover are still pending. Use isolated fixtures with synthetic data.
+> See the [build plan](BUILD.md) for acceptance criteria and open work.
+
+## Quickstart
+
+### Inspect a policy without starting a server
+
+Use Rust stable 1.95 or newer, a C/C++ toolchain, CMake, pkg-config and OpenSSL
+development files. The [container build](deploy/compose/Dockerfile) lists the
+Debian packages.
+
+```sh
 git clone https://github.com/arkrwn/arkgate.git
 cd arkgate
-cargo build --release
-
-# Validate a policy and print its hash
+cargo build --release --locked -p arkgate-cli
 ./target/release/arkgate check examples/search.kdl
-
-# Run the tests embedded in the policy
-./target/release/arkgate test examples/search.kdl
-
-# Print the compiled policy as JSON
 ./target/release/arkgate explain examples/search.kdl
 ```
 
-The same policy can be written in KDL, JSON, or TOML and compiles to the same hash. See [examples/](examples/) and [docs/config-kdl.md](docs/config-kdl.md).
+`check` prints the policy path and content hash. `explain` prints the hash
+and compiled policy as JSON. Compare the [KDL](examples/search.kdl),
+[JSON](examples/search.json) and [TOML](examples/search.toml) versions of
+the search policy. Equivalent inputs produce the same hash.
 
-## Why Arkgate
+### Explore the proxy fixture
 
-- **One process, three roles.** Each listener runs as a WAF in front of an existing gateway, as a WAF and gateway combined, or as a gateway only.
-- **Decisions that can be explained.** Every allow, block, or divert carries reason codes and the policy version that produced it.
-- **Policy is compiled, not interpreted per request.** Configuration is validated, compiled, and tested before it becomes active. A broken policy never replaces a working one.
-- **No hard dependency on a CDN.** Client identity comes from verified ingress peers, never from headers a client can set.
-- **Built to scale out.** Proxy replicas are identical and keep serving when the admin service or the shared state store is unavailable.
+The [Compose dev profile](deploy/compose/README.md) starts one proxy with
+three listeners, a mock application, an isolated decoy and a store. Only
+loopback ports are published. The fixture has no external backend.
 
-## Features and capabilities
+```sh
+cd deploy/compose
+docker compose --profile dev up -d --build
+docker compose --profile dev logs proxy
+docker compose --profile dev down
+```
 
-This section lists what Arkgate is being built to do. Most of it is not implemented yet. [BUILD.md](BUILD.md) shows what exists today and which milestone delivers each group.
-
-### Inline decisions
-
-- Allow, shadow (log only), block, custom status or response, and divert to an isolated honeypot
-- A blocked request is never forwarded to an upstream
-- Credentials are stripped before a request is diverted to a honeypot
-- Reason codes and the policy version on every decision
-- Failure policy per route: fail open or fail closed
-
-### Rate limiting
-
-- Limits per host, method, route, IP or CIDR, IPv6 prefix, verified account, tenant, and keys taken from the request body
-- GCRA with burst support and a separate counter per rule
-- Local enforcement with asynchronous sync across replicas
-- Cached verdicts that propagate to other replicas ahead of counters
-- Defined behavior when the shared store is unavailable
-- Handling for shared NAT, legitimate traffic spikes, and key cardinality attacks
-- Hot reload and rollback of limits without resetting counters
-
-### Custom rules
-
-- Match on source IP and CIDR, country, ASN, host, path, method, any header including User-Agent, cookies, query, and body
-- Combine conditions with all, any, and not
-- Regular expressions with linear time matching, checked at compile time
-- Shadow mode per rule
-- Narrow exceptions with a required owner and expiry
-- Tests embedded in the policy that must pass before it activates
-
-### Request and response inspection
-
-- One documented normalization pass for path, headers, and query
-- JSON and form body parsing with limits on size, depth, key count, and inspection time
-- Schema validation and field allowlists for JSON bodies
-- Explicit behavior for oversized and unparseable bodies
-- Query allowlists for APIs in front of search backends such as Elasticsearch
-- Response header and body inspection, enabled per route
-- Strict HTTP validation that rejects ambiguous requests
-
-### Client identity and trust
-
-- Identity taken only from verified ingress peers, by CIDR and mutual TLS
-- Support for `CF-Connecting-IP`, hop based `X-Forwarded-For`, and direct connections
-- Client supplied identity headers are stripped and overwritten
-- Rejection of direct access that bypasses the ingress
-- JWT verification through JWKS with an algorithm allowlist
-- An audit trail of the proxy chain for every request
-
-### Adaptive detection
-
-- Brute force detection on authentication routes
-- Probing and scanning detection
-- Cross request anomaly signals
-- Signals of possible object access abuse, with clear limits on what a WAF can know
-- Scoring with decay, reason codes, graduated actions, and automatic expiry
-
-### OWASP CRS
-
-- A compile time importer for a documented subset of CRS 4.25 LTS at paranoia level 1
-- Request and response phases
-- SQL injection and XSS tokenizers written in Rust
-- An importer report that lists translated and skipped rules
-- Published regression results before any compatibility claim
-
-### Optional AI scoring
-
-- Asynchronous scoring of ambiguous cases, in shadow mode first
-- Local detection keeps working when the provider is slow or down
-- AI can raise a score but can never turn a block into an allow
-- Only derived features are sent, never tokens, secrets, or raw customer data
-- Pluggable providers behind one interface
-
-### Gateway
-
-- Routing by host, path, method, and header
-- Load balancing, health checks, retries, failover, circuit breakers, and outlier ejection
-- TLS termination, mutual TLS, HTTP/1.1, HTTP/2, gRPC, and WebSocket passthrough
-- Header and path rewrite, and CORS
-- Aggregation of several backends into one response
-- Declarative response transformation
-- Response cache, enabled per route and always behind the WAF decision
-- Zero downtime upgrades
-
-### Configuration and policy lifecycle
-
-- KDL 2.0.0, JSON, or TOML from a single schema
-- Validation, compilation, and embedded tests before a policy becomes active
-- Atomic hot reload, policy versioning, and last known good fallback
-- Canary rollout and one step rollback
-- Admin API and web UI with OIDC or local accounts, roles, and two person approval
-- Signed policy snapshots distributed to every replica
-- A command line tool with `check`, `test`, `explain`, and `import-crs`
-
-### Operations
-
-- Audit log with secrets redacted at the source
-- Separate audit log for admin actions
-- Prometheus metrics for decisions, latency, reloads, and state sync
-- Overload protection with staged load shedding
-- Graceful shutdown with connection draining
-- Stateless proxy replicas that scale horizontally
-- Docker Compose profiles for development and production
-- Helm chart for Kubernetes with autoscaling and disruption budgets
-
-## Deployment modes
-
-| Mode | WAF engine | Routing | Typical placement |
+| Listener | Loopback port | Routing | What happens to `GET /deny` |
 | --- | --- | --- | --- |
-| `waf` | On | Single upstream plus honeypot | In front of KrakenD, Envoy, Istio, or NGINX |
-| `waf+gateway` | On | Full | Directly in front of services |
-| `gateway` | Off, except strict HTTP validation and identity resolution | Full | Internal paths that need no inspection |
+| `waf` | 18080 | Fixed application upstream | Local 403 |
+| `waf+gateway` | 18081 | Route selects the upstream | Local 403 |
+| `gateway` | 18082 | Route selects the upstream, WAF rules off | Reaches the mock application |
 
-## Configuration preview
+Strict HTTP checks and client identity resolution apply to all three modes.
+On the two WAF listeners, `/watch` records a shadow match and continues,
+`/reply` returns a local 429 with body `slow`, and a bodyless `GET /trap`
+goes to the decoy. See the [fixture policy](deploy/compose/config/policy.kdl)
+and [upstream recording tests](crates/arkgate-cli/tests/proxy.rs).
 
-This is part of [examples/auth-login.kdl](examples/auth-login.kdl). The syntax may still change before the first release.
+## Write a policy
+
+A policy defines request handling. A separate [process file](deploy/compose/config/arkgate.kdl)
+defines listener addresses, upstreams, metrics and state. This smaller version
+of the fixture includes an assertion that must pass before activation.
 
 ```kdl
-route "auth-login" {
-    match host="api.example.com" method="POST" path="/v1/auth/login"
-    upstream "krakend"
+schema-version 1
+
+route "local" {
+    match path-prefix="/"
+    upstream "app"
     on-engine-error "fail-closed"
 
-    body content-type="application/json" {
-        max-bytes 8192
-        max-inspect-time "5ms"
-        on-oversize "block" status=413
-        on-unparseable "block" status=400
+    rule "deny" {
+        when { path exact="/deny" }
+        action "block" status=403 reason="LOCAL_DENY"
     }
+}
 
-    rate-limit "login-per-ip" {
-        key "client-ip"
-        limit 10 per="1m" burst=5
-        scope "global"
-        on-store-error "local"
-        action "block" status=429 reason="RL_LOGIN_IP"
-    }
+test "block locally" {
+    request method="GET" path="/deny" host="example.com" ip="192.0.2.1"
+    expect "block" reason="LOCAL_DENY"
 }
 ```
 
-## What Arkgate does not do
+The file watcher checks for changes every second. It validates the candidate,
+compiles it and runs the embedded tests. A failed update leaves the active
+generation in place. Requests already in flight finish with the generation
+they started with. Process file changes require a restart.
 
-- It does not replace authorization in your application. A WAF cannot know who owns an object.
-- It does not replace query and privilege limits in backends such as Elasticsearch.
-- It does not absorb volumetric network layer attacks. Keep a CDN or a load balancer in front for that.
-- It does not run scripts or plugins in the request path.
-
-## Performance and compatibility claims
-
-This project makes no performance claim and no OWASP CRS compatibility claim until the benchmark and regression reports described in [DESIGN.md](DESIGN.md) are published in this repository. Any figure in the design document is a target or an assumption.
-
-## Documentation
-
-| Document | Purpose |
+| Example | What to look for |
 | --- | --- |
-| [DESIGN.md](DESIGN.md) | Architecture, trade-offs, failure matrix, and decision log (written in Indonesian) |
-| [BUILD.md](BUILD.md) | Milestones and acceptance criteria |
-| [docs/config-kdl.md](docs/config-kdl.md) | Policy configuration reference for KDL |
-| [examples/](examples/) | Example policies in KDL, JSON, and TOML |
-| [docs/adr/](docs/adr/) | Architecture decision records |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Branching, commits, pull requests, and release rules |
-| [AGENTS.md](AGENTS.md) | Task workflow for automated contributors and the captain's merge rules |
-| [MAINTAINERS.md](MAINTAINERS.md) | Who owns the project and who merges |
-| [SECURITY.md](SECURITY.md) | How to report a vulnerability |
-| [CHANGELOG.md](CHANGELOG.md) | Release notes |
+| [Login](examples/auth-login.kdl) | Client IP rate limit, burst allowance and store failure policy |
+| [Search](examples/search.kdl) | JSON schema, query allowlist, nested key checks and six embedded tests |
+| [Admin](examples/admin-geo-ua.kdl) | Country, ASN, User-Agent and diversion |
 
-## Contributing
+## Command reference
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Design changes go through an architecture decision record.
+| Command | Result |
+| --- | --- |
+| `arkgate check <policy>` | Validate and compile the policy, then print its hash |
+| `arkgate test <policy>` | Run embedded assertions against the compiled policy |
+| `arkgate explain <policy>` | Print the compiled representation and hash |
+| `arkgate serve <process-file>` | Start Pingora listeners and watch the referenced policy |
+| `arkgate import-crs <files>...` | Translate local SecRule files into a JSON program and diagnostic report |
 
-## Security
+The offline policy evaluator has no shared counters. The proxy enforces rate
+limits. Importing a CRS file does not activate it.
 
-Do not open a public issue for a vulnerability. Follow [SECURITY.md](SECURITY.md).
+## Operating boundaries
 
-## License
+- **Identity.** Configure trusted ingress peers before relying on forwarded
+  addresses. Public listeners require mutual TLS. Route JWT checks use
+  RS256 and a local JWKS refreshed in the background. Applications remain
+  responsible for authorization.
+- **Bodies.** JSON and URL-encoded form inspection support explicit limits.
+  Set route behavior for oversized and unparseable bodies. The current
+  proxy replay buffer is 64 KiB. A diversion with a body falls back to a block.
+- **Rate limits.** Local GCRA enforcement supports bursts and a retry delay.
+  Optional Redis coordination is asynchronous and can admit excess requests.
+  Read the [store failure semantics](docs/config-kdl.md#global-limit-synchronization).
+- **Recovery.** The file-mode proxy retains signed snapshots and a local
+  signing key in its state directory. Restrict access to that directory.
+  Geographic rules require matching operator-supplied MMDB files.
+- **Observability.** JSON audit records on stdout include the request ID,
+  policy generation, decision, matched rules, reasons and timing. The
+  Prometheus listener binds to loopback. The dev container uses port 9090.
 
-Arkgate is licensed under the [Apache License 2.0](LICENSE).
+## CRS coverage and verification
+
+The [offline importer](docs/crs.md) targets a subset of OWASP CRS 4.25.2.
+The [first inventory](https://github.com/arkrwn/arkgate/actions/runs/49538739381)
+recorded 10 passing and 2,803 skipped classified PL1 request cases. The
+[regression target](docs/adr/0010-crs-gate-and-pilot.md) remains unmet.
+The engine has a [bounded XML parser](crates/arkgate-engine/src/xml.rs).
+Mixed rule translation and end-to-end XML enforcement remain pending.
+
+Read the [latest inventory](https://github.com/arkrwn/arkgate/actions/workflows/crs.yml)
+and download `crs-coverage` for individual outcomes. A green inventory job
+means the report was generated. It does not establish detection parity.
+No production sizing or CRS compatibility claim is made.
+
+Automated checks run in [GitHub Actions](.github/workflows/ci.yml) with
+synthetic fixtures. They cover formatting, Clippy, workspace tests and
+documentation. [Fuzz jobs](.github/workflows/fuzz.yml) exercise parsers
+and normalization. See [verification policy](docs/adr/0009-ci-only-verification.md).
+
+## Repository map
+
+| Component | Responsibility |
+| --- | --- |
+| [arkgate-engine](crates/arkgate-engine/) | Pure policy evaluation, normalization, matchers and body parsers |
+| [arkgate-config](crates/arkgate-config/) | Shared configuration model and format readers |
+| [arkgate-policy](crates/arkgate-policy/) | Compilation, hashing, embedded assertions and offline CRS import |
+| [arkgate-proxy](crates/arkgate-proxy/) | [Pingora](https://github.com/cloudflare/pingora) integration, enforcement, reload and telemetry |
+| [arkgate-cli](crates/arkgate-cli/) | The `arkgate` binary |
+| [Design](DESIGN.md) and [decision records](docs/adr/) | Architecture, trade-offs and failure behavior. The design is in Indonesian. |
+
+## Contributing and security
+
+Start with the [contribution guide](CONTRIBUTING.md), [open tasks](https://github.com/arkrwn/arkgate/issues)
+and [maintainers](MAINTAINERS.md). Automated contributors should follow
+[AGENTS.md](AGENTS.md). See the [changelog](CHANGELOG.md) for unreleased work.
+
+**Report vulnerabilities privately** using the [security policy](SECURITY.md).
+Keep credentials, customer data and live traffic out of fixtures and issues.
+
+<p align="center">
+  <a href="docs/assets/arkgate-mark.jpeg"><img src="docs/assets/arkgate-mark.jpeg" width="40" alt="Arkgate gate icon"></a><br>
+  <a href="LICENSE">Apache License 2.0</a> · <a href="docs/assets/arkgate-logo.jpeg">Logo</a> · <a href="docs/assets/arkgate-mark.jpeg">Icon</a>
+</p>
