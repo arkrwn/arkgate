@@ -171,6 +171,7 @@ use std::{
 pub struct Governor {
     pub health: StoreHealth,
     pub groups: ArcSwap<HashMap<String, Arc<Counters>>>,
+    pub remote: ArcSwap<HashMap<Key, u64>>,
     pub notices: OnceLock<SyncSender<(Key, u64)>>,
     epoch: Instant,
 }
@@ -186,6 +187,7 @@ impl Governor {
         Self {
             health: StoreHealth::new(replicas),
             groups: ArcSwap::from_pointee(HashMap::new()),
+            remote: ArcSwap::from_pointee(HashMap::new()),
             notices: OnceLock::new(),
             epoch: Instant::now(),
         }
@@ -208,7 +210,7 @@ impl Governor {
         });
     }
 
-    fn check(&self, rule: &RateLimit, key: Key) -> Option<u64> {
+    pub fn check(&self, rule: &RateLimit, key: Key) -> Option<u64> {
         let entries = self.groups.load();
         // A request can race the publication of a new policy. Materialize
         // its group before admission instead of skipping the limit.
@@ -226,6 +228,12 @@ impl Governor {
             group
         };
         let now = self.micros();
+        if rule.scope == LimitScope::Global
+            && let Some(&expiry) = self.remote.load().get(&key)
+            && expiry > now
+        {
+            return Some((expiry - now).div_ceil(1_000_000));
+        }
         match group.admit(rule, key, now, &self.health) {
             Verdict::Allow => None,
             Verdict::Deny { retry_us, fresh } => {

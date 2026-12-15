@@ -16,6 +16,8 @@ pub struct Config {
     pub policy: PathBuf,
     pub state: PathBuf,
     pub metrics: SocketAddr,
+    pub store: Option<SocketAddr>,
+    pub replicas: Option<u32>,
     pub listeners: Vec<Listener>,
     pub upstreams: Vec<Upstream>,
 }
@@ -58,6 +60,7 @@ fn kdl_config(text: &str) -> Result<Config> {
             let key = entry.name().map_or("", |v| v.value());
             let value = match entry.value() {
                 kdl::KdlValue::String(s) => Value::String(s.clone()),
+                kdl::KdlValue::Integer(i) if name == "replicas" => Value::from(u32::try_from(*i)?),
                 kdl::KdlValue::Bool(b) => Value::Bool(*b),
                 _ => return Err("expected string or boolean".into()),
             };
@@ -68,7 +71,18 @@ fn kdl_config(text: &str) -> Result<Config> {
         match name {
             "listener" => listeners.push(Value::Object(fields)),
             "upstream" => upstreams.push(Value::Object(fields)),
-            "metrics" | "state" | "policy" if fields.len() == 1 => {
+            "replicas" if node.entries().len() == 1 && node.entries()[0].name().is_none() => {
+                if object
+                    .insert(
+                        name.into(),
+                        fields.remove("").ok_or("expected replica count")?,
+                    )
+                    .is_some()
+                {
+                    return Err("repeated replicas".into());
+                }
+            }
+            "store" | "metrics" | "state" | "policy" if fields.len() == 1 => {
                 let value = fields.remove("").ok_or("expected positional argument")?;
                 if object.insert(name.to_owned(), value).is_some() {
                     return Err("repeated setting".into());
@@ -116,6 +130,9 @@ impl Config {
             Format::Json => serde_json::from_str(text)?,
             Format::Toml => toml::from_str(text)?,
         };
+        if cfg.replicas == Some(0) || cfg.store.is_some_and(|s| s.port() == 0 || !private(s.ip())) {
+            return Err("invalid private store or replica count".into());
+        }
         if cfg.listeners.is_empty()
             || cfg.upstreams.is_empty()
             || !cfg.metrics.ip().is_loopback()

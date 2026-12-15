@@ -186,3 +186,17 @@ The design document sketched KDL before the model existed. The model is the sour
 | `mtls ca="..." required=#true` | `mtls-required #true` | Certificate paths belong to the process configuration |
 | `action ... retry-after=#true` | Not available | Not in the model yet |
 | `test` inside a `route` | `test` at the top level | Tests exercise the whole policy |
+
+## Global limit synchronization
+
+The optional process settings `store "127.0.0.1:6379"` and `replicas 2` select a
+private, dedicated Redis-compatible store and the last known replica count.
+Use an isolated network. This connection does not provide TLS or credentials.
+Without a store the same fallback modes apply. The default replica count is one.
+
+Every global rule admits locally. Deltas synchronize at 200 ms intervals and a
+separate worker polls expiring denials every 50 ms. For a rule allowing R
+requests per second across N replicas, budget roughly N × R × 0.2 extra
+admissions per sync interval plus concurrent bursts and store delay. This
+estimate does not bound outages. Watch `arkgate_store_up` and
+`arkgate_limit_evictions`. A failed exchange can lose unacknowledged deltas.

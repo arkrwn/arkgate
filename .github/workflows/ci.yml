@@ -69,6 +69,8 @@ jobs:
       - name: Lint
         if: steps.workspace.outputs.present == 'true'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Install loopback store for integration tests
+        run: sudo apt-get update -qq && sudo apt-get install -y redis-server
       - name: Test
         if: steps.workspace.outputs.present == 'true'
         run: cargo test --workspace --locked
