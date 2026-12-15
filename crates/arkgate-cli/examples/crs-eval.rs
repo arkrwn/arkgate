@@ -1,5 +1,6 @@
 //! Offline regression adapter. Fixture URLs and destination addresses are never used.
-use arkgate_engine::crs::{Direction, Program};
+use arkgate_engine::crs::{Program, Transaction};
+use arkgate_engine::xml::Limits;
 use std::{error::Error, io};
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -8,8 +9,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let prepared = program.prepare()?;
     for line in lines {
         let (method, headers): (String, Vec<(String, String)>) = serde_json::from_str(&line?)?;
-        let score = prepared.evaluate(Direction::Request { method: &method }, &headers, None);
-        println!("{}", serde_json::to_string(&score.matched)?);
+        let headers: Vec<_> = headers
+            .into_iter()
+            .map(|(name, value)| (name, value.into_bytes()))
+            .collect();
+        let tx = Transaction::request(&method, b"/", "HTTP/1.1", &headers, None, Limits::default());
+        println!(
+            "{}",
+            serde_json::to_string(&prepared.evaluate(&tx).matched)?
+        );
     }
     Ok(())
 }

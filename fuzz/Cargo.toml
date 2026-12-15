@@ -63,3 +63,10 @@ path = "fuzz_targets/xml_parse.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "crs_request"
+path = "fuzz_targets/crs_request.rs"
+test = false
+doc = false
+bench = false

@@ -38,9 +38,12 @@ def evaluate(case, test):
         return entries.get(rid, {}).get("outcome", {}).get("reason", "no translation")
     if case["direction"] != "request":
         return "response adapter pending"
-    target = rules[rid]["target"]
-    if target == "request-body":
-        return "requires body adapter"
+    links = rules[rid]["links"]
+    if len(links) != 1 or len(links[0]["include"]) != 1:
+        return "requires collection adapter"
+    target = links[0]["include"][0]
+    if target["variable"] not in ("request-method", "request-headers"):
+        return "requires collection adapter"
     stages = test.get("stages", [])
     if len(stages) != 1:
         return "requires stateful sequence"
@@ -61,9 +64,9 @@ def evaluate(case, test):
     headers = request.get("headers", {})
     if not isinstance(headers, dict) or not all(isinstance(v, str) for v in headers.values()):
         return "nonliteral headers"
-    if isinstance(target, dict):
-        field = target["request-header"]
-        if field not in {name.lower() for name in headers}:
+    if target["variable"] == "request-headers":
+        field = (target["key"] or {}).get("name")
+        if field is None or field not in {name.lower() for name in headers}:
             return "implicit header value"
     if not request.get("method"):
         return "implicit method"
