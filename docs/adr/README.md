@@ -12,6 +12,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0006](0006-local-first-rate-limit-state.md) | Local first rate limit state with asynchronous sync | Accepted |
 | [0007](0007-failure-policy-per-route.md) | Failure policy per route | Accepted |
 | [0008](0008-rust-sqli-xss-tokenizers.md) | SQL injection and XSS tokenizers written in Rust | Accepted |
+| [0009](0009-ci-only-verification.md) | GitHub CI verification and bounded benchmarks | Accepted |
 
 ## Template
 

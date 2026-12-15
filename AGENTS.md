@@ -79,7 +79,9 @@ Rebase your own branch only. Resolve conflicts inside your own paths. If a confl
 
 ### 6. Verify
 
-Run every check that CI runs, locally, before you ask for review:
+Run automated checks exclusively in GitHub Actions. Wait for all checks on the latest draft commit before requesting review. Fix failures on the same branch. Include links to the runs in the pull request. See [ADR 0009](docs/adr/0009-ci-only-verification.md).
+
+The minimum CI commands are
 
 ```bash
 python3 scripts/check-docs.py
@@ -93,7 +95,7 @@ Skip the `cargo` commands only while the repository has no `Cargo.toml`.
 ### 7. Hand over
 
 1. Tick every acceptance criterion in the issue that you met. Do not tick one you did not verify.
-2. Fill in the pull request template. Under Testing, paste the commands you ran and their result.
+2. Fill in the pull request template. Under Testing, list commands, observed results and the GitHub Actions run links.
 3. Mark the pull request ready: `gh pr ready`
 4. Stop. The captain reviews and merges. Do not merge your own pull request.
 
