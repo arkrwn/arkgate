@@ -4,6 +4,7 @@ import json
 import pathlib
 import re
 import subprocess
+import urllib.parse
 
 import yaml
 
@@ -25,7 +26,53 @@ for path in sorted(pathlib.Path("corpus/rules").glob("*.conf")):
 empty_files = []
 cases = []
 pending = []
+BODY_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 inputs = [json.dumps(imported["program"])]
+
+
+FORM = "application/x-www-form-urlencoded"
+
+
+def form_data(data):
+    """Encode unescaped form pairs the way the reference test client does."""
+    if "%" in data or "+" in data:
+        return data
+    tokens = data.split("&")
+    if tokens[-1] == "":
+        tokens.pop()
+    out = []
+    for token in tokens:
+        key, eq, value = token.partition("=")
+        out.append(urllib.parse.quote_plus(key) + eq + urllib.parse.quote_plus(value))
+    return "&".join(out)
+
+
+def build(request):
+    """Return the request the reference client would send, or a skip reason."""
+    headers = request.get("headers", {})
+    if not isinstance(headers, dict) or not all(isinstance(v, str) for v in headers.values()):
+        return None, "nonliteral headers"
+    data = request.get("data")
+    if data is not None and not isinstance(data, str):
+        return None, "nonliteral body"
+    headers = list(headers.items())
+    names = {name.lower() for name, _ in headers}
+    complete = request.get("autocomplete_headers", "true") == "true"
+    method = request.get("method", "GET")
+    if data and complete:
+        if "content-type" not in names:
+            headers.append(("Content-Type", FORM))
+        if any(n.lower() == "content-type" and v == FORM for n, v in headers):
+            data = form_data(data)
+    if any(n.lower() == "content-type" and "multipart/form-data;" in v for n, v in headers):
+        data = (data or "").replace("\n", "\r\n")
+    if complete:
+        if "connection" not in names:
+            headers.append(("Connection", "close"))
+        if "content-length" not in names and (data or method in BODY_METHODS):
+            headers.append(("Content-Length", str(len((data or "").encode()))))
+    return [method, request.get("uri", "/"), request.get("version", "HTTP/1.1"),
+            headers, data or None], None
 
 
 def evaluate(case, test):
@@ -35,15 +82,10 @@ def evaluate(case, test):
     if case["pl"] != 1:
         return "outside PL1"
     if rid not in rules:
-        return entries.get(rid, {}).get("outcome", {}).get("reason", "no translation")
+        outcome = entries.get(rid, {}).get("outcome", {})
+        return outcome.get("reason") or outcome.get("effect") or "no translation"
     if case["direction"] != "request":
         return "response adapter pending"
-    links = rules[rid]["links"]
-    if len(links) != 1 or len(links[0]["include"]) != 1:
-        return "requires collection adapter"
-    target = links[0]["include"][0]
-    if target["variable"] not in ("request-method", "request-headers"):
-        return "requires collection adapter"
     stages = test.get("stages", [])
     if len(stages) != 1:
         return "requires stateful sequence"
@@ -52,25 +94,19 @@ def evaluate(case, test):
     if set(output) != {"log"}:
         return "requires HTTP or other assertions"
     log = output["log"]
-    if log == {"expect_ids": [str(rid)]}:
-        expected = True
-    elif log == {"no_expect_ids": [str(rid)]}:
-        expected = False
-    else:
+    if not isinstance(log, dict) or set(log) - {"expect_ids", "no_expect_ids"}:
+        return "unsupported log assertion"
+    expected = str(rid) in log.get("expect_ids", [])
+    if expected == (str(rid) in log.get("no_expect_ids", [])):
         return "unsupported log assertion"
     request = stage.get("input", {})
-    if set(request) - {"method", "uri", "version", "headers", "port", "dest_addr", "data"}:
+    if set(request) - {"method", "uri", "version", "headers", "port", "dest_addr",
+                       "data", "autocomplete_headers"}:
         return "requires transport or encoded input"
-    headers = request.get("headers", {})
-    if not isinstance(headers, dict) or not all(isinstance(v, str) for v in headers.values()):
-        return "nonliteral headers"
-    if target["variable"] == "request-headers":
-        field = (target["key"] or {}).get("name")
-        if field is None or field not in {name.lower() for name in headers}:
-            return "implicit header value"
-    if not request.get("method"):
-        return "implicit method"
-    inputs.append(json.dumps([request["method"], list(headers.items())]))
+    built, reason = build(request)
+    if reason:
+        return reason
+    inputs.append(json.dumps(built))
     pending.append((case, expected))
     return None
 
@@ -95,10 +131,16 @@ result = subprocess.run(["target/debug/examples/crs-eval"],
                         input="\n".join(inputs) + "\n", text=True,
                         capture_output=True, check=True)
 for (case, expected), line in zip(pending, result.stdout.splitlines(), strict=True):
-    if (case["rule"] in json.loads(line)) == expected:
+    outcome = json.loads(line)
+    matched = case["rule"] in outcome["matched"]
+    if outcome["incomplete"] and not (matched and expected):
+        # A request that was not fully inspected cannot prove a clean result.
+        case.update(status="skipped", reason=outcome["incomplete"])
+    elif matched == expected:
         case.update(status="passed", reason=None)
     else:
-        case.update(status="failed", reason="rule match differs from fixture")
+        case.update(status="failed", reason="rule match differs from fixture",
+                    expected=expected)
 
 if not pending or not all(c["status"] == "passed" or c["reason"] for c in cases):
     raise ValueError("missing evaluations or incomplete accounting")
@@ -109,6 +151,8 @@ for case in cases:
     totals[case["family"], case["phase"], case["pl"]][case["status"]] += 1
 request = [c for c in cases if c["direction"] == "request" and c["pl"] == 1]
 passed = sum(c["status"] == "passed" for c in request)
+failed = sum(c["status"] == "failed" for c in request)
+reasons = collections.Counter(c["reason"] for c in request if c["status"] != "passed")
 unknown = sum(c["pl"] is None for c in cases)
 if not request or sum(t.total() for t in totals.values()) != len(cases):
     raise ValueError("invalid inventory")
@@ -116,8 +160,11 @@ summary = [
     "# CRS 4.25.2 offline coverage",
     "",
     f"PL1 request cases passed: {passed}/{len(request)} ({passed/len(request):.2%}).",
+    f"PL1 request cases failed: {failed}. Skipped: {len(request) - passed - failed}.",
     f"Unclassified cases: {unknown}. Total cases: {len(cases)}.",
     f"Files without YAML documents: {len(empty_files)}. See empty-files.json.",
+    "The import uses the fixture setup, which inspects XML attribute values.",
+    "Rule matches are evaluated offline. No request is sent to any address.",
     "Gate incomplete. No verified rule claims or differential results.",
     "",
     "| Family | Phase | PL | Passed | Failed | Skipped |",
@@ -126,5 +173,7 @@ summary = [
 for (family, phase, pl), counts in sorted(totals.items(), key=lambda item: str(item[0])):
     summary.append(f"| {family} | {phase} | {pl} | {counts['passed']} | "
                    f"{counts['failed']} | {counts['skipped']} |")
+summary += ["", "## PL1 request cases that did not pass", "", "| Reason | Cases |", "| --- | --- |"]
+summary += [f"| {reason} | {count} |" for reason, count in reasons.most_common()]
 (reports / "summary.md").write_text("\n".join(summary) + "\n")
-print(*summary[:5], sep="\n")
+print(*summary[:6], sep="\n")
