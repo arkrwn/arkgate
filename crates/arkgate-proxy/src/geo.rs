@@ -29,6 +29,15 @@ pub struct Geo {
     asn: Option<Arc<Database>>,
 }
 
+fn digest(data: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(data).iter() {
+        write!(&mut hex, "{byte:02x}").expect("string write");
+    }
+    hex
+}
+
 fn read(
     file: &Option<PathBuf>,
     previous: &Option<Arc<Database>>,
@@ -42,7 +51,7 @@ fn read(
         old.clone()
     } else {
         let bytes = fs::read(file)?;
-        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let hash = digest(&bytes);
         let reader = Reader::from_source(bytes)?;
         reader.verify()?;
         if !reader.metadata().database_type.ends_with(kind) {
@@ -101,7 +110,7 @@ impl Geo {
     pub fn bind(&self, mut hash: String) -> String {
         for (kind, db) in [("country", &self.country), ("asn", &self.asn)] {
             if let Some(db) = db {
-                hash = format!("{:x}", Sha256::digest(format!("{hash}:{kind}:{}", db.hash)));
+                hash = digest(format!("{hash}:{kind}:{}", db.hash));
             }
         }
         hash
