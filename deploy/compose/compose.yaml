@@ -1,0 +1,68 @@
+name: arkgate-dev
+
+x-mock: &mock
+  profiles: [dev]
+  image: python:3.13-alpine
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  volumes:
+    - ./mock.py:/mock.py:ro
+
+services:
+  proxy:
+    profiles: [dev]
+    image: arkgate-dev:local
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile
+    depends_on: [app, honeypot, store]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:18080:8080"
+      - "127.0.0.1:18081:8081"
+      - "127.0.0.1:18082:8082"
+    volumes:
+      - ./config:/config:ro
+      - snapshots:/state
+    networks:
+      front:
+        ipv4_address: 172.28.190.2
+        gw_priority: 1
+      backend: {}
+      decoy: {}
+  app:
+    <<: *mock
+    command: ["python", "-B", "/mock.py", "app"]
+    networks:
+      backend:
+        ipv4_address: 172.28.191.3
+  honeypot:
+    <<: *mock
+    command: ["python", "-B", "/mock.py", "honeypot"]
+    networks:
+      decoy:
+        ipv4_address: 172.28.192.3
+  store:
+    profiles: [dev]
+    image: valkey/valkey:8-alpine
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    networks: [backend]
+
+volumes:
+  snapshots:
+
+networks:
+  front:
+    ipam:
+      config: [{subnet: 172.28.190.0/24}]
+  backend:
+    internal: true
+    ipam:
+      config: [{subnet: 172.28.191.0/24}]
+  decoy:
+    internal: true
+    ipam:
+      config: [{subnet: 172.28.192.0/24}]
