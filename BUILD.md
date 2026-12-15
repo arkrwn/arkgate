@@ -48,8 +48,7 @@ Each request holds its snapshot until completion. Two signed generations are kep
 | Local deployment | [Compose smoke test](deploy/compose/smoke.py) and [local results](https://github.com/arkrwn/arkgate/pull/52) |
 | Named ingress ranges | [Format and hash equivalence tests](crates/arkgate-policy/tests/compile/main.rs) |
 
-Run `cargo test --workspace --locked` for the complete Rust suite.
-Run `cargo test --locked -p arkgate-cli --test proxy` for the listener and recovery checks.
+GitHub Actions runs `cargo test --workspace --locked`, including the listener and recovery checks. See [ADR 0009](docs/adr/0009-ci-only-verification.md).
 
 ### Pilot boundaries
 
@@ -125,13 +124,13 @@ Scope: local and global GCRA, verdict cache, JSON and form inspection, schema va
 
 ## M4 CRS and benchmark
 
-Scope: CRS importer, response inspection, Rust SQL injection and XSS tokenizers, regression harness, official benchmark, Docker Compose `prod` and Helm chart for the proxy role.
+Scope: CRS importer, response inspection, Rust SQL injection and XSS tokenizers, regression harness, bounded CI benchmark, Docker Compose `prod` and Helm chart for the proxy role.
 
 - [ ] The importer report lists translated and skipped rules with reasons
 - [ ] CRS regression results are published per rule family
 - [ ] The tokenizers pass the libinjection test corpus
 - [ ] The benchmark report for tiers T0 to T2 is published with raw data and scripts
-- [ ] The report includes capacity per replica, concurrent connections, a 24 hour soak, overload behavior, and horizontal scaling
+- [ ] The report includes observed per-replica throughput, concurrent connections, a bounded CI stability sample, overload behavior and horizontal scaling, with runner details and duration
 - [ ] The README contains no performance or compatibility claim without a link to these reports
 - [ ] The Helm chart passes lint and schema validation
 

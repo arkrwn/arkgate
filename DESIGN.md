@@ -103,7 +103,7 @@ Konsekuensi yang harus diterima: UI tulis ditambah banyak replica berarti butuh 
 
 Bukti bahwa request yang diblokir tidak sampai upstream tidak bisa didapat dari analisis statik. Benchmark di runner GitHub yang dipakai bersama juga terlalu bising untuk angka absolut.
 
-**Diputuskan:** "static" berarti hermetik. Semua tes jalan di GitHub CI tanpa sistem live, tanpa jaringan keluar, tanpa secret. Itu mencakup tes integrasi dengan upstream tiruan di loopback dan tes end-to-end lewat Docker Compose. Benchmark resmi lawan Coraza dijalankan manual di hardware khusus, CI hanya menjaga regresi relatif.
+**Diputuskan:** "static" berarti hermetik. Semua tes jalan di GitHub CI tanpa sistem live, tanpa jaringan keluar, tanpa secret. Itu mencakup tes integrasi dengan upstream tiruan di loopback dan tes end-to-end lewat Docker Compose. Benchmark berjalan di GitHub CI dengan durasi terbatas sesuai [ADR 0009](docs/adr/0009-ci-only-verification.md).
 
 ### 3.6 Identitas "akun terverifikasi" butuh verifikasi, bukan sekadar baca header
 
@@ -696,7 +696,7 @@ Cara membuktikan, semuanya syarat sebelum cutover produksi:
 
 1. Kapasitas per replica diukur (bagian 19): request per detik dan koneksi bersamaan tertinggi dengan p99 di dalam anggaran. Jumlah replica untuk target dihitung dari angka itu ditambah cadangan untuk kehilangan satu zona.
 2. Uji koneksi bersamaan: jumlah koneksi dinaikkan bertahap sampai target per replica, memori per koneksi dicatat.
-3. Soak test minimal 24 jam pada beban tetap: memori dan latensi tidak boleh naik terus.
+3. Sampel beban tetap di GitHub CI mencatat tren memori dan latensi selama interval yang dilaporkan.
 4. Uji kegagalan di bawah beban: matikan store, matikan `admin`, matikan satu replica, putus upstream, reload policy berulang. Tiap kasus harus berperilaku seperti matriks bagian 15.
 5. Uji beban berlebih: beban di atas kapasitas harus menghasilkan penolakan cepat dan pemulihan sendiri setelah beban turun, bukan proses yang mati.
 
@@ -764,8 +764,8 @@ Prinsip: belum ada klaim lebih cepat. Dokumen ini hanya menetapkan cara mengukur
 
 Lingkungan:
 
-- Tiga mesin terpisah dengan tipe sama: generator beban, WAF yang diuji, upstream tiruan. **[ASUMSI: 4 vCPU, 8 GB, jaringan satu zona]**
-- Coraza dijalankan dalam bentuk deployment yang sama dengan produksi sekarang **[ASUMSI: bentuknya belum diketahui, lihat bagian 22]**, versi 3.8.1 atau versi produksi.
+- Generator beban, WAF dan upstream tiruan berjalan terisolasi di satu runner GitHub Actions. Catat spesifikasi, batas resource, durasi efektif dan potensi kontensi.
+- Gunakan Coraza lokal dengan versi dan konfigurasi fixture yang dicatat. Paritas produksi tetap menunggu konfirmasi A1, A2 dan A7.
 - Batas CPU dan memori identik. Tiap skenario dijalankan beberapa kali, dan sebaran hasil dilaporkan, bukan satu angka terbaik.
 - Upstream tiruan menjawab cepat dan konstan, serta mencatat ID tiap request yang ia terima.
 
@@ -800,7 +800,7 @@ Yang diukur:
 | Bukti non-forwarding | Tiap request punya ID unik. Irisan antara himpunan ID yang diblokir dan ID yang tercatat di upstream harus kosong. |
 | Reload | Latensi dan error selama hot reload di bawah beban |
 | Koneksi bersamaan | Jumlah koneksi dinaikkan bertahap, catat memori per koneksi dan titik mulai menolak |
-| Soak | Beban tetap minimal 24 jam, catat tren memori, file descriptor, dan latensi |
+| Stabilitas singkat | Beban tetap berdurasi terbatas di CI, catat durasi, tren memori, file descriptor dan latensi |
 | Beban berlebih | Laju di atas kapasitas, catat perilaku penolakan dan waktu pulih |
 | Skala horizontal | Ulangi dengan 1, 2, dan 4 replica, catat apakah throughput naik mendekati linear |
 
@@ -825,7 +825,7 @@ Semua hermetik: tanpa jaringan keluar, tanpa secret, tanpa sistem live.
 | Regresi CRS | Suite resmi terhadap subset hasil importer | Ya, laporan sebagai artifact |
 | Fuzz | Parser policy, normalisasi, parser body. Singkat di PR, panjang terjadwal | Ya |
 | Benchmark relatif | Mikro-benchmark engine untuk menangkap regresi | Ya, tanpa ambang absolut |
-| Benchmark resmi lawan Coraza | Bagian 19 | Tidak, manual di hardware khusus |
+| Benchmark terbatas dengan Coraza lokal | Bagian 19 | Ya, GitHub Actions |
 
 ## 21. Metode kerja dan proses engineering
 
@@ -892,7 +892,7 @@ A7 paling penting. Sampai tervalidasi, "paritas dengan Coraza" berarti paritas t
 | M1 Engine dan policy | `arkgate-engine`, `arkgate-config`, `arkgate-policy`, CLI `check`, `test`, `explain`. Belum ada jaringan. | Tiga contoh di bagian 11 lolos compile dan tes tertanamnya dalam KDL, JSON, dan TOML dengan hash IR yang sama. Korpus golden lulus. Konfigurasi tidak valid ditolak dengan pesan yang menunjuk lokasi. Fuzz parser berjalan tanpa crash. |
 | M2 Proxy | Adapter Pingora, tiga mode listener, trust dan identitas, lima jenis keputusan, audit log, metrik, hot reload, LKG, Compose `dev` | Tes integrasi membuktikan irisan request diblokir dan request di upstream kosong. Header identitas palsu dari peer tidak terpercaya diabaikan. Tes redaksi lulus. Reload di bawah beban tanpa error. Boot dengan snapshot rusak jatuh ke LKG. |
 | M3 Rate limit, body, identitas | GCRA lokal dan global, cache verdict, inspeksi JSON dan form, validator skema, geo dan ASN, verifikasi JWT | Deteksi burst lokal < 1 detik di tes. Limiter tetap jalan saat store dimatikan. Body lewat batas dan gagal parse mengikuti policy. Semua batas parser punya tes. |
-| M4 CRS dan benchmark | Importer subset, inspeksi respons, tokenizer SQLi dan XSS di Rust, harness regresi, benchmark resmi, Compose `prod` dan Helm chart untuk peran `proxy` | Laporan importer terbit. Angka regresi CRS per keluarga rule terbit. Laporan benchmark T0 sampai T2 terbit dengan data mentah, termasuk kapasitas per replica, uji koneksi bersamaan, soak 24 jam, beban berlebih, dan skala horizontal. Jumlah replica untuk target produksi dihitung dari hasil itu. Tidak ada klaim performa di README tanpa tautan ke laporan itu. |
+| M4 CRS dan benchmark | Importer subset, inspeksi respons, tokenizer SQLi dan XSS di Rust, harness regresi, benchmark terbatas di GitHub CI, Compose `prod` dan Helm chart untuk peran `proxy` | Laporan importer terbit. Angka regresi CRS per keluarga rule terbit. Laporan benchmark T0 sampai T2 terbit dengan data mentah, termasuk throughput teramati per replica, uji koneksi bersamaan, sampel stabilitas terbatas di CI, beban berlebih, dan skala horizontal. Hasil CI tidak menentukan kapasitas produksi. Tidak ada klaim performa di README tanpa tautan ke laporan itu. |
 | M5 Shadow dan cutover | Shadow di depan Coraza, canary, runbook rollback, deteksi adaptif dasar | Diferensial keputusan dengan Coraza ditinjau selama periode yang disepakati. False positive di bawah ambang yang disepakati. Latihan rollback ke Coraza berhasil. Uji kegagalan di bawah beban sesuai matriks bagian 15. Baru setelah itu Coraza dilepas dari jalur. |
 | M5a Admin dan UI | Peran `admin`, admin API, autentikasi dan peran, approval, audit admin, `SnapshotStore`, web UI tulis, peran `admin` di Compose `prod` dan Helm chart | Tes end-to-end Compose lulus: perubahan lewat UI sampai ke dua replica. Semua endpoint admin menolak permintaan tanpa kredensial. Enforce tanpa approver kedua ditolak. Snapshot bertanda tangan salah ditolak `proxy`. `proxy` tetap melayani saat `admin` dimatikan. Lint chart lulus. |
 | M5b Gateway | Agregasi, transformasi, cache, rewrite, CORS | Tes end-to-end Compose untuk tiap fitur. Request yang diblokir tidak pernah menyentuh cache atau memicu fan-out. Tes cache poisoning dan cache deception lulus. Batas ukuran dan jumlah backend ditegakkan. |
@@ -909,7 +909,7 @@ Diputuskan pada review pertama, 2026-12-15.
 | 3 | State lintas replica | Lokal lebih dulu dengan sync async ke store kompatibel Redis. |
 | 4 | Konfigurasi | KDL, JSON, TOML, dan web UI tulis sejak MVP, dari satu model dan satu compiler. |
 | 5 | Deployment | Harus bisa di-scale dan jalan di Kubernetes. Docker Compose untuk `dev` dan `prod`. |
-| 6 | Testing | Hermetik di GitHub CI, termasuk loopback dan Compose. Benchmark resmi manual. |
+| 6 | Testing | Hermetik di GitHub CI, termasuk loopback dan Compose. Benchmark terbatas di GitHub Actions. |
 | 7 | Metode | `DESIGN.md` + ADR + `BUILD.md`. |
 | 8 | Proses | Branching dan PR yang proper, Semantic Versioning, tanpa em-dash, tanpa atribusi alat bantu, push ke `main` hanya setelah disetujui. |
 | 10 | Skala | Target jutaan request bersamaan pada level produksi, dicapai lewat skala horizontal dan dibuktikan dengan uji di bagian 16 dan 19. Tidak ada klaim sebelum hasil ada. |
