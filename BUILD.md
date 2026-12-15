@@ -8,8 +8,8 @@ Order matters: the path that replaces an existing WAF (M1 to M5) comes before th
 
 | Milestone | State |
 | --- | --- |
-| M0 Design and repository | In progress |
-| M1 Engine and policy | Not started |
+| M0 Design and repository | Done, one validation item open |
+| M1 Engine and policy | In progress |
 | M2 Proxy | Not started |
 | M3 Rate limit, body, identity | Not started |
 | M4 CRS and benchmark | Not started |
@@ -33,6 +33,7 @@ Order matters: the path that replaces an existing WAF (M1 to M5) comes before th
 
 Scope: `arkgate-engine`, `arkgate-config`, `arkgate-policy`, and the CLI commands `check`, `test`, and `explain`. No network code.
 
+- [x] The Cargo workspace, crate skeletons, and contracts are merged
 - [ ] The three example policies in the design compile and pass their embedded tests
 - [ ] Each example produces the same compiled hash from KDL, JSON, and TOML
 - [ ] The golden corpus of valid and invalid configurations passes

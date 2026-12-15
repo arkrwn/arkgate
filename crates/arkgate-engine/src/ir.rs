@@ -1,0 +1,368 @@
+// contract
+
+//! The compiled policy representation.
+//!
+//! This is the contract between the policy compiler and the engine. It is
+//! plain data: every value is already validated and in its final form, and
+//! nothing here is parsed per request. Its canonical JSON serialization is
+//! what the policy hash is computed over.
+
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+
+use crate::decision::{Action, Mode, ReasonCode};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledPolicy {
+    /// Version of the configuration schema this policy was compiled from.
+    pub schema_version: u32,
+    pub trust: Vec<Ingress>,
+    /// Routes in match order. The first matching route wins.
+    pub routes: Vec<Route>,
+    /// Rules that apply to every request, evaluated before route rules.
+    pub rules: Vec<Rule>,
+    pub exceptions: Vec<Exception>,
+}
+
+/// A peer that is allowed to state the client address.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ingress {
+    pub id: String,
+    pub peer_cidrs: Vec<IpNet>,
+    pub mtls_required: bool,
+    pub client_ip: ClientIpSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "type")]
+pub enum ClientIpSource {
+    /// A single-value header such as `cf-connecting-ip`. Lowercase.
+    Header { name: String },
+    /// `x-forwarded-for`, read from the right, skipping this many trusted hops.
+    ForwardedFor { trusted_hops: u8 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Route {
+    pub id: String,
+    pub matcher: RouteMatch,
+    pub upstream: String,
+    pub on_engine_error: FailPolicy,
+    pub body: Option<BodyPolicy>,
+    pub rules: Vec<Rule>,
+    pub rate_limits: Vec<RateLimit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteMatch {
+    /// Lowercase host, or `None` for any host.
+    pub host: Option<String>,
+    /// Uppercase methods, or empty for any method.
+    pub methods: Vec<String>,
+    pub path: PathMatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "type", content = "value")]
+pub enum PathMatch {
+    Any,
+    Exact(String),
+    Prefix(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FailPolicy {
+    FailOpen,
+    FailClosed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BodyPolicy {
+    /// Media type without parameters, lowercase.
+    pub content_type: String,
+    pub max_bytes: u64,
+    pub max_depth: u16,
+    pub max_inspect_ms: u32,
+    pub on_oversize: BodyFailure,
+    pub on_unparseable: BodyFailure,
+    pub schema: Option<Schema>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "type")]
+pub enum BodyFailure {
+    Block {
+        status: u16,
+    },
+    /// Forward without body inspection.
+    Pass,
+}
+
+/// The supported subset of JSON Schema, already resolved and bounded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "type")]
+pub enum Schema {
+    Any,
+    Null,
+    Boolean,
+    Number {
+        minimum: Option<f64>,
+        maximum: Option<f64>,
+        integer: bool,
+    },
+    String {
+        min_length: Option<u32>,
+        max_length: Option<u32>,
+        pattern: Option<Pattern>,
+        one_of: Vec<String>,
+    },
+    Array {
+        items: Box<Schema>,
+        max_items: Option<u32>,
+    },
+    Object {
+        properties: Vec<(String, Schema)>,
+        required: Vec<String>,
+        additional_properties: bool,
+    },
+}
+
+/// A regular expression source. The engine compiles it once when it is built.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pattern {
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rule {
+    pub id: String,
+    pub mode: Mode,
+    pub when: Condition,
+    pub action: Action,
+    pub reason: ReasonCode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "type", content = "value")]
+pub enum Condition {
+    /// True when every child is true. An empty list is true.
+    All(Vec<Condition>),
+    /// True when at least one child is true. An empty list is false.
+    Any(Vec<Condition>),
+    Not(Box<Condition>),
+    Test(Predicate),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "field")]
+pub enum Predicate {
+    Ip {
+        cidrs: Vec<IpNet>,
+    },
+    /// Uppercase ISO 3166-1 alpha-2 codes. Unknown country never matches.
+    Country {
+        codes: Vec<String>,
+    },
+    /// Unknown ASN never matches.
+    Asn {
+        numbers: Vec<u32>,
+    },
+    Host {
+        matcher: StrMatch,
+    },
+    Path {
+        matcher: StrMatch,
+    },
+    /// Uppercase methods.
+    Method {
+        methods: Vec<String>,
+    },
+    /// Lowercase header name.
+    Header {
+        name: String,
+        matcher: ValueMatch,
+    },
+    Query {
+        name: String,
+        matcher: ValueMatch,
+    },
+    /// A value addressed by an RFC 6901 JSON Pointer in a JSON body.
+    Json {
+        pointer: String,
+        matcher: JsonMatch,
+    },
+    /// True when any of these keys appears at any depth of a JSON body.
+    JsonKeyAnywhere {
+        keys: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "op", content = "value")]
+pub enum StrMatch {
+    Exact(String),
+    Prefix(String),
+    Suffix(String),
+    Contains(String),
+    Regex(Pattern),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "op", content = "value")]
+pub enum ValueMatch {
+    Absent,
+    Present,
+    /// True when any value of the header or parameter matches.
+    Value(StrMatch),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "op", content = "value")]
+pub enum JsonMatch {
+    Absent,
+    Present,
+    /// True when the value is a string or number equal to one of these.
+    In(Vec<JsonScalar>),
+    Gt(f64),
+    Lt(f64),
+    /// True when the value is a string that matches.
+    Str(StrMatch),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum JsonScalar {
+    Bool(bool),
+    Number(f64),
+    String(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RateLimit {
+    pub id: String,
+    pub mode: Mode,
+    /// Parts joined to form the counter key. Never empty.
+    pub key: Vec<KeyPart>,
+    pub limit: u32,
+    pub per_ms: u64,
+    pub burst: u32,
+    pub scope: LimitScope,
+    pub on_store_error: StoreErrorPolicy,
+    pub action: Action,
+    pub reason: ReasonCode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "type")]
+pub enum KeyPart {
+    ClientIp,
+    /// The client address truncated to a prefix length for its family.
+    ClientPrefix {
+        v4: u8,
+        v6: u8,
+    },
+    Host,
+    Method,
+    Header {
+        name: String,
+    },
+    /// A JSON body value addressed by a JSON Pointer.
+    Json {
+        pointer: String,
+        lowercase: bool,
+        hash: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LimitScope {
+    Local,
+    Global,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StoreErrorPolicy {
+    /// Keep limiting locally with the limit divided by the last known replica count.
+    Local,
+    /// Keep limiting locally with the full limit on each replica.
+    LocalFull,
+}
+
+/// A narrow, expiring exemption from one rule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Exception {
+    pub id: String,
+    /// Identifier of the rule this exception applies to.
+    pub rule: String,
+    pub when: Condition,
+    /// Unix time in seconds after which the exception no longer applies.
+    pub expires_at: u64,
+    pub owner: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_round_trips_through_json() {
+        let policy = CompiledPolicy {
+            schema_version: 1,
+            trust: vec![Ingress {
+                id: "edge".into(),
+                peer_cidrs: vec!["192.0.2.0/24".parse().unwrap()],
+                mtls_required: true,
+                client_ip: ClientIpSource::Header {
+                    name: "cf-connecting-ip".into(),
+                },
+            }],
+            routes: vec![Route {
+                id: "login".into(),
+                matcher: RouteMatch {
+                    host: Some("api.example.com".into()),
+                    methods: vec!["POST".into()],
+                    path: PathMatch::Exact("/v1/auth/login".into()),
+                },
+                upstream: "krakend".into(),
+                on_engine_error: FailPolicy::FailClosed,
+                body: None,
+                rules: vec![Rule {
+                    id: "no-script".into(),
+                    mode: Mode::Enforce,
+                    when: Condition::Any(vec![
+                        Condition::Test(Predicate::JsonKeyAnywhere {
+                            keys: vec!["script".into()],
+                        }),
+                        Condition::Not(Box::new(Condition::Test(Predicate::Json {
+                            pointer: "/query/type".into(),
+                            matcher: JsonMatch::In(vec![JsonScalar::String("match".into())]),
+                        }))),
+                    ]),
+                    action: Action::Block { status: 422 },
+                    reason: ReasonCode::new("ES_FORBIDDEN_KEY").unwrap(),
+                }],
+                rate_limits: vec![RateLimit {
+                    id: "login-per-ip".into(),
+                    mode: Mode::Enforce,
+                    key: vec![KeyPart::ClientIp],
+                    limit: 10,
+                    per_ms: 60_000,
+                    burst: 5,
+                    scope: LimitScope::Global,
+                    on_store_error: StoreErrorPolicy::Local,
+                    action: Action::Block { status: 429 },
+                    reason: ReasonCode::new("RL_LOGIN_IP").unwrap(),
+                }],
+            }],
+            rules: Vec::new(),
+            exceptions: Vec::new(),
+        };
+
+        let json = serde_json::to_string(&policy).unwrap();
+        let back: CompiledPolicy = serde_json::from_str(&json).unwrap();
+        assert_eq!(policy, back);
+    }
+}
