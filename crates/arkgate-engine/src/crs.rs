@@ -267,9 +267,15 @@ struct PreparedLink {
     collect: bool,
     /// Position of the transformation list among the distinct lists of the program.
     pipeline: usize,
-    /// Position of the target list among the distinct lists of the program,
-    /// when one pass over all values can rule a match out.
-    screen: Option<usize>,
+    /// One pass over all values of a selector can rule a match out.
+    screen: bool,
+    /// For each included selector, its position among the distinct
+    /// combinations of a selector and the exclusions that apply to it.
+    sources: Vec<usize>,
+    /// The transformation lists whose results are tested, as a position
+    /// among the distinct lists and a length. One entry, or one per prefix
+    /// for a multi match link.
+    stages: Vec<(usize, usize)>,
 }
 
 /// Applies a transformation list, skipping steps that change nothing.
@@ -285,17 +291,19 @@ fn transformed(transforms: &[Transform], value: &[u8]) -> Vec<u8> {
 
 /// Transformed values, by address, length and transformation list.
 type Values = HashMap<(usize, usize, usize), Rc<Vec<u8>>>;
-/// Joined texts, by target list, transformation list and removed variables.
-type Joined = HashMap<(usize, usize, u64), Rc<Vec<u8>>>;
+/// Texts of all values of a selector, by selector and transformation list.
+type Lines = HashMap<(usize, usize), Rc<Vec<u8>>>;
 
 /// Work that many rules share while one message is evaluated.
 #[derive(Default)]
 struct Cache {
     /// Transformed values, by address, length and transformation list.
     values: RefCell<Values>,
-    /// All transformed values of a target list on separate lines, by target
-    /// list, transformation list and the variables that were removed.
-    joined: RefCell<Joined>,
+    /// All transformed values of one selector on separate lines, by selector
+    /// with its exclusions and transformation list.
+    lines: RefCell<Lines>,
+    /// The byte classes of each value of one selector, in visiting order.
+    summaries: RefCell<HashMap<usize, Rc<Vec<transform::Summary>>>>,
 }
 
 /// What one link of a chain hands to the next.
@@ -479,50 +487,76 @@ impl PreparedLink {
         out
     }
 
-    /// Every selected value in its transformed form, one per line.
+    /// Every value of one selector in a transformed form, one per line.
     ///
     /// An expression or phrase that matches one value also matches this
     /// text at the same place, because anchors match at every line. So no
     /// match here means no match in any value, and one pass replaces one
     /// call per value. A match here proves nothing and the values are then
-    /// tested one by one.
-    fn joined(
+    /// tested one by one. Rules that share a selector and a transformation
+    /// list share the text.
+    fn lines(
         &self,
         tx: &Transaction,
-        targets: usize,
-        removed: &[Variable],
+        at: usize,
         cache: &Cache,
+        stage: (usize, usize),
     ) -> Rc<Vec<u8>> {
-        let mask = removed.iter().fold(0u64, |mask, v| mask | 1 << (*v as u8));
-        let key = (targets, self.pipeline, mask);
-        if let Some(known) = cache.joined.borrow().get(&key) {
+        let source = self.sources[at];
+        if let Some(known) = cache.lines.borrow().get(&(source, stage.0)) {
             return known.clone();
         }
-        let mut text = Vec::new();
-        for selector in self
-            .include
-            .iter()
-            .filter(|s| !removed.contains(&s.variable))
-        {
-            tx.any(selector.variable, |name, value| {
-                let excluded = self
-                    .exclude
-                    .iter()
-                    .any(|e| e.variable == selector.variable && e.selects(name));
-                if !excluded && selector.selects(name) {
-                    if self.transforms.iter().all(|t| t.keeps(value)) {
-                        text.extend_from_slice(value);
-                    } else {
-                        text.extend_from_slice(&transformed(&self.transforms, value));
-                    }
-                    text.push(b'\n');
+        // One pass fills every stage of this link, each from the one before.
+        let selector = &self.include[at];
+        let mut texts = vec![Vec::new(); self.stages.len()];
+        // The byte classes of each value are found once and shared by every
+        // transformation list that reads this selector.
+        let known = cache.summaries.borrow().get(&source).cloned();
+        let mut fresh = Vec::new();
+        let mut position = 0;
+        tx.any(selector.variable, |name, value| {
+            let excluded = self
+                .exclude
+                .iter()
+                .any(|e| e.variable == selector.variable && e.selects(name));
+            if excluded || !selector.selects(name) {
+                return false;
+            }
+            let mut summary = match &known {
+                Some(list) => list[position],
+                None => {
+                    fresh.push(transform::Summary::of(value));
+                    fresh[position]
                 }
-                false
-            });
+            };
+            position += 1;
+            let mut current = std::borrow::Cow::Borrowed(value);
+            let mut done = 0;
+            for (text, (_, length)) in texts.iter_mut().zip(&self.stages) {
+                for transform in &self.transforms[done..*length] {
+                    if !transform.keeps_with(summary, &current) {
+                        current = transform.apply(&current).into();
+                        summary = transform::Summary::of(&current);
+                    }
+                }
+                done = *length;
+                text.extend_from_slice(&current);
+                text.push(b'\n');
+            }
+            false
+        });
+        if known.is_none() {
+            cache.summaries.borrow_mut().insert(source, Rc::new(fresh));
         }
-        let text = Rc::new(text);
-        cache.joined.borrow_mut().insert(key, text.clone());
-        text
+        let mut wanted = None;
+        for (text, (pipeline, _)) in texts.into_iter().zip(&self.stages) {
+            let text = Rc::new(text);
+            if *pipeline == stage.0 {
+                wanted = Some(text.clone());
+            }
+            cache.lines.borrow_mut().insert((source, *pipeline), text);
+        }
+        wanted.unwrap_or_default()
     }
 
     /// Returns what this link hands on, or `None` when it does not match.
@@ -551,10 +585,14 @@ impl PreparedLink {
             found
         });
         let dynamic = dynamic.as_deref();
-        if let Some(targets) = self.screen
-            && !self
-                .test
-                .matches(&self.joined(tx, targets, &removed, cache), None)
+        // A multi match link is tested at every stage of its transformations.
+        if self.screen
+            && !self.stages.iter().any(|stage| {
+                (0..self.include.len()).any(|at| {
+                    !removed.contains(&self.include[at].variable)
+                        && self.test.matches(&self.lines(tx, at, cache, *stage), None)
+                })
+            })
         {
             return None;
         }
@@ -629,6 +667,17 @@ fn chain(links: &[PreparedLink], tx: &Transaction, forced: bool, cache: &Cache) 
     true
 }
 
+/// The position of a transformation list among the distinct lists.
+fn intern(pipelines: &mut Vec<Vec<Transform>>, transforms: &[Transform]) -> usize {
+    pipelines
+        .iter()
+        .position(|known| known == transforms)
+        .unwrap_or_else(|| {
+            pipelines.push(transforms.to_vec());
+            pipelines.len() - 1
+        })
+}
+
 /// True when one pass over all values of the link can rule a match out.
 ///
 /// That needs a plain positive expression or phrase list over message
@@ -646,7 +695,6 @@ fn screens(link: &Link) -> bool {
     };
     per_line
         && !link.negated
-        && !link.multi_match
         && link.operand_header.is_none()
         && link
             .include
@@ -662,7 +710,7 @@ fn prepare_links(
     response: bool,
     depth: u8,
     pipelines: &mut Vec<Vec<Transform>>,
-    targets: &mut Vec<(Vec<Selector>, Vec<Selector>)>,
+    targets: &mut Vec<(Selector, Vec<Selector>)>,
 ) -> Result<Vec<PreparedLink>, EngineError> {
     if links.is_empty() {
         return Err(EngineError::Rejected("CRS rule without a condition"));
@@ -719,6 +767,8 @@ fn prepare_links(
             Operator::Rx(pattern) => Test::Rx(regex(pattern)?),
             Operator::Pm(phrases) => Test::Pm(
                 AhoCorasick::builder()
+                    // The dense form trades memory for the fastest scan.
+                    .kind(Some(aho_corasick::AhoCorasickKind::DFA))
                     .ascii_case_insensitive(true)
                     .build(phrases)
                     .map_err(|_| EngineError::Rejected("CRS phrase list"))?,
@@ -741,22 +791,34 @@ fn prepare_links(
             derive: link.derive.clone(),
             operand_header: link.operand_header.as_ref().map(|n| n.as_bytes().to_vec()),
             collect,
-            screen: screens(link).then(|| {
-                let wanted = (link.include.clone(), link.exclude.clone());
-                targets
-                    .iter()
-                    .position(|known| *known == wanted)
-                    .unwrap_or_else(|| {
-                        targets.push(wanted);
-                        targets.len() - 1
-                    })
-            }),
-            pipeline: match pipelines.iter().position(|known| *known == link.transforms) {
-                Some(at) => at,
-                None => {
-                    pipelines.push(link.transforms.clone());
-                    pipelines.len() - 1
-                }
+            screen: screens(link),
+            sources: link
+                .include
+                .iter()
+                .map(|selector| {
+                    let excluded: Vec<Selector> = link
+                        .exclude
+                        .iter()
+                        .filter(|e| e.variable == selector.variable)
+                        .cloned()
+                        .collect();
+                    let wanted = (selector.clone(), excluded);
+                    targets
+                        .iter()
+                        .position(|known| *known == wanted)
+                        .unwrap_or_else(|| {
+                            targets.push(wanted);
+                            targets.len() - 1
+                        })
+                })
+                .collect(),
+            pipeline: intern(pipelines, &link.transforms),
+            stages: if link.multi_match {
+                (0..=link.transforms.len())
+                    .map(|length| (intern(pipelines, &link.transforms[..length]), length))
+                    .collect()
+            } else {
+                vec![(intern(pipelines, &link.transforms), link.transforms.len())]
             },
         });
     }
@@ -1271,6 +1333,16 @@ mod tests {
         assert_eq!(hit("z=only"), [4]);
         // Two values next to each other do not form a match together.
         assert!(hit("a=ev&b=il").is_empty());
+
+        // A multi match link is screened at every stage.
+        let mut staged = link(vec![sel(Variable::ArgsGet)], rx("^(?:A%20B|a b)$"));
+        staged.transforms = vec![Transform::UrlDecodeUni, Transform::Lowercase];
+        staged.multi_match = true;
+        let engine = program(vec![rule(5, vec![staged])]);
+        let hit = |tail: &str| ids(&engine, &request(&format!("/?{query}{tail}"), &[], None));
+        assert_eq!(hit("z=A%2520B"), [5]);
+        assert_eq!(hit("z=A+B"), [5]);
+        assert!(hit("z=A+C").is_empty());
     }
 
     #[test]
