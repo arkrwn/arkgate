@@ -18,7 +18,7 @@ const EXIT_INVALID: u8 = 1;
 const EXIT_USAGE: u8 = 2;
 
 #[derive(Debug, Parser)]
-#[command(name = "arkgate", version, about = "Arkgate policy tools")]
+#[command(name = "arkgate", version, about = "Arkgate proxy and policy tools")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -26,6 +26,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run listeners from a process file, reloading the referenced policy.
+    Serve {
+        file: PathBuf,
+        /// Use all for local development with the file compiler. No admin API is started.
+        #[arg(long,default_value="proxy",value_parser=["proxy","all"])]
+        role: String,
+    },
     /// Validate and compile a policy file.
     Check { file: PathBuf },
     /// Compile a policy file and run its embedded tests.
@@ -40,6 +47,7 @@ struct Failed(u8);
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
+        Command::Serve { file, role } => serve(file, role),
         Command::Check { file } => check(file),
         Command::Test { file } => test(file),
         Command::Explain { file } => explain(file),
@@ -48,6 +56,21 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failed(code)) => ExitCode::from(code),
     }
+}
+
+fn serve(file: &Path, role: &str) -> Result<(), Failed> {
+    // Parser errors may contain fragments of the input. Keep them out of logs.
+    let config = arkgate_proxy::config::Config::load(file).map_err(|_| {
+        eprintln!("error: cannot load process configuration");
+        Failed(EXIT_USAGE)
+    })?;
+    if role == "all" {
+        eprintln!("development mode: local file policy compiler and proxy enabled");
+    }
+    arkgate_proxy::service::serve(config).map_err(|_| {
+        eprintln!("error: proxy startup failed, check policy, state directory and TLS settings");
+        Failed(EXIT_INVALID)
+    })
 }
 
 fn check(file: &Path) -> Result<(), Failed> {
