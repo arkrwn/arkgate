@@ -1,1 +1,117 @@
+use crate::AuditRecord;
+use pingora::{apps::http_app::ServeHttp, protocols::http::ServerSession};
+use prometheus::{
+    Encoder, Histogram, HistogramOpts, IntCounterVec, IntGaugeVec, Opts, Registry, TextEncoder,
+};
 
+#[derive(Clone)]
+pub struct Metrics {
+    registry: Registry,
+    decisions: IntCounterVec,
+    dropped: IntCounterVec,
+    reloads: IntCounterVec,
+    active: IntGaugeVec,
+    engine: Histogram,
+    total: Histogram,
+}
+
+impl Metrics {
+    pub fn new() -> prometheus::Result<Self> {
+        let registry = Registry::new();
+        let decisions = IntCounterVec::new(
+            Opts::new("arkgate_decisions_total", "Request outcomes by reason"),
+            &["route", "mode", "decision", "reason"],
+        )?;
+        let dropped = IntCounterVec::new(
+            Opts::new("arkgate_audit_dropped_total", "Unwritten events"),
+            &["decision"],
+        )?;
+        let reloads = IntCounterVec::new(
+            Opts::new("arkgate_reload_total", "Policy updates"),
+            &["result"],
+        )?;
+        let active = IntGaugeVec::new(
+            Opts::new("arkgate_policy_info", "Current policy"),
+            &["version"],
+        )?;
+        let engine = Histogram::with_opts(
+            HistogramOpts::new("arkgate_engine_seconds", "Evaluation time")
+                .buckets(vec![0.00001, 0.0001, 0.001, 0.005, 0.05, 0.5]),
+        )?;
+        let total = Histogram::with_opts(HistogramOpts::new(
+            "arkgate_request_seconds",
+            "End to end request latency",
+        ))?;
+        for metric in [&decisions, &dropped, &reloads] {
+            registry.register(Box::new(metric.clone()))?
+        }
+        registry.register(Box::new(active.clone()))?;
+        registry.register(Box::new(engine.clone()))?;
+        registry.register(Box::new(total.clone()))?;
+        Ok(Self {
+            registry,
+            decisions,
+            dropped,
+            reloads,
+            active,
+            engine,
+            total,
+        })
+    }
+    pub fn reload(&self, result: &'static str, version: &str) {
+        self.reloads.with_label_values(&[result]).inc();
+        self.active.reset();
+        self.active.with_label_values(&[version]).set(1);
+    }
+    pub fn dropped(&self, decision: &'static str) {
+        self.dropped.with_label_values(&[decision]).inc();
+    }
+    pub fn record(&self, event: &AuditRecord) {
+        let mode = match event.mode {
+            crate::ListenerMode::Combined => "waf+gateway",
+            crate::ListenerMode::Gateway => "gateway",
+            crate::ListenerMode::Waf => "waf",
+        };
+        let reason = event
+            .reasons
+            .first()
+            .or(event.shadow_reasons.first())
+            .map_or("NONE", String::as_str);
+        self.decisions
+            .with_label_values(&[
+                event.route.as_deref().unwrap_or(""),
+                mode,
+                event.decision,
+                reason,
+            ])
+            .inc();
+        if event.engine_us > 0 {
+            self.engine.observe(event.engine_us as f64 / 1e6);
+        }
+        self.total.observe(event.total_us as f64 / 1e6);
+    }
+    pub fn render(&self) -> prometheus::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        TextEncoder::new().encode(&self.registry.gather(), &mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+#[async_trait::async_trait]
+impl ServeHttp for Metrics {
+    async fn response(&self, session: &mut ServerSession) -> http::Response<Vec<u8>> {
+        session.set_keepalive(None);
+        let req = session.req_header();
+        let (status, bytes) = if req.method == "GET" && req.uri.path() == "/metrics" {
+            self.render().map_or((500, vec![]), |body| (200, body))
+        } else {
+            (404, vec![])
+        };
+        http::Response::builder()
+            .status(status)
+            .header("content-type", "text/plain; version=0.0.4")
+            .header("content-length", bytes.len())
+            .body(bytes)
+            .expect("static response headers")
+    }
+}
