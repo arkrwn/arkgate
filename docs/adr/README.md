@@ -19,6 +19,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0013](0013-crs-request-enforcement.md) | Imported CRS rules run per route on requests | Accepted |
 | [0014](0014-crs-response-inspection.md) | Response rules hold the response body back | Accepted |
 | [0015](0015-refused-responses-get-a-status.md) | A refused response gets a status of its own | Accepted |
+| [0016](0016-crs-default-for-every-route.md) | A policy wide CRS setting with a per route override | Accepted |
 
 ## Template
 

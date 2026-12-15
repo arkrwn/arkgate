@@ -203,6 +203,7 @@ pub(crate) mod tests {
                     action: action(ActionKind::Block, Some(429), "RL_LOGIN_IP"),
                 }],
                 crs: None,
+                crs_off: false,
             }],
             rules: vec![Rule {
                 id: "admin-geo-ua".into(),
@@ -266,6 +267,7 @@ pub(crate) mod tests {
                 },
             }],
             crs: None,
+            crs_default: None,
         }
     }
 

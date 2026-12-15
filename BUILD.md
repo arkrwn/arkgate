@@ -97,7 +97,6 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 3. Lower the cost of CRS evaluation on large bodies. A profile after the last change shows matching itself as the largest part: expression scans, phrase scans and the two tokenizers. Candidates are a literal prefilter across rules and fewer scans per value.
 4. Start M5 with synthetic drills: shadow mode in front of a local Coraza, failure tests under load against the failure matrix, and a rollback drill.
 5. Start M5a. The web UI requirement on TLS is recorded in that section.
-6. Let a route combine a body policy with the CRS setting.
 7. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
 
 ### Remaining gaps
@@ -111,7 +110,6 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 | A request whose body is not buffered in full still gets the cut off form of a refused response | `service.rs` | See ADR 0015 |
 | Rules that depend on optional operator limits, such as argument length checks, are skipped | `import-crs` | Later |
 | The dollar quoted string search in the SQL injection tokenizer is quadratic in the worst case, as upstream. Inputs are bounded by the body limit | `sqli.rs` | M4 benchmark |
-| A route cannot combine a body policy with the CRS setting | `compile.rs` | Later |
 | A setup that differs from the stock defaults needs a new import. The importer reads defaults from the initialization rules only | `import-crs` | M5 |
 | Multipart bodies in a tolerant but ambiguous form are reported as not inspected | `multipart.rs` | By design, see ADR 0012 |
 

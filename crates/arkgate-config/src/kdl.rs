@@ -60,7 +60,11 @@ pub fn to_string(policy: &Policy) -> Result<String, ConfigError> {
         nodes.push(trust);
     }
     if let Some(path) = &policy.crs {
-        nodes.push(leaf("crs", text(path)));
+        let mut node = leaf("crs", text(path));
+        if let Some(default) = &policy.crs_default {
+            write_crs(&mut node, default);
+        }
+        nodes.push(node);
     }
     nodes.extend(policy.routes.iter().map(write_route));
     nodes.extend(policy.rules.iter().map(write_rule));
@@ -186,22 +190,10 @@ fn write_route(route: &Route) -> KdlNode {
     }
     if let Some(crs) = &route.crs {
         let mut child = KdlNode::new("crs");
-        write_mode(&mut child, crs.mode);
-        push_child(&mut child, leaf("max-bytes", int(crs.max_bytes)));
-        push_child(
-            &mut child,
-            leaf("max-inspect-time", text(&crs.max_inspect_time)),
-        );
-        push_child(
-            &mut child,
-            write_body_failure("on-incomplete", crs.on_incomplete),
-        );
-        if crs.inspect_responses {
-            let mut flag = KdlNode::new("inspect-responses");
-            flag.push(KdlEntry::new(KdlValue::Bool(true)));
-            push_child(&mut child, flag);
-        }
+        write_crs(&mut child, crs);
         push_child(&mut node, child);
+    } else if route.crs_off {
+        push_child(&mut node, leaf("crs", text("off")));
     }
     for rule in &route.rules {
         push_child(&mut node, write_rule(rule));
@@ -210,6 +202,18 @@ fn write_route(route: &Route) -> KdlNode {
         push_child(&mut node, write_rate_limit(limit));
     }
     node
+}
+
+fn write_crs(node: &mut KdlNode, crs: &Crs) {
+    write_mode(node, crs.mode);
+    push_child(node, leaf("max-bytes", int(crs.max_bytes)));
+    push_child(node, leaf("max-inspect-time", text(&crs.max_inspect_time)));
+    push_child(node, write_body_failure("on-incomplete", crs.on_incomplete));
+    if crs.inspect_responses {
+        let mut flag = KdlNode::new("inspect-responses");
+        flag.push(KdlEntry::new(KdlValue::Bool(true)));
+        push_child(node, flag);
+    }
 }
 
 fn write_body(body: &Body) -> KdlNode {
@@ -767,7 +771,13 @@ impl Reader<'_> {
                     if policy.crs.is_some() {
                         return self.at_node(node, "`crs` is set more than once");
                     }
-                    policy.crs = Some(self.single_string(node)?);
+                    let entries = self.entries(node, 1, 1, &["mode"])?;
+                    policy.crs = Some(self.string(entries.args[0])?);
+                    if node.children().is_some() {
+                        policy.crs_default = Some(self.crs(node, &entries)?);
+                    } else if !entries.props.is_empty() {
+                        return self.at_node(node, "`mode` needs a block with the CRS settings");
+                    }
                 }
                 "route" => policy.routes.push(self.route(node)?),
                 "rule" => policy.rules.push(self.rule(node)?),
@@ -857,7 +867,20 @@ impl Reader<'_> {
         for child in self.children(node)? {
             match child.name().value() {
                 "crs" => {
-                    let value = self.crs(child)?;
+                    let entries = self.entries(child, 0, 1, &["mode"])?;
+                    let value = match entries.args.first() {
+                        None => Some(self.crs(child, &entries)?),
+                        Some(arg) => {
+                            let plain = entries.props.is_empty() && child.children().is_none();
+                            if self.string(arg)? != "off" || !plain {
+                                return self.at_node(
+                                    child,
+                                    "a route `crs` takes a block of settings, or only \"off\"",
+                                );
+                            }
+                            None
+                        }
+                    };
                     self.set_once(&mut crs, child, value)?;
                 }
                 "match" => {
@@ -900,13 +923,13 @@ impl Reader<'_> {
             body,
             rules,
             rate_limits,
-            crs,
+            crs_off: matches!(crs, Some(None)),
+            crs: crs.flatten(),
         })
     }
 
-    fn crs(&self, node: &KdlNode) -> Res<Crs> {
-        let entries = self.entries(node, 0, 0, &["mode"])?;
-        let mode = self.mode(&entries)?;
+    fn crs(&self, node: &KdlNode, entries: &Entries<'_>) -> Res<Crs> {
+        let mode = self.mode(entries)?;
         let (mut max_bytes, mut max_inspect_time, mut on_incomplete) = (None, None, None);
         let mut inspect_responses = None;
         for child in self.children(node)? {
@@ -1650,7 +1673,22 @@ mod tests {
     #[test]
     fn crs_settings_round_trip_in_every_format() {
         let text = r#"schema-version 1
-crs "crs/report.json"
+crs "crs/report.json" mode="shadow" {
+    max-bytes 2048
+    max-inspect-time "10ms"
+    on-incomplete "block" status=400
+}
+route "plain" {
+    match path="/plain"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+route "exempt" {
+    match path="/exempt"
+    upstream "app"
+    on-engine-error "fail-closed"
+    crs "off"
+}
 route "app" {
     match path-prefix="/"
     upstream "app"
@@ -1675,12 +1713,16 @@ route "strict" {
 "#;
         let policy = from_str(text).unwrap();
         assert_eq!(policy.crs.as_deref(), Some("crs/report.json"));
-        let crs = policy.routes[0].crs.as_ref().unwrap();
+        let default = policy.crs_default.as_ref().unwrap();
+        assert_eq!((default.mode, default.max_bytes), (Mode::Shadow, 2048));
+        assert!(policy.routes[0].crs.is_none() && !policy.routes[0].crs_off);
+        assert!(policy.routes[1].crs.is_none() && policy.routes[1].crs_off);
+        let crs = policy.routes[2].crs.as_ref().unwrap();
         assert_eq!((crs.mode, crs.max_bytes), (Mode::Shadow, 4096));
         assert_eq!(crs.on_incomplete, BodyFailure::Pass);
         assert!(crs.inspect_responses);
-        assert!(!policy.routes[1].crs.as_ref().unwrap().inspect_responses);
-        assert_eq!(policy.routes[1].crs.as_ref().unwrap().mode, Mode::Enforce);
+        assert!(!policy.routes[3].crs.as_ref().unwrap().inspect_responses);
+        assert_eq!(policy.routes[3].crs.as_ref().unwrap().mode, Mode::Enforce);
         assert_eq!(from_str(&to_string(&policy).unwrap()), Ok(policy.clone()));
         let json = serde_json::to_string(&policy).unwrap();
         assert_eq!(serde_json::from_str::<Policy>(&json).unwrap(), policy);
@@ -1698,6 +1740,11 @@ route "strict" {
                 "extra",
             ),
             (format!("{text}crs \"again.json\"\n"), "more than once"),
+            (text.replace("crs \"off\"", "crs \"on\""), "only \"off\""),
+            (
+                text.replace("crs \"off\"", "crs \"off\" mode=\"shadow\""),
+                "only \"off\"",
+            ),
             (text.replace("mode=\"shadow\"", "mode=\"off\""), "expected"),
         ] {
             let (message, _, _) = error_of(&broken);

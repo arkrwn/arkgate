@@ -33,6 +33,7 @@ pub fn compile(policy: &m::Policy, base_dir: &Path) -> Result<CompiledPolicy, Po
     let mut c = Compiler {
         base_dir,
         diagnostics: Vec::new(),
+        crs_default: None,
     };
     let compiled = c.policy(policy);
     if c.diagnostics.is_empty() {
@@ -112,6 +113,8 @@ pub fn parse_expiry(text: &str) -> Result<u64, String> {
 struct Compiler<'a> {
     base_dir: &'a Path,
     diagnostics: Vec<Diagnostic>,
+    /// The CRS setting of routes that do not set their own.
+    crs_default: Option<ir::CrsRoute>,
 }
 
 /// What a condition may refer to in its position.
@@ -183,6 +186,13 @@ impl Compiler<'_> {
             })
             .collect();
 
+        self.crs_default = policy
+            .crs_default
+            .as_ref()
+            .map(|crs| self.crs_route(crs, "crs-default"));
+        if policy.crs.is_none() && policy.crs_default.is_some() {
+            self.error("crs-default", "the policy has no top level `crs` program");
+        }
         let routes = policy
             .routes
             .iter()
@@ -457,31 +467,35 @@ impl Compiler<'_> {
             body,
             rules,
             rate_limits,
-            crs: route.crs.as_ref().map(|crs| {
-                let crs_location = format!("{location}.crs");
-                if route.body.is_some() {
-                    self.error(
-                        &crs_location,
-                        "`body` and `crs` cannot be set on the same route",
-                    );
+            crs: match &route.crs {
+                Some(crs) => {
+                    if route.crs_off {
+                        self.error(location, "`crs` and `crs-off` cannot both be set");
+                    }
+                    Some(self.crs_route(crs, &format!("{location}.crs")))
                 }
-                if crs.max_bytes == 0 {
-                    self.error(&format!("{crs_location}.max-bytes"), "must be positive");
-                }
-                let time_location = format!("{crs_location}.max-inspect-time");
-                let inspect_ms = self.duration(&crs.max_inspect_time, &time_location);
-                ir::CrsRoute {
-                    mode: mode(crs.mode),
-                    max_bytes: crs.max_bytes,
-                    max_inspect_ms: u32::try_from(inspect_ms).unwrap_or_else(|_| {
-                        self.error(&time_location, "duration is too large");
-                        0
-                    }),
-                    on_incomplete: self
-                        .body_failure(crs.on_incomplete, &format!("{crs_location}.on-incomplete")),
-                    inspect_responses: crs.inspect_responses,
-                }
+                None if route.crs_off => None,
+                None => self.crs_default.clone(),
+            },
+        }
+    }
+
+    fn crs_route(&mut self, crs: &m::Crs, location: &str) -> ir::CrsRoute {
+        if crs.max_bytes == 0 {
+            self.error(&format!("{location}.max-bytes"), "must be positive");
+        }
+        let time_location = format!("{location}.max-inspect-time");
+        let inspect_ms = self.duration(&crs.max_inspect_time, &time_location);
+        ir::CrsRoute {
+            mode: mode(crs.mode),
+            max_bytes: crs.max_bytes,
+            max_inspect_ms: u32::try_from(inspect_ms).unwrap_or_else(|_| {
+                self.error(&time_location, "duration is too large");
+                0
             }),
+            on_incomplete: self
+                .body_failure(crs.on_incomplete, &format!("{location}.on-incomplete")),
+            inspect_responses: crs.inspect_responses,
         }
     }
 

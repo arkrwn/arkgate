@@ -276,8 +276,28 @@ the anomaly score reaches the threshold of the program. A shadow route
 records the reason and forwards the request. A request that is not fully
 inspected gets the reason `CRS_INCOMPLETE`. A response that the
 response rules reject is replaced by an empty 502 with the reason
-`CRS_RESPONSE_SCORE`. See [ADR 0015](adr/0015-refused-responses-get-a-status.md). A route cannot have both
-`body` and `crs`. JSON and TOML use the same names: `crs` at the top
-level, and `crs` with `mode`, `max-bytes`, `max-inspect-time` and
-`on-incomplete` in a route.
+`CRS_RESPONSE_SCORE`. See [ADR 0015](adr/0015-refused-responses-get-a-status.md). A route can have both `body` and `crs`. The
+body policy then decides what is buffered.
+
+To cover every route at once, give the top level entry the same block.
+It applies to each route without a `crs` setting of its own. A route
+opts out with `crs "off"`. Requests that match no route are not covered.
+
+```kdl
+crs "crs/report.json" mode="shadow" {
+    max-bytes 65536
+    max-inspect-time "50ms"
+    on-incomplete "block" status=400
+}
+
+route "health" {
+    match path="/healthz"
+    upstream "app"
+    on-engine-error "fail-open"
+    crs "off"
+}
+```
+
+JSON and TOML use `crs` for the path, `crs-default` for the policy wide
+settings, and `crs` or `crs-off` in a route.
 

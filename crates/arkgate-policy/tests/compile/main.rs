@@ -65,6 +65,7 @@ fn route(id: &str) -> Route {
         rules: Vec::new(),
         rate_limits: Vec::new(),
         crs: None,
+        crs_off: false,
     }
 }
 
@@ -746,9 +747,13 @@ fn crs_settings_are_validated() {
     assert_problem(&p, &at(""), "no top level `crs` program");
 
     p.crs = Some("crs-report.json".into());
+    // A body policy and the CRS setting can share a route.
     p.routes[0].body = Some(body());
-    assert_problem(&p, &at(""), "cannot be set on the same route");
+    assert!(compile(&p, &fixtures()).is_ok());
     p.routes[0].body = None;
+    p.routes[0].crs_off = true;
+    assert_problem(&p, &format!("routes[{id}]"), "cannot both be set");
+    p.routes[0].crs_off = false;
 
     p.routes[0].crs.as_mut().unwrap().max_bytes = 0;
     assert_problem(&p, &at(".max-bytes"), "must be positive");
@@ -770,4 +775,46 @@ fn crs_settings_are_validated() {
         p.crs = Some(path.into());
         assert_problem(&p, "crs", fragment);
     }
+}
+
+#[test]
+fn crs_default_applies_to_routes_without_their_own_setting() {
+    let mut p = policy();
+    p.crs = Some("crs-report.json".into());
+    p.crs_default = Some(crs());
+    let mut own = p.routes[0].clone();
+    own.id = "own".into();
+    own.matcher.path = Some("/own".into());
+    own.matcher.path_prefix = None;
+    own.rules.clear();
+    own.rate_limits.clear();
+    own.crs = Some(Crs {
+        mode: Mode::Enforce,
+        max_bytes: 9,
+        ..crs()
+    });
+    let mut off = own.clone();
+    off.id = "off".into();
+    off.matcher.path = Some("/off".into());
+    off.crs = None;
+    off.crs_off = true;
+    p.routes.push(own);
+    p.routes.push(off);
+    let compiled = compile(&p, &fixtures()).unwrap();
+    let setting = |at: usize| {
+        compiled.routes[at]
+            .crs
+            .as_ref()
+            .map(|c| (c.mode, c.max_bytes))
+    };
+    assert_eq!(setting(0), Some((arkgate_engine::Mode::Shadow, 4096)));
+    assert_eq!(setting(1), Some((arkgate_engine::Mode::Enforce, 9)));
+    assert_eq!(setting(2), None);
+
+    p.crs = None;
+    p.routes.truncate(1);
+    assert_problem(&p, "crs-default", "no top level `crs` program");
+    p.crs = Some("crs-report.json".into());
+    p.crs_default.as_mut().unwrap().max_bytes = 0;
+    assert_problem(&p, "crs-default.max-bytes", "must be positive");
 }
