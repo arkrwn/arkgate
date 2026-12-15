@@ -1,0 +1,6 @@
+policy "policy.kdl"
+state "/state"
+metrics "127.0.0.1:9090"
+listener bind="0.0.0.0:8443" mode="waf" fixed="app" cert="/tls/tls.crt" key="/tls/tls.key" ca="/tls/ca.crt"
+// Replace with the private address of the application.
+upstream name="app" address="192.0.2.10:8080"

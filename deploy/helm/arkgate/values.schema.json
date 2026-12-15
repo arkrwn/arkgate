@@ -1,0 +1,77 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["replicaCount", "image", "listener", "tls", "upstreams", "policy"],
+  "properties": {
+    "replicaCount": {"type": "integer", "minimum": 1},
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "tag"],
+      "properties": {
+        "repository": {"type": "string", "minLength": 1},
+        "tag": {"type": "string", "minLength": 1},
+        "pullPolicy": {"enum": ["Always", "IfNotPresent", "Never"]}
+      }
+    },
+    "imagePullSecrets": {"type": "array", "items": {"type": "object"}},
+    "listener": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["port", "mode"],
+      "properties": {
+        "port": {"type": "integer", "minimum": 1024, "maximum": 65535},
+        "mode": {"enum": ["waf", "waf+gateway", "gateway"]},
+        "fixedUpstream": {"type": "string"}
+      }
+    },
+    "tls": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["secretName"],
+      "properties": {"secretName": {"type": "string", "minLength": 1}}
+    },
+    "upstreams": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "address"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+          "address": {"type": "string", "pattern": "^[0-9a-fA-F:.\\[\\]]+:[0-9]{1,5}$"},
+          "honeypot": {"type": "boolean"}
+        }
+      }
+    },
+    "policy": {"type": "string", "minLength": 1},
+    "policyFiles": {"type": "object", "additionalProperties": {"type": "string"}},
+    "policyFilesFrom": {"type": "string"},
+    "store": {"type": "string", "pattern": "^$|^[0-9a-fA-F:.\\[\\]]+:[0-9]{1,5}$"},
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {"enum": ["ClusterIP", "NodePort", "LoadBalancer"]},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+      }
+    },
+    "resources": {"type": "object"},
+    "podDisruptionBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "minAvailable": {"type": "integer", "minimum": 0}
+      }
+    },
+    "terminationGracePeriodSeconds": {"type": "integer", "minimum": 0},
+    "podAnnotations": {"type": "object"},
+    "nodeSelector": {"type": "object"},
+    "tolerations": {"type": "array"},
+    "affinity": {"type": "object"},
+    "topologySpreadConstraints": {"type": "array"}
+  }
+}
