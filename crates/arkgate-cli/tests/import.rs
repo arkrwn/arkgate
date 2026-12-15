@@ -1,4 +1,5 @@
-use arkgate_engine::crs::{Direction, Program};
+use arkgate_engine::crs::{Program, Transaction};
+use arkgate_engine::xml::Limits;
 use std::process::Command;
 
 #[test]
@@ -40,18 +41,9 @@ fn translates_only_complete_supported_rules() {
     let program: Program = serde_json::from_value(json["program"].clone()).unwrap();
     assert_eq!(program.rules.len(), 2);
     let engine = program.prepare().unwrap();
-    assert!(
-        engine
-            .evaluate(
-                Direction::Request { method: "GET" },
-                &[("x-case".into(), "example".into())],
-                None
-            )
-            .blocked
-    );
-    assert!(
-        engine
-            .evaluate(Direction::Response, &[], Some("example"))
-            .blocked
-    );
+    let headers = [("x-case".to_string(), b"example".to_vec())];
+    let request = Transaction::request("GET", b"/", "HTTP/1.1", &headers, None, Limits::default());
+    assert!(engine.evaluate(&request).blocked);
+    let response = Transaction::response(200, &[], Some(b"example"));
+    assert!(engine.evaluate(&response).blocked);
 }

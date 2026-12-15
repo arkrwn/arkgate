@@ -1,9 +1,8 @@
 //! Conservative translation for stock CRS score weights.
 use super::{Entry, Outcome, Program, Report};
 use arkgate_engine::{
-    crs::{Rule, Target},
-    ir::{Pattern, StrMatch},
-    matcher::Matcher,
+    crs::{Key, Link, Operator, Rule, Selector, Variable},
+    ir::Pattern,
 };
 use std::{collections::HashSet, num::NonZeroU32};
 
@@ -122,15 +121,26 @@ fn translate(line: &str, entry: &mut Entry) -> Result<Rule, &'static str> {
         }
         Ok(name.to_ascii_lowercase())
     };
+    let plain = |variable| Selector {
+        variable,
+        key: None,
+        count: false,
+    };
+    let named = |variable, name: &str| {
+        header(name).map(|name| Selector {
+            key: Some(Key::Name(name)),
+            ..plain(variable)
+        })
+    };
     let (direction, target) = match (entry.phase, field.trim()) {
-        (Some(1 | 2), "REQUEST_METHOD") => ("inbound", Target::RequestMethod),
-        (Some(2), "REQUEST_BODY") => ("inbound", Target::RequestBody),
-        (Some(4), "RESPONSE_BODY") => ("outbound", Target::ResponseBody),
+        (Some(1 | 2), "REQUEST_METHOD") => ("inbound", plain(Variable::RequestMethod)),
+        (Some(2), "REQUEST_BODY") => ("inbound", plain(Variable::RequestBody)),
+        (Some(4), "RESPONSE_BODY") => ("outbound", plain(Variable::ResponseBody)),
         (Some(1 | 2), f) if f.starts_with("REQUEST_HEADERS:") => {
-            ("inbound", Target::RequestHeader(header(&f[16..])?))
+            ("inbound", named(Variable::RequestHeaders, &f[16..])?)
         }
         (Some(3 | 4), f) if f.starts_with("RESPONSE_HEADERS:") => {
-            ("outbound", Target::ResponseHeader(header(&f[17..])?))
+            ("outbound", named(Variable::ResponseHeaders, &f[17..])?)
         }
         _ => return Err("unsupported phase or target"),
     };
@@ -147,22 +157,34 @@ fn translate(line: &str, entry: &mut Entry) -> Result<Rule, &'static str> {
     if arg.contains("%{") || arg.contains('"') || !arg.is_ascii() {
         return Err("dynamic or escaped operand");
     }
-    let matcher = match kind {
-        "@streq" => StrMatch::Exact(arg.into()),
-        "@contains" => StrMatch::Contains(arg.into()),
-        "@beginsWith" => StrMatch::Prefix(arg.into()),
-        "@endsWith" => StrMatch::Suffix(arg.into()),
-        "@rx" => StrMatch::Regex(Pattern {
-            source: format!("(?-u:{arg})"),
-        }),
+    let operator = match kind {
+        "@streq" => Operator::Streq(arg.into()),
+        "@contains" => Operator::Contains(arg.into()),
+        "@beginsWith" => Operator::BeginsWith(arg.into()),
+        "@endsWith" => Operator::EndsWith(arg.into()),
+        "@rx" => Operator::Rx(Pattern { source: arg.into() }),
         _ => return Err("unsupported operator"),
     };
-    Matcher::new(&matcher).map_err(|_| "unsupported or oversized expression")?;
-    Ok(Rule {
+    let rule = Rule {
         id,
-        target,
-        matcher,
-        negated,
+        phase: entry.phase.unwrap_or_default(),
+        links: vec![Link {
+            include: vec![target],
+            exclude: vec![],
+            transforms: vec![],
+            operator,
+            negated,
+            multi_match: false,
+        }],
         points: NonZeroU32::new(points).unwrap(),
-    })
+    };
+    let check = Program {
+        inbound: NonZeroU32::MIN,
+        outbound: NonZeroU32::MIN,
+        rules: vec![rule.clone()],
+    };
+    check
+        .prepare()
+        .map_err(|_| "unsupported or oversized expression")?;
+    Ok(rule)
 }

@@ -10,6 +10,8 @@ No release yet.
 
 ### Added
 
+- CRS rule evaluation over request collections with SecLang transformations, chained conditions, exclusions and counts
+- Offline `arkgate import-crs` for a documented CRS subset, bounded XML collections and a per-family regression inventory in CI
 - Local GCRA rate limits, automatic Retry-After on throttling, asynchronous Redis synchronization and local fallback
 - Bounded form inspection and configurable key limits for JSON and form data
 - Route JWT verification with rotating local JWKS and issuer-specific RS256 validation
