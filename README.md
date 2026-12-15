@@ -2,7 +2,28 @@
 
 Arkgate is an open source web application firewall and gateway written in Rust on top of [Pingora](https://github.com/cloudflare/pingora). It is designed to run as a standalone middleware in front of any HTTP backend, with or without a CDN or another gateway around it.
 
-> **Project status: design phase.** There is no runnable code yet. The architecture is described in [DESIGN.md](DESIGN.md) and the work is tracked in [BUILD.md](BUILD.md). Do not plan a deployment around this repository until a release exists.
+> **Project status: early development.** The policy tooling works: you can write a policy, validate it, and run its embedded tests. There is no proxy yet, so Arkgate cannot filter traffic. Do not plan a deployment around this repository until a release exists. Progress is tracked in [BUILD.md](BUILD.md).
+
+## Try the policy tooling
+
+You need a recent stable Rust toolchain.
+
+```bash
+git clone https://github.com/arkrwn/arkgate.git
+cd arkgate
+cargo build --release
+
+# Validate a policy and print its hash
+./target/release/arkgate check examples/search.kdl
+
+# Run the tests embedded in the policy
+./target/release/arkgate test examples/search.kdl
+
+# Print the compiled policy as JSON
+./target/release/arkgate explain examples/search.kdl
+```
+
+The same policy can be written in KDL, JSON, or TOML and compiles to the same hash. See [examples/](examples/) and [docs/config-kdl.md](docs/config-kdl.md).
 
 ## Why Arkgate
 
@@ -14,7 +35,7 @@ Arkgate is an open source web application firewall and gateway written in Rust o
 
 ## Features and capabilities
 
-Everything in this section is planned work. Nothing here is implemented yet. The milestone that delivers each group is listed in [BUILD.md](BUILD.md).
+This section lists what Arkgate is being built to do. Most of it is not implemented yet. [BUILD.md](BUILD.md) shows what exists today and which milestone delivers each group.
 
 ### Inline decisions
 
@@ -128,7 +149,7 @@ Everything in this section is planned work. Nothing here is implemented yet. The
 
 ## Configuration preview
 
-The syntax below is a proposal from the design document and may change before the first release.
+This is part of [examples/auth-login.kdl](examples/auth-login.kdl). The syntax may still change before the first release.
 
 ```kdl
 route "auth-login" {
@@ -136,8 +157,15 @@ route "auth-login" {
     upstream "krakend"
     on-engine-error "fail-closed"
 
-    rate-limit "login-per-ip" mode="enforce" {
-        key "client.ip"
+    body content-type="application/json" {
+        max-bytes 8192
+        max-inspect-time "5ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+
+    rate-limit "login-per-ip" {
+        key "client-ip"
         limit 10 per="1m" burst=5
         scope "global"
         on-store-error "local"
@@ -163,6 +191,8 @@ This project makes no performance claim and no OWASP CRS compatibility claim unt
 | --- | --- |
 | [DESIGN.md](DESIGN.md) | Architecture, trade-offs, failure matrix, and decision log (written in Indonesian) |
 | [BUILD.md](BUILD.md) | Milestones and acceptance criteria |
+| [docs/config-kdl.md](docs/config-kdl.md) | Policy configuration reference for KDL |
+| [examples/](examples/) | Example policies in KDL, JSON, and TOML |
 | [docs/adr/](docs/adr/) | Architecture decision records |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Branching, commits, pull requests, and release rules |
 | [AGENTS.md](AGENTS.md) | Task workflow for automated contributors and the captain's merge rules |
@@ -172,7 +202,7 @@ This project makes no performance claim and no OWASP CRS compatibility claim unt
 
 ## Contributing
 
-Contributions are welcome once the first milestone lands. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Design changes go through an architecture decision record.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Design changes go through an architecture decision record.
 
 ## Security
 
