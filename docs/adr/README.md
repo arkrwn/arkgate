@@ -21,6 +21,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0015](0015-refused-responses-get-a-status.md) | A refused response gets a status of its own | Accepted |
 | [0016](0016-crs-default-for-every-route.md) | A policy wide CRS setting with a per route override | Accepted |
 | [0018](0018-inspection-workers.md) | Large requests are inspected on bounded worker threads | Accepted |
+| [0019](0019-admission-limit.md) | A limit on inspections in progress | Accepted |
 | [0017](0017-crs-gate-closed.md) | The CRS regression gate is closed for the documented subset | Accepted |
 
 ## Template

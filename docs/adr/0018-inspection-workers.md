@@ -28,12 +28,6 @@ I/O thread, because the hand over would cost more than the inspection.
   same setting with the reason `INSPECT_OVERLOAD`.
 - A panic in the engine is answered with `ENGINE_ERROR`, as before.
 
-- At most 32 requests per worker thread are being inspected at one
-  time, large or small. A request beyond that is answered before its
-  body is read, with the reason `INSPECT_OVERLOAD`. This limit was added
-  after the first overload benchmark, in which only large bodies were
-  limited and small requests piled up on the I/O threads.
-
 A route that fails closed answers 503 in these cases. A route that
 fails open forwards the request without the result.
 
