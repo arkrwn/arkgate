@@ -27,6 +27,7 @@ struct Proxy {
     listener: Listener,
     live: Arc<Live>,
     audit: Audit,
+    keys: Arc<crate::auth::Keys>,
     governor: Arc<crate::limits::Governor>,
 }
 
@@ -63,6 +64,7 @@ impl ProxyHttp for Proxy {
         let inspection =
             ctx.inspection
                 .insert(Inspection::new(snapshot, mode, self.listener.ca.is_some()));
+        inspection.keys = self.keys.clone();
         inspection.governor = Some(self.governor.clone());
         let decision = inspection.inspect(s, a).await?;
         ctx.authorized = enforce::apply(
@@ -140,6 +142,7 @@ pub fn serve(config: Config) -> Startup<()> {
         &cfg.state,
         Arc::new(move |p| check.check_policy(p)),
     )?);
+    let keys = Arc::new(crate::auth::Keys::load(&cfg.jwt)?);
     let governor = Arc::new(crate::limits::Governor::new(cfg.replicas.unwrap_or(1)));
     governor.retain(live.get().engine.policy());
     let metrics = Metrics::new()?;
@@ -169,6 +172,7 @@ pub fn serve(config: Config) -> Startup<()> {
             listener: l.clone(),
             live: live.clone(),
             audit: audit.clone(),
+            keys: keys.clone(),
             governor: governor.clone(),
         };
         let bind = l.bind.to_string();
@@ -191,6 +195,7 @@ pub fn serve(config: Config) -> Startup<()> {
         .spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
+                keys.refresh();
                 let result = match live.reload() {
                     Ok(false) => continue,
                     Ok(true) => {

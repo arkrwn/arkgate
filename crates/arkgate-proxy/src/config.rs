@@ -13,6 +13,8 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub jwt: Vec<crate::auth::Issuer>,
     pub policy: PathBuf,
     pub state: PathBuf,
     pub metrics: SocketAddr,
@@ -45,6 +47,7 @@ pub struct Upstream {
 fn kdl_config(text: &str) -> Result<Config> {
     use serde_json::{Map, Value};
     let mut object = Map::new();
+    let mut jwt = Vec::new();
     let mut listeners = Vec::new();
     let mut upstreams = Vec::new();
     for node in kdl::KdlDocument::parse_v2(text)?.nodes() {
@@ -60,7 +63,11 @@ fn kdl_config(text: &str) -> Result<Config> {
             let key = entry.name().map_or("", |v| v.value());
             let value = match entry.value() {
                 kdl::KdlValue::String(s) => Value::String(s.clone()),
-                kdl::KdlValue::Integer(i) if name == "replicas" => Value::from(u32::try_from(*i)?),
+                kdl::KdlValue::Integer(i)
+                    if name == "replicas" || (name == "jwt" && key == "max_age") =>
+                {
+                    Value::from(u32::try_from(*i)?)
+                }
                 kdl::KdlValue::Bool(b) => Value::Bool(*b),
                 _ => return Err("expected string or boolean".into()),
             };
@@ -69,6 +76,7 @@ fn kdl_config(text: &str) -> Result<Config> {
             }
         }
         match name {
+            "jwt" => jwt.push(Value::Object(fields)),
             "listener" => listeners.push(Value::Object(fields)),
             "upstream" => upstreams.push(Value::Object(fields)),
             "replicas" if node.entries().len() == 1 && node.entries()[0].name().is_none() => {
@@ -91,6 +99,7 @@ fn kdl_config(text: &str) -> Result<Config> {
             _ => return Err("invalid process configuration".into()),
         }
     }
+    object.insert("jwt".into(), Value::Array(jwt));
     object.insert("listeners".into(), Value::Array(listeners));
     object.insert("upstreams".into(), Value::Array(upstreams));
     Ok(serde_json::from_value(Value::Object(object))?)
@@ -114,6 +123,9 @@ impl Config {
         )?;
         let mut config = Self::parse(format, &text)?;
         let base = path.parent().ok_or("missing base directory")?;
+        for i in &mut config.jwt {
+            i.jwks = base.join(&i.jwks);
+        }
         config.policy = base.join(config.policy);
         config.state = base.join(config.state);
         for l in &mut config.listeners {
@@ -143,6 +155,18 @@ impl Config {
             return Err(
                 "missing listeners, upstreams, file settings or local metrics address".into(),
             );
+        }
+        let mut routes = HashSet::new();
+        for i in &cfg.jwt {
+            if !routes.insert(&i.route)
+                || i.route.trim().is_empty()
+                || i.issuer.trim().is_empty()
+                || i.audience.trim().is_empty()
+                || i.jwks.as_os_str().is_empty()
+                || i.max_age == 0
+            {
+                return Err("invalid or duplicate jwt route".into());
+            }
         }
         let mut names = HashSet::new();
         let mut addresses = HashSet::from([cfg.metrics]);
@@ -188,6 +212,13 @@ impl Config {
     }
 
     pub fn check_policy(&self, p: &CompiledPolicy) -> Result<()> {
+        if self
+            .jwt
+            .iter()
+            .any(|i| !p.routes.iter().any(|r| r.id == i.route))
+        {
+            return Err("unknown jwt route".into());
+        }
         if self.listeners.iter().any(|l| l.mode != ListenerMode::Waf)
             && p.routes
                 .iter()
@@ -229,6 +260,7 @@ mod tests {
     use super::*;
     const KDL: &str = r#"policy "policy.kdl"
 state "snapshots"
+jwt route="orders" issuer="https://id.example" audience="api" jwks="keys.json" algorithm="RS256" max_age=600
 metrics "127.0.0.1:9000"
 listener bind="127.0.0.1:8080" mode="waf" fixed="app"
 upstream name="app" address="192.0.2.1:80" honeypot=#false

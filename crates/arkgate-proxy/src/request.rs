@@ -16,6 +16,7 @@ static BUFFERS: Semaphore = Semaphore::const_new(512);
 
 pub struct Inspection {
     pub snapshot: Arc<Snapshot>,
+    pub keys: Arc<crate::auth::Keys>,
     pub governor: Option<Arc<crate::limits::Governor>>,
     pub retry_after: OnceLock<u64>,
     mode: ListenerMode,
@@ -44,6 +45,7 @@ impl Inspection {
     pub fn new(snapshot: Arc<Snapshot>, mode: ListenerMode, verified: bool) -> Self {
         Self {
             snapshot,
+            keys: Arc::default(),
             governor: None,
             retry_after: OnceLock::new(),
             mode,
@@ -77,6 +79,16 @@ impl Adapter for Inspection {
         let route = engine.route(req.method.as_str(), &target.host, &target.path);
         let id = route.map(|r| r.id.clone());
         audit.route = id.clone();
+        if let Some(r) = route {
+            match self.keys.verify(&r.id, &req.headers) {
+                Err(crate::auth::Failure::Invalid) => return Ok(local(401, "JWT_INVALID", id)),
+                Err(crate::auth::Failure::Stale) if r.on_engine_error != FailPolicy::FailOpen => {
+                    return Ok(local(503, "JWKS_STALE", id));
+                }
+                Err(crate::auth::Failure::Stale) => audit.identity_discarded = true,
+                Ok(()) => {}
+            }
+        }
         if self.mode == ListenerMode::Gateway {
             return Ok(Decision::allow(id));
         }
