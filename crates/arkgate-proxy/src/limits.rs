@@ -156,6 +156,161 @@ impl Counters {
     }
 }
 
+use arc_swap::ArcSwap;
+use arkgate_engine::{
+    BodyView, CompiledPolicy, Decision, Mode, RequestView, body,
+    ir::{KeyPart, Route},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock, mpsc::SyncSender},
+    time::Instant,
+};
+
+pub struct Governor {
+    pub health: StoreHealth,
+    pub groups: ArcSwap<HashMap<String, Arc<Counters>>>,
+    pub notices: OnceLock<SyncSender<(Key, u64)>>,
+    epoch: Instant,
+}
+
+fn fingerprint(route: &str, rule: &RateLimit, values: &[String], guard: bool) -> Key {
+    let bytes = serde_json::to_vec(&(route, &rule.id, &rule.key, guard, values))
+        .expect("serializable key parts");
+    Sha256::digest(bytes).into()
+}
+
+impl Governor {
+    pub fn new(replicas: u32) -> Self {
+        Self {
+            health: StoreHealth::new(replicas),
+            groups: ArcSwap::from_pointee(HashMap::new()),
+            notices: OnceLock::new(),
+            epoch: Instant::now(),
+        }
+    }
+
+    pub fn micros(&self) -> u64 {
+        self.epoch.elapsed().as_micros() as u64
+    }
+
+    pub fn retain(&self, policy: &CompiledPolicy) {
+        self.groups.rcu(|old| {
+            let mut groups = HashMap::new();
+            for rule in policy.routes.iter().flat_map(|r| &r.rate_limits) {
+                groups.insert(
+                    rule.id.clone(),
+                    old.get(&rule.id).cloned().unwrap_or_default(),
+                );
+            }
+            groups
+        });
+    }
+
+    fn check(&self, rule: &RateLimit, key: Key) -> Option<u64> {
+        let entries = self.groups.load();
+        // A request can race the publication of a new policy. Materialize
+        // its group before admission instead of skipping the limit.
+        let group = if let Some(g) = entries.get(&rule.id) {
+            g.clone()
+        } else {
+            self.groups.rcu(|map| {
+                let mut next = (**map).clone();
+                next.entry(rule.id.clone()).or_default();
+                next
+            });
+            let Some(group) = self.groups.load().get(&rule.id).cloned() else {
+                return Some(1);
+            };
+            group
+        };
+        let now = self.micros();
+        match group.admit(rule, key, now, &self.health) {
+            Verdict::Allow => None,
+            Verdict::Deny { retry_us, fresh } => {
+                if fresh
+                    && rule.scope == LimitScope::Global
+                    && let Some(tx) = self.notices.get()
+                {
+                    let _ = tx.try_send((key, now.saturating_add(retry_us)));
+                }
+                Some(retry_us.div_ceil(1_000_000))
+            }
+        }
+    }
+
+    pub fn enforce(&self, r: &Route, v: &RequestView<'_>, d: &mut Decision) -> Option<u64> {
+        if d.stops_request() {
+            return None;
+        }
+        let parsed = std::cell::LazyCell::new(|| {
+            if let BodyView::Bytes { content_type, data } = v.body {
+                body::parse(r.body.as_ref()?, content_type, data).ok()?.ok()
+            } else {
+                None
+            }
+        });
+        for rule in &r.rate_limits {
+            // Client-controlled values add a stricter bucket. They cannot
+            // replace the stable client budget, even when missing or rotated.
+            let untrusted = rule.key.iter().any(|k| {
+                matches!(
+                    k,
+                    KeyPart::Header { .. } | KeyPart::Json { .. } | KeyPart::Host | KeyPart::Method
+                )
+            });
+            let guard =
+                untrusted.then(|| fingerprint(&r.id, rule, &[v.client.ip.to_string()], true));
+            let denied = guard.and_then(|key| self.check(rule, key)).or_else(|| {
+                let parts = rule
+                    .key
+                    .iter()
+                    .map(|part| match part {
+                        KeyPart::ClientIp => Some(v.client.ip.to_string()),
+                        KeyPart::ClientPrefix { v4, v6 } => {
+                            let ip = v.client.ip;
+                            Some(
+                                ipnet::IpNet::new(ip, if ip.is_ipv4() { *v4 } else { *v6 })
+                                    .ok()?
+                                    .trunc()
+                                    .to_string(),
+                            )
+                        }
+                        KeyPart::Host => Some(v.host.to_ascii_lowercase()),
+                        KeyPart::Method => Some(v.method.to_ascii_uppercase()),
+                        KeyPart::Header { name } => Some(v.header(name)?.to_owned()),
+                        KeyPart::Json {
+                            pointer, lowercase, ..
+                        } => {
+                            let value = parsed.as_ref()?.pointer(pointer)?;
+                            let text = value
+                                .as_str()
+                                .map_or_else(|| value.to_string(), str::to_owned);
+                            Some(if *lowercase {
+                                text.to_lowercase()
+                            } else {
+                                text
+                            })
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                self.check(rule, fingerprint(&r.id, rule, &parts, false))
+            });
+            if let Some(retry) = denied {
+                d.matched.push(rule.id.clone());
+                if rule.mode == Mode::Shadow {
+                    d.shadow_reasons.push(rule.reason.clone());
+                } else {
+                    d.action = rule.action.clone();
+                    d.reasons.push(rule.reason.clone());
+                    return Some(retry);
+                }
+            }
+        }
+        None
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -32,6 +32,25 @@ rule "trap" {
     when { path exact="/trap" }
     action "divert" to="trap" strip-credentials=#true reason="DECOY"
 }
+route "limited" {
+    match path="/limited"
+    upstream "app"
+    on-engine-error "fail-closed"
+    rate-limit "audit-only" mode="shadow" {
+        key "client-ip"
+        limit 1 per="1m"
+        scope "local"
+        on-store-error "local"
+        action "block" status=429 reason="SHADOW_LIMIT"
+    }
+    rate-limit "user" {
+        key "header" "X-Case"
+        limit 1 per="1m" burst=1
+        scope "local"
+        on-store-error "local"
+        action "block" status=429 reason="CLIENT_LIMIT"
+    }
+}
 route "api" {
     match path-prefix="/"
     upstream "app"
@@ -299,6 +318,21 @@ upstream name="trap" address="{}" honeypot=#true
                 .all(|v| v.starts_with("POST /trap ") && !v.contains(MARK))
         );
     }
+    let time = Instant::now();
+    for id in ["first", "second"] {
+        assert_eq!(status(&request(waf, id, "/limited", "")), 200);
+    }
+    let denied = request(combined, "rotated", "/limited", "");
+    assert_eq!(status(&denied), 429);
+    assert!(time.elapsed() < Duration::from_secs(1));
+    assert!(denied.to_ascii_lowercase().contains("retry-after: "));
+    assert!(
+        !app.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|raw| raw.contains("rotated"))
+    );
     let replacement = POLICY.replace("/deny\" }", "/updated\" }");
     thread::scope(|scope| {
         for _ in 0..4 {
@@ -313,6 +347,7 @@ upstream name="trap" address="{}" honeypot=#true
         fs::rename(root.join("new"), &policy).unwrap();
         eventually(|| status(&request(waf, "update", "/updated", "")) == 403);
     });
+    assert_eq!(status(&request(waf, "after-reload", "/limited", "")), 429);
     fs::write(&policy, "invalid SYNTHETIC_CANARY").unwrap();
     eventually(|| scrape(metrics).contains("result=\"failure\""));
     assert_eq!(status(&request(waf, "still-active", "/updated", "")), 403);
@@ -336,6 +371,7 @@ upstream name="trap" address="{}" honeypot=#true
             assert!(text.contains("INVALID_HTTP"));
             assert!(text.contains("DENY_BODY"));
             assert!(text.contains("WATCH"));
+            assert!(text.contains("SHADOW_LIMIT"));
         }
     }
 }
