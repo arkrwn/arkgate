@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/crs.yml'
       - 'scripts/crs-report.py'
+      - 'scripts/crs-replay.py'
       - 'tools/coraza-diff/**'
       - 'crates/**'
       - 'Cargo.lock'
@@ -41,6 +42,7 @@ jobs:
           git -C corpus rev-parse HEAD > reports/revision.txt
           target/debug/arkgate import-crs --xml-attributes corpus/rules/*.conf > reports/import.json
           .venv/bin/python scripts/crs-report.py
+          .venv/bin/python scripts/crs-replay.py
           cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
