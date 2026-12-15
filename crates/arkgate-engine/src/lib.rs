@@ -19,6 +19,7 @@ pub mod multipart;
 pub mod normalize;
 pub mod request;
 pub mod xml;
+pub mod xss;
 
 pub use decision::{Action, Decision, Mode, ReasonCode};
 pub use error::EngineError;
