@@ -10,6 +10,7 @@ No release yet.
 
 ### Added
 
+- CRS chains that read matched values, captures, setup defaults and request headers, with rules evaluated in phase order
 - CRS import of mixed target rules, chains, phrase files and control rules that skip rules or remove targets, with an opt-in for XML attribute inspection
 - CRS rule evaluation over request collections with SecLang transformations, chained conditions, exclusions and counts
 - Offline `arkgate import-crs` for a documented CRS subset, bounded XML collections and a per-family regression inventory in CI

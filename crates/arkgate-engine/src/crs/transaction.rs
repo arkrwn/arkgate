@@ -27,7 +27,10 @@ pub struct Transaction {
     line: Vec<u8>,
     status: Vec<u8>,
     body: Option<Vec<u8>>,
+    /// A body that a parser consumed. Rules see it only when one forces it.
+    hidden: Option<Vec<u8>>,
     processor: &'static str,
+    body_length: usize,
     headers: Vec<Item>,
     cookies: Vec<Item>,
     args_get: Vec<Item>,
@@ -193,6 +196,7 @@ impl Transaction {
         } else {
             ""
         };
+        self.body_length = body.len();
         if body.is_empty() {
             return;
         }
@@ -201,24 +205,33 @@ impl Transaction {
                 self.args_post = form_pairs(body);
                 self.body = Some(body.to_vec());
             }
-            "MULTIPART" => self.incomplete = Some("multipart body"),
-            "XML" => match xml::parse(body, limits) {
-                Ok(found) => {
-                    let wrap = |values: Vec<String>| {
-                        values
-                            .into_iter()
-                            .map(|v| item(b"", v.as_bytes()))
-                            .collect()
-                    };
-                    self.xml_text = wrap(found.text);
-                    self.xml_attributes = wrap(found.attributes);
+            "MULTIPART" => {
+                self.hidden = Some(body.to_vec());
+                self.incomplete = Some("multipart body");
+            }
+            "XML" => {
+                self.hidden = Some(body.to_vec());
+                match xml::parse(body, limits) {
+                    Ok(found) => {
+                        let wrap = |values: Vec<String>| {
+                            values
+                                .into_iter()
+                                .map(|v| item(b"", v.as_bytes()))
+                                .collect()
+                        };
+                        self.xml_text = wrap(found.text);
+                        self.xml_attributes = wrap(found.attributes);
+                    }
+                    Err(_) => self.incomplete = Some("XML body outside parser limits"),
                 }
-                Err(_) => self.incomplete = Some("XML body outside parser limits"),
-            },
-            "JSON" => match serde_json::from_slice::<serde_json::Value>(body) {
-                Ok(value) => json_pairs("json".into(), &value, &mut self.args_post),
-                Err(_) => self.incomplete = Some("unparseable JSON body"),
-            },
+            }
+            "JSON" => {
+                self.hidden = Some(body.to_vec());
+                match serde_json::from_slice::<serde_json::Value>(body) {
+                    Ok(value) => json_pairs("json".into(), &value, &mut self.args_post),
+                    Err(_) => self.incomplete = Some("unparseable JSON body"),
+                }
+            }
             _ => self.body = Some(body.to_vec()),
         }
     }
@@ -236,6 +249,11 @@ impl Transaction {
 
     pub fn is_response(&self) -> bool {
         self.response
+    }
+
+    /// The raw bytes of a body that was handed to a parser.
+    pub fn hidden_body(&self) -> Option<&[u8]> {
+        self.hidden.as_deref()
     }
 
     /// Why part of the message could not be inspected, if any.
@@ -270,6 +288,9 @@ impl Transaction {
             XmlText => values(&self.xml_text),
             XmlAttributes => values(&self.xml_attributes),
             ReqbodyProcessor => visit(b"", self.processor.as_bytes()),
+            RequestBodyLength => visit(b"", self.body_length.to_string().as_bytes()),
+            // Chain values belong to the evaluator, not to the message.
+            MatchedVars | Derived => false,
             RequestBody | ResponseBody => self.body.as_deref().is_some_and(|b| visit(b"", b)),
             RequestFilename => visit(b"", &self.filename),
             RequestBasename => {
@@ -419,6 +440,7 @@ mod tests {
         assert_eq!(values(&tx, Variable::ArgsGet), ["1"]);
         assert_eq!(values(&tx, Variable::RequestBody), ["b=%3C&c"]);
         assert_eq!(values(&tx, Variable::ReqbodyProcessor), ["URLENCODED"]);
+        assert_eq!(values(&tx, Variable::RequestBodyLength), ["7"]);
 
         let json = [("content-type", "application/json")];
         let tx = request("/", &json, Some(r#"{"a":{"b":[1,"x",null,true]},"c":"d"}"#));

@@ -8,12 +8,15 @@
 //! request becomes a condition of each rule it affects. A control rule that
 //! cannot be read causes every rule it could affect to be skipped.
 use super::{Entry, Outcome, Program, Report};
-use arkgate_engine::crs::Removal;
+use arkgate_engine::crs::{Piece, Removal};
 use arkgate_engine::{
     crs::{Key, Link, Operator, Rule, Selector, Transform, Variable},
     ir::Pattern,
 };
-use std::{collections::HashSet, num::NonZeroU32};
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU32,
+};
 
 /// Category counters that stock CRS only reads when it writes a log line.
 const REPORTING_SCORES: [&str; 8] = [
@@ -60,6 +63,18 @@ const BUILT_IN: [u32; 4] = [901340, 901350, 901360, 901370];
 
 /// Control rules that exempt a web server's own loopback probes.
 const NOT_CARRIED: [u32; 2] = [905100, 905110];
+
+/// The setup value whose default list two built in rules extend at run time.
+const CONTENT_TYPES: &str = "allowed_request_content_type";
+
+/// What the importer has learned from earlier directives.
+struct Context<'a> {
+    data: &'a dyn Fn(&str) -> Option<String>,
+    /// Default setup values by lowercase name, from the initialization rules.
+    settings: &'a HashMap<String, String>,
+    /// Requests whose media type the built in rules add to the allowed list.
+    exemptions: &'a [Vec<Link>],
+}
 
 /// What a control rule does to the rules it covers.
 #[derive(Clone)]
@@ -127,7 +142,7 @@ fn control(
     phase: u8,
     chain: &[Statement],
     options: Options,
-    data: &dyn Fn(&str) -> Option<String>,
+    ctx: &Context,
     controls: &mut Vec<Control>,
 ) -> String {
     // A control rule inside a skipped range may itself not run.
@@ -155,8 +170,7 @@ fn control(
         _ if uncertain => Effect::Unknown,
         Some(true) => Effect::Always,
         None => {
-            let links: Result<Vec<Link>, String> =
-                chain.iter().map(|s| link(s, phase, data)).collect();
+            let links = conditions(chain, phase, ctx);
             let plain = chain.iter().flat_map(|s| &s.actions).all(|(name, _)| {
                 matches!(
                     name.as_str(),
@@ -288,6 +302,8 @@ pub fn compile(
     };
     let mut seen = HashSet::new();
     let mut controls: Vec<Control> = Vec::new();
+    let mut settings: HashMap<String, String> = HashMap::new();
+    let mut exemptions: Vec<Vec<Link>> = Vec::new();
     for (name, text) in files {
         let entry = |line, id, phase, outcome| Entry {
             file: name.clone(),
@@ -356,11 +372,44 @@ pub fn compile(
             };
             let effective = phase.unwrap_or(2);
             let before = controls.len();
+            // `&TX:name "@eq 0"` with `setvar:tx.name=value` sets a default.
+            if let [only] = rule.as_slice()
+                && let Some(name) = only.variables.strip_prefix("&TX:")
+                && only.operator == "@eq 0"
+            {
+                for (action, value) in &only.actions {
+                    if let Some((target, default)) = value.split_once('=')
+                        && action == "setvar"
+                        && target.eq_ignore_ascii_case(&format!("tx.{name}"))
+                        && !default.contains("%{")
+                    {
+                        settings.insert(name.to_ascii_lowercase(), default.to_string());
+                    }
+                }
+            }
+            let load = |file: &str| data(name, file);
+            let ctx = Context {
+                data: &load,
+                settings: &settings,
+                exemptions: &exemptions,
+            };
+            // Two built in rules extend the allowed media types for a request.
+            if matches!(id.get(), 901360 | 901370)
+                && let Ok(links) = conditions(&rule, effective, &ctx)
+            {
+                let outcome = Outcome::Control {
+                    effect: "carried by the transaction builder".into(),
+                };
+                report
+                    .entries
+                    .push(entry(head.line, Some(id), phase, outcome));
+                exemptions.push(links);
+                continue;
+            }
             let acts = |name: &str| rule.iter().any(|s| s.has(name));
             let controlling = acts("ctl") || acts("skip") || acts("skipAfter");
             let outcome = if controlling && !head.has("block") {
-                let load = |file: &str| data(name, file);
-                let effect = control(id.get(), effective, &rule, options, &load, &mut controls);
+                let effect = control(id.get(), effective, &rule, options, &ctx, &mut controls);
                 Outcome::Control { effect }
             } else {
                 let tags: Vec<&str> = head
@@ -369,7 +418,7 @@ pub fn compile(
                     .filter(|(name, _)| name == "tag")
                     .map(|(_, value)| value.as_str())
                     .collect();
-                let result = translate(id, phase, &rule, &|file| data(name, file))
+                let result = translate(id, phase, &rule, &ctx)
                     .and_then(|rule| constrain(rule, &tags, &controls));
                 if controlling {
                     // A scoring rule that also skips later rules when it matches.
@@ -532,6 +581,7 @@ fn variable(name: &str) -> Option<Variable> {
         "QUERY_STRING" => Variable::QueryString,
         "REQUEST_BODY" => Variable::RequestBody,
         "REQBODY_PROCESSOR" => Variable::ReqbodyProcessor,
+        "REQUEST_BODY_LENGTH" => Variable::RequestBodyLength,
         "RESPONSE_STATUS" => Variable::ResponseStatus,
         "RESPONSE_HEADERS" => Variable::ResponseHeaders,
         "RESPONSE_BODY" => Variable::ResponseBody,
@@ -653,7 +703,17 @@ fn byte_ranges(operand: &str) -> Result<Vec<(u8, u8)>, String> {
         .collect()
 }
 
-fn operator(text: &str, data: &dyn Fn(&str) -> Option<String>) -> Result<(bool, Operator), String> {
+/// A parsed operator with what its operand needed.
+struct Operand {
+    negated: bool,
+    operator: Operator,
+    /// The operand is the value of this request header.
+    header: Option<String>,
+    /// The operand used the allowed media type list.
+    content_types: bool,
+}
+
+fn operator(text: &str, ctx: &Context) -> Result<Operand, String> {
     let (negated, text) = match text.strip_prefix('!') {
         Some(rest) => (true, rest),
         None => (false, text),
@@ -663,16 +723,37 @@ fn operator(text: &str, data: &dyn Fn(&str) -> Option<String>) -> Result<(bool, 
     } else {
         ("@rx", text)
     };
-    if operand.contains("%{") {
-        return Err("macro in operand".into());
+    // A header macro must be the whole operand. Setup macros expand in place.
+    let lower = operand.to_ascii_lowercase();
+    let header = lower
+        .strip_prefix("%{request_headers.")
+        .and_then(|rest| rest.strip_suffix('}'))
+        .filter(|name| !name.is_empty() && !name.contains(['%', '{', '}']))
+        .map(str::to_string);
+    let mut expanded = String::new();
+    let mut content_types = false;
+    let mut rest = if header.is_some() { "" } else { operand };
+    while let Some(at) = rest.find("%{") {
+        expanded.push_str(&rest[..at]);
+        let (macro_name, tail) = rest[at + 2..].split_once('}').ok_or("macro in operand")?;
+        let setting = macro_name.to_ascii_lowercase();
+        let value = setting
+            .strip_prefix("tx.")
+            .and_then(|name| ctx.settings.get(name).map(|value| (name, value)));
+        let (setting, value) = value.ok_or("macro in operand")?;
+        content_types |= setting == CONTENT_TYPES;
+        expanded.push_str(value);
+        rest = tail;
     }
+    expanded.push_str(rest);
+    let operand = expanded.as_str();
     let text = || operand.to_string();
     let found = match name {
         "@rx" => Operator::Rx(expression(operand)),
         "@pm" => Operator::Pm(operand.split_whitespace().map(Into::into).collect()),
         "@pmFromFile" | "@pmf" => {
             let file = operand.trim();
-            let content = data(file).ok_or_else(|| format!("missing phrase file {file}"))?;
+            let content = (ctx.data)(file).ok_or_else(|| format!("missing phrase file {file}"))?;
             Operator::Pm(
                 content
                     .lines()
@@ -700,7 +781,87 @@ fn operator(text: &str, data: &dyn Fn(&str) -> Option<String>) -> Result<(bool, 
     if matches!(&found, Operator::Pm(phrases) if phrases.is_empty()) {
         return Err("empty phrase list".into());
     }
-    Ok((negated, found))
+    Ok(Operand {
+        negated,
+        operator: found,
+        header,
+        content_types,
+    })
+}
+
+/// Reads `text %{tx.1} text` as literal parts and capture groups.
+fn template(text: &str) -> Option<Vec<Piece>> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("%{") {
+        if at > 0 {
+            out.push(Piece::Text(rest[..at].to_string()));
+        }
+        let (name, tail) = rest[at + 2..].split_once('}')?;
+        let digit = name
+            .to_ascii_lowercase()
+            .strip_prefix("tx.")?
+            .parse::<u8>()
+            .ok()?;
+        out.push(Piece::Group(digit));
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        out.push(Piece::Text(rest.to_string()));
+    }
+    let groups: Vec<u8> = out
+        .iter()
+        .filter_map(|piece| match piece {
+            Piece::Group(index) => Some(*index),
+            Piece::Text(_) => None,
+        })
+        .collect();
+    (!groups.is_empty() && groups.iter().all(|index| *index <= 9)).then_some(out)
+}
+
+/// A `tx` variable that a directive fills from its captures, as a name and
+/// the value it stores.
+fn exposed(statement: &Statement) -> Option<(String, Vec<Piece>)> {
+    if !statement.has("capture") {
+        return None;
+    }
+    statement
+        .actions
+        .iter()
+        .filter(|(name, _)| name == "setvar")
+        .find_map(|(_, value)| {
+            let (name, stored) = value.split_once('=')?;
+            let name = name.to_ascii_lowercase().strip_prefix("tx.")?.to_string();
+            Some((name, template(stored)?))
+        })
+}
+
+/// Resolves a `TX:key` target against what the previous directive stored.
+fn derived(key: &str, previous: Option<&Statement>) -> Option<Vec<Piece>> {
+    let previous = previous?;
+    if let Ok(group) = key.parse::<u8>() {
+        return (group <= 9 && previous.has("capture")).then(|| vec![Piece::Group(group)]);
+    }
+    let (name, stored) = exposed(previous)?;
+    let same = match key.strip_prefix("/^").and_then(|k| k.strip_suffix('/')) {
+        // A name that embeds a capture is selected by its literal prefix.
+        Some(prefix) => {
+            let literal = prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            literal && !prefix.is_empty() && name.starts_with(&prefix.to_ascii_lowercase())
+        }
+        None => key.eq_ignore_ascii_case(&name),
+    };
+    same.then_some(stored)
+}
+
+/// The condition of one directive, with the value it needs the previous
+/// directive to hand on and whether it read the allowed media types.
+struct Built {
+    link: Link,
+    needs: Option<Vec<Piece>>,
+    content_types: bool,
 }
 
 /// Builds the condition of one directive. Score and control actions are
@@ -708,8 +869,9 @@ fn operator(text: &str, data: &dyn Fn(&str) -> Option<String>) -> Result<(bool, 
 fn link(
     statement: &Statement,
     phase: u8,
-    data: &dyn Fn(&str) -> Option<String>,
-) -> Result<Link, String> {
+    ctx: &Context,
+    previous: Option<&Statement>,
+) -> Result<Built, String> {
     let mut transforms = Vec::new();
     for (name, value) in &statement.actions {
         match (name.as_str(), value.as_str()) {
@@ -721,9 +883,28 @@ fn link(
             _ => {}
         }
     }
+    let chained = |variable| Selector {
+        variable,
+        key: None,
+        count: false,
+    };
     let mut include = Vec::new();
     let mut exclude = Vec::new();
+    let mut needs: Option<Vec<Piece>> = None;
     for target in targets(&statement.variables) {
+        if let Some(key) = target.strip_prefix("TX:") {
+            let found = derived(key, previous).ok_or("unsupported variable TX")?;
+            if needs.as_ref().is_some_and(|earlier| *earlier != found) {
+                return Err("unsupported variable TX".into());
+            }
+            needs = Some(found);
+            include.push(chained(Variable::Derived));
+            continue;
+        }
+        if target == "MATCHED_VARS" && previous.is_some() {
+            include.push(chained(Variable::MatchedVars));
+            continue;
+        }
         let (excluded, selector) = selector(target, phase)?;
         if excluded && selector.count {
             return Err("unsupported selector".into());
@@ -737,23 +918,51 @@ fn link(
     if include.is_empty() {
         return Err("missing target".into());
     }
-    let (negated, operator) = operator(&statement.operator, data)?;
-    Ok(Link {
-        include,
-        exclude,
-        transforms,
-        operator,
-        negated,
-        multi_match: statement.has("multiMatch"),
-        removals: vec![],
+    let operand = operator(&statement.operator, ctx)?;
+    Ok(Built {
+        link: Link {
+            include,
+            exclude,
+            transforms,
+            operator: operand.operator,
+            negated: operand.negated,
+            multi_match: statement.has("multiMatch"),
+            removals: vec![],
+            derive: vec![],
+            operand_header: operand.header,
+        },
+        needs,
+        content_types: operand.content_types,
     })
+}
+
+/// Builds every condition of a chain and wires the values handed between
+/// them. Also returns whether any operand read the allowed media types.
+fn chain_links(chain: &[Statement], phase: u8, ctx: &Context) -> Result<(Vec<Link>, bool), String> {
+    let mut links: Vec<Link> = Vec::with_capacity(chain.len());
+    let mut content_types = false;
+    for (index, statement) in chain.iter().enumerate() {
+        let previous = index.checked_sub(1).map(|at| &chain[at]);
+        let built = link(statement, phase, ctx, previous)?;
+        if let (Some(pieces), Some(earlier)) = (built.needs, links.last_mut()) {
+            earlier.derive = pieces;
+        }
+        content_types |= built.content_types;
+        links.push(built.link);
+    }
+    Ok((links, content_types))
+}
+
+/// The conditions of a rule that does not score.
+fn conditions(chain: &[Statement], phase: u8, ctx: &Context) -> Result<Vec<Link>, String> {
+    chain_links(chain, phase, ctx).map(|(links, _)| links)
 }
 
 fn translate(
     id: NonZeroU32,
     phase: Option<u8>,
     chain: &[Statement],
-    data: &dyn Fn(&str) -> Option<String>,
+    ctx: &Context,
 ) -> Result<Rule, String> {
     let head = &chain[0];
     let phase = phase
@@ -775,16 +984,21 @@ fn translate(
     };
     let direction = if phase <= 2 { "inbound" } else { "outbound" };
     let update = format!("tx.{direction}_anomaly_score_pl1=+%{{tx.{severity}_anomaly_score}}");
-    let mut links = Vec::with_capacity(chain.len());
     let mut scored = false;
+    let mut forces_request_body = false;
     for (index, statement) in chain.iter().enumerate() {
         let last = index + 1 == chain.len();
+        // The one variable a directive may fill for the next directive to read.
+        let handed = exposed(statement).filter(|_| !last);
         for (name, value) in &statement.actions {
             match name.as_str() {
                 "id" | "phase" | "block" | "severity" | "ver" | "rev" | "log" if index == 0 => {}
                 "msg" | "logdata" | "tag" | "capture" | "multiMatch" | "chain" | "t" => {}
                 // The caller turns a skip on match into conditions of later rules.
                 "skipAfter" if last => {}
+                "ctl" if last && value == "forceRequestBodyVariable=On" => {
+                    forces_request_body = true;
+                }
                 "setvar" if *value == update => {
                     if scored || !last {
                         return Err("score update before the end of the rule".into());
@@ -792,6 +1006,7 @@ fn translate(
                     scored = true;
                 }
                 "setvar" => {
+                    let lower = value.to_ascii_lowercase();
                     let reporting = REPORTING_SCORES.iter().any(|category| {
                         value
                             .strip_prefix("tx.")
@@ -800,14 +1015,26 @@ fn translate(
                             .and_then(|v| v.strip_suffix("_anomaly_score}"))
                             .is_some_and(|v| v == severity)
                     });
-                    if !reporting {
+                    // Stock rules read this name only to write a log line.
+                    let logged = lower.ends_with("_matched_var_name=%{matched_var_name}");
+                    let carried = handed.as_ref().is_some_and(|(name, _)| {
+                        lower
+                            .strip_prefix("tx.")
+                            .and_then(|v| v.split_once('='))
+                            .map(|v| v.0)
+                            == Some(name.as_str())
+                    });
+                    if !reporting && !logged && !carried {
                         return Err("unsupported variable update".into());
                     }
                 }
                 other => return Err(format!("unsupported action {other}")),
             }
         }
-        links.push(link(statement, phase, data)?);
+    }
+    let (links, content_types) = chain_links(chain, phase, ctx)?;
+    if content_types && ctx.exemptions.len() < 2 {
+        return Err("depends on untranslated control rule 901360 or 901370".into());
     }
     if !scored {
         return Err("unsupported score update".into());
@@ -816,7 +1043,13 @@ fn translate(
         id,
         phase,
         links,
-        unless: vec![],
+        // A media type that a built in rule allows for this request is not a finding.
+        unless: if content_types {
+            ctx.exemptions.to_vec()
+        } else {
+            vec![]
+        },
+        forces_request_body,
         points: NonZeroU32::new(points).unwrap(),
     };
     let check = Program {
