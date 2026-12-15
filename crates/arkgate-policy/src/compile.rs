@@ -460,6 +460,9 @@ impl Compiler<'_> {
                 ),
             );
         }
+        if body.max_keys == Some(0) {
+            self.error(&format!("{location}.max-keys"), "must be positive");
+        }
         if body.max_bytes == 0 {
             self.error(
                 &format!("{location}.max-bytes"),
@@ -475,6 +478,7 @@ impl Compiler<'_> {
         ir::BodyPolicy {
             content_type,
             max_bytes: body.max_bytes,
+            max_keys: body.max_keys,
             max_depth: body.max_depth.unwrap_or(DEFAULT_MAX_DEPTH),
             max_inspect_ms,
             on_oversize: self.body_failure(body.on_oversize, &format!("{location}.on-oversize")),

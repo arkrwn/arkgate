@@ -7,6 +7,7 @@ fuzz_target!(|data: &[u8]| {
     let policy = BodyPolicy {
         content_type: "application/json".into(),
         max_bytes: 8192,
+        max_keys: None,
         max_depth: 16,
         max_inspect_ms: 10,
         on_oversize: BodyFailure::Block { status: 413 },

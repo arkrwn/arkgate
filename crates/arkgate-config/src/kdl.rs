@@ -194,6 +194,9 @@ fn write_body(body: &Body) -> KdlNode {
     let mut node = KdlNode::new("body");
     prop_text(&mut node, "content-type", &body.content_type);
     push_child(&mut node, leaf("max-bytes", int(body.max_bytes)));
+    if let Some(keys) = body.max_keys {
+        push_child(&mut node, leaf("max-keys", int(keys)));
+    }
     if let Some(depth) = body.max_depth {
         push_child(&mut node, leaf("max-depth", int(depth)));
     }
@@ -901,6 +904,7 @@ impl Reader<'_> {
             [(_, entry)] => self.string(entry)?,
             _ => return self.at_node(node, "`body` is missing `content-type`"),
         };
+        let mut max_keys = None;
         let (mut max_bytes, mut max_depth, mut max_inspect_time) = (None, None, None);
         let (mut on_oversize, mut on_unparseable, mut schema) = (None, None, None);
         for child in self.children(node)? {
@@ -910,6 +914,11 @@ impl Reader<'_> {
                     self.no_children(child)?;
                     let value = self.integer::<u64>(entries.args[0])?;
                     self.set_once(&mut max_bytes, child, value)?;
+                }
+                "max-keys" => {
+                    let entries = self.entries(child, 1, 1, &[])?;
+                    self.no_children(child)?;
+                    self.set_once(&mut max_keys, child, self.integer::<u32>(entries.args[0])?)?;
                 }
                 "max-depth" => {
                     let entries = self.entries(child, 1, 1, &[])?;
@@ -940,6 +949,7 @@ impl Reader<'_> {
             content_type,
             max_bytes: self.require(max_bytes, node, "max-bytes")?,
             max_depth,
+            max_keys,
             max_inspect_time: self.require(max_inspect_time, node, "max-inspect-time")?,
             on_oversize: self.require(on_oversize, node, "on-oversize")?,
             on_unparseable: self.require(on_unparseable, node, "on-unparseable")?,

@@ -41,6 +41,7 @@ fn body() -> Body {
     Body {
         content_type: "Application/JSON".into(),
         max_bytes: 65536,
+        max_keys: None,
         max_depth: None,
         max_inspect_time: "5ms".into(),
         on_oversize: BodyFailure::Block { status: 413 },
