@@ -23,7 +23,9 @@ Nothing is approximated.
 | Selectors | A literal name, a `/expression/` name, `!` exclusions and `&` counts |
 | Operators | `@rx`, `@pm`, `@pmFromFile`, `@streq`, `@contains`, `@beginsWith`, `@endsWith`, `@within`, `@eq`, `@gt`, `@ge`, `@lt`, `@le`, `@validateByteRange`, `@validateUtf8Encoding`, each with optional negation |
 | Transformations | The [engine list](../crates/arkgate-engine/src/crs/transform.rs) |
-| Other actions | `chain`, `capture`, `multiMatch`, `msg`, `logdata`, `tag`, `ver` |
+| Chain values | `MATCHED_VARS`, a numbered capture such as `TX:1`, and a `tx` variable that the previous condition fills from its captures |
+| Operand macros | A setup value with a default in the initialization rules, such as `%{tx.allowed_methods}`, and a request header as the whole operand |
+| Other actions | `chain`, `capture`, `multiMatch`, `msg`, `logdata`, `tag`, `ver`, and `ctl:forceRequestBodyVariable=On` on a scoring rule |
 | Scoring | One standard anomaly score increment at the end of the rule |
 
 Default weights are 5, 4, 3 and 2 for critical, error, warning and notice.
@@ -39,13 +41,29 @@ one byte. An expression that still does not compile skips its rule.
 
 ## What is not translated
 
-- `TX` variables, macros in operands, `MATCHED_VARS` and captures used by a later condition
+- `TX` variables that are not filled by the previous condition of the same rule, and operands that compare two captures
+- Rules that only act when an operator sets an optional limit, such as the argument length checks
 - `FILES`, `FILES_NAMES`, `MULTIPART_PART_HEADERS` and any multipart parsing
 - `@detectSQLi` and `@detectXSS` until the [tokenizers](adr/0008-rust-sqli-xss-tokenizers.md) pass their corpus
 - Rules above paranoia level 1, persistent collections and phase 5
 
 The per category score counters such as `tx.rce_score` are accepted and
 dropped. Stock rules only read them to write a log line.
+
+## Values between conditions
+
+A chained condition can read what the condition before it matched.
+`MATCHED_VARS` holds the matching values in their transformed form. A
+capture reference or a derived `tx` variable holds text built from the
+capture groups of each match. Setup macros are replaced at import with
+the default from the initialization rules. A different local setup needs
+a new import.
+
+Two initialization rules add a JSON media type to the allowed list for
+the request that carries it. A rule that reads the allowed list is
+skipped for such a request.
+
+Rules run by phase, then in file order.
 
 ## Control rules
 

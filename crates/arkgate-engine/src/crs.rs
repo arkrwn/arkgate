@@ -44,11 +44,17 @@ pub enum Variable {
     RequestBody,
     /// The parser chosen for the request body, or empty.
     ReqbodyProcessor,
+    /// The number of body bytes received.
+    RequestBodyLength,
     XmlText,
     XmlAttributes,
     ResponseStatus,
     ResponseHeaders,
     ResponseBody,
+    /// The values that matched the previous link of a chain, as transformed there.
+    MatchedVars,
+    /// The values that the previous link of a chain derived from its matches.
+    Derived,
 }
 
 impl Variable {
@@ -59,6 +65,11 @@ impl Variable {
         )
     }
 
+    /// True for values that come from the previous link, not the message.
+    pub fn is_chain(self) -> bool {
+        matches!(self, Self::MatchedVars | Self::Derived)
+    }
+
     /// True when the value exists only after the body was read.
     pub fn needs_body(self) -> bool {
         matches!(
@@ -66,6 +77,7 @@ impl Variable {
             Self::Args
                 | Self::ArgsNames
                 | Self::RequestBody
+                | Self::RequestBodyLength
                 | Self::XmlText
                 | Self::XmlAttributes
                 | Self::ResponseBody
@@ -143,6 +155,20 @@ pub struct Link {
     pub multi_match: bool,
     /// Targets that a control rule takes away for some messages.
     pub removals: Vec<Removal>,
+    /// What each match hands to `Derived` in the next link. Empty for nothing.
+    pub derive: Vec<Piece>,
+    /// Read the text operand from the first value of this request header.
+    /// A missing header gives an empty operand.
+    pub operand_header: Option<String>,
+}
+
+/// One part of a derived value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Piece {
+    Text(String),
+    /// A capture group of the expression, or nothing when it did not take part.
+    Group(u8),
 }
 
 /// Drops every selector of `variable` while all of `when` match.
@@ -161,6 +187,8 @@ pub struct Rule {
     pub links: Vec<Link>,
     /// The rule is skipped when every link of any one entry matches.
     pub unless: Vec<Vec<Link>>,
+    /// A match exposes a parsed body as raw bytes to the rules that follow.
+    pub forces_request_body: bool,
     pub points: NonZeroU32,
 }
 
@@ -204,6 +232,17 @@ struct PreparedLink {
     negated: bool,
     multi_match: bool,
     removals: Vec<(Variable, Vec<PreparedLink>)>,
+    derive: Vec<Piece>,
+    operand_header: Option<Vec<u8>>,
+    /// Visit every value because the next link reads what matched here.
+    collect: bool,
+}
+
+/// What one link of a chain hands to the next.
+#[derive(Default)]
+struct Carry {
+    matched: Vec<Vec<u8>>,
+    derived: Vec<Vec<u8>>,
 }
 
 struct PreparedRule {
@@ -215,6 +254,8 @@ struct PreparedRule {
 pub struct Prepared {
     program: Program,
     rules: Vec<PreparedRule>,
+    /// Rule positions by phase, keeping file order inside a phase.
+    order: Vec<usize>,
 }
 
 fn regex(pattern: &Pattern) -> Result<Regex, EngineError> {
@@ -231,7 +272,7 @@ fn regex(pattern: &Pattern) -> Result<Regex, EngineError> {
 }
 
 fn selector(spec: &Selector, response: bool) -> Result<PreparedSelector, EngineError> {
-    if spec.variable.is_response() != response {
+    if spec.variable.is_response() != response && !spec.variable.is_chain() {
         return Err(EngineError::Rejected("CRS variable outside rule phase"));
     }
     if spec.key.is_some() && !spec.variable.is_keyed() {
@@ -281,18 +322,20 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 impl Test {
-    fn matches(&self, value: &[u8]) -> bool {
+    /// `dynamic` replaces the text operand when the link reads it from a header.
+    fn matches(&self, value: &[u8], dynamic: Option<&[u8]>) -> bool {
         let op = match self {
             Self::Rx(regex) => return regex.is_match(value),
             Self::Pm(phrases) => return phrases.is_match(value),
             Self::Plain(op) => op,
         };
+        let text = |own: &String| -> Vec<u8> { dynamic.unwrap_or(own.as_bytes()).to_vec() };
         match op {
-            Operator::Streq(operand) => value == operand.as_bytes(),
-            Operator::Contains(operand) => contains(value, operand.as_bytes()),
-            Operator::BeginsWith(operand) => value.starts_with(operand.as_bytes()),
-            Operator::EndsWith(operand) => value.ends_with(operand.as_bytes()),
-            Operator::Within(operand) => contains(operand.as_bytes(), value),
+            Operator::Streq(operand) => value == text(operand),
+            Operator::Contains(operand) => contains(value, &text(operand)),
+            Operator::BeginsWith(operand) => value.starts_with(&text(operand)),
+            Operator::EndsWith(operand) => value.ends_with(&text(operand)),
+            Operator::Within(operand) => contains(&text(operand), value),
             Operator::Eq(operand) => atoi(value) == *operand,
             Operator::Gt(operand) => atoi(value) > *operand,
             Operator::Ge(operand) => atoi(value) >= *operand,
@@ -308,35 +351,69 @@ impl Test {
 }
 
 impl PreparedLink {
-    fn hit(&self, value: &[u8]) -> bool {
-        let test = |v: &[u8]| self.test.matches(v) != self.negated;
+    /// Returns the transformed value that satisfied the operator.
+    fn hit(&self, value: &[u8], dynamic: Option<&[u8]>) -> Option<Vec<u8>> {
+        let test = |v: &[u8]| self.test.matches(v, dynamic) != self.negated;
         if self.multi_match && test(value) {
-            return true;
+            return Some(value.to_vec());
         }
         let mut current = value.to_vec();
         for transform in &self.transforms {
             let next = transform.apply(&current);
             if self.multi_match && next != current && test(&next) {
-                return true;
+                return Some(next);
             }
             current = next;
         }
-        !self.multi_match && test(&current)
+        (!self.multi_match && test(&current)).then_some(current)
     }
 
-    fn matches(&self, tx: &Transaction) -> bool {
+    fn derived(&self, transformed: &[u8]) -> Vec<u8> {
+        let captures = match &self.test {
+            Test::Rx(regex) => regex.captures(transformed),
+            _ => None,
+        };
+        let mut out = Vec::new();
+        for piece in &self.derive {
+            match piece {
+                Piece::Text(text) => out.extend_from_slice(text.as_bytes()),
+                Piece::Group(index) => {
+                    let group = captures.as_ref().and_then(|c| c.get(usize::from(*index)));
+                    out.extend_from_slice(group.map_or(&[], |m| m.as_bytes()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns what this link hands on, or `None` when it does not match.
+    fn run(&self, tx: &Transaction, previous: &Carry, forced: bool) -> Option<Carry> {
         let removed: Vec<Variable> = self
             .removals
             .iter()
-            .filter(|(_, when)| when.iter().all(|link| link.matches(tx)))
+            .filter(|(_, when)| chain(when, tx, forced))
             .map(|(variable, _)| *variable)
             .collect();
-        self.include.iter().any(|selector| {
+        let dynamic = self.operand_header.as_ref().map(|wanted| {
+            let mut found = Vec::new();
+            tx.any(Variable::RequestHeaders, |name, value| {
+                let hit = name.eq_ignore_ascii_case(wanted);
+                if hit {
+                    found = value.to_vec();
+                }
+                hit
+            });
+            found
+        });
+        let dynamic = dynamic.as_deref();
+        let mut carry = Carry::default();
+        let mut any = false;
+        for selector in &self.include {
             if removed.contains(&selector.variable) {
-                return false;
+                continue;
             }
             let mut count = 0usize;
-            let found = tx.any(selector.variable, |name, value| {
+            let mut visit = |name: &[u8], value: &[u8]| {
                 let excluded = self
                     .exclude
                     .iter()
@@ -345,15 +422,57 @@ impl PreparedLink {
                     return false;
                 }
                 count += 1;
-                !selector.count && self.hit(value)
-            });
+                if selector.count {
+                    return false;
+                }
+                let Some(transformed) = self.hit(value, dynamic) else {
+                    return false;
+                };
+                any = true;
+                if self.collect {
+                    if !self.derive.is_empty() {
+                        carry.derived.push(self.derived(&transformed));
+                    }
+                    // The next link sees the value in the form that matched.
+                    carry.matched.push(transformed);
+                }
+                !self.collect
+            };
+            match selector.variable {
+                Variable::MatchedVars => previous.matched.iter().any(|v| visit(b"", v)),
+                Variable::Derived => previous.derived.iter().any(|v| visit(b"", v)),
+                Variable::RequestBody if forced && tx.hidden_body().is_some() => {
+                    tx.hidden_body().is_some_and(|raw| visit(b"", raw))
+                }
+                other => tx.any(other, &mut visit),
+            };
             if selector.count {
-                self.hit(count.to_string().as_bytes())
-            } else {
-                found
+                let text = count.to_string();
+                if self.hit(text.as_bytes(), dynamic).is_some() {
+                    any = true;
+                    if self.collect {
+                        carry.matched.push(text.into_bytes());
+                    }
+                }
             }
-        })
+            if any && !self.collect {
+                break;
+            }
+        }
+        any.then_some(carry)
     }
+}
+
+/// True when every link matches, each reading what the one before handed on.
+fn chain(links: &[PreparedLink], tx: &Transaction, forced: bool) -> bool {
+    let mut carry = Carry::default();
+    for link in links {
+        match link.run(tx, &carry, forced) {
+            Some(next) => carry = next,
+            None => return false,
+        }
+    }
+    true
 }
 
 /// Conditions nest through removals. Real rule sets use one level.
@@ -370,11 +489,45 @@ fn prepare_links(
     if depth > MAX_NESTING {
         return Err(EngineError::Rejected("CRS condition nesting"));
     }
+    let chained = |link: &Link, variable| link.include.iter().any(|s| s.variable == variable);
     let mut out = Vec::with_capacity(links.len());
-    for link in links {
+    for (index, link) in links.iter().enumerate() {
         if link.include.is_empty() {
             return Err(EngineError::Rejected("CRS condition without a target"));
         }
+        let previous = index.checked_sub(1).map(|at| &links[at]);
+        let reads_matches = chained(link, Variable::MatchedVars);
+        let reads_derived = chained(link, Variable::Derived);
+        if (reads_matches || reads_derived) && previous.is_none() {
+            return Err(EngineError::Rejected(
+                "CRS chain value in a first condition",
+            ));
+        }
+        if reads_derived && previous.is_some_and(|p| p.derive.is_empty()) {
+            return Err(EngineError::Rejected("CRS derived value without a source"));
+        }
+        let rx = matches!(link.operator, Operator::Rx(_)) && !link.negated;
+        if !link.derive.is_empty() && !rx {
+            return Err(EngineError::Rejected(
+                "CRS derived value without an expression",
+            ));
+        }
+        let text = matches!(
+            link.operator,
+            Operator::Streq(_)
+                | Operator::Contains(_)
+                | Operator::BeginsWith(_)
+                | Operator::EndsWith(_)
+                | Operator::Within(_)
+        );
+        if link.operand_header.is_some() && !text {
+            return Err(EngineError::Rejected(
+                "CRS header operand on a non-text operator",
+            ));
+        }
+        let collect = links.get(index + 1).is_some_and(|next| {
+            chained(next, Variable::MatchedVars) || chained(next, Variable::Derived)
+        });
         let side = |list: &[Selector]| {
             list.iter()
                 .map(|s| selector(s, response))
@@ -403,6 +556,9 @@ fn prepare_links(
             negated: link.negated,
             multi_match: link.multi_match,
             removals,
+            derive: link.derive.clone(),
+            operand_header: link.operand_header.as_ref().map(|n| n.as_bytes().to_vec()),
+            collect,
         });
     }
     Ok(out)
@@ -431,9 +587,12 @@ impl Program {
                 unless,
             });
         }
+        let mut order: Vec<usize> = (0..rules.len()).collect();
+        order.sort_by_key(|&at| self.rules[at].phase);
         Ok(Prepared {
             program: self,
             rules,
+            order,
         })
     }
 }
@@ -441,7 +600,8 @@ impl Program {
 impl Prepared {
     /// Scores the rules of the transaction's direction.
     ///
-    /// An empty collection never matches, including for a negated operator.
+    /// Rules run by phase, then in program order. An empty collection never
+    /// matches, including for a negated operator.
     /// The result says nothing about parts the transaction marks incomplete.
     pub fn evaluate(&self, tx: &Transaction) -> Score {
         let threshold = if tx.is_response() {
@@ -451,14 +611,16 @@ impl Prepared {
         };
         let mut points = 0u32;
         let mut matched = Vec::new();
-        let all = |links: &[PreparedLink]| links.iter().all(|link| link.matches(tx));
-        for (rule, prepared) in self.program.rules.iter().zip(&self.rules) {
+        let mut forced = false;
+        for &at in &self.order {
+            let (rule, prepared) = (&self.program.rules[at], &self.rules[at]);
             if prepared.response == tx.is_response()
-                && all(&prepared.links)
-                && !prepared.unless.iter().any(|condition| all(condition))
+                && chain(&prepared.links, tx, forced)
+                && !prepared.unless.iter().any(|c| chain(c, tx, forced))
             {
                 points = points.saturating_add(rule.points.get());
                 matched.push(rule.id);
+                forced |= rule.forces_request_body;
             }
         }
         Score {
@@ -502,6 +664,8 @@ mod tests {
             negated: false,
             multi_match: false,
             removals: vec![],
+            derive: vec![],
+            operand_header: None,
         }
     }
 
@@ -517,6 +681,7 @@ mod tests {
             phase: 2,
             links,
             unless: vec![],
+            forces_request_body: false,
             points: n(5),
         }
     }
@@ -720,6 +885,124 @@ mod tests {
     }
 
     #[test]
+    fn later_links_read_what_earlier_links_matched() {
+        // Only values that matched the first link reach the second.
+        let mut first = link(vec![sel(Variable::ArgsGet)], rx("^(?:eval|exec)"));
+        first.transforms = vec![Transform::Lowercase];
+        let second = link(
+            vec![sel(Variable::MatchedVars)],
+            Operator::Pm(vec!["(".into()]),
+        );
+        // The media type without parameters, wrapped the way the list is.
+        let mut media = link(
+            vec![named(Variable::RequestHeaders, "content-type")],
+            rx(r"^[^;\s]+"),
+        );
+        media.derive = vec![
+            Piece::Text("|".into()),
+            Piece::Group(0),
+            Piece::Text("|".into()),
+        ];
+        let mut allowed = link(
+            vec![sel(Variable::Derived)],
+            Operator::Within("|text/plain| |application/json|".into()),
+        );
+        allowed.negated = true;
+        allowed.transforms = vec![Transform::Lowercase];
+        // The host inside a referrer has to end with the request host.
+        let mut referrer = link(
+            vec![named(Variable::RequestHeaders, "referer")],
+            rx("^https?://(.*?)/"),
+        );
+        referrer.derive = vec![Piece::Group(1)];
+        let mut foreign = link(
+            vec![sel(Variable::Derived)],
+            Operator::EndsWith(String::new()),
+        );
+        foreign.negated = true;
+        foreign.operand_header = Some("Host".into());
+        let engine = program(vec![
+            rule(1, vec![first, second]),
+            rule(2, vec![media, allowed]),
+            rule(3, vec![referrer, foreign]),
+        ]);
+        assert_eq!(ids(&engine, &request("/?a=EVAL(1)&b=x", &[], None)), [1]);
+        // The second link reads the lowercased form, so its own case matters.
+        let upper = link(
+            vec![sel(Variable::MatchedVars)],
+            Operator::Contains("EVAL".into()),
+        );
+        let lower = link(
+            vec![sel(Variable::MatchedVars)],
+            Operator::Contains("eval".into()),
+        );
+        let head = || {
+            let mut head = link(vec![sel(Variable::ArgsGet)], rx("^eval"));
+            head.transforms = vec![Transform::Lowercase];
+            head
+        };
+        let cased = program(vec![
+            rule(7, vec![head(), upper]),
+            rule(8, vec![head(), lower]),
+        ]);
+        assert_eq!(ids(&cased, &request("/?a=EVAL", &[], None)), [8]);
+        assert!(ids(&engine, &request("/?a=eval&b=(", &[], None)).is_empty());
+        let media = |value| [("Content-Type", value)];
+        assert!(
+            ids(
+                &engine,
+                &request("/", &media("Text/Plain; charset=x"), None)
+            )
+            .is_empty()
+        );
+        assert_eq!(ids(&engine, &request("/", &media("text/html"), None)), [2]);
+        // A value that is only part of an allowed entry is still outside the list.
+        assert_eq!(ids(&engine, &request("/", &media("text"), None)), [2]);
+        let from = |referer, host| [("Referer", referer), ("Host", host)];
+        assert!(
+            ids(
+                &engine,
+                &request("/", &from("https://a.example.com/x", "example.com"), None)
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            ids(
+                &engine,
+                &request("/", &from("https://other.test/x", "example.com"), None)
+            ),
+            [3]
+        );
+    }
+
+    #[test]
+    fn a_forcing_rule_exposes_a_parsed_body_to_later_phases() {
+        let body = || {
+            link(
+                vec![sel(Variable::RequestBody)],
+                Operator::Contains("secret".into()),
+            )
+        };
+        let mut reader = rule(1, vec![body()]);
+        reader.phase = 2;
+        let mut forcing = rule(
+            2,
+            vec![link(
+                vec![sel(Variable::RequestMethod)],
+                Operator::Streq("GET".into()),
+            )],
+        );
+        forcing.phase = 1;
+        forcing.forces_request_body = true;
+        let json = [("Content-Type", "application/json")];
+        let tx = request("/", &json, Some(r#"{"k":"secret"}"#));
+        // Without the forcing rule a parsed body has no raw form.
+        assert!(ids(&program(vec![rule(1, vec![body()])]), &tx).is_empty());
+        // The phase 1 rule runs first even though it is listed second.
+        assert_eq!(ids(&program(vec![reader, forcing]), &tx), [2, 1]);
+    }
+
+    #[test]
     fn multi_match_tests_each_changed_stage() {
         let mut staged = link(vec![sel(Variable::ArgsGet)], Operator::Streq("A B".into()));
         staged.transforms = vec![Transform::UrlDecodeUni, Transform::Lowercase];
@@ -805,5 +1088,19 @@ mod tests {
         let mut phase = good();
         phase.phase = 5;
         reject(vec![phase]);
+        let chained = |variable| rule(1, vec![link(vec![sel(variable)], rx("a"))]);
+        reject(vec![chained(Variable::MatchedVars)]);
+        reject(vec![chained(Variable::Derived)]);
+        let reader = link(vec![sel(Variable::Derived)], rx("a"));
+        reject(vec![rule(
+            1,
+            vec![link(vec![sel(Variable::Args)], rx("a")), reader],
+        )]);
+        let mut pm = link(vec![sel(Variable::Args)], Operator::Pm(vec!["a".into()]));
+        pm.derive = vec![Piece::Group(0)];
+        reject(vec![rule(1, vec![pm])]);
+        let mut numeric = link(vec![sel(Variable::Args)], Operator::Eq(1));
+        numeric.operand_header = Some("Host".into());
+        reject(vec![rule(1, vec![numeric])]);
     }
 }

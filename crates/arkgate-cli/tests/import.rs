@@ -208,6 +208,103 @@ fn control_rules_become_conditions_of_the_rules_they_cover() {
     assert_eq!(hit("/?a=cookie", &json), [102, 105]);
 }
 
+/// Replaces the score action of a rule with `chain` and appends a final link.
+fn chained(head: String, link: &str) -> String {
+    format!(
+        "{}\n    SecRule {link} \\\n        \"{SCORE}\"",
+        head.replace(SCORE, "chain")
+    )
+}
+
+#[test]
+fn chains_read_matches_captures_setup_values_and_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let default = |id: u32, name: &str, value: &str| {
+        format!(
+            "SecRule &TX:{name} \"@eq 0\" \\\n    \"id:{id},phase:1,pass,nolog,\\\n    \
+             setvar:'tx.{name}={value}'\""
+        )
+    };
+    let media = rule(303, "REQUEST_HEADERS:Content-Type", r"@rx ^[^;\s]+", "")
+        .replace("phase:2", "phase:1")
+        .replace(
+            SCORE,
+            &format!("setvar:'tx.content_type=|%{{tx.0}}|',\\\n    {SCORE}"),
+        );
+    let json = "SecRule REQUEST_HEADERS:Content-Type \"@rx ^(application/[a-z.]+\\+json)$\" \\\n    \
+                \"id:ID,phase:1,pass,capture,t:none,t:lowercase,nolog,\\\n    ctl:requestBodyProcessor=JSON,\\\n    \
+                setvar:'tx.allowed_request_content_type=%{tx.allowed_request_content_type} |%{tx.1}|'\"";
+    let rules = [
+        default(1, "allowed_methods", "GET HEAD"),
+        default(
+            2,
+            "allowed_request_content_type",
+            "|text/plain| |application/json|",
+        ),
+        json.replace("ID", "901360"),
+        json.replace("ID", "901370").replace("[a-z.]+", "[a-z]+"),
+        rule(301, "REQUEST_METHOD", "!@within %{tx.allowed_methods}", ""),
+        chained(
+            rule(302, "ARGS", "@rx ^(?:eval|exec)", "t:lowercase,"),
+            "MATCHED_VARS \"@pm ( )\"",
+        ),
+        chained(
+            media,
+            "TX:content_type \"!@within %{tx.allowed_request_content_type}\"",
+        )
+        .replace("\"setvar:'tx.inbound", "\"t:lowercase,setvar:'tx.inbound"),
+        chained(
+            rule(304, "REQUEST_HEADERS:Referer", "@rx ^https?://(.*?)/", ""),
+            "TX:1 \"!@endsWith %{request_headers.host}\"",
+        ),
+        chained(
+            rule(305, "REQUEST_HEADERS:X-Mode", "@streq raw", "").replace("phase:2", "phase:1"),
+            "REQUEST_METHOD \"@streq POST\"",
+        )
+        .replace("\"setvar", "\"ctl:forceRequestBodyVariable=On,setvar"),
+        rule(306, "REQUEST_BODY", "@contains secret", ""),
+        rule(307, "ARGS", "@gt %{tx.unknown}", ""),
+        chained(rule(308, "ARGS", "@rx (a)", ""), "TX:2 \"@lt %{tx.1}\""),
+        chained(
+            rule(309, "ARGS", "@rx a", "").replace("capture,", ""),
+            "TX:1 \"@streq a\"",
+        ),
+        rule(310, "MATCHED_VARS", "@rx a", ""),
+    ];
+    let report = import(dir.path(), &rules, &[]);
+    for id in [301, 302, 303, 304, 305, 306] {
+        assert_eq!(outcome(&report, id), "translated", "{id}");
+    }
+    assert_eq!(outcome(&report, 307), "macro in operand");
+    assert_eq!(outcome(&report, 308), "macro in operand");
+    assert_eq!(outcome(&report, 309), "unsupported variable TX");
+    assert_eq!(outcome(&report, 310), "unsupported variable MATCHED_VARS");
+
+    let host = ("Host", "example.com");
+    let hit = |uri: &str, headers: &[(&str, &str)], body| matched(&report, uri, headers, body);
+    // The helper sends POST, which the default list does not allow.
+    assert_eq!(hit("/", &[host], None), [301]);
+    assert_eq!(hit("/?a=EXEC(1)&b=(", &[host], None), [301, 302]);
+    assert_eq!(hit("/?a=exec&b=(", &[host], None), [301]);
+    let typed = |value| [host, ("Content-Type", value)];
+    // Rule 303 is in phase 1, so it runs before the phase 2 rules.
+    assert_eq!(hit("/", &typed("text/html"), None), [303, 301]);
+    assert_eq!(hit("/", &typed("Text/Plain; charset=utf-8"), None), [301]);
+    // A media type that a built in rule adds for this request is allowed.
+    assert_eq!(hit("/", &typed("application/problem+json"), None), [301]);
+    let from = |referer| [host, ("Referer", referer)];
+    assert_eq!(hit("/", &from("https://evil.test/x"), None), [301, 304]);
+    assert_eq!(hit("/", &from("https://www.example.com/x"), None), [301]);
+    // A parsed body has no raw form until a matching rule forces one.
+    let json = ("Content-Type", "application/json");
+    let body = Some(r#"{"k":"secret"}"#);
+    assert_eq!(hit("/", &[host, json], body), [301]);
+    assert_eq!(
+        hit("/", &[host, json, ("X-Mode", "raw")], body),
+        [305, 301, 306]
+    );
+}
+
 #[test]
 fn unsupported_rules_are_skipped_whole_with_a_reason() {
     let dir = tempfile::tempdir().unwrap();
