@@ -138,7 +138,7 @@ def coraza(tier, app):
                     "--upstream", f"127.0.0.1:{app.port}", "--rules", str(RULES)], port)
 
 
-def load(targets, rate, seconds, attacks, watch=None, novel=False):
+def load(targets, rate, seconds, attacks, watch=None, novel=False, in_flight=None):
     """Run the load generator. Sample `watch` once a second while it runs."""
     args = [BIN / "bench", "load", "--targets", ",".join(f"127.0.0.1:{t.port}" for t in targets),
             "--rate", str(rate), "--seconds", str(seconds)]
@@ -146,6 +146,8 @@ def load(targets, rate, seconds, attacks, watch=None, novel=False):
         args.append("--attacks")
     if novel:
         args.append("--novel")
+    if in_flight:
+        args += ["--max-in-flight", str(in_flight)]
     print("load", *args[3:], file=sys.stderr, flush=True)
     process = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
     samples = []
@@ -235,7 +237,11 @@ def main():
     app = upstream()
     target = arkgate("t1", app)
     top = max(rate for label, rate in capacity if label == "arkgate-t1") or LADDER[0]
-    overload = save("arkgate-t1-overload", load([target], top * 4, 4 if QUICK else 10, False, target))
+    # Overload uses values the target has not seen and lets many requests
+    # be in flight, so that the target is the one that has to refuse.
+    held = max(rate for label, rate in capacity if label == "arkgate-t1-novel") or LADDER[0]
+    overload = save("arkgate-t1-overload",
+                    load([target], held * 4, 4 if QUICK else 10, False, target, True, 20000))
     recovery = save("arkgate-t1-recovery", load([target], RATES[0], 4 if QUICK else 8, False, target))
     stability = save("arkgate-t1-stability",
                      load([target], max(RATES[0], top // 2), 10 if QUICK else 90, True, target))
@@ -318,9 +324,9 @@ def main():
     not_sent = o.get("not_sent", 0)
     lines += [
         "", "## Arkgate with the imported rules, one replica", "",
-        f"- Overload at {o['rate']} requests per second for {o['seconds']} s: {o['answered']} answered, "
-        f"{o['no_answer'] - not_sent} without an answer in 2 s, {not_sent} not sent because 1000 were already "
-        f"in flight, statuses {o['statuses']}",
+        f"- Overload with new values at {o['rate']} requests per second for {o['seconds']} s: {o['answered']} answered, "
+        f"{o['no_answer'] - not_sent} without an answer in 2 s, {not_sent} not sent because 20000 were already "
+        f"in flight. Answers by status with count, p50 and p99 in ms: {o['answers']}",
         f"- Recovery right after, at {rec['rate']} per second: p99 {rec['p99_ms']:.2f} ms, {rec['no_answer']} without an answer",
         f"- Stability sample, {st['seconds']} s at {st['rate']} per second: p99 {st['p99_ms']:.2f} ms, "
         f"resident memory {st['target']['rss_first_kib'] // 1024} MiB at the start and {st['target']['rss_last_kib'] // 1024} MiB at the end, "
