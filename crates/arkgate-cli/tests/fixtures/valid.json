@@ -1,0 +1,22 @@
+{
+  "schema-version": 1,
+  "rules": [
+    {
+      "id": "admin",
+      "when": { "path": { "prefix": "/admin" } },
+      "action": { "kind": "block", "status": 403, "reason": "ADMIN" }
+    }
+  ],
+  "tests": [
+    {
+      "name": "home is allowed",
+      "request": { "method": "GET", "path": "/" },
+      "expect": { "action": "allow" }
+    },
+    {
+      "name": "admin is blocked",
+      "request": { "method": "GET", "path": "/admin/users" },
+      "expect": { "action": "block", "reason": "ADMIN" }
+    }
+  ]
+}

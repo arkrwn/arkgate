@@ -1,0 +1,18 @@
+schema-version 1
+
+rule "admin" {
+    when {
+        path prefix="/admin"
+    }
+    action "block" status=403 reason="ADMIN"
+}
+
+test "home is allowed" {
+    request method="GET" path="/"
+    expect "allow"
+}
+
+test "admin is blocked" {
+    request method="GET" path="/admin/users"
+    expect "block" reason="ADMIN"
+}

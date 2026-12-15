@@ -1,0 +1,33 @@
+schema-version = 1
+
+[[rules]]
+id = "admin"
+
+[rules.when.path]
+prefix = "/admin"
+
+[rules.action]
+kind = "block"
+status = 403
+reason = "ADMIN"
+
+[[tests]]
+name = "home is allowed"
+
+[tests.request]
+method = "GET"
+path = "/"
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "admin is blocked"
+
+[tests.request]
+method = "GET"
+path = "/admin/users"
+
+[tests.expect]
+action = "block"
+reason = "ADMIN"

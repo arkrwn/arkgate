@@ -1,9 +1,21 @@
 //! The `arkgate` command line tool.
+//!
+//! Exit codes: 0 on success, 1 when the policy is invalid or a test fails,
+//! 2 when the file cannot be read or its format is not supported.
+//! Results go to standard output and problems go to standard error.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use arkgate_config::model::Policy;
+use arkgate_config::{ConfigError, Format, formats};
+use arkgate_engine::CompiledPolicy;
+use arkgate_policy::{PolicyError, compile, hash, selftest};
 use clap::{Parser, Subcommand};
+
+const EXIT_INVALID: u8 = 1;
+const EXIT_USAGE: u8 = 2;
 
 #[derive(Debug, Parser)]
 #[command(name = "arkgate", version, about = "Arkgate policy tools")]
@@ -22,13 +34,110 @@ enum Command {
     Explain { file: PathBuf },
 }
 
+/// A failure that has already been reported on standard error.
+struct Failed(u8);
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let name = match cli.command {
-        Command::Check { .. } => "check",
-        Command::Test { .. } => "test",
-        Command::Explain { .. } => "explain",
+    let result = match &cli.command {
+        Command::Check { file } => check(file),
+        Command::Test { file } => test(file),
+        Command::Explain { file } => explain(file),
     };
-    eprintln!("arkgate {name}: not implemented yet");
-    ExitCode::from(2)
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Failed(code)) => ExitCode::from(code),
+    }
+}
+
+fn check(file: &Path) -> Result<(), Failed> {
+    let (_, _, hash) = load(file)?;
+    println!("ok: {} ({hash})", file.display());
+    Ok(())
+}
+
+fn test(file: &Path) -> Result<(), Failed> {
+    let (policy, compiled, _) = load(file)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    match selftest::run(&compiled, &policy.tests, now) {
+        Ok(()) => {
+            println!("ok: {} test(s) passed", policy.tests.len());
+            Ok(())
+        }
+        Err(error) => Err(report_policy_error(file, error)),
+    }
+}
+
+fn explain(file: &Path) -> Result<(), Failed> {
+    let (_, compiled, hash) = load(file)?;
+    let output = serde_json::json!({ "hash": hash, "policy": compiled });
+    match serde_json::to_string_pretty(&output) {
+        Ok(text) => {
+            println!("{text}");
+            Ok(())
+        }
+        Err(error) => {
+            eprintln!("error: {}: {error}", file.display());
+            Err(Failed(EXIT_INVALID))
+        }
+    }
+}
+
+/// Reads, parses, and compiles a policy file. Reports every problem it finds.
+fn load(file: &Path) -> Result<(Policy, CompiledPolicy, String), Failed> {
+    let extension = file.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let format = Format::from_extension(extension).map_err(|_| {
+        eprintln!(
+            "error: {}: unsupported file extension, use .kdl, .json, or .toml",
+            file.display()
+        );
+        Failed(EXIT_USAGE)
+    })?;
+    let input = std::fs::read_to_string(file).map_err(|error| {
+        eprintln!("error: {}: {error}", file.display());
+        Failed(EXIT_USAGE)
+    })?;
+    let policy = formats::parse(format, &input).map_err(|error| {
+        match error {
+            ConfigError::Invalid {
+                message,
+                line: Some(line),
+                column: Some(column),
+            } => eprintln!("error: {}:{line}:{column}: {message}", file.display()),
+            other => eprintln!("error: {}: {other}", file.display()),
+        }
+        Failed(EXIT_INVALID)
+    })?;
+    let base_dir = match file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let compiled =
+        compile::compile(&policy, base_dir).map_err(|error| report_policy_error(file, error))?;
+    let hash = hash::policy_hash(&compiled).map_err(|error| report_policy_error(file, error))?;
+    Ok((policy, compiled, hash))
+}
+
+fn report_policy_error(file: &Path, error: PolicyError) -> Failed {
+    match &error {
+        PolicyError::Invalid(diagnostics) | PolicyError::TestsFailed(diagnostics) => {
+            for diagnostic in diagnostics {
+                if diagnostic.location.is_empty() {
+                    eprintln!("error: {}: {}", file.display(), diagnostic.message);
+                } else {
+                    eprintln!(
+                        "error: {}: {}: {}",
+                        file.display(),
+                        diagnostic.location,
+                        diagnostic.message
+                    );
+                }
+            }
+            eprintln!("{}: {error}", file.display());
+        }
+        PolicyError::NotImplemented(_) => eprintln!("error: {}: {error}", file.display()),
+    }
+    Failed(EXIT_INVALID)
 }
