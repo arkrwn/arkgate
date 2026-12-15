@@ -126,12 +126,19 @@ impl Admission {
     /// Takes a place, or returns `None` when all are taken.
     pub fn enter(&self) -> Option<Ticket<'_>> {
         // The count never goes above the limit, not even for a moment.
-        self.active
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |taken| {
-                (taken < self.limit).then_some(taken + 1)
-            })
-            .ok()
-            .map(|_| Ticket(self))
+        let mut taken = self.active.load(Ordering::Relaxed);
+        while taken < self.limit {
+            match self.active.compare_exchange_weak(
+                taken,
+                taken + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Ticket(self)),
+                Err(now) => taken = now,
+            }
+        }
+        None
     }
 }
 
