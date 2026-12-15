@@ -269,11 +269,14 @@ route "app" {
 | `max-bytes` | Largest body that is buffered. A larger body is not inspected |
 | `max-inspect-time` | Time limit for reading the body |
 | `on-incomplete` | `"block" status=...` or `"pass"` for a request that could not be inspected in full |
+| `inspect-responses #true` | Also hold each response body back, up to `max-bytes`, and run the response rules. Off by default. Not for streaming endpoints |
 
 An enforcing route answers 403 with the reason `CRS_ANOMALY_SCORE` when
 the anomaly score reaches the threshold of the program. A shadow route
 records the reason and forwards the request. A request that is not fully
-inspected gets the reason `CRS_INCOMPLETE`. A route cannot have both
+inspected gets the reason `CRS_INCOMPLETE`. A response that the
+response rules reject is cut off after its header with the reason
+`CRS_RESPONSE_SCORE`, because the status line has already been sent. A route cannot have both
 `body` and `crs`. JSON and TOML use the same names: `crs` at the top
 level, and `crs` with `mode`, `max-bytes`, `max-inspect-time` and
 `on-incomplete` in a route.

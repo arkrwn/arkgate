@@ -196,6 +196,11 @@ fn write_route(route: &Route) -> KdlNode {
             &mut child,
             write_body_failure("on-incomplete", crs.on_incomplete),
         );
+        if crs.inspect_responses {
+            let mut flag = KdlNode::new("inspect-responses");
+            flag.push(KdlEntry::new(KdlValue::Bool(true)));
+            push_child(&mut child, flag);
+        }
         push_child(&mut node, child);
     }
     for rule in &route.rules {
@@ -903,6 +908,7 @@ impl Reader<'_> {
         let entries = self.entries(node, 0, 0, &["mode"])?;
         let mode = self.mode(&entries)?;
         let (mut max_bytes, mut max_inspect_time, mut on_incomplete) = (None, None, None);
+        let mut inspect_responses = None;
         for child in self.children(node)? {
             match child.name().value() {
                 "max-bytes" => {
@@ -919,6 +925,12 @@ impl Reader<'_> {
                     let value = self.body_failure(child)?;
                     self.set_once(&mut on_incomplete, child, value)?;
                 }
+                "inspect-responses" => {
+                    let entries = self.entries(child, 1, 1, &[])?;
+                    self.no_children(child)?;
+                    let value = self.boolean(entries.args[0])?;
+                    self.set_once(&mut inspect_responses, child, value)?;
+                }
                 _ => return self.unknown(child, "crs"),
             }
         }
@@ -927,6 +939,7 @@ impl Reader<'_> {
             max_bytes: self.require(max_bytes, node, "max-bytes")?,
             max_inspect_time: self.require(max_inspect_time, node, "max-inspect-time")?,
             on_incomplete: self.require(on_incomplete, node, "on-incomplete")?,
+            inspect_responses: inspect_responses.unwrap_or(false),
         })
     }
 
@@ -1646,6 +1659,7 @@ route "app" {
         max-bytes 4096
         max-inspect-time "20ms"
         on-incomplete "pass"
+        inspect-responses #true
     }
 }
 route "strict" {
@@ -1664,6 +1678,8 @@ route "strict" {
         let crs = policy.routes[0].crs.as_ref().unwrap();
         assert_eq!((crs.mode, crs.max_bytes), (Mode::Shadow, 4096));
         assert_eq!(crs.on_incomplete, BodyFailure::Pass);
+        assert!(crs.inspect_responses);
+        assert!(!policy.routes[1].crs.as_ref().unwrap().inspect_responses);
         assert_eq!(policy.routes[1].crs.as_ref().unwrap().mode, Mode::Enforce);
         assert_eq!(from_str(&to_string(&policy).unwrap()), Ok(policy.clone()));
         let json = serde_json::to_string(&policy).unwrap();

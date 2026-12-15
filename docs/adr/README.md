@@ -17,6 +17,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0011](0011-crs-mixed-targets.md) | Bounded XML before mixed CRS targets | Accepted |
 | [0012](0012-bounded-multipart.md) | Bounded multipart parsing for CRS upload rules | Accepted |
 | [0013](0013-crs-request-enforcement.md) | Imported CRS rules run per route on requests | Accepted |
+| [0014](0014-crs-response-inspection.md) | Response rules hold the response body back | Accepted |
 
 ## Template
 

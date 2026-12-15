@@ -24,6 +24,6 @@ pub mod xss;
 
 pub use decision::{Action, Decision, Mode, ReasonCode};
 pub use error::EngineError;
-pub use eval::Engine;
+pub use eval::{Engine, ResponseVerdict};
 pub use ir::CompiledPolicy;
 pub use request::{BodyView, ClientIdentity, RequestView};

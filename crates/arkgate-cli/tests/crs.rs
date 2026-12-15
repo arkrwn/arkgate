@@ -13,6 +13,7 @@ use std::{
 };
 
 const LIMIT: Duration = Duration::from_secs(10);
+const LEAK: &str = "SYNTHETIC-LEAK-MARKER";
 const SCORE: &str = "setvar:'tx.inbound_anomaly_score_pl1=+%{tx.critical_anomaly_score}'";
 
 fn rule(id: u32, variables: &str, operator: &str) -> String {
@@ -32,6 +33,28 @@ route "shadow" {
         max-bytes 4096
         max-inspect-time "1000ms"
         on-incomplete "block" status=400
+    }
+}
+route "held" {
+    match path-prefix="/held"
+    upstream "app"
+    on-engine-error "fail-closed"
+    crs {
+        max-bytes 4096
+        max-inspect-time "1000ms"
+        on-incomplete "block" status=400
+        inspect-responses #true
+    }
+}
+route "watched" {
+    match path-prefix="/watched"
+    upstream "app"
+    on-engine-error "fail-closed"
+    crs mode="shadow" {
+        max-bytes 4096
+        max-inspect-time "1000ms"
+        on-incomplete "block" status=400
+        inspect-responses #true
     }
 }
 route "open" {
@@ -77,6 +100,8 @@ fn upstream(seen: Arc<Mutex<Vec<String>>>) -> SocketAddr {
             socket.set_read_timeout(Some(LIMIT)).unwrap();
             let mut reader = BufReader::new(&socket);
             let (mut head, mut length) = (String::new(), 0usize);
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
@@ -96,9 +121,18 @@ fn upstream(seen: Arc<Mutex<Vec<String>>>) -> SocketAddr {
             if !head.is_empty() {
                 seen.lock().unwrap().push(head);
             }
+            // The path chooses the response, like a reflecting test backend.
+            let reply = if first.contains("leak") {
+                format!("stack trace {LEAK} at line 1")
+            } else if first.contains("large") {
+                "x".repeat(6000)
+            } else {
+                "ok".to_string()
+            };
             let _ = write!(
                 socket,
-                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
             );
         }
     });
@@ -106,6 +140,16 @@ fn upstream(seen: Arc<Mutex<Vec<String>>>) -> SocketAddr {
 }
 
 fn send(addr: SocketAddr, case: &str, target: &str, media: &str, body: &str) -> u16 {
+    exchange(addr, case, target, media, body)
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("no response for {case}"))
+        .parse()
+        .unwrap()
+}
+
+/// Sends one request and returns everything the client received.
+fn exchange(addr: SocketAddr, case: &str, target: &str, media: &str, body: &str) -> String {
     let mut socket = TcpStream::connect_timeout(&addr, LIMIT).unwrap();
     socket.set_read_timeout(Some(LIMIT)).unwrap();
     write!(
@@ -115,14 +159,10 @@ fn send(addr: SocketAddr, case: &str, target: &str, media: &str, body: &str) -> 
         body.len()
     )
     .unwrap();
-    let mut response = String::new();
-    socket.read_to_string(&mut response).unwrap();
-    response
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or_else(|| panic!("no response for {case}"))
-        .parse()
-        .unwrap()
+    let mut response = Vec::new();
+    // A withheld response ends without a clean close of the body.
+    let _ = socket.read_to_end(&mut response);
+    String::from_utf8_lossy(&response).into_owned()
 }
 
 #[test]
@@ -133,6 +173,11 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
         rule(941100, "ARGS|ARGS_NAMES|XML:/*", "@detectXSS"),
         rule(942100, "ARGS|ARGS_NAMES", "@detectSQLi"),
         rule(933110, "FILES", r"@rx \.php$"),
+        format!(
+            "SecRule RESPONSE_BODY \"@contains {LEAK}\" \"id:950900,phase:4,block,t:none,\
+             tag:'paranoia-level/1',severity:'ERROR',\
+             setvar:'tx.outbound_anomaly_score_pl1=+%{{tx.error_anomaly_score}}'\"\n"
+        ),
     ];
     fs::write(root.join("rules.conf"), rules.concat()).unwrap();
     let report = Command::new(env!("CARGO_BIN_EXE_arkgate"))
@@ -260,6 +305,20 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
     forwarded.sort();
     assert_eq!(forwarded, ["clean", "no-crs", "shadow-xss", "upload-txt"]);
 
+    // A held response reaches the client only after the response rules saw it.
+    let reply = |case: &str, target: &str| exchange(waf, case, target, form, "");
+    let fine = reply("held-fine", "/held/fine");
+    assert!(
+        fine.starts_with("HTTP/1.1 200") && fine.contains("ok"),
+        "{fine}"
+    );
+    assert!(!reply("held-leak", "/held/leak").contains(LEAK));
+    assert!(!reply("held-large", "/held/large").contains("xxxx"));
+    // A shadow route and a route without response inspection deliver the body.
+    assert!(reply("watched-leak", "/watched/leak").contains(LEAK));
+    assert!(reply("watched-large", "/watched/large").contains(&"x".repeat(1000)));
+    assert!(reply("open-leak", "/open/leak").contains(LEAK));
+
     // The audit log carries the score and the rules, and no request content.
     drop(process);
     let log = fs::read_to_string(root.join("out")).unwrap();
@@ -281,6 +340,11 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
     assert_eq!(with("CRS_INCOMPLETE", "reasons"), 3);
     assert_eq!(with("CRS_ANOMALY_SCORE", "shadow_reasons"), 1);
     assert_eq!(with("crs-942100", "matched"), 2);
+    assert_eq!(with("CRS_RESPONSE_SCORE", "reasons"), 1);
+    assert_eq!(with("CRS_RESPONSE_INCOMPLETE", "reasons"), 1);
+    assert_eq!(with("CRS_RESPONSE_SCORE", "shadow_reasons"), 1);
+    assert_eq!(with("CRS_RESPONSE_INCOMPLETE", "shadow_reasons"), 1);
+    assert_eq!(with("crs-950900", "matched"), 2);
     assert!(events.iter().any(|e| e["score"] == 5));
-    assert!(!log.contains("script") && !log.contains("shell.php"));
+    assert!(!log.contains("script") && !log.contains("shell.php") && !log.contains(LEAK));
 }

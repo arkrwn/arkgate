@@ -479,6 +479,7 @@ impl Compiler<'_> {
                     }),
                     on_incomplete: self
                         .body_failure(crs.on_incomplete, &format!("{crs_location}.on-incomplete")),
+                    inspect_responses: crs.inspect_responses,
                 }
             }),
         }

@@ -113,8 +113,9 @@ The engine builds the values a rule inspects from complete request parts.
 
 A route runs the imported program on requests when the policy names the
 report and the route has a [`crs` setting](config-kdl.md#crs-rules). See
-[ADR 0013](adr/0013-crs-request-enforcement.md). Response rules are not
-enforced yet.
+[ADR 0013](adr/0013-crs-request-enforcement.md). Response rules run when
+the route also sets `inspect-responses`, see
+[ADR 0014](adr/0014-crs-response-inspection.md).
 
 ## Regression inventory
 

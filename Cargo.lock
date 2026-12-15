@@ -171,6 +171,7 @@ dependencies = [
  "arkgate-engine",
  "arkgate-policy",
  "async-trait",
+ "bytes",
  "http",
  "ipnet",
  "jsonwebtoken",

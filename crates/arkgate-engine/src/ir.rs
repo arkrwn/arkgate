@@ -68,6 +68,9 @@ pub struct CrsRoute {
     /// What to do when a body is too large or cannot be parsed, so that
     /// the request was not fully inspected.
     pub on_incomplete: BodyFailure,
+    /// Hold back response bodies up to `max_bytes` and run the response rules.
+    #[serde(default)]
+    pub inspect_responses: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
