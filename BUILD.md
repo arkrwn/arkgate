@@ -2,7 +2,7 @@
 
 This file tracks milestones and their acceptance criteria. A milestone is done when every criterion is met and CI is green, not when the work feels finished. The reasoning behind each milestone is in [DESIGN.md](DESIGN.md).
 
-Complete M4 and synthetic M5 drills before the browser pilot. Track production cutover evidence separately under [ADR 0010](docs/adr/0010-crs-gate-and-pilot.md).
+M4 is done. Complete the synthetic M5 drills before the browser pilot. Track production cutover evidence separately under [ADR 0010](docs/adr/0010-crs-gate-and-pilot.md).
 
 ## Status
 
@@ -12,7 +12,7 @@ Complete M4 and synthetic M5 drills before the browser pilot. Track production c
 | M1 Engine and policy | Done |
 | M2 Proxy | Done |
 | M3 Rate limit, body, identity | Done |
-| M4 CRS and benchmark | Criteria met, gate decision with the owner |
+| M4 CRS and benchmark | Done |
 | M5 Shadow and cutover | Not started |
 | M5a Admin and UI | Not started |
 | M5b Gateway | Not started |
@@ -34,7 +34,7 @@ The [CI inventory on main](https://github.com/arkrwn/arkgate/actions/runs/495970
 | Requests replayed through a listener | 2702 passed, 0 failed, 47 answered by the strict HTTP validation before the rules, 5 not fully inspected |
 | Responses replayed through a listener | 72 passed, 0 failed |
 
-Measured against the conditions of [ADR 0005](docs/adr/0005-crs-compile-time-importer.md) and the threshold of [ADR 0010](docs/adr/0010-crs-gate-and-pilot.md): the version, level and phases are stated, the official suite runs in CI per family, every skipped case is listed with a reason, the threshold was agreed first, and a differential against Coraza exists. The owner decides whether that closes the gate. One limit applies to that decision: the comparison uses the official setup with stock Coraza, and the real Coraza configuration (assumptions A1 and A2) is still unknown.
+The owner [closed the CRS gate](docs/adr/0017-crs-gate-closed.md) on 2026-12-16 for this subset, measured against stock Coraza with the official setup. The comparison with the real Coraza configuration (assumptions A1 and A2) is a criterion of M5 and stays open.
 
 The [bounded benchmark on main](https://github.com/arkrwn/arkgate/actions/runs/49597071906) ran on a shared runner with 4 logical CPUs. Read [how to read it](docs/benchmark.md) first. In that run:
 
@@ -93,11 +93,10 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 ### Next steps for the captain
 
 1. Confirm the Coraza deployment assumptions A1 and A2 with the owner. This M0 item remains open.
-2. Decide with the owner whether the CRS gate is closed, and review ADR 0012, 0013 and 0014.
-3. Lower the cost of CRS evaluation on large bodies. A profile after the last change shows matching itself as the largest part: expression scans, phrase scans and the two tokenizers. Candidates are a literal prefilter across rules and fewer scans per value.
-4. Start M5 with synthetic drills: shadow mode in front of a local Coraza, failure tests under load against the failure matrix, and a rollback drill.
-5. Start M5a. The web UI requirement on TLS is recorded in that section.
-7. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
+2. Lower the cost of CRS evaluation on large bodies. The SQL injection tokenizer and the handling of each value are now the largest parts of a profile.
+3. Start M5 with synthetic drills: shadow mode in front of a local Coraza, failure tests under load against the failure matrix, and a rollback drill.
+4. Start M5a. The web UI requirement on TLS is recorded in that section.
+5. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
 
 ### Remaining gaps
 

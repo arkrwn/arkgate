@@ -163,8 +163,9 @@ on the official fixtures recorded:
 
 The comparison uses the official test setup with stock Coraza, not a
 production configuration. The
-[regression gate](docs/adr/0010-crs-gate-and-pilot.md) stays open until
-the project owner closes it.
+[regression gate](docs/adr/0017-crs-gate-closed.md) is closed for this
+subset. A comparison with the configuration of an existing WAF is a
+separate step before any cutover.
 
 A [bounded benchmark](docs/benchmark.md) runs in CI and publishes its
 report and raw data. It is a short run on a shared runner. It makes no
