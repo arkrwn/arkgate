@@ -77,3 +77,10 @@ path = "fuzz_targets/multipart_parse.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "xss_detect"
+path = "fuzz_targets/xss_detect.rs"
+test = false
+doc = false
+bench = false
