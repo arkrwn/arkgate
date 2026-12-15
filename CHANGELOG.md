@@ -17,6 +17,7 @@ No release yet.
 
 ### Changed
 
+- Large request bodies are inspected on bounded worker threads. A request is answered at its inspection time limit, and a full queue is refused at once with `INSPECT_OVERLOAD`
 - The importer records for each expression which bytes a matching value must contain, and the evaluator skips rules, and the XSS tokenizer, when no value holds such a byte
 - A response refused by the response rules is replaced by an empty 502. It was cut off after the upstream status line
 - CRS evaluation computes each transformed value once per message, skips transformations that cannot change a value, and rules out most rules with one pass over all values of a target list

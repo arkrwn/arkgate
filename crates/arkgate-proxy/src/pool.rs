@@ -1,0 +1,207 @@
+//! Workers that run the engine for large requests, away from the I/O threads.
+//!
+//! A long inspection on an I/O thread delays every other request on that
+//! thread. Here it runs on a fixed set of worker threads behind a bounded
+//! queue. A full queue refuses new work at once, and a caller stops waiting
+//! at its deadline, so overload shows up as a fast and explicit answer.
+
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot;
+
+/// Queued jobs per worker before new work is refused.
+const QUEUE_PER_WORKER: usize = 4;
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// How a submitted piece of work ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome<T> {
+    /// The work finished. The duration is the time it ran, without queueing.
+    Done(T, Duration),
+    /// The work panicked.
+    Failed,
+    /// The caller's time ran out. Work that had not started is dropped.
+    Timeout,
+    /// The queue was full.
+    Overload,
+}
+
+pub struct Pool {
+    queue: SyncSender<Job>,
+}
+
+impl Pool {
+    /// Starts `workers` threads with a queue of `queued` waiting jobs.
+    pub fn new(workers: usize, queued: usize) -> std::io::Result<Self> {
+        let (queue, jobs) = sync_channel::<Job>(queued);
+        let jobs = Arc::new(Mutex::new(jobs));
+        for index in 0..workers.max(1) {
+            let jobs = jobs.clone();
+            std::thread::Builder::new()
+                .name(format!("inspect-{index}"))
+                .spawn(move || work(&jobs))?;
+        }
+        Ok(Self { queue })
+    }
+
+    /// Runs `task` on a worker and waits for it for at most `budget`.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        budget: Duration,
+        task: impl FnOnce() -> T + Send + 'static,
+    ) -> Outcome<T> {
+        let (reply, answer) = oneshot::channel();
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let flag = abandoned.clone();
+        let job: Job = Box::new(move || {
+            // Nobody waits for this any more.
+            if flag.load(Ordering::Relaxed) {
+                return;
+            }
+            let start = Instant::now();
+            let result = catch_unwind(AssertUnwindSafe(task));
+            let _ = reply.send(result.map(|value| (value, start.elapsed())));
+        });
+        match self.queue.try_send(job) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => return Outcome::Overload,
+        }
+        match tokio::time::timeout(budget, answer).await {
+            Ok(Ok(Ok((value, elapsed)))) => Outcome::Done(value, elapsed),
+            Ok(_) => Outcome::Failed,
+            Err(_) => {
+                abandoned.store(true, Ordering::Relaxed);
+                Outcome::Timeout
+            }
+        }
+    }
+}
+
+fn work(jobs: &Mutex<Receiver<Job>>) {
+    loop {
+        // The lock is only held while taking a job, not while running it.
+        let next = match jobs.lock() {
+            Ok(jobs) => jobs.recv(),
+            Err(_) => return,
+        };
+        match next {
+            Ok(job) => job(),
+            Err(_) => return,
+        }
+    }
+}
+
+static SHARED: OnceLock<Option<Pool>> = OnceLock::new();
+
+/// Starts the process wide pool once. Later calls change nothing.
+pub fn start(workers: usize) {
+    SHARED.get_or_init(|| Pool::new(workers, workers.max(1) * QUEUE_PER_WORKER).ok());
+}
+
+/// The process wide pool, when it was started.
+pub fn shared() -> Option<&'static Pool> {
+    SHARED.get().and_then(Option::as_ref)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn work_runs_on_a_worker_and_reports_its_time() {
+        let pool = Pool::new(2, 2).unwrap();
+        let outcome = runtime().block_on(pool.run(Duration::from_secs(5), || {
+            std::thread::current().name().map(str::to_owned)
+        }));
+        match outcome {
+            Outcome::Done(name, _) => assert!(name.unwrap().starts_with("inspect-")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_panic_is_reported_and_the_worker_survives() {
+        let pool = Pool::new(1, 1).unwrap();
+        let rt = runtime();
+        let failed = rt.block_on(pool.run(Duration::from_secs(5), || -> u8 { panic!("boom") }));
+        assert_eq!(failed, Outcome::Failed);
+        let next = rt.block_on(pool.run(Duration::from_secs(5), || 7));
+        assert!(matches!(next, Outcome::Done(7, _)));
+    }
+
+    #[test]
+    fn a_caller_stops_waiting_at_its_deadline() {
+        let pool = Pool::new(1, 1).unwrap();
+        let (release, hold) = channel::<()>();
+        let rt = runtime();
+        let start = Instant::now();
+        let outcome = rt.block_on(pool.run(Duration::from_millis(50), move || {
+            let _ = hold.recv();
+        }));
+        assert_eq!(outcome, Outcome::Timeout);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn a_full_queue_refuses_at_once_and_abandoned_work_is_dropped() {
+        let pool = Arc::new(Pool::new(1, 1).unwrap());
+        let (release, hold) = channel::<()>();
+        let (started, running) = channel::<()>();
+        let rt = runtime();
+        rt.block_on(async {
+            // The first job occupies the only worker.
+            let busy = pool.clone();
+            let first = tokio::spawn(async move {
+                busy.run(Duration::from_secs(5), move || {
+                    started.send(()).unwrap();
+                    let _ = hold.recv();
+                })
+                .await
+            });
+            tokio::task::spawn_blocking(move || running.recv().unwrap())
+                .await
+                .unwrap();
+            // The second waits in the queue until its caller gives up.
+            let ran = Arc::new(AtomicBool::new(false));
+            let flag = ran.clone();
+            let second = pool.run(Duration::from_millis(30), move || {
+                flag.store(true, Ordering::Relaxed)
+            });
+            // The third finds the queue full.
+            let (second, third) = tokio::join!(second, async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let start = Instant::now();
+                let outcome = pool.run(Duration::from_secs(5), || ()).await;
+                (outcome, start.elapsed())
+            });
+            assert_eq!(second, Outcome::Timeout);
+            assert_eq!(third.0, Outcome::Overload);
+            assert!(third.1 < Duration::from_millis(500));
+            release.send(()).unwrap();
+            assert!(matches!(first.await.unwrap(), Outcome::Done((), _)));
+            // The abandoned job is taken from the queue and skipped.
+            assert!(matches!(
+                pool.run(Duration::from_secs(5), || ()).await,
+                Outcome::Done((), _)
+            ));
+            assert!(!ran.load(Ordering::Relaxed));
+        });
+    }
+}
