@@ -1,0 +1,48 @@
+name: Benchmark
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/bench.yml'
+      - 'scripts/bench.py'
+      - 'tools/bench/**'
+      - 'tools/coraza-diff/proxy/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bounded:
+    name: Bounded benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: coreruleset/coreruleset
+          ref: b9818c3718bc75b99403aed6c4b23773004c5412
+          path: corpus
+          persist-credentials: false
+      - name: Build the binary and the local tools
+        run: |
+          cargo build --release --locked -p arkgate-cli --bins
+          (cd tools/bench && go build -o ../../target/bench .)
+          (cd tools/coraza-diff && go build -o ../../target/coraza-proxy ./proxy)
+      - name: Run every scenario on loopback
+        run: |
+          ulimit -n 65536 || true
+          python3 scripts/bench.py corpus
+          cat reports/bench/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: benchmark
+          path: reports/bench/
+          if-no-files-found: error

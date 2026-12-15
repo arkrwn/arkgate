@@ -1,2 +1,5 @@
 /target
 /.claude/
+/reports/
+/replay/
+/bench-work/

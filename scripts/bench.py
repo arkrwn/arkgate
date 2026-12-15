@@ -1,0 +1,331 @@
+"""Bounded benchmark on one machine, loopback only.
+
+Runs the same synthetic load against the upstream directly, against
+Arkgate and against a Coraza reverse proxy, for three rule tiers. Writes
+raw results and a report. The numbers describe a short run on a shared
+machine. They are not a sizing estimate and not a soak test.
+
+Usage: bench.py <directory of the pinned CRS rule set> [--quick]
+"""
+import json
+import os
+import pathlib
+import platform
+import resource
+import shutil
+import subprocess
+import sys
+import time
+
+QUICK = "--quick" in sys.argv
+RULES = pathlib.Path(sys.argv[1]).resolve()
+ROOT = pathlib.Path.cwd()
+BIN = ROOT / "target"
+OUT = ROOT / "reports" / "bench"
+RAW = OUT / "raw"
+WORK = ROOT / "bench-work"
+RATES = [200, 500] if QUICK else [100, 300, 1000]
+SECONDS = 4 if QUICK else 15
+LADDER = [500, 1000] if QUICK else [200, 500, 1000, 2000, 4000, 8000]
+P99_LIMIT_MS = 50.0
+
+POLICY = {
+    "t0": """schema-version 1
+route "all" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+""",
+    "t1": """schema-version 1
+crs "import.json"
+route "all" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    crs {
+        max-bytes 65536
+        max-inspect-time "2000ms"
+        on-incomplete "block" status=400
+    }
+}
+""",
+}
+POLICY["t2"] = POLICY["t1"].replace('    crs {', '''    rule "bench-deny" {
+        when { header "x-bench-deny" exact="yes" }
+        action "block" status=403 reason="BENCH_DENY"
+    }
+    rate-limit "per-client" {
+        key "client-ip"
+        limit 100000000 per="1m"
+        scope "local"
+        on-store-error "local"
+        action "block" status=429 reason="BENCH_LIMIT"
+    }
+    crs {''')
+
+
+def free_port():
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def wait_port(port, process):
+    import socket
+    for _ in range(600):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return
+        except OSError:
+            if process.poll() is not None:
+                sys.exit(f"a benchmark process exited early: {process.args}")
+            time.sleep(0.05)
+    sys.exit("a benchmark process did not start")
+
+
+class Started:
+    """A running process and the loopback port it serves."""
+
+    def __init__(self, args, port, cwd=None):
+        self.port = port
+        self.log = open(WORK / f"log-{port}.txt", "w")
+        self.process = subprocess.Popen(args, cwd=cwd, stdout=self.log, stderr=subprocess.STDOUT)
+        wait_port(port, self.process)
+
+    def usage(self):
+        """Resident memory in KiB, CPU seconds and open descriptors, when the system shows them."""
+        pid = self.process.pid
+        out = subprocess.run(["ps", "-o", "rss=,cputime=", "-p", str(pid)],
+                             capture_output=True, text=True).stdout.split()
+        if len(out) < 2:
+            return None
+        parts = [float(p) for p in out[1].replace("-", ":").split(":")]
+        cpu = sum(value * 60 ** power for power, value in enumerate(reversed(parts)))
+        fds = pathlib.Path(f"/proc/{pid}/fd")
+        return dict(rss_kib=int(out[0]), cpu_s=cpu,
+                    fds=len(list(fds.iterdir())) if fds.exists() else None)
+
+    def stop(self):
+        self.process.kill()
+        self.process.wait()
+        self.log.close()
+
+
+def upstream():
+    port = free_port()
+    return Started([BIN / "bench", "upstream", "--addr", f"127.0.0.1:{port}"], port)
+
+
+def arkgate(tier, app):
+    port, metrics = free_port(), free_port()
+    home = WORK / f"arkgate-{tier}-{port}"
+    home.mkdir(parents=True)
+    shutil.copy(WORK / "import.json", home / "import.json")
+    (home / "policy.kdl").write_text(POLICY[tier])
+    (home / "arkgate.kdl").write_text(
+        f'policy "policy.kdl"\nstate "state"\nmetrics "127.0.0.1:{metrics}"\n'
+        f'listener bind="127.0.0.1:{port}" mode="waf" fixed="app"\n'
+        f'upstream name="app" address="127.0.0.1:{app.port}"\n')
+    return Started([BIN / "release" / "arkgate", "serve", "--role", "all", "arkgate.kdl"],
+                   port, cwd=home)
+
+
+def coraza(tier, app):
+    port = free_port()
+    return Started([BIN / "coraza-proxy", "--addr", f"127.0.0.1:{port}", "--tier", tier,
+                    "--upstream", f"127.0.0.1:{app.port}", "--rules", str(RULES)], port)
+
+
+def load(targets, rate, seconds, attacks, watch=None):
+    """Run the load generator. Sample `watch` once a second while it runs."""
+    args = [BIN / "bench", "load", "--targets", ",".join(f"127.0.0.1:{t.port}" for t in targets),
+            "--rate", str(rate), "--seconds", str(seconds)]
+    if attacks:
+        args.append("--attacks")
+    print("load", *args[3:], file=sys.stderr, flush=True)
+    process = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
+    samples = []
+    before = watch.usage() if watch else None
+    while process.poll() is None:
+        time.sleep(1)
+        if watch and (now := watch.usage()):
+            samples.append(now)
+    result = json.loads(process.stdout.read())
+    if before and samples:
+        result["target"] = dict(
+            peak_rss_kib=max(s["rss_kib"] for s in samples),
+            cpu_s=round(samples[-1]["cpu_s"] - before["cpu_s"], 2),
+            fds_first=samples[0]["fds"], fds_last=samples[-1]["fds"],
+            rss_first_kib=samples[0]["rss_kib"], rss_last_kib=samples[-1]["rss_kib"])
+    return result
+
+
+def seen(app):
+    import urllib.request
+    with urllib.request.urlopen(f"http://127.0.0.1:{app.port}/__seen", timeout=5) as response:
+        return json.load(response)
+
+
+def save(name, data):
+    (RAW / f"{name}.json").write_text(json.dumps(data, indent=2))
+    return data
+
+
+def blocked(result):
+    """Attack requests by outcome: answered 403, or anything else."""
+    stopped = passed = 0
+    for kind, statuses in result["kinds"].items():
+        if kind.startswith("attack-"):
+            stopped += statuses.get("403", 0)
+            passed += sum(count for status, count in statuses.items() if status != "403")
+    return stopped, passed
+
+
+def main():
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 65536) if hard > 0 else 65536, hard))
+    shutil.rmtree(WORK, ignore_errors=True)
+    shutil.rmtree(OUT, ignore_errors=True)
+    WORK.mkdir()
+    RAW.mkdir(parents=True)
+    with open(WORK / "import.json", "w") as out:
+        subprocess.run([BIN / "release" / "arkgate", "import-crs"]
+                       + sorted(str(p) for p in (RULES / "rules").glob("*.conf")),
+                       stdout=out, check=True)
+    imported = len(json.loads((WORK / "import.json").read_text())["program"]["rules"])
+
+    rows, forwarding, capacity = [], [], []
+    makers = [("direct", None, lambda tier, app: app)]
+    for tier in ("t0", "t1", "t2"):
+        makers.append(("arkgate", tier, arkgate))
+        makers.append(("coraza", tier, coraza))
+    for system, tier, make in makers:
+        app = upstream()
+        target = make(tier, app)
+        attacks = tier in ("t1", "t2")
+        label = system if tier is None else f"{system}-{tier}"
+        for rate in RATES:
+            result = save(f"{label}-rate-{rate}", load([target], rate, SECONDS, attacks, target))
+            stopped, passed = blocked(result)
+            rows.append((label, rate, result, stopped, passed))
+        if attacks:
+            reached = {k: v for k, v in seen(app).items() if k.startswith("attack-")}
+            forwarding.append((label, sum(reached.values())))
+        best = 0
+        for rate in LADDER:
+            result = save(f"{label}-ladder-{rate}", load([target], rate, 6 if not QUICK else 3, False))
+            if result["no_answer"] or result["p99_ms"] > P99_LIMIT_MS or result["statuses"].get("200", 0) != result["sent"]:
+                break
+            best = rate
+        capacity.append((label, best))
+        if target is not app:
+            target.stop()
+        app.stop()
+
+    # The remaining measurements are for Arkgate with the imported rules.
+    app = upstream()
+    target = arkgate("t1", app)
+    top = max(rate for label, rate in capacity if label == "arkgate-t1") or LADDER[0]
+    overload = save("arkgate-t1-overload", load([target], top * 4, 4 if QUICK else 10, False, target))
+    recovery = save("arkgate-t1-recovery", load([target], RATES[0], 4 if QUICK else 8, False, target))
+    stability = save("arkgate-t1-stability",
+                     load([target], max(RATES[0], top // 2), 10 if QUICK else 90, True, target))
+    idle = []
+    for count in ([200] if QUICK else [1000, 5000]):
+        base = target.usage()
+        holder = subprocess.Popen([BIN / "bench", "idle", "--target", f"127.0.0.1:{target.port}",
+                                   "--count", str(count), "--hold", "6s"],
+                                  stdout=subprocess.PIPE, text=True)
+        opened = int(holder.stdout.readline() or 0)
+        time.sleep(2)
+        held = target.usage()
+        holder.wait()
+        if base and held and opened:
+            idle.append(dict(asked=count, opened=opened,
+                             kib_per_connection=round((held["rss_kib"] - base["rss_kib"]) / opened, 2)))
+    save("arkgate-t1-idle", idle)
+    target.stop()
+    scaling = []
+    for replicas in ([1, 2] if QUICK else [1, 2, 4]):
+        group = [arkgate("t1", app) for _ in range(replicas)]
+        best = 0
+        for rate in LADDER:
+            result = save(f"arkgate-t1-replicas-{replicas}-{rate}",
+                          load(group, rate, 3 if QUICK else 6, False))
+            if result["no_answer"] or result["p99_ms"] > P99_LIMIT_MS:
+                break
+            best = rate
+        scaling.append((replicas, best))
+        for member in group:
+            member.stop()
+    app.stop()
+
+    def version(args):
+        try:
+            return subprocess.run(args, capture_output=True, text=True).stdout.strip().splitlines()[0]
+        except (OSError, IndexError):
+            return "unknown"
+
+    memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1 << 20)
+    lines = [
+        "# Bounded benchmark", "",
+        "A short run on one shared machine. Load generator, upstream, Arkgate and the Coraza",
+        "reverse proxy share the same cores, so they compete for CPU. The numbers are not a",
+        "sizing estimate, not a soak test, and say nothing about a production configuration.", "",
+        "## Environment", "",
+        f"- Machine: {platform.platform()}, {os.cpu_count()} logical CPUs, {memory} MiB memory",
+        f"- Commit: {version(['git', 'rev-parse', 'HEAD'])}",
+        f"- {version(['rustc', '--version'])}, {version(['go', 'version'])}",
+        "- Reference: Coraza 3.8.1 behind the Go standard reverse proxy",
+        f"- Rule set: CRS at the pinned revision. Arkgate runs the {imported} imported rules.",
+        "  Coraza runs the full rule set at paranoia level 1, which is more work",
+        f"- Load: open loop, constant arrival rate, {SECONDS} s per rate, latency from the scheduled send time",
+        "- Mix (an assumption): 70% GET, 20% POST 1 KiB, 8% POST 16 KiB, 2% POST 60 KiB JSON.",
+        "  Tiers T1 and T2 add 5% requests from the public CRS fixtures that must be blocked",
+        "- T0 has no rules. T1 has the CRS rules. T2 adds one custom rule, and for Arkgate one rate limit",
+        "  that never triggers. Coraza has no equivalent rate limit",
+        "", "## Latency at fixed rates", "",
+        "| Target | Rate | Answered | No answer | p50 ms | p95 ms | p99 ms | Peak RSS MiB | CPU s | Attacks blocked | Attacks without a 403 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for label, rate, r, stopped, passed in rows:
+        t = r.get("target", {})
+        rss = f"{t['peak_rss_kib'] / 1024:.0f}" if t else ""
+        lines.append(f"| {label} | {rate} | {r['answered']} | {r['no_answer']} | {r['p50_ms']:.2f} | "
+                     f"{r['p95_ms']:.2f} | {r['p99_ms']:.2f} | {rss} | {t.get('cpu_s', '')} | {stopped} | {passed} |")
+    lines += ["", "## Highest rate that held", "",
+              f"The highest rate on the ladder {LADDER} with every request answered 200 and p99 under "
+              f"{P99_LIMIT_MS:.0f} ms. Zero means the first step already failed.", "",
+              "| Target | Requests per second |", "| --- | --- |"]
+    lines += [f"| {label} | {best} |" for label, best in capacity]
+    lines += ["", "## Blocked requests never reached the upstream", "",
+              "Attack requests counted by the upstream itself. Each number must be zero.", "",
+              "| Target | Attack requests seen by the upstream |", "| --- | --- |"]
+    lines += [f"| {label} | {count} |" for label, count in forwarding]
+    o, rec, st = overload, recovery, stability
+    lines += [
+        "", "## Arkgate with the imported rules, one replica", "",
+        f"- Overload at {o['rate']} requests per second for {o['seconds']} s: {o['answered']} answered, "
+        f"{o['no_answer']} without an answer in 2 s, statuses {o['statuses']}",
+        f"- Recovery right after, at {rec['rate']} per second: p99 {rec['p99_ms']:.2f} ms, {rec['no_answer']} without an answer",
+        f"- Stability sample, {st['seconds']} s at {st['rate']} per second: p99 {st['p99_ms']:.2f} ms, "
+        f"resident memory {st['target']['rss_first_kib'] // 1024} MiB at the start and {st['target']['rss_last_kib'] // 1024} MiB at the end, "
+        f"open descriptors {st['target']['fds_first']} and {st['target']['fds_last']}, peak requests in flight {st['peak_in_flight']}",
+    ]
+    lines += [f"- Idle connections: {i['opened']} of {i['asked']} opened, about {i['kib_per_connection']} KiB resident memory each"
+              for i in idle]
+    lines += ["", "## Replicas on the same machine", "",
+              "Replicas share the cores with each other and with the load generator, so this shows",
+              "whether adding replicas hurts, not how a cluster scales.", "",
+              "| Replicas | Highest rate that held |", "| --- | --- |"]
+    lines += [f"| {replicas} | {best} |" for replicas, best in scaling]
+    (OUT / "report.md").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    leaked = [label for label, count in forwarding if count and label.startswith("arkgate")]
+    if leaked:
+        sys.exit(f"blocked requests reached the upstream: {leaked}")
+
+
+main()

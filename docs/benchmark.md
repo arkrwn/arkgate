@@ -1,0 +1,41 @@
+# Bounded benchmark
+
+The [Benchmark workflow](https://github.com/arkrwn/arkgate/actions/workflows/bench.yml)
+runs [`scripts/bench.py`](../scripts/bench.py) on one GitHub Actions
+runner, as decided in [ADR 0009](adr/0009-ci-only-verification.md). It
+publishes a report in the run summary and a `benchmark` artifact with the
+report and the raw result of every load run.
+
+Everything runs on loopback: a constant upstream, an open loop load
+generator, Arkgate, and Coraza 3.8.1 behind the Go standard reverse proxy
+as the reference. The tools are in [`tools/bench`](../tools/bench/main.go)
+and [`tools/coraza-diff/proxy`](../tools/coraza-diff/proxy/main.go).
+
+## What it measures
+
+| Part | Meaning |
+| --- | --- |
+| Tiers | T0 has no rules. T1 has the CRS rules. T2 adds one custom rule, and for Arkgate one rate limit that never triggers |
+| Latency at fixed rates | The same arrival rates against the upstream directly, Arkgate and Coraza, with latency measured from the scheduled send time |
+| Highest rate that held | The highest step on a fixed ladder with every request answered and p99 under 50 ms |
+| Non-forwarding | The upstream counts the attack requests it receives. The count for Arkgate must be zero, or the job fails |
+| Overload and recovery | Four times the highest held rate, then a low rate right after |
+| Stability sample | Ninety seconds at a fixed rate with memory and descriptor counts at both ends |
+| Idle connections | Resident memory per open connection that sends nothing |
+| Replicas | One, two and four replicas on the same machine |
+
+## How to read it
+
+- The run is short and the runner is shared. Load generator, upstream and
+  both proxies compete for the same cores. Results vary between runs.
+- The request mix is an assumption until production proportions are known.
+- At T1 and T2 Arkgate runs the imported subset. Coraza runs the full rule
+  set at paranoia level 1, which is more work. The two rows are not a
+  like for like comparison of engines.
+- Replicas on one machine show whether adding replicas hurts. They do not
+  show how a cluster scales.
+- The report is not a sizing estimate, not a soak test, and no basis for
+  a claim that one engine is faster than the other.
+
+To repeat it, start the workflow by hand, or build the three binaries as
+the workflow does and run `python3 scripts/bench.py <CRS checkout>`.
