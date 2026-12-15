@@ -12,22 +12,111 @@ Arkgate is an open source web application firewall and gateway written in Rust o
 - **No hard dependency on a CDN.** Client identity comes from verified ingress peers, never from headers a client can set.
 - **Built to scale out.** Proxy replicas are identical and keep serving when the admin service or the shared state store is unavailable.
 
-## Planned capabilities
+## Features and capabilities
 
-| Area | Scope |
-| --- | --- |
-| Inline decisions | Allow, shadow, block, custom response, divert to an isolated honeypot |
-| Rate limiting | Per host, method, route, IP or prefix, verified account, and tenant, across replicas |
-| Custom rules | IP and CIDR, country, ASN, host, path, method, any header, query, and body |
-| Body inspection | JSON and form bodies with size, depth, and time limits, plus schema validation |
-| Client identity | Trusted ingress with mTLS, hop-based forwarded headers, JWT verification |
-| Adaptive detection | Brute force and probing signals with scoring, reason codes, and expiring exceptions |
-| OWASP CRS | A documented subset through a compile-time importer |
-| Gateway | Routing, load balancing, health checks, aggregation, transformation, cache |
-| Configuration | KDL, JSON, or TOML from one schema, plus an admin API and web UI |
-| Deployment | Docker Compose for development and production, Helm chart for Kubernetes |
+Everything in this section is planned work. Nothing here is implemented yet. The milestone that delivers each group is listed in [BUILD.md](BUILD.md).
 
-All of the above is planned work. See the milestone list in [BUILD.md](BUILD.md) for what exists today.
+### Inline decisions
+
+- Allow, shadow (log only), block, custom status or response, and divert to an isolated honeypot
+- A blocked request is never forwarded to an upstream
+- Credentials are stripped before a request is diverted to a honeypot
+- Reason codes and the policy version on every decision
+- Failure policy per route: fail open or fail closed
+
+### Rate limiting
+
+- Limits per host, method, route, IP or CIDR, IPv6 prefix, verified account, tenant, and keys taken from the request body
+- GCRA with burst support and a separate counter per rule
+- Local enforcement with asynchronous sync across replicas
+- Cached verdicts that propagate to other replicas ahead of counters
+- Defined behavior when the shared store is unavailable
+- Handling for shared NAT, legitimate traffic spikes, and key cardinality attacks
+- Hot reload and rollback of limits without resetting counters
+
+### Custom rules
+
+- Match on source IP and CIDR, country, ASN, host, path, method, any header including User-Agent, cookies, query, and body
+- Combine conditions with all, any, and not
+- Regular expressions with linear time matching, checked at compile time
+- Shadow mode per rule
+- Narrow exceptions with a required owner and expiry
+- Tests embedded in the policy that must pass before it activates
+
+### Request and response inspection
+
+- One documented normalization pass for path, headers, and query
+- JSON and form body parsing with limits on size, depth, key count, and inspection time
+- Schema validation and field allowlists for JSON bodies
+- Explicit behavior for oversized and unparseable bodies
+- Query allowlists for APIs in front of search backends such as Elasticsearch
+- Response header and body inspection, enabled per route
+- Strict HTTP validation that rejects ambiguous requests
+
+### Client identity and trust
+
+- Identity taken only from verified ingress peers, by CIDR and mutual TLS
+- Support for `CF-Connecting-IP`, hop based `X-Forwarded-For`, and direct connections
+- Client supplied identity headers are stripped and overwritten
+- Rejection of direct access that bypasses the ingress
+- JWT verification through JWKS with an algorithm allowlist
+- An audit trail of the proxy chain for every request
+
+### Adaptive detection
+
+- Brute force detection on authentication routes
+- Probing and scanning detection
+- Cross request anomaly signals
+- Signals of possible object access abuse, with clear limits on what a WAF can know
+- Scoring with decay, reason codes, graduated actions, and automatic expiry
+
+### OWASP CRS
+
+- A compile time importer for a documented subset of CRS 4.25 LTS at paranoia level 1
+- Request and response phases
+- SQL injection and XSS tokenizers written in Rust
+- An importer report that lists translated and skipped rules
+- Published regression results before any compatibility claim
+
+### Optional AI scoring
+
+- Asynchronous scoring of ambiguous cases, in shadow mode first
+- Local detection keeps working when the provider is slow or down
+- AI can raise a score but can never turn a block into an allow
+- Only derived features are sent, never tokens, secrets, or raw customer data
+- Pluggable providers behind one interface
+
+### Gateway
+
+- Routing by host, path, method, and header
+- Load balancing, health checks, retries, failover, circuit breakers, and outlier ejection
+- TLS termination, mutual TLS, HTTP/1.1, HTTP/2, gRPC, and WebSocket passthrough
+- Header and path rewrite, and CORS
+- Aggregation of several backends into one response
+- Declarative response transformation
+- Response cache, enabled per route and always behind the WAF decision
+- Zero downtime upgrades
+
+### Configuration and policy lifecycle
+
+- KDL 2.0.0, JSON, or TOML from a single schema
+- Validation, compilation, and embedded tests before a policy becomes active
+- Atomic hot reload, policy versioning, and last known good fallback
+- Canary rollout and one step rollback
+- Admin API and web UI with OIDC or local accounts, roles, and two person approval
+- Signed policy snapshots distributed to every replica
+- A command line tool with `check`, `test`, `explain`, and `import-crs`
+
+### Operations
+
+- Audit log with secrets redacted at the source
+- Separate audit log for admin actions
+- Prometheus metrics for decisions, latency, reloads, and state sync
+- Overload protection with staged load shedding
+- Graceful shutdown with connection draining
+- Stateless proxy replicas that scale horizontally
+- Docker Compose profiles for development and production
+- Helm chart for Kubernetes with autoscaling and disruption budgets
 
 ## Deployment modes
 
