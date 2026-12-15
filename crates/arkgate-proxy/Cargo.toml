@@ -22,11 +22,16 @@ async-trait = "0.1"
 http = "1"
 tokio = { version = "1", features = ["time", "sync"] }
 openssl = "0.10"
+sha2.workspace = true
+lru = "0.18"
+ipnet.workspace = true
+redis = { version = "1.8", default-features = false, features = ["script"] }
+maxminddb = "0.34"
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 prometheus = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
-ipnet.workspace = true
 
 [lints]
 workspace = true

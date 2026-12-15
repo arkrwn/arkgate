@@ -11,7 +11,7 @@ Order matters: the path that replaces an existing WAF (M1 to M5) comes before th
 | M0 Design and repository | Done, one validation item open |
 | M1 Engine and policy | Done |
 | M2 Proxy | Done |
-| M3 Rate limit, body, identity | Not started |
+| M3 Rate limit, body, identity | In progress |
 | M4 CRS and benchmark | Not started |
 | M5 Shadow and cutover | Not started |
 | M5a Admin and UI | Not started |
@@ -20,7 +20,7 @@ Order matters: the path that replaces an existing WAF (M1 to M5) comes before th
 
 ## Where things stand
 
-Updated 2026-12-15 at the end of M2. M3 has not started.
+M2 is complete. M3 is in progress, starting with the local GCRA and synchronization contracts.
 
 ### Run a local pilot
 
@@ -63,7 +63,7 @@ Run `cargo test --locked -p arkgate-cli --test proxy` for the listener and recov
 ### Next steps for the captain
 
 1. Confirm the Coraza deployment assumptions A1 and A2 with the owner. This M0 item remains open.
-2. Start M3 only after owner direction. Prepare contracts before dependent tasks.
+2. Complete the M3 tasks sequentially and verify the criteria below.
 3. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
 
 ### Remaining gaps
