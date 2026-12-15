@@ -1,0 +1,45 @@
+name: CRS inventory
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/crs.yml'
+      - 'scripts/crs-report.py'
+      - 'crates/**'
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    name: CRS report integrity
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: coreruleset/coreruleset
+          ref: b9818c3718bc75b99403aed6c4b23773004c5412
+          path: corpus
+          persist-credentials: false
+      - name: Prepare dependencies
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --only-binary=:all: PyYAML==6.0.3
+          cargo build --locked -p arkgate-cli --bins --example crs-eval
+      - name: Inventory and evaluate fixtures without network requests
+        run: |
+          mkdir reports
+          git -C corpus rev-parse HEAD > reports/revision.txt
+          target/debug/arkgate import-crs corpus/rules/*.conf > reports/import.json
+          .venv/bin/python scripts/crs-report.py
+          cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: crs-coverage
+          path: reports/
+          if-no-files-found: error

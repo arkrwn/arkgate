@@ -16,3 +16,16 @@ operators and runtime controls remain outside this subset.
 
 Translation is distinct from verified detection. See the
 [regression requirements](adr/0005-crs-compile-time-importer.md).
+
+## Regression inventory
+
+The [CI inventory](https://github.com/arkrwn/arkgate/actions/workflows/crs.yml)
+publishes a summary and a `crs-coverage` artifact containing the pinned revision,
+import report and every case outcome. The job checks report integrity. The
+summary records detection results separately. A green inventory job cannot
+establish the regression threshold.
+
+The adapter evaluates single-stage literal request header and method cases
+with one explicit rule ID assertion. It never connects to a fixture address.
+Cases requiring other behavior count as skips. PL comes from the rule tag.
+Cases without a known PL are reported separately and keep the gate incomplete.
