@@ -16,6 +16,7 @@ No release yet.
 
 ### Changed
 
+- A response refused by the response rules is replaced by an empty 502. It was cut off after the upstream status line
 - CRS evaluation computes each transformed value once per message, skips transformations that cannot change a value, and rules out most rules with one pass over all values of a target list
 
 ### Added
