@@ -1,1 +1,245 @@
+//! Startup-only settings. Policy files have a separate reload lifecycle.
+use crate::{ListenerMode, snapshot::Result};
+use arkgate_config::Format;
+use arkgate_engine::{Action, CompiledPolicy, ir::ClientIpSource};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs,
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+};
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub policy: PathBuf,
+    pub state: PathBuf,
+    pub metrics: SocketAddr,
+    pub listeners: Vec<Listener>,
+    pub upstreams: Vec<Upstream>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Listener {
+    pub bind: SocketAddr,
+    pub mode: ListenerMode,
+    pub fixed: Option<String>,
+    pub cert: Option<String>,
+    pub key: Option<String>,
+    pub ca: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Upstream {
+    pub name: String,
+    pub address: SocketAddr,
+    #[serde(default)]
+    pub honeypot: bool,
+}
+
+fn kdl_config(text: &str) -> Result<Config> {
+    use serde_json::{Map, Value};
+    let mut object = Map::new();
+    let mut listeners = Vec::new();
+    let mut upstreams = Vec::new();
+    for node in kdl::KdlDocument::parse_v2(text)?.nodes() {
+        if node.ty().is_some() || node.children().is_some() {
+            return Err("unexpected node type or children".into());
+        }
+        let name = node.name().value();
+        let mut fields = Map::new();
+        for entry in node.entries() {
+            if entry.ty().is_some() {
+                return Err("unexpected annotation".into());
+            }
+            let key = entry.name().map_or("", |v| v.value());
+            let value = match entry.value() {
+                kdl::KdlValue::String(s) => Value::String(s.clone()),
+                kdl::KdlValue::Bool(b) => Value::Bool(*b),
+                _ => return Err("expected string or boolean".into()),
+            };
+            if fields.insert(key.to_string(), value).is_some() {
+                return Err("repeated property".into());
+            }
+        }
+        match name {
+            "listener" => listeners.push(Value::Object(fields)),
+            "upstream" => upstreams.push(Value::Object(fields)),
+            "metrics" | "state" | "policy" if fields.len() == 1 => {
+                let value = fields.remove("").ok_or("expected positional argument")?;
+                if object.insert(name.to_owned(), value).is_some() {
+                    return Err("repeated setting".into());
+                }
+            }
+            _ => return Err("invalid process configuration".into()),
+        }
+    }
+    object.insert("listeners".into(), Value::Array(listeners));
+    object.insert("upstreams".into(), Value::Array(upstreams));
+    Ok(serde_json::from_value(Value::Object(object))?)
+}
+
+fn private(ip: IpAddr) -> bool {
+    ip.is_loopback()
+        || match ip {
+            IpAddr::V4(v) => v.is_private(),
+            IpAddr::V6(v) => v.is_unique_local(),
+        }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path)?;
+        let format = Format::from_extension(
+            path.extension()
+                .and_then(|v| v.to_str())
+                .ok_or("missing extension")?,
+        )?;
+        let mut config = Self::parse(format, &text)?;
+        let base = path.parent().ok_or("missing base directory")?;
+        config.policy = base.join(config.policy);
+        config.state = base.join(config.state);
+        for l in &mut config.listeners {
+            for path in [&mut l.cert, &mut l.key, &mut l.ca].into_iter().flatten() {
+                *path = base.join(&*path).to_str().ok_or("invalid TLS path")?.into();
+            }
+        }
+        Ok(config)
+    }
+
+    pub fn parse(format: Format, text: &str) -> Result<Self> {
+        let cfg: Self = match format {
+            Format::Kdl => kdl_config(text)?,
+            Format::Json => serde_json::from_str(text)?,
+            Format::Toml => toml::from_str(text)?,
+        };
+        if cfg.listeners.is_empty()
+            || cfg.upstreams.is_empty()
+            || !cfg.metrics.ip().is_loopback()
+            || cfg.metrics.port() == 0
+            || cfg.state.as_os_str().is_empty()
+            || cfg.policy.as_os_str().is_empty()
+        {
+            return Err(
+                "missing listeners, upstreams, file settings or local metrics address".into(),
+            );
+        }
+        let mut names = HashSet::new();
+        let mut addresses = HashSet::from([cfg.metrics]);
+        for u in &cfg.upstreams {
+            if u.name.trim().is_empty()
+                || !names.insert(&u.name)
+                || !addresses.insert(u.address)
+                || u.address.port() == 0
+                || u.address.ip().is_unspecified()
+            {
+                return Err("invalid or repeated upstream".into());
+            }
+        }
+        for l in &cfg.listeners {
+            if !addresses.insert(l.bind) || l.bind.port() == 0 {
+                return Err("invalid listener address".into());
+            }
+            let tls = l.cert.is_some();
+            if tls != l.key.is_some()
+                || (!tls && l.ca.is_some())
+                || (!private(l.bind.ip()) && l.ca.is_none())
+            {
+                return Err(
+                    "public listeners require mutual TLS, TLS requires certificate and key".into(),
+                );
+            }
+            if (l.mode == ListenerMode::Waf) != l.fixed.is_some()
+                || l.fixed
+                    .as_ref()
+                    .is_some_and(|n| cfg.peer(n, false).is_none())
+            {
+                return Err("only waf listeners require a fixed application upstream".into());
+            }
+        }
+        Ok(cfg)
+    }
+
+    pub fn peer(&self, name: &str, honeypot: bool) -> Option<SocketAddr> {
+        self.upstreams
+            .iter()
+            .find(|u| u.name == name && u.honeypot == honeypot)
+            .map(|u| u.address)
+    }
+
+    pub fn check_policy(&self, p: &CompiledPolicy) -> Result<()> {
+        if self.listeners.iter().any(|l| l.mode != ListenerMode::Waf)
+            && p.routes
+                .iter()
+                .any(|r| self.peer(&r.upstream, false).is_none())
+        {
+            return Err("unknown route upstream".into());
+        }
+        for rule in p.rules.iter().chain(p.routes.iter().flat_map(|r| &r.rules)) {
+            if let Action::Divert { upstream, .. } = &rule.action
+                && self.peer(upstream, true).is_none()
+            {
+                return Err("divert requires a distinct honeypot".into());
+            }
+        }
+        for ingress in &p.trust {
+            if let ClientIpSource::Header { name } = &ingress.client_ip {
+                http::HeaderName::from_bytes(name.as_bytes())?;
+                if matches!(
+                    name.as_str(),
+                    "host"
+                        | "authorization"
+                        | "cookie"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "connection"
+                        | "content-type"
+                        | "upgrade"
+                ) {
+                    return Err("invalid client address header".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const KDL: &str = r#"policy "policy.kdl"
+state "snapshots"
+metrics "127.0.0.1:9000"
+listener bind="127.0.0.1:8080" mode="waf" fixed="app"
+upstream name="app" address="192.0.2.1:80" honeypot=#false
+"#;
+    #[test]
+    fn formats_agree() {
+        let cfg = Config::parse(Format::Kdl, KDL).unwrap();
+        assert_eq!(
+            cfg,
+            Config::parse(Format::Json, &serde_json::to_string(&cfg).unwrap()).unwrap()
+        );
+        assert_eq!(
+            cfg,
+            Config::parse(Format::Toml, &toml::to_string(&cfg).unwrap()).unwrap()
+        );
+    }
+    #[test]
+    fn invalid_settings_are_rejected() {
+        for text in [
+            KDL.replace("127.0.0.1:8080", "0.0.0.0:8080"),
+            KDL.replace("waf", "gateway"),
+            KDL.replace("#false", "#true"),
+            KDL.replace("mode=", "typo="),
+            KDL.replace("192.0.2.1:80", "127.0.0.1:8080"),
+            KDL.replace("fixed=", "fixed=\"app\" fixed="),
+            KDL.replace("127.0.0.1:9000", "0.0.0.0:9000"),
+        ] {
+            assert!(Config::parse(Format::Kdl, &text).is_err(), "{text}");
+        }
+    }
+}
