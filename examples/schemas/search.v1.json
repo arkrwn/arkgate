@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Search request",
+  "type": "object",
+  "required": ["query"],
+  "additionalProperties": false,
+  "properties": {
+    "query": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "type": "string", "maxLength": 32 },
+        "text": { "type": "string", "maxLength": 256 }
+      }
+    },
+    "size": { "type": "integer", "minimum": 1, "maximum": 1000 },
+    "from": { "type": "integer", "minimum": 0, "maximum": 10000 }
+  }
+}

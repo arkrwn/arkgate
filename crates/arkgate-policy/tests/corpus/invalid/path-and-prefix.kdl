@@ -1,0 +1,7 @@
+schema-version 1
+
+route "a" {
+    match path="/a" path-prefix="/a"
+    upstream "u"
+    on-engine-error "fail-open"
+}

@@ -1,0 +1,11 @@
+schema-version 1
+
+rule "r" {
+    when { path prefix="/a" }
+    action "block" status=403 reason="X"
+}
+
+exception "e" expires="2030-12-31" {
+    rule "r"
+    when { ip "203.0.113.0/28" }
+}

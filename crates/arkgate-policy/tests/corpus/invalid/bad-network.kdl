@@ -1,0 +1,8 @@
+schema-version 1
+
+rule "r" {
+    when {
+        ip "10.0.0.0/33"
+    }
+    action "block" status=403 reason="X"
+}

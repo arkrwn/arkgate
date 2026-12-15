@@ -1,0 +1,11 @@
+schema-version 1
+
+rule "r" {
+    when { path prefix="/a" }
+    action "block" status=403 reason="X"
+}
+
+rule "r" {
+    when { path prefix="/b" }
+    action "block" status=403 reason="Y"
+}

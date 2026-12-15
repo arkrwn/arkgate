@@ -1,0 +1,14 @@
+schema-version 1
+
+route "a" {
+    match path="/a"
+    upstream "u"
+    on-engine-error "fail-open"
+    rate-limit "l" {
+        key "client-ip"
+        limit 1 per="1 minute"
+        scope "local"
+        on-store-error "local"
+        action "block" status=429 reason="RL"
+    }
+}
