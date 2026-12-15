@@ -1,0 +1,414 @@
+// contract
+
+//! The single configuration model.
+//!
+//! This is what operators write. Values are still in their human form:
+//! durations are strings such as `"5ms"` or `"1m"`, networks are strings,
+//! and schemas are file references. The policy compiler validates all of it
+//! and produces the engine representation.
+//!
+//! JSON and TOML use the serde representation of these types directly. KDL
+//! maps to the same types through `crate::kdl`.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Policy {
+    /// Must equal [`crate::SCHEMA_VERSION`].
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust: Vec<Ingress>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<Route>,
+    /// Rules that apply to every request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exceptions: Vec<Exception>,
+    /// Tests that must pass before the policy can become active.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<TestCase>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Ingress {
+    pub id: String,
+    /// CIDR strings such as `"192.0.2.0/24"`.
+    pub peer_cidrs: Vec<String>,
+    #[serde(default)]
+    pub mtls_required: bool,
+    pub client_ip: ClientIpSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ClientIpSource {
+    Header(String),
+    ForwardedFor { trusted_hops: u8 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Route {
+    pub id: String,
+    #[serde(rename = "match")]
+    pub matcher: RouteMatch,
+    pub upstream: String,
+    pub on_engine_error: FailPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Body>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rate_limits: Vec<RateLimit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RouteMatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// One method. Use `methods` for several. Empty means any method.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    /// Exact path. At most one of `path` and `path_prefix` may be set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FailPolicy {
+    FailOpen,
+    FailClosed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Body {
+    pub content_type: String,
+    pub max_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u16>,
+    /// A duration such as `"5ms"`.
+    pub max_inspect_time: String,
+    pub on_oversize: BodyFailure,
+    pub on_unparseable: BodyFailure,
+    /// Path to a JSON Schema file, relative to the policy file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum BodyFailure {
+    Block { status: u16 },
+    Pass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    #[default]
+    Enforce,
+    Shadow,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Rule {
+    pub id: String,
+    #[serde(default)]
+    pub mode: Mode,
+    pub when: Condition,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Condition {
+    All(Vec<Condition>),
+    Any(Vec<Condition>),
+    Not(Box<Condition>),
+    /// Client address in any of these CIDR strings.
+    Ip(Vec<String>),
+    /// Client country in any of these ISO 3166-1 alpha-2 codes.
+    Country(Vec<String>),
+    Asn(Vec<u32>),
+    Host(StrMatch),
+    Path(StrMatch),
+    Method(Vec<String>),
+    Header {
+        name: String,
+        matcher: ValueMatch,
+    },
+    Query {
+        name: String,
+        matcher: ValueMatch,
+    },
+    Json {
+        pointer: String,
+        matcher: JsonMatch,
+    },
+    JsonKeyAnywhere(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum StrMatch {
+    Exact(String),
+    Prefix(String),
+    Suffix(String),
+    Contains(String),
+    Regex(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ValueMatch {
+    Absent,
+    Present,
+    Exact(String),
+    Prefix(String),
+    Suffix(String),
+    Contains(String),
+    Regex(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum JsonMatch {
+    Absent,
+    Present,
+    In(Vec<Scalar>),
+    Gt(f64),
+    Lt(f64),
+    Exact(String),
+    Prefix(String),
+    Suffix(String),
+    Contains(String),
+    Regex(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Scalar {
+    Bool(bool),
+    Number(f64),
+    String(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Action {
+    pub kind: ActionKind,
+    /// Required for `block` and `respond`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// Name of a response body, for `respond`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Upstream name, for `divert`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// For `divert`. Defaults to true when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip_credentials: Option<bool>,
+    /// A reason code such as `RL_LOGIN_IP`.
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActionKind {
+    Block,
+    Respond,
+    Divert,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RateLimit {
+    pub id: String,
+    #[serde(default)]
+    pub mode: Mode,
+    /// Key parts joined to form the counter key. Must not be empty.
+    pub key: Vec<KeyPart>,
+    pub limit: u32,
+    /// A duration such as `"1m"`.
+    pub per: String,
+    #[serde(default)]
+    pub burst: u32,
+    pub scope: LimitScope,
+    pub on_store_error: StoreErrorPolicy,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum KeyPart {
+    ClientIp,
+    ClientPrefix {
+        v4: u8,
+        v6: u8,
+    },
+    Host,
+    Method,
+    Header(String),
+    Json {
+        pointer: String,
+        #[serde(default)]
+        lowercase: bool,
+        #[serde(default)]
+        hash: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LimitScope {
+    Local,
+    Global,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StoreErrorPolicy {
+    Local,
+    LocalFull,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Exception {
+    pub id: String,
+    /// Identifier of the rule this exception applies to.
+    pub rule: String,
+    pub when: Condition,
+    /// A calendar date in UTC, `YYYY-MM-DD`. The exception ends at the end of that day.
+    pub expires: String,
+    pub owner: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TestCase {
+    pub name: String,
+    pub request: TestRequest,
+    pub expect: Expect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TestRequest {
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Raw path with an optional query string.
+    pub path: String,
+    /// Client address. Defaults to `192.0.2.1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Expect {
+    pub action: ExpectAction,
+    /// When set, this reason code must be among the enforced reasons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExpectAction {
+    Allow,
+    Block,
+    Respond,
+    Divert,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Policy {
+        Policy {
+            schema_version: crate::SCHEMA_VERSION,
+            routes: vec![Route {
+                id: "search".into(),
+                matcher: RouteMatch {
+                    host: Some("api.example.com".into()),
+                    methods: vec!["POST".into()],
+                    path: Some("/v1/search".into()),
+                    path_prefix: None,
+                },
+                upstream: "krakend".into(),
+                on_engine_error: FailPolicy::FailOpen,
+                body: Some(Body {
+                    content_type: "application/json".into(),
+                    max_bytes: 65536,
+                    max_depth: Some(8),
+                    max_inspect_time: "5ms".into(),
+                    on_oversize: BodyFailure::Block { status: 413 },
+                    on_unparseable: BodyFailure::Block { status: 400 },
+                    schema: None,
+                }),
+                rules: vec![Rule {
+                    id: "es-query-allowlist".into(),
+                    mode: Mode::Enforce,
+                    when: Condition::Not(Box::new(Condition::Json {
+                        pointer: "/query/type".into(),
+                        matcher: JsonMatch::In(vec![
+                            Scalar::String("match".into()),
+                            Scalar::String("term".into()),
+                        ]),
+                    })),
+                    action: Action {
+                        kind: ActionKind::Block,
+                        status: Some(422),
+                        body: None,
+                        to: None,
+                        strip_credentials: None,
+                        reason: "ES_QUERY_TYPE".into(),
+                    },
+                }],
+                rate_limits: Vec::new(),
+            }],
+            ..Policy::default()
+        }
+    }
+
+    #[test]
+    fn model_round_trips_through_json() {
+        let policy = sample();
+        let text = serde_json::to_string(&policy).unwrap();
+        assert_eq!(serde_json::from_str::<Policy>(&text).unwrap(), policy);
+    }
+
+    #[test]
+    fn model_round_trips_through_toml() {
+        let policy = sample();
+        let text = toml::to_string(&policy).unwrap();
+        assert_eq!(toml::from_str::<Policy>(&text).unwrap(), policy);
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let text = r#"{"schema-version":1,"surprise":true}"#;
+        assert!(serde_json::from_str::<Policy>(text).is_err());
+    }
+}
