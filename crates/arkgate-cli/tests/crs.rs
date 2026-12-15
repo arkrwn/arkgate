@@ -312,8 +312,19 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
         fine.starts_with("HTTP/1.1 200") && fine.contains("ok"),
         "{fine}"
     );
-    assert!(!reply("held-leak", "/held/leak").contains(LEAK));
-    assert!(!reply("held-large", "/held/large").contains("xxxx"));
+    // A refused response is replaced whole: its own status and no content.
+    for (case, target) in [("held-leak", "/held/leak"), ("held-large", "/held/large")] {
+        let refused = reply(case, target);
+        assert!(refused.starts_with("HTTP/1.1 502"), "{case}: {refused}");
+        assert!(
+            !refused.contains(LEAK) && !refused.contains("xxxx"),
+            "{case}"
+        );
+    }
+    assert!(
+        fine.to_ascii_lowercase().contains("content-length: 2"),
+        "{fine}"
+    );
     // A shadow route and a route without response inspection deliver the body.
     assert!(reply("watched-leak", "/watched/leak").contains(LEAK));
     assert!(reply("watched-large", "/watched/large").contains(&"x".repeat(1000)));
@@ -345,6 +356,21 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
     assert_eq!(with("CRS_RESPONSE_SCORE", "shadow_reasons"), 1);
     assert_eq!(with("CRS_RESPONSE_INCOMPLETE", "shadow_reasons"), 1);
     assert_eq!(with("crs-950900", "matched"), 2);
+    let refused: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e["reasons"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|v| v == "CRS_RESPONSE_SCORE"))
+        })
+        .collect();
+    assert_eq!(
+        (
+            refused[0]["status"].as_u64(),
+            refused[0]["decision"].as_str()
+        ),
+        (Some(502), Some("block"))
+    );
     assert!(events.iter().any(|e| e["score"] == 5));
     assert!(!log.contains("script") && !log.contains("shell.php") && !log.contains(LEAK));
 }

@@ -108,7 +108,7 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 | Regular expression size limits for policies are starting values. Imported CRS expressions use separate, larger limits that every PL1 expression fits | `matcher.rs`, `crs.rs` | M4 |
 | CRS evaluation held 500 requests per second on a 4 CPU runner with the benchmark mix. Large bodies dominate | `crs.rs` | Next |
 | Metrics listen on loopback only, so a pod or container cannot be scraped from outside | `config.rs`, Helm chart | M5 |
-| A response that the response rules reject keeps the upstream status line | `service.rs` | By design, see ADR 0014 |
+| A request whose body is not buffered in full still gets the cut off form of a refused response | `service.rs` | See ADR 0015 |
 | Rules that depend on optional operator limits, such as argument length checks, are skipped | `import-crs` | Later |
 | The dollar quoted string search in the SQL injection tokenizer is quadratic in the worst case, as upstream. Inputs are bounded by the body limit | `sqli.rs` | M4 benchmark |
 | A route cannot combine a body policy with the CRS setting | `compile.rs` | Later |

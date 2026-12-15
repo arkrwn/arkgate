@@ -29,6 +29,9 @@ struct Proxy {
     audit: Audit,
     keys: Arc<crate::auth::Keys>,
     governor: Arc<crate::limits::Governor>,
+    /// Upstream connections for responses that are fetched whole before
+    /// anything is sent to the client.
+    connector: Arc<pingora::connectors::http::Connector>,
 }
 
 struct Context {
@@ -52,6 +55,132 @@ struct Held {
 fn stop(reason: &'static str) -> Box<Error> {
     Error::explain(ErrorType::Custom(reason), "response withheld")
 }
+
+impl Proxy {
+    /// Sends the request to the upstream, reads the whole response, runs the
+    /// response rules and only then answers the client.
+    async fn fetch(
+        &self,
+        s: &mut Session,
+        audit: &mut AuditRecord,
+        addr: SocketAddr,
+        settings: &arkgate_engine::ir::CrsRoute,
+        engine: &arkgate_engine::Engine,
+    ) -> Result<()> {
+        use arkgate_engine::eval::{REASON_CRS_RESPONSE_INCOMPLETE, REASON_CRS_RESPONSE_SCORE};
+        use arkgate_engine::{Mode, ir::BodyFailure};
+        let enforce = settings.mode == Mode::Enforce;
+        let mut peer = HttpPeer::new(addr, false, String::new());
+        peer.options.connection_timeout = Some(Duration::from_secs(3));
+        peer.options.read_timeout = Some(Duration::from_secs(30));
+        let (mut upstream, _) = self.connector.get_http_session(&peer).await?;
+        let mut request = s.req_header().clone();
+        let body = s.get_retry_buffer().filter(|body| !body.is_empty());
+        // The body is sent in one piece with its length.
+        request.remove_header("transfer-encoding");
+        request.remove_header("content-length");
+        if let Some(body) = &body {
+            request.insert_header("content-length", body.len().to_string())?;
+        }
+        upstream.write_request_header(Box::new(request)).await?;
+        match body {
+            Some(body) => upstream.write_request_body(body, true).await?,
+            None => upstream.finish_request_body().await?,
+        }
+        upstream.read_response_header().await?;
+        let mut header = upstream
+            .response_header()
+            .cloned()
+            .ok_or_else(|| Error::explain(ErrorType::ReadError, "no response header"))?;
+        let headers: Vec<(String, Vec<u8>)> = header
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
+            .collect();
+        // A response to HEAD has no body and keeps the length it declares.
+        let head = s.req_header().method == http::Method::HEAD;
+        let declared = header.headers.get("content-length").cloned();
+        // The length of what is sent on is only known at the end.
+        for name in [
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "keep-alive",
+        ] {
+            header.remove_header(name);
+        }
+        let mut held = Vec::new();
+        let mut oversize = false;
+        while let Some(chunk) = upstream.read_response_body().await? {
+            held.extend_from_slice(&chunk);
+            if held.len() as u64 > settings.max_bytes {
+                oversize = true;
+                break;
+            }
+        }
+        let mut record = |reason: &'static str| {
+            if enforce {
+                audit.decision = "block";
+                audit.reasons.push(reason.into());
+            } else {
+                audit.shadow_reasons.push(reason.into());
+            }
+            enforce
+        };
+        if oversize {
+            let block = matches!(settings.on_incomplete, BodyFailure::Block { .. });
+            if block && record(REASON_CRS_RESPONSE_INCOMPLETE) {
+                upstream.shutdown().await;
+                return s.respond_error(STATUS_RESPONSE_REFUSED).await;
+            }
+            // Pass the part that was held and the rest without inspection.
+            header.insert_header("transfer-encoding", "chunked")?;
+            s.write_response_header(Box::new(header), false).await?;
+            s.write_response_body(Some(held.into()), false).await?;
+            while let Some(chunk) = upstream.read_response_body().await? {
+                s.write_response_body(Some(chunk), false).await?;
+            }
+            s.write_response_body(None, true).await?;
+            upstream.shutdown().await;
+            return Ok(());
+        }
+        let done = upstream.response_done();
+        if done {
+            self.connector
+                .release_http_session(upstream, &peer, Some(Duration::from_secs(60)))
+                .await;
+        }
+        let status = header.status.as_u16();
+        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.evaluate_response(status, &headers, Some(&held))
+        }));
+        match verdict {
+            Ok(Some(verdict)) => {
+                audit.matched.extend(verdict.matched);
+                if verdict.over_threshold && record(REASON_CRS_RESPONSE_SCORE) {
+                    return s.respond_error(STATUS_RESPONSE_REFUSED).await;
+                }
+            }
+            Ok(None) => {}
+            // A failing engine never releases a body it did not inspect.
+            Err(_) => {
+                audit.decision = "block";
+                audit.reasons.push("ENGINE_ERROR".into());
+                return s.respond_error(STATUS_RESPONSE_REFUSED).await;
+            }
+        }
+        match declared.filter(|_| head) {
+            Some(length) => header.insert_header("content-length", length)?,
+            None => header.insert_header("content-length", held.len().to_string())?,
+        };
+        s.write_response_header(Box::new(header), false).await?;
+        s.write_response_body(Some(held.into()), true).await
+    }
+}
+
+/// Status sent to the client in place of a response that the response rules
+/// refuse, or that was too large to inspect on a route that blocks those.
+const STATUS_RESPONSE_REFUSED: u16 = 502;
 
 #[async_trait::async_trait]
 impl ProxyHttp for Proxy {
@@ -95,22 +224,35 @@ impl ProxyHttp for Proxy {
         .await?;
         // An allowed request on a route that inspects responses holds the
         // response back. A diverted request goes to a decoy and is not held.
-        if ctx.authorized.is_some() && a.decision != "divert" {
+        if let Some(peer) = ctx.authorized
+            && a.decision != "divert"
+        {
             let policy = inspection.snapshot.engine.policy();
             let route = policy
                 .routes
                 .iter()
                 .find(|r| Some(&r.id) == a.route.as_ref());
-            ctx.response = route
+            let settings = route
                 .and_then(|r| r.crs.clone())
-                .filter(|settings| settings.inspect_responses)
-                .map(|settings| Held {
+                .filter(|settings| settings.inspect_responses);
+            if let Some(settings) = settings {
+                // With the whole request in hand the response is fetched here,
+                // so that a rejected response gets a status of its own. A
+                // request body that is still arriving goes through the proxy
+                // flow, where a rejected response can only be cut off.
+                if s.is_body_done() || s.is_body_empty() {
+                    let snapshot = inspection.snapshot.clone();
+                    self.fetch(s, a, peer, &settings, &snapshot.engine).await?;
+                    return Ok(true);
+                }
+                ctx.response = Some(Held {
                     settings,
                     status: 0,
                     headers: vec![],
                     body: vec![],
                     released: false,
                 });
+            }
         }
         Ok(ctx.authorized.is_none())
     }
@@ -274,6 +416,7 @@ pub fn serve(config: Config) -> Startup<()> {
     )?);
     let keys = Arc::new(crate::auth::Keys::load(&cfg.jwt)?);
     let governor = Arc::new(crate::limits::Governor::new(cfg.replicas.unwrap_or(1)));
+    let connector = Arc::new(pingora::connectors::http::Connector::new(None));
     governor.retain(live.get().engine.policy());
     let metrics = Metrics::new()?;
     if let Some(addr) = cfg.store {
@@ -304,6 +447,7 @@ pub fn serve(config: Config) -> Startup<()> {
             audit: audit.clone(),
             keys: keys.clone(),
             governor: governor.clone(),
+            connector: connector.clone(),
         };
         let bind = l.bind.to_string();
         let mut service = http_proxy_service_with_name(&server.configuration, proxy, &bind);

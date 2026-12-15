@@ -275,8 +275,8 @@ An enforcing route answers 403 with the reason `CRS_ANOMALY_SCORE` when
 the anomaly score reaches the threshold of the program. A shadow route
 records the reason and forwards the request. A request that is not fully
 inspected gets the reason `CRS_INCOMPLETE`. A response that the
-response rules reject is cut off after its header with the reason
-`CRS_RESPONSE_SCORE`, because the status line has already been sent. A route cannot have both
+response rules reject is replaced by an empty 502 with the reason
+`CRS_RESPONSE_SCORE`. See [ADR 0015](adr/0015-refused-responses-get-a-status.md). A route cannot have both
 `body` and `crs`. JSON and TOML use the same names: `crs` at the top
 level, and `crs` with `mode`, `max-bytes`, `max-inspect-time` and
 `on-incomplete` in a route.
