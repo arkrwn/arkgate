@@ -1,0 +1,71 @@
+# Number of proxy replicas. Each replica compiles the same policy on its own.
+replicaCount: 2
+
+image:
+  # Build the image from the repository and push it to a registry you control.
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# The listener inside the pod. It binds every address, so the process requires
+# mutual TLS. `mode` is waf, waf+gateway or gateway.
+listener:
+  port: 8443
+  mode: waf
+  # Name of the upstream below that a waf listener forwards to.
+  fixedUpstream: app
+
+# Name of an existing secret of type kubernetes.io/tls that also holds `ca.crt`,
+# the authority that signs client certificates of the ingress in front.
+tls:
+  secretName: ""
+
+# Upstreams by name. An address is an IP and a port, for example the cluster
+# IP of a service. Host names are not resolved.
+upstreams:
+  - name: app
+    address: ""
+    honeypot: false
+
+# The policy file, in KDL. See docs/config-kdl.md.
+policy: |
+  schema-version 1
+  route "all" {
+      match path-prefix="/"
+      upstream "app"
+      on-engine-error "fail-closed"
+  }
+
+# Extra files next to the policy, such as a JSON schema, by file name.
+policyFiles: {}
+
+# Name of an existing config map whose files are also placed next to the
+# policy, for a CRS import report that is too large for this file.
+policyFilesFrom: ""
+
+# Address of a Redis compatible store on a private address, as host IP and
+# port, for shared rate limits. Leave empty for local limits only.
+store: ""
+
+service:
+  type: ClusterIP
+  port: 443
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+terminationGracePeriodSeconds: 30
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []

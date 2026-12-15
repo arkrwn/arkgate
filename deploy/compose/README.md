@@ -36,3 +36,37 @@ Stop the profile while retaining its last known good policy with the following c
 ```sh
 docker compose --profile dev down
 ```
+
+## Prod profile
+
+`prod.yaml` runs the proxy role alone, built in release mode, for one host.
+It has no mock services. The listener requires mutual TLS, so put an
+ingress or load balancer in front that presents a client certificate.
+
+1. Edit `prod/arkgate.kdl` and set the upstream to the private address of
+   the application. Edit `prod/policy.kdl`, or point `ARKGATE_CONFIG` at
+   your own directory with both files.
+2. Put `tls.crt`, `tls.key` and `ca.crt` in a directory that the container
+   user 10001 can read, and set `ARKGATE_TLS` to it. `ca.crt` is the
+   authority that signs the client certificate of the ingress.
+3. Check and start.
+
+```sh
+cd deploy/compose
+ARKGATE_TLS=/path/to/tls docker compose -f prod.yaml --profile prod config --quiet
+ARKGATE_TLS=/path/to/tls docker compose -f prod.yaml --profile prod up -d --build
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ARKGATE_TLS` | none, required | Directory with the certificate, key and client authority |
+| `ARKGATE_CONFIG` | `./prod` | Directory with `arkgate.kdl` and `policy.kdl` |
+| `ARKGATE_BIND`, `ARKGATE_PORT` | `0.0.0.0`, `8443` | Host address and port |
+| `ARKGATE_MEMORY` | `1g` | Memory limit of the container |
+| `ARKGATE_IMAGE` | `arkgate:local` | Image name to build or pull |
+
+Audit records go to the container log as JSON lines. Metrics listen on
+loopback inside the container only. The `snapshots` volume holds the last
+known good policy and its signing key. This profile has not been run under
+production traffic. For Kubernetes see the [Helm chart](../helm/arkgate).
+

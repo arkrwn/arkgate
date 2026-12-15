@@ -1,0 +1,10 @@
+schema-version 1
+route "all" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+test "a plain request is allowed" {
+    request method="GET" path="/"
+    expect "allow"
+}

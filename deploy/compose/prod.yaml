@@ -1,0 +1,43 @@
+name: arkgate-prod
+
+# The proxy role for one host. It expects an ingress in front that presents a
+# client certificate, and an upstream on a private address. Nothing here is a
+# secret. Certificates and the policy are mounted from directories you supply.
+services:
+  proxy:
+    profiles: [prod]
+    image: ${ARKGATE_IMAGE:-arkgate:local}
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile
+      args:
+        PROFILE: release
+    command: ["serve", "--role", "proxy", "/config/arkgate.kdl"]
+    entrypoint: ["arkgate"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    ulimits:
+      nofile: 1048576
+    stop_grace_period: 30s
+    ports:
+      - "${ARKGATE_BIND:-0.0.0.0}:${ARKGATE_PORT:-8443}:8443"
+    volumes:
+      - ${ARKGATE_CONFIG:-./prod}:/config:ro
+      - ${ARKGATE_TLS:?set ARKGATE_TLS to a directory with tls.crt, tls.key and ca.crt}:/tls:ro
+      - snapshots:/state
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8443'"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: ${ARKGATE_MEMORY:-1g}
+
+volumes:
+  snapshots:

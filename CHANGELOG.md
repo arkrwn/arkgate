@@ -20,6 +20,7 @@ No release yet.
 
 ### Added
 
+- Helm chart for the proxy role with a values schema, and a Compose `prod` profile, both validated in CI
 - CI replay of every CRS fixture request through a local listener, with matches read from the audit log
 - Opt-in response inspection per route: the body is held back until the imported response rules have seen it
 - Imported CRS rules enforced per route on requests, in enforce or shadow mode, with the anomaly score and matched rule numbers in the audit record

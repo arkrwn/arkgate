@@ -1,0 +1,38 @@
+name: Deploy files
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/deploy.yml'
+      - 'deploy/**'
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Helm and Compose
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Lint and render the chart
+        run: |
+          cd deploy/helm/arkgate
+          helm lint --strict . -f ci/test-values.yaml
+          helm template arkgate . -f ci/test-values.yaml > /tmp/rendered.yaml
+          grep -q 'listener bind="0.0.0.0:8443" mode="waf" fixed="app"' /tmp/rendered.yaml
+      - name: Values outside the schema are refused
+        run: |
+          cd deploy/helm/arkgate
+          ! helm lint --strict .
+          ! helm template arkgate . -f ci/test-values.yaml --set listener.mode=other
+          ! helm template arkgate . -f ci/test-values.yaml --set upstreams[0].address=app.internal:80
+          ! helm template arkgate . -f ci/test-values.yaml --set unknown=1
+      - name: Check the Compose profiles
+        run: |
+          cd deploy/compose
+          docker compose --profile dev config --quiet
+          ARKGATE_TLS=/tmp docker compose -f prod.yaml --profile prod config --quiet
+          ! docker compose -f prod.yaml --profile prod config --quiet

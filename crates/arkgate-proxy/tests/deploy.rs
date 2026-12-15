@@ -1,0 +1,38 @@
+//! The process files that ship under `deploy/` must load with the real loader.
+use arkgate_proxy::config::Config;
+use std::path::Path;
+
+fn deploy(file: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy")
+        .join(file)
+}
+
+#[test]
+fn compose_process_files_load() {
+    for file in ["compose/config/arkgate.kdl", "compose/prod/arkgate.kdl"] {
+        let config = Config::load(&deploy(file)).unwrap_or_else(|error| panic!("{file}: {error}"));
+        assert!(!config.listeners.is_empty(), "{file}");
+    }
+}
+
+#[test]
+fn the_process_file_of_the_helm_chart_loads() {
+    // The same lines that `templates/configmap.yaml` renders for the test values.
+    let rendered = r#"policy "/policy/policy.kdl"
+state "/state"
+metrics "127.0.0.1:9090"
+store "10.96.0.20:6379"
+replicas 2
+listener bind="0.0.0.0:8443" mode="waf" fixed="app" cert="/tls/tls.crt" key="/tls/tls.key" ca="/tls/ca.crt"
+upstream name="app" address="192.0.2.10:8080" honeypot=#false
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("arkgate.kdl");
+    std::fs::write(&path, rendered).unwrap();
+    let config = Config::load(&path).unwrap();
+    assert_eq!(config.replicas, Some(2));
+    // Without the client authority a listener on every address is refused.
+    std::fs::write(&path, rendered.replace(r#" ca="/tls/ca.crt""#, "")).unwrap();
+    assert!(Config::load(&path).is_err());
+}

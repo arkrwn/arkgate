@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "arkgate.name" . }}
+  labels: {{- include "arkgate.labels" . | nindent 4 }}
+data:
+  arkgate.kdl: |
+    policy "/policy/policy.kdl"
+    state "/state"
+    metrics "127.0.0.1:9090"
+    {{- if .Values.store }}
+    store {{ .Values.store | quote }}
+    replicas {{ .Values.replicaCount }}
+    {{- end }}
+    {{- $fixed := "" }}
+    {{- if eq .Values.listener.mode "waf" }}
+    {{- $fixed = printf " fixed=%s" (required "listener.fixedUpstream is required for a waf listener" .Values.listener.fixedUpstream | quote) }}
+    {{- end }}
+    listener bind="0.0.0.0:{{ .Values.listener.port }}" mode={{ .Values.listener.mode | quote }}{{ $fixed }} cert="/tls/tls.crt" key="/tls/tls.key" ca="/tls/ca.crt"
+    {{- range .Values.upstreams }}
+    upstream name={{ .name | quote }} address={{ .address | quote }} honeypot=#{{ .honeypot | default false }}
+    {{- end }}
+  policy.kdl: |
+    {{- .Values.policy | nindent 4 }}
+  {{- range $name, $content := .Values.policyFiles }}
+  {{ $name }}: |
+    {{- $content | nindent 4 }}
+  {{- end }}
