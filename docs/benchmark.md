@@ -19,7 +19,7 @@ and [`tools/coraza-diff/proxy`](../tools/coraza-diff/proxy/main.go).
 | Latency at fixed rates | The same arrival rates against the upstream directly, Arkgate and Coraza, with latency measured from the scheduled send time |
 | Highest rate that held | The highest step on a fixed ladder with every request answered and p99 under 50 ms |
 | Non-forwarding | The upstream counts the attack requests it receives. The count for Arkgate must be zero, or the job fails |
-| Overload and recovery | Four times the highest held rate, then a low rate right after. The load generator stops sending while 1000 requests are in flight, and reports how many it held back |
+| Overload and recovery | Four times the highest rate that held with new values, sent with new values, then a low rate right after. Up to 20000 requests may be in flight, so the target has to refuse work itself. The report shows count and latency per status |
 | Novel values | The CRS tier again, with JSON values and a query value that no earlier request carried. The other rows repeat the same bodies, which is the best case for the clean value cache |
 | Stability sample | Ninety seconds at a fixed rate with memory and descriptor counts at both ends |
 | Idle connections | Resident memory per open connection that sends nothing |

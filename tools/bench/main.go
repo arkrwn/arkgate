@@ -219,6 +219,20 @@ func load(args []string) {
 		}
 	}
 	sort.Slice(ok, func(a, b int) bool { return ok[a] < ok[b] })
+	// How long each kind of answer took, so that a fast refusal shows as one.
+	byStatus := map[int][]time.Duration{}
+	for _, s := range samples {
+		if s.status != 0 {
+			byStatus[s.status] = append(byStatus[s.status], s.latency)
+		}
+	}
+	answers := map[string]map[string]any{}
+	for status, list := range byStatus {
+		sort.Slice(list, func(a, b int) bool { return list[a] < list[b] })
+		answers[fmt.Sprint(status)] = map[string]any{
+			"count": len(list), "p50_ms": percentile(list, 0.50), "p99_ms": percentile(list, 0.99),
+		}
+	}
 	var series []map[string]any
 	for second := 0; second <= int(elapsed); second++ {
 		list := perSecond[second]
@@ -230,7 +244,7 @@ func load(args []string) {
 		"answered": len(ok), "no_answer": total - len(ok),
 		"achieved_rps": float64(len(ok)) / elapsed, "peak_in_flight": peak, "not_sent": shed,
 		"p50_ms": percentile(ok, 0.50), "p95_ms": percentile(ok, 0.95), "p99_ms": percentile(ok, 0.99),
-		"max_ms": percentile(ok, 1), "statuses": statuses, "kinds": kinds, "series": series,
+		"max_ms": percentile(ok, 1), "statuses": statuses, "answers": answers, "kinds": kinds, "series": series,
 	})
 }
 
