@@ -1,0 +1,256 @@
+// Command bench holds the local pieces of the bounded benchmark: a constant
+// upstream, an open loop load generator and an idle connection holder.
+// Everything talks to loopback addresses only.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+func fail(err error) {
+	fmt.Fprintln(os.Stderr, "error:", err)
+	os.Exit(1)
+}
+
+// upstream answers every request with the same small body and counts the
+// request IDs it has seen, so that a run can prove what was not forwarded.
+func upstream(args []string) {
+	flags := flag.NewFlagSet("upstream", flag.ExitOnError)
+	addr := flags.String("addr", "127.0.0.1:0", "listen address")
+	flags.Parse(args)
+	var mu sync.Mutex
+	seen := map[string]int{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/__seen", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		json.NewEncoder(w).Encode(seen)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		if kind := r.Header.Get("X-Bench-Kind"); kind != "" {
+			mu.Lock()
+			seen[kind]++
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"ok":true}`))
+	})
+	listener, err := net.Listen("tcp", *addr)
+	if err != nil {
+		fail(err)
+	}
+	fmt.Println(listener.Addr().String())
+	fail(http.Serve(listener, mux))
+}
+
+type shape struct {
+	kind   string
+	weight int
+	method string
+	path   string
+	body   []byte
+	// A request that the rule set under test is expected to block.
+	attack bool
+}
+
+func payload(size int) []byte {
+	var b bytes.Buffer
+	b.WriteString(`{"items":[`)
+	for i := 0; b.Len() < size-40; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"id":%d,"name":"item number %d","note":"plain text value"}`, i, i)
+	}
+	b.WriteString(`]}`)
+	return b.Bytes()
+}
+
+// The mix is an assumption until production proportions are known.
+func shapes(attacks bool) []shape {
+	list := []shape{
+		{kind: "get", weight: 70, method: "GET", path: "/api/items?page=2&sort=name"},
+		{kind: "post-1k", weight: 20, method: "POST", path: "/api/items", body: payload(1 << 10)},
+		{kind: "post-16k", weight: 8, method: "POST", path: "/api/items", body: payload(16 << 10)},
+		{kind: "post-60k", weight: 2, method: "POST", path: "/api/items", body: payload(60 << 10)},
+	}
+	if attacks {
+		// Taken from the public CRS regression fixtures.
+		list = append(list,
+			shape{kind: "attack-xss", weight: 3, method: "GET", path: "/api/items?q=%3Cscript%3Ealert(1)%3C/script%3E", attack: true},
+			shape{kind: "attack-sqli", weight: 2, method: "GET", path: "/api/items?id=1%27%20OR%20%271%27=%271", attack: true},
+		)
+	}
+	return list
+}
+
+type sample struct {
+	kind    string
+	latency time.Duration
+	status  int
+	second  int
+}
+
+func percentile(sorted []time.Duration, p float64) float64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	at := int(float64(len(sorted)-1) * p)
+	return float64(sorted[at].Microseconds()) / 1000
+}
+
+// load sends requests at a constant arrival rate, whatever the target does.
+// Latency is measured from the scheduled send time.
+func load(args []string) {
+	flags := flag.NewFlagSet("load", flag.ExitOnError)
+	targets := flags.String("targets", "", "comma separated host:port list, used in turn")
+	rate := flags.Int("rate", 100, "requests per second")
+	seconds := flags.Int("seconds", 10, "duration")
+	attacks := flags.Bool("attacks", false, "include requests that a rule set should block")
+	timeout := flags.Duration("timeout", 2*time.Second, "per request timeout")
+	limit := flags.Int64("max-in-flight", 1000, "requests in flight above which new ones are not sent")
+	flags.Parse(args)
+	hosts := strings.Split(*targets, ",")
+	mix := shapes(*attacks)
+	var wheel []int
+	for i, s := range mix {
+		for n := 0; n < s.weight; n++ {
+			wheel = append(wheel, i)
+		}
+	}
+	transport := &http.Transport{MaxIdleConnsPerHost: 4096, MaxConnsPerHost: 0, DisableCompression: true}
+	client := &http.Client{Transport: transport, Timeout: *timeout}
+	total := *rate * *seconds
+	samples := make([]sample, total)
+	var inFlight, peak, shed int64
+	var wg sync.WaitGroup
+	start := time.Now()
+	interval := time.Second / time.Duration(*rate)
+	for i := 0; i < total; i++ {
+		due := start.Add(time.Duration(i) * interval)
+		if wait := time.Until(due); wait > 0 {
+			time.Sleep(wait)
+		}
+		s := mix[wheel[(i*7919)%len(wheel)]]
+		// A target that has stopped answering must not make this process grow
+		// without bound. A request that is not sent counts as not answered.
+		if atomic.LoadInt64(&inFlight) >= *limit {
+			samples[i] = sample{s.kind, 0, 0, int(time.Since(start).Seconds())}
+			atomic.AddInt64(&shed, 1)
+			continue
+		}
+		wg.Add(1)
+		go func(i int, s shape) {
+			defer wg.Done()
+			now := atomic.AddInt64(&inFlight, 1)
+			for {
+				old := atomic.LoadInt64(&peak)
+				if now <= old || atomic.CompareAndSwapInt64(&peak, old, now) {
+					break
+				}
+			}
+			defer atomic.AddInt64(&inFlight, -1)
+			url := "http://" + hosts[i%len(hosts)] + s.path
+			req, err := http.NewRequest(s.method, url, bytes.NewReader(s.body))
+			if err != nil {
+				fail(err)
+			}
+			req.Header.Set("X-Bench-Kind", s.kind)
+			req.Header.Set("User-Agent", "arkgate-bench")
+			req.Header.Set("Accept", "application/json")
+			if s.body != nil {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			status := 0
+			if resp, err := client.Do(req); err == nil {
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				status = resp.StatusCode
+			}
+			samples[i] = sample{s.kind, time.Since(due), status, int(time.Since(start).Seconds())}
+		}(i, s)
+	}
+	wg.Wait()
+	elapsed := time.Since(start).Seconds()
+
+	statuses := map[string]int{}
+	kinds := map[string]map[string]int{}
+	var ok []time.Duration
+	perSecond := map[int][]time.Duration{}
+	for _, s := range samples {
+		statuses[fmt.Sprint(s.status)]++
+		if kinds[s.kind] == nil {
+			kinds[s.kind] = map[string]int{}
+		}
+		kinds[s.kind][fmt.Sprint(s.status)]++
+		if s.status != 0 {
+			ok = append(ok, s.latency)
+			perSecond[s.second] = append(perSecond[s.second], s.latency)
+		}
+	}
+	sort.Slice(ok, func(a, b int) bool { return ok[a] < ok[b] })
+	var series []map[string]any
+	for second := 0; second <= int(elapsed); second++ {
+		list := perSecond[second]
+		sort.Slice(list, func(a, b int) bool { return list[a] < list[b] })
+		series = append(series, map[string]any{"second": second, "done": len(list), "p99_ms": percentile(list, 0.99)})
+	}
+	json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"rate": *rate, "seconds": *seconds, "sent": total, "elapsed_s": elapsed,
+		"answered": len(ok), "no_answer": total - len(ok),
+		"achieved_rps": float64(len(ok)) / elapsed, "peak_in_flight": peak, "not_sent": shed,
+		"p50_ms": percentile(ok, 0.50), "p95_ms": percentile(ok, 0.95), "p99_ms": percentile(ok, 0.99),
+		"max_ms": percentile(ok, 1), "statuses": statuses, "kinds": kinds, "series": series,
+	})
+}
+
+// idle opens connections, sends nothing and holds them until it is stopped.
+func idle(args []string) {
+	flags := flag.NewFlagSet("idle", flag.ExitOnError)
+	target := flags.String("target", "", "host:port")
+	count := flags.Int("count", 100, "connections to open")
+	hold := flags.Duration("hold", 10*time.Second, "how long to hold them")
+	flags.Parse(args)
+	var conns []net.Conn
+	for i := 0; i < *count; i++ {
+		conn, err := net.DialTimeout("tcp", *target, 2*time.Second)
+		if err != nil {
+			break
+		}
+		conns = append(conns, conn)
+	}
+	fmt.Println(len(conns))
+	time.Sleep(*hold)
+	for _, conn := range conns {
+		conn.Close()
+	}
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		fail(fmt.Errorf("usage: bench upstream|load|idle [flags]"))
+	}
+	switch os.Args[1] {
+	case "upstream":
+		upstream(os.Args[2:])
+	case "load":
+		load(os.Args[2:])
+	case "idle":
+		idle(os.Args[2:])
+	default:
+		fail(fmt.Errorf("unknown command %q", os.Args[1]))
+	}
+}

@@ -20,6 +20,7 @@ No release yet.
 
 ### Added
 
+- Bounded benchmark workflow with an open loop load generator, a Coraza reverse proxy as reference and a published report
 - Helm chart for the proxy role with a values schema, and a Compose `prod` profile, both validated in CI
 - CI replay of every CRS fixture request through a local listener, with matches read from the audit log
 - Opt-in response inspection per route: the body is held back until the imported response rules have seen it
