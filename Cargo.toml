@@ -12,6 +12,8 @@ repository = "https://github.com/arkrwn/arkgate"
 publish = false
 
 [workspace.dependencies]
+arkgate-proxy = { path = "crates/arkgate-proxy" }
+pingora = { version = "=0.9.1", features = ["proxy", "openssl"] }
 arkgate-config = { path = "crates/arkgate-config" }
 arkgate-engine = { path = "crates/arkgate-engine" }
 arkgate-policy = { path = "crates/arkgate-policy" }
