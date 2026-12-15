@@ -9,7 +9,7 @@ Order matters: the path that replaces an existing WAF (M1 to M5) comes before th
 | Milestone | State |
 | --- | --- |
 | M0 Design and repository | Done, one validation item open |
-| M1 Engine and policy | In progress |
+| M1 Engine and policy | Done except fuzzing |
 | M2 Proxy | Not started |
 | M3 Rate limit, body, identity | Not started |
 | M4 CRS and benchmark | Not started |
@@ -17,6 +17,55 @@ Order matters: the path that replaces an existing WAF (M1 to M5) comes before th
 | M5a Admin and UI | Not started |
 | M5b Gateway | Not started |
 | M6 Later work | Not planned in detail |
+
+## Where things stand
+
+Last updated at the end of M1.
+
+What exists on `main`:
+
+- `arkgate-engine`: normalization, string matching, bounded JSON body parsing with schema validation, and policy evaluation
+- `arkgate-config`: the configuration model with KDL, JSON, and TOML serialization
+- `arkgate-policy`: validation, compilation, the policy hash, and the embedded test runner
+- `arkgate-cli`: the `arkgate` binary with `check`, `test`, and `explain`
+- Three example policies in every format and a golden corpus, all checked in CI
+
+What does not exist yet: any network code. There is no proxy, no listener, and no rate limit enforcement.
+
+### Next steps for the captain
+
+1. Assign task #27 (fuzz targets). It is the only open item of M1.
+2. Validate the one open item of M0: how the existing WAF is deployed today.
+3. Start M2. Land the contracts first, in a captain pull request: the `arkgate-proxy` crate skeleton, the Pingora dependency, the adapter trait between Pingora and the engine, and the audit log record type. Then split the rest into tasks with separate paths.
+
+Suggested M2 task split, each with its own paths:
+
+| Task | Paths |
+| --- | --- |
+| Strict HTTP validation in the adapter | `crates/arkgate-proxy/src/strict.rs` |
+| Trusted ingress and client identity | `crates/arkgate-proxy/src/identity.rs` |
+| Request view construction and early body buffering | `crates/arkgate-proxy/src/request.rs` |
+| Decision enforcement: block, respond, divert | `crates/arkgate-proxy/src/enforce.rs` |
+| Audit log with redaction | `crates/arkgate-proxy/src/audit.rs` |
+| Metrics | `crates/arkgate-proxy/src/metrics.rs` |
+| Policy snapshot loading, hot reload, last known good | `crates/arkgate-proxy/src/snapshot.rs` |
+| Integration tests with a mock upstream | `crates/arkgate-proxy/tests/` |
+| Docker Compose `dev` profile | `deploy/compose/` |
+
+### Known gaps in what M1 delivered
+
+These are deliberate and belong to later milestones. None is a bug.
+
+| Gap | Where it shows | Planned in |
+| --- | --- | --- |
+| Rate limits compile but are not evaluated | `Engine::evaluate` | M3 |
+| Only `application/json` bodies are parsed. A route with another media type returns `NotImplemented` | `body::parse` | M3 |
+| The design mentions a limit on the number of keys in a body. `BodyPolicy` has no such field | `ir::BodyPolicy` | M3 |
+| Compile errors carry a model location, not a line and column in the source file | `arkgate check` | Later |
+| Named lists such as a shared set of ingress ranges are not in the model | `model::Ingress` | M2 |
+| `retry-after` on a rate limit response is not in the model | `model::Action` | M3 |
+| Regular expression size limits are starting values and have not been tuned against real rule sets | `matcher.rs` | M4 |
+| `not { country ... }` matches when the country is unknown, because an unknown country never matches | `eval.rs` | Decide in M2, when geo lookups exist |
 
 ## M0 Design and repository
 
@@ -34,12 +83,12 @@ Order matters: the path that replaces an existing WAF (M1 to M5) comes before th
 Scope: `arkgate-engine`, `arkgate-config`, `arkgate-policy`, and the CLI commands `check`, `test`, and `explain`. No network code.
 
 - [x] The Cargo workspace, crate skeletons, and contracts are merged
-- [ ] The three example policies in the design compile and pass their embedded tests
-- [ ] Each example produces the same compiled hash from KDL, JSON, and TOML
-- [ ] The golden corpus of valid and invalid configurations passes
-- [ ] Invalid configuration is rejected with a message that points to the location
-- [ ] The engine crate has no dependency on Pingora and contains no `unsafe`
-- [ ] Fuzzing of the configuration parsers and the normalizer runs without a crash
+- [x] The three example policies in the design compile and pass their embedded tests
+- [x] Each example produces the same compiled hash from KDL, JSON, and TOML
+- [x] The golden corpus of valid and invalid configurations passes
+- [x] Invalid configuration is rejected with a message that points to the location
+- [x] The engine crate has no dependency on Pingora and contains no `unsafe`
+- [ ] Fuzzing of the configuration parsers and the normalizer runs without a crash (task #27)
 
 ## M2 Proxy
 
