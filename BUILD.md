@@ -12,7 +12,7 @@ Complete M4 and synthetic M5 drills before the browser pilot. Track production c
 | M1 Engine and policy | Done |
 | M2 Proxy | Done |
 | M3 Rate limit, body, identity | Done |
-| M4 CRS and benchmark | In progress |
+| M4 CRS and benchmark | Criteria met, gate decision with the owner |
 | M5 Shadow and cutover | Not started |
 | M5a Admin and UI | Not started |
 | M5b Gateway | Not started |
@@ -20,23 +20,30 @@ Complete M4 and synthetic M5 drills before the browser pilot. Track production c
 
 ## Where things stand
 
-M3 is complete. M4 is in progress. [GitHub Actions](https://github.com/arkrwn/arkgate/actions/runs/49564006870) passed 223 workspace tests.
+M3 is complete. Every M4 criterion below has evidence from GitHub Actions. [The latest run on main](https://github.com/arkrwn/arkgate/actions/runs/49597028903) passed 228 workspace tests.
 
-The [offline CRS importer](docs/crs.md) translates CRS 4.25.2 at paranoia level 1, including the two tokenizer rules. A route can [run the imported program on requests](docs/adr/0013-crs-request-enforcement.md) in enforce or shadow mode, and a listener test proves that a request blocked by an imported rule never reaches the upstream.
+The [offline CRS importer](docs/crs.md) translates CRS 4.25.2 at paranoia level 1, including the two tokenizer rules. A route can run the imported program on [requests](docs/adr/0013-crs-request-enforcement.md) and, when it opts in, on [responses](docs/adr/0014-crs-response-inspection.md), in enforce or shadow mode.
 
-The [CI inventory on main](https://github.com/arkrwn/arkgate/actions/runs/49564042065) reports:
+The [CI inventory on main](https://github.com/arkrwn/arkgate/actions/runs/49597065136) reports:
 
 | Measure | Result |
 | --- | --- |
-| PL1 request cases | 2749 of 2813 passed (97.72 percent), 0 failed, 64 skipped with a reason |
-| PL1 response cases | 72 of 77 passed, 0 failed, 5 skipped with a reason |
-| Differential against Coraza 3.8.1 | 2821 messages compared, 2818 the same, 3 with the one [accepted difference](docs/crs.md#differential-against-coraza), 0 other |
+| PL1 request cases, offline | 2749 of 2813 passed (97.72 percent), 0 failed, 64 skipped with a reason |
+| PL1 response cases, offline | 72 of 77 passed, 0 failed, 5 skipped with a reason |
+| Differential against Coraza 3.8.1 | 2821 messages compared, 2821 with the same matched rules, no accepted difference |
+| Requests replayed through a listener | 2702 passed, 0 failed, 47 answered by the strict HTTP validation before the rules, 5 not fully inspected |
+| Responses replayed through a listener | 72 passed, 0 failed |
 
-Measured against the conditions of [ADR 0005](docs/adr/0005-crs-compile-time-importer.md) and the threshold of [ADR 0010](docs/adr/0010-crs-gate-and-pilot.md): the version, level and phases are stated, the official suite runs in CI per family, every skipped case is listed with a reason, the threshold was agreed first, and a differential against Coraza exists. The owner decides whether that closes the gate. Three limits apply to that decision:
+Measured against the conditions of [ADR 0005](docs/adr/0005-crs-compile-time-importer.md) and the threshold of [ADR 0010](docs/adr/0010-crs-gate-and-pilot.md): the version, level and phases are stated, the official suite runs in CI per family, every skipped case is listed with a reason, the threshold was agreed first, and a differential against Coraza exists. The owner decides whether that closes the gate. One limit applies to that decision: the comparison uses the official setup with stock Coraza, and the real Coraza configuration (assumptions A1 and A2) is still unknown.
 
-- The inventory and the differential evaluate rule matches offline. The fixtures are not replayed through a listener yet.
-- Response rules are imported and evaluated offline. The proxy does not enforce them yet.
-- The comparison uses the official setup with stock Coraza. The real Coraza configuration (assumptions A1 and A2) is still unknown.
+The [bounded benchmark on main](https://github.com/arkrwn/arkgate/actions/runs/49597071906) ran on a shared runner with 4 logical CPUs. Read [how to read it](docs/benchmark.md) first. In that run:
+
+- Without rules, the upstream alone, Arkgate and the Coraza reverse proxy all held 8000 requests per second, the top of the ladder.
+- With the imported rules, Arkgate held 500 requests per second with p99 under 50 ms and failed at 1000. Large JSON bodies dominate the cost. The Coraza reverse proxy with the full rule set did not hold the first step of 200.
+- No attack request reached the upstream through Arkgate at any rate.
+- Arkgate with the rules used about 170 MiB of resident memory at 300 requests per second and stayed flat over a 90 second sample.
+
+These numbers come from one short run and are not a sizing estimate. The two engines do different amounts of work, so the report is no basis for a claim about relative speed. The result does show that the imported rule set is far from the scale target of the design on large bodies, and that is the main open engineering problem.
 
 The admin API and browser pilot are still pending.
 
@@ -86,11 +93,11 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 ### Next steps for the captain
 
 1. Confirm the Coraza deployment assumptions A1 and A2 with the owner. This M0 item remains open.
-2. Decide with the owner whether the CRS gate is closed, and whether the tokenizer should follow upstream libinjection or the Go port in Coraza for `xmlns` and `xlink` attribute prefixes.
-3. Enforce response rules in the proxy. This needs response buffering with a size limit and a failure choice.
-4. Replay the fixtures through a listener in CI, so that the inventory also covers the proxy path.
-5. Build the bounded benchmark for T0 to T2 per ADR 0009, the Compose `prod` profile and the Helm chart.
-6. Consider a prefilter for CRS evaluation once the benchmark shows the cost.
+2. Decide with the owner whether the CRS gate is closed, and review ADR 0012, 0013 and 0014.
+3. Lower the cost of CRS evaluation on large bodies. A profile after the last change shows matching itself as the largest part: expression scans, phrase scans and the two tokenizers. Candidates are a literal prefilter across rules and fewer scans per value.
+4. Start M5 with synthetic drills: shadow mode in front of a local Coraza, failure tests under load against the failure matrix, and a rollback drill.
+5. Start M5a. The web UI requirement on TLS is recorded in that section.
+6. Let a route combine a body policy with the CRS setting.
 7. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
 
 ### Remaining gaps
@@ -99,7 +106,9 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 | --- | --- | --- |
 | Compile errors carry a model location, not a line and column in the source file | `arkgate check` | Later |
 | Regular expression size limits for policies are starting values. Imported CRS expressions use separate, larger limits that every PL1 expression fits | `matcher.rs`, `crs.rs` | M4 |
-| CRS evaluation runs every expression on every value. No prefilter, and no timing data yet | `crs.rs` | M4 benchmark |
+| CRS evaluation held 500 requests per second on a 4 CPU runner with the benchmark mix. Large bodies dominate | `crs.rs` | Next |
+| Metrics listen on loopback only, so a pod or container cannot be scraped from outside | `config.rs`, Helm chart | M5 |
+| A response that the response rules reject keeps the upstream status line | `service.rs` | By design, see ADR 0014 |
 | Rules that depend on optional operator limits, such as argument length checks, are skipped | `import-crs` | Later |
 | The dollar quoted string search in the SQL injection tokenizer is quadratic in the worst case, as upstream. Inputs are bounded by the body limit | `sqli.rs` | M4 benchmark |
 | A route cannot combine a body policy with the CRS setting | `compile.rs` | Later |
@@ -159,10 +168,10 @@ Scope: CRS importer, bounded XML and multipart parsing, response inspection, Rus
 - [x] The importer report lists translated and skipped rules with reasons
 - [x] CRS regression results are published per rule family
 - [x] The tokenizers pass the libinjection test corpus
-- [ ] The benchmark report for tiers T0 to T2 is published with raw data and scripts
-- [ ] The report includes observed per-replica throughput, concurrent connections, a bounded CI stability sample, overload behavior and horizontal scaling, with runner details and duration
-- [ ] The README contains no performance or compatibility claim without a link to these reports
-- [ ] The Helm chart passes lint and schema validation
+- [x] The benchmark report for tiers T0 to T2 is published with raw data and scripts
+- [x] The report includes observed per-replica throughput, concurrent connections, a bounded CI stability sample, overload behavior and horizontal scaling, with runner details and duration
+- [x] The README contains no performance or compatibility claim without a link to these reports
+- [x] The Helm chart passes lint and schema validation
 
 ## M5 Shadow and cutover
 
@@ -178,6 +187,11 @@ Scope: shadow deployment in front of the existing WAF, canary, rollback runbook,
 ## M5a Admin and UI
 
 Scope: admin role, admin API, OIDC and local accounts, roles and approval, admin audit log, snapshot store, web UI with write access, admin role in Docker Compose `prod` and the Helm chart.
+
+Owner requirement for the web UI, recorded on 2026-12-15: the dashboard is served over TLS only, on port 443. It works out of the box with a self-signed certificate that the admin role creates on first start, and an operator can supply their own certificate and key instead.
+
+- [ ] The web UI and the admin API answer over TLS on port 443 and refuse plain HTTP
+- [ ] A first start without a certificate creates a self-signed one, and a supplied certificate and key replace it
 
 - [ ] A change made in the UI reaches two proxy replicas in an end to end test
 - [ ] Every admin endpoint rejects a request without credentials
