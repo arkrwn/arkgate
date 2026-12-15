@@ -151,7 +151,7 @@ Arkgate supports a documented subset of OWASP CRS 4.25.2 at paranoia
 level 1. The [offline importer](docs/crs.md) translates the rules, and a
 route can [run them](docs/config-kdl.md#crs-rules) on requests and
 responses in enforce or shadow mode. A
-[CI inventory](https://github.com/arkrwn/arkgate/actions/runs/49597065136)
+[CI inventory](https://github.com/arkrwn/arkgate/actions/runs/49635957104)
 on the official fixtures recorded:
 
 - 2,749 of 2,813 PL1 request cases passing, 0 failing, 64 skipped with a reason
