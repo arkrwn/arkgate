@@ -81,6 +81,9 @@ bench = false
 [[bin]]
 name = "xss_detect"
 path = "fuzz_targets/xss_detect.rs"
+
+name = "sqli_detect"
+path = "fuzz_targets/sqli_detect.rs"
 test = false
 doc = false
 bench = false
