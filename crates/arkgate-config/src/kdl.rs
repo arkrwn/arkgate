@@ -45,6 +45,13 @@ pub fn to_string(policy: &Policy) -> Result<String, ConfigError> {
     version.push(int(policy.schema_version));
     nodes.push(version);
 
+    for group in &policy.cidr_lists {
+        let mut node = leaf("cidr-list", text(&group.id));
+        for network in &group.networks {
+            node.push(text(network));
+        }
+        nodes.push(node);
+    }
     if !policy.trust.is_empty() {
         let mut trust = KdlNode::new("trust");
         for ingress in &policy.trust {
@@ -110,7 +117,15 @@ fn list(name: &str, values: &[String]) -> KdlNode {
 
 fn write_ingress(ingress: &Ingress) -> KdlNode {
     let mut node = leaf("ingress", text(&ingress.id));
-    push_child(&mut node, list("peer-cidrs", &ingress.peer_cidrs));
+    let peers = match &ingress.peer_cidrs {
+        PeerCidrs::Inline(values) => list("peer-cidrs", values),
+        PeerCidrs::Named { list } => {
+            let mut child = KdlNode::new("peer-cidrs");
+            prop_text(&mut child, "list", list);
+            child
+        }
+    };
+    push_child(&mut node, peers);
     push_child(
         &mut node,
         leaf(
@@ -702,6 +717,14 @@ impl Reader<'_> {
                     let value = self.integer::<u32>(entries.args[0])?;
                     self.set_once(&mut version, node, value)?;
                 }
+                "cidr-list" => {
+                    let entries = self.entries(node, 2, usize::MAX, &[])?;
+                    self.no_children(node)?;
+                    policy.cidr_lists.push(CidrList {
+                        id: self.string(entries.args[0])?,
+                        networks: self.strings(&entries.args[1..])?,
+                    });
+                }
                 "trust" => {
                     if trust_seen {
                         return self.at_node(node, "`trust` is set more than once");
@@ -744,7 +767,20 @@ impl Reader<'_> {
         for child in self.children(node)? {
             match child.name().value() {
                 "peer-cidrs" => {
-                    let value = self.string_list(child)?;
+                    let entries = self.entries(child, 0, usize::MAX, &["list"])?;
+                    self.no_children(child)?;
+                    let value = match entries.props.as_slice() {
+                        [] if !entries.args.is_empty() => {
+                            PeerCidrs::Inline(self.strings(&entries.args)?)
+                        }
+                        [("list", entry)] if entries.args.is_empty() => PeerCidrs::Named {
+                            list: self.string(entry)?,
+                        },
+                        _ => {
+                            return self
+                                .at_node(child, "expected inline networks or one list reference");
+                        }
+                    };
                     self.set_once(&mut peer_cidrs, child, value)?;
                 }
                 "mtls-required" => {
