@@ -95,7 +95,7 @@ impl ProxyHttp for Proxy {
         .await?;
         // An allowed request on a route that inspects responses holds the
         // response back. A diverted request goes to a decoy and is not held.
-        if ctx.authorized.is_some() && a.decision == "allow" {
+        if ctx.authorized.is_some() && a.decision != "divert" {
             let policy = inspection.snapshot.engine.policy();
             let route = policy
                 .routes

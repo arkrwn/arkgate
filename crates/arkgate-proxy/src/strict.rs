@@ -19,6 +19,12 @@ fn framing(raw: &[u8]) -> Option<()> {
     if start.split(|b| *b == b' ').count() != 3 || start.contains(&b'\t') {
         return None;
     }
+    // Only the origin form is accepted. The parsed header no longer shows
+    // that a target was sent with a scheme and host.
+    let target = start.split(|b| *b == b' ').nth(1)?;
+    if !target.starts_with(b"/") && target != b"*" {
+        return None;
+    }
     for line in lines {
         let line = line.strip_suffix(b"\r")?;
         if line.is_empty() {
@@ -101,6 +107,16 @@ mod tests {
             "Transfer-Encoding: gzip",
         ] {
             assert!(framing(format!("GET / HTTP/1.1\r\n{field}\r\n\r\n").as_bytes()).is_none());
+        }
+        for (target, accepted) in [
+            ("/", true),
+            ("*", true),
+            ("http://localhost", false),
+            ("http://localhost/a", false),
+            ("localhost:443", false),
+        ] {
+            let raw = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            assert_eq!(framing(raw.as_bytes()).is_some(), accepted, "{target}");
         }
     }
     #[test]

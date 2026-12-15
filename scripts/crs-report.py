@@ -28,6 +28,7 @@ for path in sorted(pathlib.Path("corpus/rules").glob("*.conf")):
 empty_files = []
 cases = []
 pending = []
+wire = []
 CORAZA = "target/coraza-diff"
 # Differences that are understood and kept. Any other difference fails the job.
 ACCEPTED = {}
@@ -123,10 +124,12 @@ def evaluate(case, test):
                        "data", "autocomplete_headers"}:
         return "requires transport or encoded input"
     built, reason = build(request)
+    sent = built
     if not reason and case["direction"] == "response":
         built, reason = reflect(built)
     if reason:
         return reason
+    wire.append(sent)
     inputs.append(json.dumps(built))
     pending.append((case, expected))
     return None
@@ -228,6 +231,11 @@ for (family, phase, pl), counts in sorted(totals.items(), key=lambda item: str(i
 summary += ["", "## PL1 cases that did not pass", "", "| Reason | Cases |", "| --- | --- |"]
 reasons.update(c["reason"] for c in response if c["status"] != "passed")
 summary += [f"| {reason} | {count} |" for reason, count in reasons.most_common()]
+# The listener replay sends the requests as the fixtures state them.
+(reports / "replay-requests.json").write_text(json.dumps(wire))
+(reports / "pending.json").write_text(json.dumps(
+    [dict(file=c["file"], index=c["index"], rule=c["rule"], expected=want,
+          direction=c["direction"], offline=c["status"]) for c, want in pending]))
 (reports / "differential.json").write_text(json.dumps(differences, indent=2))
 if agreement:
     by_rule = collections.Counter()

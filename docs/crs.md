@@ -168,3 +168,16 @@ the engine and is the one the upstream corpus tests.
 The comparison covers the fixture messages only. It says nothing about
 traffic that the fixtures do not contain, about rules that were not
 translated, or about performance.
+
+## Replay through the listener
+
+The same job then starts the binary on loopback with the imported
+program on one route, in shadow mode with response inspection, and a
+local reflecting upstream. It sends every fixture request over a socket
+and reads the matched rules from the audit record of each request. This
+covers the path that real traffic takes: HTTP parsing, strict request
+validation, body buffering, the engine and the response filter.
+
+A request that the strict HTTP validation answers itself is counted as
+rejected before the rules. Such a request never reaches an upstream. The
+job fails when a case fails through the listener.
