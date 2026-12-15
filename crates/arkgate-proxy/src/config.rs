@@ -13,6 +13,7 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub geo: Option<crate::geo::Files>,
     #[serde(default)]
     pub jwt: Vec<crate::auth::Issuer>,
     pub policy: PathBuf,
@@ -64,7 +65,8 @@ fn kdl_config(text: &str) -> Result<Config> {
             let value = match entry.value() {
                 kdl::KdlValue::String(s) => Value::String(s.clone()),
                 kdl::KdlValue::Integer(i)
-                    if name == "replicas" || (name == "jwt" && key == "max_age") =>
+                    if name == "replicas"
+                        || (matches!(name, "jwt" | "geo") && key == "max_age") =>
                 {
                     Value::from(u32::try_from(*i)?)
                 }
@@ -76,6 +78,9 @@ fn kdl_config(text: &str) -> Result<Config> {
             }
         }
         match name {
+            "geo" if !object.contains_key("geo") => {
+                object.insert("geo".into(), Value::Object(fields));
+            }
             "jwt" => jwt.push(Value::Object(fields)),
             "listener" => listeners.push(Value::Object(fields)),
             "upstream" => upstreams.push(Value::Object(fields)),
@@ -123,6 +128,11 @@ impl Config {
         )?;
         let mut config = Self::parse(format, &text)?;
         let base = path.parent().ok_or("missing base directory")?;
+        if let Some(g) = &mut config.geo {
+            for file in [&mut g.country, &mut g.asn].into_iter().flatten() {
+                *file = base.join(&*file);
+            }
+        }
         for i in &mut config.jwt {
             i.jwks = base.join(&i.jwks);
         }
@@ -260,6 +270,7 @@ mod tests {
     use super::*;
     const KDL: &str = r#"policy "policy.kdl"
 state "snapshots"
+geo country="country.mmdb" asn="asn.mmdb" max_age=600
 jwt route="orders" issuer="https://id.example" audience="api" jwks="keys.json" algorithm="RS256" max_age=600
 metrics "127.0.0.1:9000"
 listener bind="127.0.0.1:8080" mode="waf" fixed="app"

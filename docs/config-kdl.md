@@ -222,3 +222,21 @@ A single bearer token must have a matching key ID, signature, issuer,
 audience and unexpired expiration time. A future not-before time is rejected.
 Invalid credentials return 401 before peer selection. Claims do not grant
 permissions or relax rate limits.
+
+### Country and ASN lookups
+
+The process file can supply one or both operator databases. Set the maximum
+age in seconds since the database build. Paths are relative to the process
+file. JSON and TOML use a single `geo` object.
+
+```kdl
+geo country="country.mmdb" asn="asn.mmdb" max_age=2592000
+```
+
+Use Country and ASN editions. Replace files by atomic rename. The proxy
+validates the databases and binds their digests to the signed generation.
+It rejects activation when a rule or exception lacks a required database,
+or a configured file is invalid or expired. The running process retains
+its last valid generation. Keep matching files available for recovery on
+restart. Monitor `arkgate_geo_age_seconds` for the oldest active database.
+Offline policy tests can still supply synthetic client properties.

@@ -20,7 +20,7 @@ use std::{
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-pub type Check = Arc<dyn Fn(&CompiledPolicy) -> Result<()> + Send + Sync>;
+pub type Check = Arc<dyn Fn(&CompiledPolicy) -> Result<crate::geo::Geo> + Send + Sync>;
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -30,6 +30,7 @@ pub fn now() -> u64 {
 }
 
 pub struct Snapshot {
+    pub geo: crate::geo::Geo,
     pub engine: Engine,
     pub version: String,
     sequence: u64,
@@ -37,9 +38,10 @@ pub struct Snapshot {
 }
 impl Snapshot {
     fn new(policy: CompiledPolicy, sequence: u64, check: &Check) -> Result<Self> {
-        check(&policy)?;
-        let hash = hash::policy_hash(&policy)?;
+        let geo = check(&policy)?;
+        let hash = geo.bind(hash::policy_hash(&policy)?);
         Ok(Self {
+            geo,
             version: format!("{sequence}-{hash}"),
             sequence,
             hash,
@@ -95,12 +97,14 @@ impl Directory {
         let data: Signed = serde_json::from_slice(&fs::read(path)?)?;
         let version = format!("{}-{}", data.sequence, data.hash);
         let mut verifier = Verifier::new_without_digest(&self.key)?;
-        if !verifier.verify_oneshot(&data.signature, version.as_bytes())?
-            || data.hash != hash::policy_hash(&data.policy)?
-        {
+        if !verifier.verify_oneshot(&data.signature, version.as_bytes())? {
             return Err("invalid snapshot".into());
         }
-        Snapshot::new(data.policy, data.sequence, check)
+        let snapshot = Snapshot::new(data.policy, data.sequence, check)?;
+        if snapshot.hash != data.hash {
+            return Err("snapshot inputs changed".into());
+        }
+        Ok(snapshot)
     }
 }
 
@@ -208,7 +212,7 @@ mod tests {
     fn recover_only_signed_and_intact_snapshots() {
         let d = tempfile::tempdir().unwrap();
         let file = d.path().join("policy.kdl");
-        let boot = || Live::boot(&file, d.path(), Arc::new(|_| Ok(())));
+        let boot = || Live::boot(&file, d.path(), Arc::new(|_| Ok(Default::default())));
         assert!(boot().is_err());
         fs::write(&file, FIRST).unwrap();
         let initial = boot().unwrap().get().version.clone();
@@ -231,7 +235,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let file = d.path().join("policy.kdl");
         fs::write(&file, FIRST).unwrap();
-        let live = Live::boot(&file, d.path(), Arc::new(|_| Ok(()))).unwrap();
+        let live = Live::boot(&file, d.path(), Arc::new(|_| Ok(Default::default()))).unwrap();
         let first = live.get();
         fs::write(&file,"schema-version 1\ntest \"reject\" {\nrequest method=\"GET\" path=\"/\"\nexpect \"block\"\n}\n").unwrap();
         assert!(live.reload().is_err());
