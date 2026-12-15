@@ -20,11 +20,25 @@ Complete M4 and synthetic M5 drills before the browser pilot. Track production c
 
 ## Where things stand
 
-M3 is complete. M4 is in progress. [GitHub Actions](https://github.com/arkrwn/arkgate/actions/runs/49553209710) passed 210 workspace tests.
+M3 is complete. M4 is in progress. [GitHub Actions](https://github.com/arkrwn/arkgate/actions/runs/49564006870) passed 223 workspace tests.
 
-The [offline CRS importer](docs/crs.md) translates mixed target rules, chains, control rules and multipart upload rules for CRS 4.25.2 at paranoia level 1. The [CI inventory](https://github.com/arkrwn/arkgate/actions/runs/49553942023) passed 2727 of 2813 PL1 request cases, which is 96.94 percent, with 0 failed and 86 skipped. Each skipped case has a reason in the `crs-coverage` artifact.
+The [offline CRS importer](docs/crs.md) translates CRS 4.25.2 at paranoia level 1, including the two tokenizer rules. A route can [run the imported program on requests](docs/adr/0013-crs-request-enforcement.md) in enforce or shadow mode, and a listener test proves that a request blocked by an imported rule never reaches the upstream.
 
-This number is above the [approved threshold](docs/adr/0010-crs-gate-and-pilot.md) of 95 percent, and the gate is still open. The inventory evaluates rule matches offline. It does not send requests through the proxy. Response cases, the two tokenizer rules and differential results against Coraza are missing. The proxy does not call the imported program yet. The admin API and browser pilot are still pending.
+The [CI inventory on main](https://github.com/arkrwn/arkgate/actions/runs/49564042065) reports:
+
+| Measure | Result |
+| --- | --- |
+| PL1 request cases | 2749 of 2813 passed (97.72 percent), 0 failed, 64 skipped with a reason |
+| PL1 response cases | 72 of 77 passed, 0 failed, 5 skipped with a reason |
+| Differential against Coraza 3.8.1 | 2821 messages compared, 2818 the same, 3 with the one [accepted difference](docs/crs.md#differential-against-coraza), 0 other |
+
+Measured against the conditions of [ADR 0005](docs/adr/0005-crs-compile-time-importer.md) and the threshold of [ADR 0010](docs/adr/0010-crs-gate-and-pilot.md): the version, level and phases are stated, the official suite runs in CI per family, every skipped case is listed with a reason, the threshold was agreed first, and a differential against Coraza exists. The owner decides whether that closes the gate. Three limits apply to that decision:
+
+- The inventory and the differential evaluate rule matches offline. The fixtures are not replayed through a listener yet.
+- Response rules are imported and evaluated offline. The proxy does not enforce them yet.
+- The comparison uses the official setup with stock Coraza. The real Coraza configuration (assumptions A1 and A2) is still unknown.
+
+The admin API and browser pilot are still pending.
 
 ### Synthetic fixture environment
 
@@ -72,11 +86,11 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 ### Next steps for the captain
 
 1. Confirm the Coraza deployment assumptions A1 and A2 with the owner. This M0 item remains open.
-2. Write the SQL injection and XSS tokenizers under [ADR 0008](docs/adr/0008-rust-sqli-xss-tokenizers.md) with their corpus and fuzz targets. Rules 941100 and 942100 wait for them.
-3. Evaluate the response fixtures in the inventory. Response rules are already imported, and the adapter only replays requests.
-4. Call the imported program from the proxy for requests and responses, with the route failure policy for incompletely inspected bodies. Then replay the fixtures through a listener.
-5. Run the same fixtures against Coraza in CI and publish the differences. No compatibility wording is allowed before that.
-6. Build the bounded benchmark for T0 to T2 per ADR 0009, the Compose `prod` profile and the Helm chart.
+2. Decide with the owner whether the CRS gate is closed, and whether the tokenizer should follow upstream libinjection or the Go port in Coraza for `xmlns` and `xlink` attribute prefixes.
+3. Enforce response rules in the proxy. This needs response buffering with a size limit and a failure choice.
+4. Replay the fixtures through a listener in CI, so that the inventory also covers the proxy path.
+5. Build the bounded benchmark for T0 to T2 per ADR 0009, the Compose `prod` profile and the Helm chart.
+6. Consider a prefilter for CRS evaluation once the benchmark shows the cost.
 7. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
 
 ### Remaining gaps
@@ -87,6 +101,8 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 | Regular expression size limits for policies are starting values. Imported CRS expressions use separate, larger limits that every PL1 expression fits | `matcher.rs`, `crs.rs` | M4 |
 | CRS evaluation runs every expression on every value. No prefilter, and no timing data yet | `crs.rs` | M4 benchmark |
 | Rules that depend on optional operator limits, such as argument length checks, are skipped | `import-crs` | Later |
+| The dollar quoted string search in the SQL injection tokenizer is quadratic in the worst case, as upstream. Inputs are bounded by the body limit | `sqli.rs` | M4 benchmark |
+| A route cannot combine a body policy with the CRS setting | `compile.rs` | Later |
 | A setup that differs from the stock defaults needs a new import. The importer reads defaults from the initialization rules only | `import-crs` | M5 |
 | Multipart bodies in a tolerant but ambiguous form are reported as not inspected | `multipart.rs` | By design, see ADR 0012 |
 
@@ -141,8 +157,8 @@ Scope: local and global GCRA, verdict cache, JSON and form inspection, schema va
 Scope: CRS importer, bounded XML and multipart parsing, response inspection, Rust SQL injection and XSS tokenizers, regression harness, bounded CI benchmark, Docker Compose `prod` and Helm chart for the proxy role.
 
 - [x] The importer report lists translated and skipped rules with reasons
-- [ ] CRS regression results are published per rule family (request cases are published, response cases are not evaluated yet)
-- [ ] The tokenizers pass the libinjection test corpus
+- [x] CRS regression results are published per rule family
+- [x] The tokenizers pass the libinjection test corpus
 - [ ] The benchmark report for tiers T0 to T2 is published with raw data and scripts
 - [ ] The report includes observed per-replica throughput, concurrent connections, a bounded CI stability sample, overload behavior and horizontal scaling, with runner details and duration
 - [ ] The README contains no performance or compatibility claim without a link to these reports
