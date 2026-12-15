@@ -50,6 +50,15 @@ evaluator skips a rule when no value of its targets holds any of those
 bytes. The fact is stored in the program as `required`. An import takes
 a few seconds longer because of this.
 
+The evaluator also remembers values that turned out to be harmless. When
+every screened condition on a selector ran over a message without a
+possible match, the values of that selector are stored, and later
+messages skip them. A value is stored as it is, never as a digest, at
+most 256 bytes long, and each selector keeps at most about 4 MiB before
+it starts again. The memory belongs to one policy generation. Selectors
+that a later condition of a chain reads are never treated this way,
+because such a condition does not run for every message.
+
 ## What is not translated
 
 - `TX` variables that are not filled by the previous condition of the same rule, and operands that compare two captures

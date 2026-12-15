@@ -17,6 +17,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU32,
     rc::Rc,
+    sync::RwLock,
 };
 
 pub use transaction::Transaction;
@@ -274,6 +275,8 @@ struct PreparedLink {
     pipeline: usize,
     /// One pass over all values of a selector can rule a match out.
     screen: bool,
+    /// The first condition of a rule. It runs for every message.
+    first: bool,
     /// Bytes of which a matching value has at least one, as a bit per byte.
     required: Option<[u64; 4]>,
     /// The operator reads a value as a whole, so the joined text cannot be
@@ -330,14 +333,71 @@ impl Text {
     }
 }
 
-/// The untransformed values of a selector and the byte classes they hold.
+/// The untransformed values of a selector that still have to be looked at,
+/// and the byte classes they hold. Values already known to be clean are
+/// left out.
 #[derive(Default)]
 struct Base {
     text: Rc<Text>,
+    /// Where each value lies in the text, in visiting order.
+    spans: Vec<(usize, usize)>,
     /// The classes of each value, in visiting order.
     summaries: Vec<transform::Summary>,
     /// The classes of all values together.
     all: transform::Summary,
+}
+
+impl Base {
+    fn values(&self) -> impl Iterator<Item = &[u8]> {
+        self.spans
+            .iter()
+            .map(|&(start, end)| &self.text.bytes[start..end])
+    }
+}
+
+/// Longest value that is remembered as clean.
+const CLEAN_VALUE_LIMIT: usize = 256;
+
+/// Bytes of clean values kept per selector. When the limit is reached the
+/// set starts again, so memory stays bounded whatever a client sends.
+const CLEAN_BYTES_LIMIT: usize = 4 << 20;
+
+/// Values of one selector that no screened condition matches.
+///
+/// A value enters only after a message in which every such condition was
+/// evaluated on it without a match. The set holds the values themselves,
+/// not a digest, so two values can never be taken for one another. It
+/// belongs to one prepared program and is gone with it.
+#[derive(Default)]
+struct Clean {
+    values: RwLock<(HashSet<Box<[u8]>>, usize)>,
+}
+
+impl Clean {
+    fn learn<'v>(&self, fresh: impl Iterator<Item = &'v [u8]>) {
+        let Ok(mut guard) = self.values.write() else {
+            return;
+        };
+        for value in fresh.filter(|v| v.len() <= CLEAN_VALUE_LIMIT) {
+            if guard.1 > CLEAN_BYTES_LIMIT {
+                guard.0.clear();
+                guard.1 = 0;
+            }
+            if guard.0.insert(value.into()) {
+                guard.1 += value.len() + 16;
+            }
+        }
+    }
+}
+
+/// What the evaluator knows about each selector of a program.
+struct Sources {
+    /// The clean values of a selector, when they can be learned. That needs
+    /// every screened condition on the selector to be the first condition
+    /// of a rule, because only those run for every message.
+    clean: Vec<Option<Clean>>,
+    /// How many screened first conditions read each selector.
+    expected: Vec<u32>,
 }
 
 fn bit(byte: u8) -> (usize, u64) {
@@ -345,8 +405,12 @@ fn bit(byte: u8) -> (usize, u64) {
 }
 
 /// Work that many rules share while one message is evaluated.
-#[derive(Default)]
-struct Cache {
+struct Cache<'p> {
+    sources: &'p Sources,
+    /// Per selector, how many screened first conditions found no match.
+    passed: RefCell<Vec<u32>>,
+    /// Per selector, whether a screened condition may have matched.
+    suspect: RefCell<Vec<bool>>,
     /// Transformed values, by address, length and transformation list.
     values: RefCell<Values>,
     /// All transformed values of one selector on separate lines, by selector
@@ -372,6 +436,7 @@ struct PreparedRule {
 pub struct Prepared {
     program: Program,
     rules: Vec<PreparedRule>,
+    sources: Sources,
     /// Rule positions by phase, keeping file order inside a phase.
     order: Vec<usize>,
 }
@@ -537,21 +602,16 @@ impl PreparedLink {
         out
     }
 
-    /// Every value of one selector in a transformed form, one per line.
-    ///
-    /// An expression or phrase that matches one value also matches this
-    /// text at the same place, because anchors match at every line. So no
-    /// match here means no match in any value, and one pass replaces one
-    /// call per value. A match here proves nothing and the values are then
-    /// tested one by one. Rules that share a selector and a transformation
-    /// list share the text.
-    /// The untransformed values of one selector, with the byte classes of each.
+    /// The values of one selector that are not known to be clean.
     fn base(&self, tx: &Transaction, at: usize, cache: &Cache) -> Rc<Base> {
         let source = self.sources[at];
         if let Some(known) = cache.bases.borrow().get(&source) {
             return known.clone();
         }
         let selector = &self.include[at];
+        let clean = cache.sources.clean[source]
+            .as_ref()
+            .and_then(|clean| clean.values.read().ok());
         let mut base = Base::default();
         let mut bytes = Vec::new();
         tx.any(selector.variable, |name, value| {
@@ -559,27 +619,41 @@ impl PreparedLink {
                 .exclude
                 .iter()
                 .any(|e| e.variable == selector.variable && e.selects(name));
-            if !excluded && selector.selects(name) {
-                let summary = transform::Summary::of(value);
-                base.all = base.all.union(summary);
-                base.summaries.push(summary);
-                bytes.extend_from_slice(value);
-                bytes.push(b'\n');
+            if excluded || !selector.selects(name) {
+                return false;
             }
+            if clean.as_ref().is_some_and(|set| set.0.contains(value)) {
+                return false;
+            }
+            let summary = transform::Summary::of(value);
+            base.all = base.all.union(summary);
+            base.summaries.push(summary);
+            base.spans.push((bytes.len(), bytes.len() + value.len()));
+            bytes.extend_from_slice(value);
+            bytes.push(b'\n');
             false
         });
+        drop(clean);
         base.text = Rc::new(Text::new(bytes));
         let base = Rc::new(base);
         cache.bases.borrow_mut().insert(source, base.clone());
         base
     }
 
-    fn lines(&self, tx: &Transaction, at: usize, cache: &Cache, stage: (usize, usize)) -> Rc<Text> {
+    /// Every remaining value of one selector in a transformed form, one per
+    /// line.
+    ///
+    /// An expression or phrase that matches one value also matches this
+    /// text at the same place, because anchors match at every line. So no
+    /// match here means no match in any value, and one pass replaces one
+    /// call per value. A match here proves nothing and the values are then
+    /// tested one by one. Rules that share a selector and a transformation
+    /// list share the text.
+    fn lines(&self, base: &Base, at: usize, cache: &Cache, stage: (usize, usize)) -> Rc<Text> {
         let source = self.sources[at];
         if let Some(known) = cache.lines.borrow().get(&(source, stage.0)) {
             return known.clone();
         }
-        let base = self.base(tx, at, cache);
         // When no value has a byte that these transformations act on, the
         // untransformed text is the answer and nothing is copied.
         let untouched = |length: usize| {
@@ -597,19 +671,9 @@ impl PreparedLink {
             return base.text.clone();
         }
         // One pass fills every stage of this link, each from the one before.
-        let selector = &self.include[at];
         let mut texts = vec![Vec::new(); self.stages.len()];
-        let mut position = 0;
-        tx.any(selector.variable, |name, value| {
-            let excluded = self
-                .exclude
-                .iter()
-                .any(|e| e.variable == selector.variable && e.selects(name));
-            if excluded || !selector.selects(name) {
-                return false;
-            }
-            let mut summary = base.summaries[position];
-            position += 1;
+        for (value, summary) in base.values().zip(&base.summaries) {
+            let mut summary = *summary;
             let mut current = std::borrow::Cow::Borrowed(value);
             let mut done = 0;
             for (text, (_, length)) in texts.iter_mut().zip(&self.stages) {
@@ -623,8 +687,7 @@ impl PreparedLink {
                 text.extend_from_slice(&current);
                 text.push(b'\n');
             }
-            false
-        });
+        }
         let mut wanted = None;
         for (bytes, (pipeline, _)) in texts.into_iter().zip(&self.stages) {
             let text = Rc::new(Text::new(bytes));
@@ -634,6 +697,30 @@ impl PreparedLink {
             cache.lines.borrow_mut().insert((source, *pipeline), text);
         }
         wanted.unwrap_or_default()
+    }
+
+    /// True when a value of one selector may match at one stage.
+    fn screened(&self, base: &Base, at: usize, cache: &Cache, stage: (usize, usize)) -> bool {
+        let text = self.lines(base, at, cache, stage);
+        // Without any byte that a match needs there is nothing to scan.
+        let possible = self
+            .required
+            .is_none_or(|required| required.iter().zip(text.present).any(|(r, p)| r & p != 0));
+        if !possible {
+            return false;
+        }
+        if !self.whole_values {
+            return self.test.matches(&text.bytes, None);
+        }
+        // This operator reads a value as a whole, so each one is tested.
+        let transforms = &self.transforms[..stage.1];
+        base.values().any(|value| {
+            if transforms.iter().all(|t| t.keeps(value)) {
+                self.test.matches(value, None)
+            } else {
+                self.test.matches(&transformed(transforms, value), None)
+            }
+        })
     }
 
     /// Returns what this link hands on, or `None` when it does not match.
@@ -662,30 +749,48 @@ impl PreparedLink {
             found
         });
         let dynamic = dynamic.as_deref();
-        // A multi match link is tested at every stage of its transformations.
-        if self.screen
-            && !self.stages.iter().any(|stage| {
-                (0..self.include.len()).any(|at| {
-                    if removed.contains(&self.include[at].variable) {
-                        return false;
-                    }
-                    let text = self.lines(tx, at, cache, *stage);
-                    // Without any byte that a match needs there is nothing to scan.
-                    let possible = self.required.is_none_or(|required| {
-                        required.iter().zip(text.present).any(|(r, p)| r & p != 0)
-                    });
-                    possible && (self.whole_values || self.test.matches(&text.bytes, None))
-                })
-            })
-        {
-            return None;
+        // A forced raw body is not among the values the screen reads.
+        let body_forced = forced
+            && tx.hidden_body().is_some()
+            && self
+                .include
+                .iter()
+                .any(|s| s.variable == Variable::RequestBody);
+        // One bit per selector that the screen could not rule out.
+        let screened = self.screen && !body_forced && self.include.len() <= 64;
+        let mut possible = 0u64;
+        if screened {
+            for at in 0..self.include.len() {
+                if removed.contains(&self.include[at].variable) {
+                    continue;
+                }
+                let base = self.base(tx, at, cache);
+                // A multi match link is tested at every stage of its transformations.
+                if self
+                    .stages
+                    .iter()
+                    .any(|stage| self.screened(&base, at, cache, *stage))
+                {
+                    possible |= 1 << at;
+                } else if self.first {
+                    cache.passed.borrow_mut()[self.sources[at]] += 1;
+                }
+            }
+            if possible == 0 {
+                return None;
+            }
         }
         let mut carry = Carry::default();
         let mut any = false;
-        for selector in &self.include {
+        for (at, selector) in self.include.iter().enumerate() {
             if removed.contains(&selector.variable) {
                 continue;
             }
+            // The screen already showed that this selector has no match.
+            if screened && possible & (1 << at) == 0 {
+                continue;
+            }
+            let mut found = false;
             let mut count = 0usize;
             // Values handed on by the previous link do not outlive it.
             let stable = !selector.variable.is_chain();
@@ -705,6 +810,7 @@ impl PreparedLink {
                     return false;
                 };
                 any = true;
+                found = true;
                 if self.collect {
                     if !self.derive.is_empty() {
                         carry.derived.push(self.derived(&transformed));
@@ -722,6 +828,14 @@ impl PreparedLink {
                 }
                 other => tx.any(other, &mut visit),
             };
+            // The screen was in doubt and a look at every value settles it.
+            if screened {
+                if found {
+                    cache.suspect.borrow_mut()[self.sources[at]] = true;
+                } else if self.first {
+                    cache.passed.borrow_mut()[self.sources[at]] += 1;
+                }
+            }
             if selector.count {
                 let text = count.to_string();
                 if self.hit(text.as_bytes(), dynamic, None).is_some() {
@@ -800,8 +914,8 @@ fn required(link: &Link) -> Option<[u64; 4]> {
 /// values, and an expression whose anchors all work per line.
 fn screens(link: &Link) -> bool {
     let per_line = match &link.operator {
-        // Never scanned as one text. Only the required bytes are checked.
-        Operator::DetectXss => true,
+        // Never scanned as one text. Each remaining value is tested whole.
+        Operator::DetectXss | Operator::DetectSqli => true,
         Operator::Pm(phrases) => phrases.iter().all(|p| !p.contains('\n')),
         Operator::Rx(pattern) => {
             let source = &pattern.source;
@@ -911,7 +1025,8 @@ fn prepare_links(
             collect,
             screen: screens(link),
             required: required(link),
-            whole_values: matches!(link.operator, Operator::DetectXss),
+            whole_values: matches!(link.operator, Operator::DetectXss | Operator::DetectSqli),
+            first: index == 0 && depth == 0,
             sources: link
                 .include
                 .iter()
@@ -976,11 +1091,45 @@ impl Program {
                 unless,
             });
         }
+        // A selector's clean values can be learned when every screened
+        // condition that reads it runs for every message.
+        fn walk(links: &[PreparedLink], visit: &mut impl FnMut(&PreparedLink)) {
+            for link in links {
+                visit(link);
+                for (_, when) in &link.removals {
+                    walk(when, visit);
+                }
+            }
+        }
+        let mut expected = vec![0u32; targets.len()];
+        let mut learnable = vec![true; targets.len()];
+        let mut visit = |link: &PreparedLink| {
+            for &source in link.sources.iter().filter(|_| link.screen) {
+                if link.first {
+                    expected[source] += 1;
+                } else {
+                    learnable[source] = false;
+                }
+            }
+        };
+        for rule in &rules {
+            walk(&rule.links, &mut visit);
+            for condition in &rule.unless {
+                walk(condition, &mut visit);
+            }
+        }
+        let clean = learnable
+            .iter()
+            .zip(&expected)
+            .map(|(ok, count)| (*ok && *count > 0).then(Clean::default))
+            .collect();
+        let sources = Sources { clean, expected };
         let mut order: Vec<usize> = (0..rules.len()).collect();
         order.sort_by_key(|&at| self.rules[at].phase);
         Ok(Prepared {
             program: self,
             rules,
+            sources,
             order,
         })
     }
@@ -1001,7 +1150,15 @@ impl Prepared {
         let mut points = 0u32;
         let mut matched = Vec::new();
         let mut forced = false;
-        let cache = Cache::default();
+        let count = self.sources.expected.len();
+        let cache = Cache {
+            sources: &self.sources,
+            passed: RefCell::new(vec![0; count]),
+            suspect: RefCell::new(vec![false; count]),
+            values: RefCell::default(),
+            lines: RefCell::default(),
+            bases: RefCell::default(),
+        };
         for &at in &self.order {
             let (rule, prepared) = (&self.program.rules[at], &self.rules[at]);
             if prepared.response == tx.is_response()
@@ -1013,11 +1170,29 @@ impl Prepared {
                 forced |= rule.forces_request_body;
             }
         }
+        // Values of a selector are clean when every screened condition on
+        // it ran in this message and none could match.
+        let (passed, suspect) = (cache.passed.borrow(), cache.suspect.borrow());
+        for (&source, base) in cache.bases.borrow().iter() {
+            if let Some(clean) = &self.sources.clean[source]
+                && !suspect[source]
+                && passed[source] == self.sources.expected[source]
+                && !base.spans.is_empty()
+            {
+                clean.learn(base.values());
+            }
+        }
         Score {
             points,
             matched,
             blocked: points >= threshold.get(),
         }
+    }
+
+    /// How many values are remembered as clean, over all selectors.
+    pub fn clean_values(&self) -> usize {
+        let held = |clean: &Clean| clean.values.read().map_or(0, |guard| guard.0.len());
+        self.sources.clean.iter().flatten().map(held).sum()
     }
 }
 
@@ -1387,6 +1562,26 @@ mod tests {
         forcing.forces_request_body = true;
         let json = [("Content-Type", "application/json")];
         let tx = request("/", &json, Some(r#"{"k":"secret"}"#));
+        // The same holds for an expression, which is screened first.
+        let scanned = || {
+            let mut on_body = rule(
+                3,
+                vec![link(vec![sel(Variable::RequestBody)], rx("secret"))],
+            );
+            on_body.phase = 2;
+            on_body
+        };
+        let mut forcing_first = rule(
+            4,
+            vec![link(
+                vec![sel(Variable::RequestMethod)],
+                Operator::Streq("GET".into()),
+            )],
+        );
+        forcing_first.phase = 1;
+        forcing_first.forces_request_body = true;
+        assert!(ids(&program(vec![scanned()]), &tx).is_empty());
+        assert_eq!(ids(&program(vec![scanned(), forcing_first]), &tx), [4, 3]);
         // Without the forcing rule a parsed body has no raw form.
         assert!(ids(&program(vec![rule(1, vec![body()])]), &tx).is_empty());
         // The phase 1 rule runs first even though it is listed second.
@@ -1479,6 +1674,159 @@ mod tests {
         assert_eq!(hit("z=A%2520B"), [5]);
         assert_eq!(hit("z=A+B"), [5]);
         assert!(hit("z=A+C").is_empty());
+    }
+
+    #[test]
+    fn clean_values_are_learned_and_never_hide_a_match() {
+        let args = || {
+            rule(
+                1,
+                vec![link(vec![sel(Variable::ArgsGet)], rx("(?i)<script"))],
+            )
+        };
+        let sqli = || {
+            rule(
+                2,
+                vec![link(vec![sel(Variable::ArgsGet)], Operator::DetectSqli)],
+            )
+        };
+        let header = || {
+            let on_header = link(
+                vec![named(Variable::RequestHeaders, "x-note")],
+                rx("^plain$"),
+            );
+            rule(3, vec![on_header])
+        };
+        let engine = program(vec![args(), sqli(), header()]);
+        assert_eq!(engine.clean_values(), 0);
+        // A clean message teaches its values, per selector.
+        assert!(
+            ids(
+                &engine,
+                &request("/?a=plain&b=other", &[("X-Note", "fine")], None)
+            )
+            .is_empty()
+        );
+        assert_eq!(engine.clean_values(), 3);
+        assert!(
+            ids(
+                &engine,
+                &request("/?a=plain&b=other", &[("X-Note", "fine")], None)
+            )
+            .is_empty()
+        );
+        assert_eq!(engine.clean_values(), 3);
+        // A value that is clean as an argument still matches as a header.
+        assert_eq!(
+            ids(&engine, &request("/?a=fine", &[("X-Note", "plain")], None)),
+            [3]
+        );
+        // A message with a match teaches nothing about that selector.
+        let attack = "/?a=plain&c=%3Cscript%3E&d=new";
+        assert_eq!(ids(&engine, &request(attack, &[], None)), [1]);
+        assert_eq!(ids(&engine, &request(attack, &[], None)), [1]);
+        assert_eq!(
+            ids(&engine, &request("/?a=1'+OR+'1'='1&b=other", &[], None)),
+            [2]
+        );
+        assert_eq!(engine.clean_values(), 4);
+        // A long value is never remembered.
+        let long = format!("/?z={}", "z".repeat(CLEAN_VALUE_LIMIT + 1));
+        assert!(ids(&engine, &request(&long, &[], None)).is_empty());
+        assert_eq!(engine.clean_values(), 4);
+    }
+
+    #[test]
+    fn a_selector_read_by_a_later_link_is_not_learned() {
+        let first = link(
+            vec![sel(Variable::RequestMethod)],
+            Operator::Streq("GET".into()),
+        );
+        let later = link(vec![sel(Variable::ArgsGet)], rx("needle"));
+        let engine = program(vec![rule(1, vec![first, later])]);
+        assert!(ids(&engine, &request("/?a=hay", &[], None)).is_empty());
+        assert_eq!(engine.clean_values(), 0);
+        assert_eq!(ids(&engine, &request("/?a=needle", &[], None)), [1]);
+    }
+
+    #[test]
+    fn a_long_lived_engine_agrees_with_a_fresh_one_on_every_message() {
+        let rules = || {
+            let mut lowered = link(
+                vec![sel(Variable::ArgsGet), sel(Variable::ArgsGetNames)],
+                rx("^evil|<x"),
+            );
+            lowered.transforms = vec![Transform::UrlDecodeUni, Transform::Lowercase];
+            let mut staged = link(
+                vec![sel(Variable::ArgsGet)],
+                Operator::Pm(vec!["a(b".into()]),
+            );
+            staged.transforms = vec![Transform::UrlDecodeUni];
+            staged.multi_match = true;
+            let cookie = link(vec![sel(Variable::RequestCookies)], rx("drop"));
+            let chained = vec![
+                link(vec![sel(Variable::ArgsGet)], rx("^(?:eval|exec)")),
+                link(
+                    vec![sel(Variable::MatchedVars)],
+                    Operator::Pm(vec!["(".into()]),
+                ),
+            ];
+            vec![
+                rule(1, vec![lowered]),
+                rule(2, vec![staged]),
+                rule(3, vec![cookie]),
+                rule(4, chained),
+                rule(
+                    5,
+                    vec![link(vec![sel(Variable::ArgsGet)], Operator::DetectSqli)],
+                ),
+                rule(
+                    6,
+                    vec![link(vec![sel(Variable::ArgsGet)], Operator::DetectXss)],
+                ),
+            ]
+        };
+        let values = [
+            "plain",
+            "other",
+            "EVIL",
+            "evil2",
+            "%3Cx",
+            "a(b",
+            "a%2528b",
+            "exec(1)",
+            "exec",
+            "drop",
+            "1'+or+'1'='1",
+            "x+onerror=1",
+            "%3Cscript%3E",
+            "note",
+            "42",
+            "a.b-c",
+            "eval",
+            "(",
+        ];
+        let long_lived = program(rules());
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % limit as u64) as usize
+        };
+        for _ in 0..600 {
+            let query: String = (0..1 + next(5))
+                .map(|i| format!("k{}={}&", i + next(3), values[next(values.len())]))
+                .collect();
+            let cookie = format!("c={}", values[next(values.len())]);
+            let message = request(&format!("/?{query}"), &[("Cookie", &cookie)], None);
+            assert_eq!(
+                ids(&long_lived, &message),
+                ids(&program(rules()), &message),
+                "{query} {cookie}"
+            );
+        }
+        assert!(long_lived.clean_values() > 0);
     }
 
     #[test]

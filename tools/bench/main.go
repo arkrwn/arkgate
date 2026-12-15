@@ -62,18 +62,24 @@ type shape struct {
 	method string
 	path   string
 	body   []byte
+	// The target size of a JSON body, for building one with new values.
+	size int
 	// A request that the rule set under test is expected to block.
 	attack bool
 }
 
-func payload(size int) []byte {
+// payload builds a JSON body of about size bytes. Field names are always
+// the same. The values depend on seed, so a new seed gives values that the
+// target has not seen.
+func payload(size int, seed int) []byte {
 	var b bytes.Buffer
 	b.WriteString(`{"items":[`)
 	for i := 0; b.Len() < size-40; i++ {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		fmt.Fprintf(&b, `{"id":%d,"name":"item number %d","note":"plain text value"}`, i, i)
+		n := seed + i
+		fmt.Fprintf(&b, `{"id":%d,"name":"item number %d","note":"plain text value"}`, n, n)
 	}
 	b.WriteString(`]}`)
 	return b.Bytes()
@@ -83,9 +89,9 @@ func payload(size int) []byte {
 func shapes(attacks bool) []shape {
 	list := []shape{
 		{kind: "get", weight: 70, method: "GET", path: "/api/items?page=2&sort=name"},
-		{kind: "post-1k", weight: 20, method: "POST", path: "/api/items", body: payload(1 << 10)},
-		{kind: "post-16k", weight: 8, method: "POST", path: "/api/items", body: payload(16 << 10)},
-		{kind: "post-60k", weight: 2, method: "POST", path: "/api/items", body: payload(60 << 10)},
+		{kind: "post-1k", weight: 20, method: "POST", path: "/api/items", body: payload(1<<10, 0), size: 1 << 10},
+		{kind: "post-16k", weight: 8, method: "POST", path: "/api/items", body: payload(16<<10, 0), size: 16 << 10},
+		{kind: "post-60k", weight: 2, method: "POST", path: "/api/items", body: payload(60<<10, 0), size: 60 << 10},
 	}
 	if attacks {
 		// Taken from the public CRS regression fixtures.
@@ -120,6 +126,7 @@ func load(args []string) {
 	rate := flags.Int("rate", 100, "requests per second")
 	seconds := flags.Int("seconds", 10, "duration")
 	attacks := flags.Bool("attacks", false, "include requests that a rule set should block")
+	novel := flags.Bool("novel", false, "give every request values that were not sent before")
 	timeout := flags.Duration("timeout", 2*time.Second, "per request timeout")
 	limit := flags.Int64("max-in-flight", 1000, "requests in flight above which new ones are not sent")
 	flags.Parse(args)
@@ -164,14 +171,24 @@ func load(args []string) {
 			}
 			defer atomic.AddInt64(&inFlight, -1)
 			url := "http://" + hosts[i%len(hosts)] + s.path
-			req, err := http.NewRequest(s.method, url, bytes.NewReader(s.body))
+			body := s.body
+			if *novel && !s.attack {
+				// A million apart, so the values of two requests never overlap.
+				seed := (i + 1) * 1000000
+				if s.size > 0 {
+					body = payload(s.size, seed)
+				} else {
+					url += fmt.Sprintf("&ref=r%d", seed)
+				}
+			}
+			req, err := http.NewRequest(s.method, url, bytes.NewReader(body))
 			if err != nil {
 				fail(err)
 			}
 			req.Header.Set("X-Bench-Kind", s.kind)
 			req.Header.Set("User-Agent", "arkgate-bench")
 			req.Header.Set("Accept", "application/json")
-			if s.body != nil {
+			if body != nil {
 				req.Header.Set("Content-Type", "application/json")
 			}
 			status := 0
