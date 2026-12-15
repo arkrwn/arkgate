@@ -1,0 +1,797 @@
+//! Tests for policy evaluation.
+
+use std::net::IpAddr;
+
+use arkgate_engine::decision::{Action, Decision, Mode, ReasonCode};
+use arkgate_engine::eval::{
+    REASON_BODY_CONTENT_TYPE, REASON_BODY_OVERSIZE, REASON_BODY_SCHEMA, REASON_BODY_UNPARSEABLE,
+};
+use arkgate_engine::ir::*;
+use arkgate_engine::{BodyView, ClientIdentity, Engine, EngineError, RequestView};
+
+const NOW: u64 = 1_800_000_000;
+const JSON: &str = "application/json";
+
+/// An owned request that can lend a `RequestView`.
+struct Request {
+    method: &'static str,
+    host: &'static str,
+    path: &'static str,
+    query: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
+    ip: IpAddr,
+    country: Option<&'static str>,
+    asn: Option<u32>,
+    body: Option<(&'static str, Vec<u8>)>,
+    oversize: bool,
+}
+
+impl Request {
+    fn new(method: &'static str, path: &'static str) -> Self {
+        Self {
+            method,
+            host: "api.example.com",
+            path,
+            query: Vec::new(),
+            headers: Vec::new(),
+            ip: "198.51.100.7".parse().unwrap(),
+            country: None,
+            asn: None,
+            body: None,
+            oversize: false,
+        }
+    }
+
+    fn json(mut self, text: &str) -> Self {
+        self.body = Some((JSON, text.as_bytes().to_vec()));
+        self
+    }
+
+    fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    fn query(mut self, name: &str, value: &str) -> Self {
+        self.query.push((name.into(), value.into()));
+        self
+    }
+
+    fn view(&self) -> RequestView<'_> {
+        RequestView {
+            method: self.method,
+            host: self.host,
+            path: self.path,
+            raw_path: self.path,
+            query: &self.query,
+            headers: &self.headers,
+            client: ClientIdentity {
+                ip: self.ip,
+                ingress: None,
+                country: self.country,
+                asn: self.asn,
+            },
+            body: match (&self.body, self.oversize) {
+                (_, true) => BodyView::Oversize,
+                (Some((content_type, data)), false) => BodyView::Bytes { content_type, data },
+                (None, false) => BodyView::Absent,
+            },
+        }
+    }
+}
+
+fn reason(code: &str) -> ReasonCode {
+    ReasonCode::new(code).unwrap()
+}
+
+fn rule(id: &str, when: Condition) -> Rule {
+    Rule {
+        id: id.into(),
+        mode: Mode::Enforce,
+        when,
+        action: Action::Block { status: 403 },
+        reason: reason(&id.to_uppercase().replace('-', "_")),
+    }
+}
+
+fn shadow(id: &str, when: Condition) -> Rule {
+    Rule {
+        mode: Mode::Shadow,
+        ..rule(id, when)
+    }
+}
+
+fn test(predicate: Predicate) -> Condition {
+    Condition::Test(predicate)
+}
+
+fn path_prefix(prefix: &str) -> Condition {
+    test(Predicate::Path {
+        matcher: StrMatch::Prefix(prefix.into()),
+    })
+}
+
+fn body_policy() -> BodyPolicy {
+    BodyPolicy {
+        content_type: JSON.into(),
+        max_bytes: 1024,
+        max_depth: 8,
+        max_inspect_ms: 5,
+        on_oversize: BodyFailure::Block { status: 413 },
+        on_unparseable: BodyFailure::Block { status: 400 },
+        schema: None,
+    }
+}
+
+fn route(id: &str, method: &str, path: PathMatch) -> Route {
+    Route {
+        id: id.into(),
+        matcher: RouteMatch {
+            host: Some("api.example.com".into()),
+            methods: if method.is_empty() {
+                Vec::new()
+            } else {
+                vec![method.into()]
+            },
+            path,
+        },
+        upstream: "backend".into(),
+        on_engine_error: FailPolicy::FailOpen,
+        body: None,
+        rules: Vec::new(),
+        rate_limits: Vec::new(),
+    }
+}
+
+fn policy() -> CompiledPolicy {
+    CompiledPolicy {
+        schema_version: 1,
+        trust: Vec::new(),
+        routes: Vec::new(),
+        rules: Vec::new(),
+        exceptions: Vec::new(),
+    }
+}
+
+fn search_route() -> Route {
+    Route {
+        body: Some(body_policy()),
+        ..route("search", "POST", PathMatch::Exact("/v1/search".into()))
+    }
+}
+
+fn run(policy: CompiledPolicy, request: &Request) -> Decision {
+    Engine::new(policy)
+        .unwrap()
+        .evaluate(&request.view(), NOW)
+        .unwrap()
+}
+
+/// Evaluates one global rule against one request and reports whether it matched.
+fn matches(when: Condition, request: &Request) -> bool {
+    let mut p = policy();
+    p.rules.push(rule("probe", when));
+    run(p, request).stops_request()
+}
+
+#[test]
+fn empty_policy_allows_everything() {
+    let decision = run(policy(), &Request::new("GET", "/"));
+    assert_eq!(decision, Decision::allow(None));
+}
+
+#[test]
+fn first_matching_route_wins() {
+    let mut p = policy();
+    p.routes = vec![
+        route("exact", "GET", PathMatch::Exact("/v1/users".into())),
+        route("prefix", "", PathMatch::Prefix("/v1/".into())),
+        route("any", "", PathMatch::Any),
+    ];
+    let engine = Engine::new(p).unwrap();
+    let route_of = |method: &'static str, path: &'static str| {
+        engine
+            .evaluate(&Request::new(method, path).view(), NOW)
+            .unwrap()
+            .route
+    };
+    assert_eq!(route_of("GET", "/v1/users").as_deref(), Some("exact"));
+    assert_eq!(route_of("get", "/v1/users").as_deref(), Some("exact"));
+    assert_eq!(route_of("POST", "/v1/users").as_deref(), Some("prefix"));
+    assert_eq!(route_of("GET", "/v1/users/7").as_deref(), Some("prefix"));
+    assert_eq!(route_of("GET", "/health").as_deref(), Some("any"));
+}
+
+#[test]
+fn route_host_ignores_case_and_port() {
+    let mut p = policy();
+    p.routes = vec![route("r", "", PathMatch::Any)];
+    let engine = Engine::new(p).unwrap();
+    for (host, expected) in [
+        ("api.example.com", true),
+        ("API.EXAMPLE.COM", true),
+        ("api.example.com:8443", true),
+        ("other.example.com", false),
+        ("", false),
+    ] {
+        let mut request = Request::new("GET", "/");
+        request.host = host;
+        let decision = engine.evaluate(&request.view(), NOW).unwrap();
+        assert_eq!(decision.route.is_some(), expected, "{host}");
+        assert_eq!(engine.route("GET", host, "/").is_some(), expected, "{host}");
+    }
+}
+
+#[test]
+fn no_matching_route_still_applies_global_rules() {
+    let mut p = policy();
+    p.rules = vec![rule("admin", path_prefix("/admin"))];
+    let decision = run(p, &Request::new("GET", "/admin/users"));
+    assert_eq!(decision.action, Action::Block { status: 403 });
+    assert_eq!(decision.route, None);
+    assert_eq!(decision.reasons, vec![reason("ADMIN")]);
+    assert_eq!(decision.matched, vec!["admin"]);
+}
+
+#[test]
+fn global_rules_run_before_route_rules() {
+    let mut p = policy();
+    p.rules = vec![rule("global", path_prefix("/v1"))];
+    let mut r = route("r", "", PathMatch::Any);
+    r.rules = vec![rule("local", path_prefix("/v1"))];
+    p.routes = vec![r];
+    let decision = run(p, &Request::new("GET", "/v1/x"));
+    assert_eq!(decision.matched, vec!["global"]);
+    assert_eq!(decision.route.as_deref(), Some("r"));
+}
+
+#[test]
+fn first_enforced_match_ends_evaluation() {
+    let mut p = policy();
+    let mut second = rule("second", path_prefix("/"));
+    second.action = Action::Divert {
+        upstream: "honeypot".into(),
+        strip_credentials: true,
+    };
+    p.rules = vec![
+        rule("miss", path_prefix("/nope")),
+        rule("first", path_prefix("/")),
+        second,
+    ];
+    let decision = run(p, &Request::new("GET", "/x"));
+    assert_eq!(decision.matched, vec!["first"]);
+    assert_eq!(decision.action, Action::Block { status: 403 });
+}
+
+#[test]
+fn shadow_matches_are_recorded_and_never_enforced() {
+    let mut p = policy();
+    p.rules = vec![
+        shadow("watch-a", path_prefix("/")),
+        shadow("watch-b", path_prefix("/")),
+    ];
+    let decision = run(p.clone(), &Request::new("GET", "/x"));
+    assert_eq!(decision.action, Action::Allow);
+    assert!(!decision.stops_request());
+    assert!(decision.reasons.is_empty());
+    assert_eq!(
+        decision.shadow_reasons,
+        vec![reason("WATCH_A"), reason("WATCH_B")]
+    );
+    assert_eq!(decision.matched, vec!["watch-a", "watch-b"]);
+
+    p.rules.push(rule("enforce", path_prefix("/")));
+    let decision = run(p, &Request::new("GET", "/x"));
+    assert_eq!(decision.action, Action::Block { status: 403 });
+    assert_eq!(decision.reasons, vec![reason("ENFORCE")]);
+    assert_eq!(decision.shadow_reasons.len(), 2);
+    assert_eq!(decision.matched.len(), 3);
+}
+
+#[test]
+fn combinators() {
+    let request = Request::new("GET", "/a");
+    let yes = || path_prefix("/a");
+    let no = || path_prefix("/b");
+    assert!(matches(Condition::All(vec![]), &request));
+    assert!(!matches(Condition::Any(vec![]), &request));
+    assert!(matches(Condition::All(vec![yes(), yes()]), &request));
+    assert!(!matches(Condition::All(vec![yes(), no()]), &request));
+    assert!(matches(Condition::Any(vec![no(), yes()]), &request));
+    assert!(!matches(Condition::Any(vec![no(), no()]), &request));
+    assert!(matches(Condition::Not(Box::new(no())), &request));
+    assert!(!matches(Condition::Not(Box::new(yes())), &request));
+}
+
+#[test]
+fn ip_predicate() {
+    let nets = |texts: &[&str]| {
+        test(Predicate::Ip {
+            cidrs: texts.iter().map(|t| t.parse().unwrap()).collect(),
+        })
+    };
+    let mut request = Request::new("GET", "/");
+    assert!(matches(nets(&["198.51.100.0/24"]), &request));
+    assert!(matches(
+        nets(&["203.0.113.0/24", "198.51.100.7/32"]),
+        &request
+    ));
+    assert!(!matches(nets(&["203.0.113.0/24"]), &request));
+    assert!(!matches(nets(&["2001:db8::/32"]), &request));
+    request.ip = "2001:db8::7".parse().unwrap();
+    assert!(matches(nets(&["2001:db8::/32"]), &request));
+}
+
+#[test]
+fn country_and_asn_never_match_when_unknown() {
+    let country = || {
+        test(Predicate::Country {
+            codes: vec!["ID".into(), "SG".into()],
+        })
+    };
+    let asn = || {
+        test(Predicate::Asn {
+            numbers: vec![64496, 64511],
+        })
+    };
+    let mut request = Request::new("GET", "/");
+    assert!(!matches(country(), &request));
+    assert!(!matches(asn(), &request));
+    // "Not in the allowed countries" must not match when the country is unknown
+    // only because the inner test is false. This documents that behavior.
+    assert!(matches(Condition::Not(Box::new(country())), &request));
+
+    request.country = Some("ID");
+    request.asn = Some(64511);
+    assert!(matches(country(), &request));
+    assert!(matches(asn(), &request));
+    request.country = Some("US");
+    request.asn = Some(64500);
+    assert!(!matches(country(), &request));
+    assert!(!matches(asn(), &request));
+}
+
+#[test]
+fn host_path_and_method_predicates() {
+    let mut request = Request::new("POST", "/v1/Users");
+    request.host = "API.Example.com:443";
+    assert!(matches(
+        test(Predicate::Host {
+            matcher: StrMatch::Exact("api.example.com".into())
+        }),
+        &request
+    ));
+    assert!(matches(
+        test(Predicate::Host {
+            matcher: StrMatch::Suffix(".example.com".into())
+        }),
+        &request
+    ));
+    assert!(matches(
+        test(Predicate::Path {
+            matcher: StrMatch::Regex(Pattern {
+                source: "^/v[0-9]+/".into()
+            })
+        }),
+        &request
+    ));
+    assert!(!matches(
+        test(Predicate::Path {
+            matcher: StrMatch::Exact("/v1/users".into())
+        }),
+        &request
+    ));
+    assert!(matches(
+        test(Predicate::Method {
+            methods: vec!["GET".into(), "POST".into()]
+        }),
+        &request
+    ));
+    assert!(!matches(
+        test(Predicate::Method {
+            methods: vec!["DELETE".into()]
+        }),
+        &request
+    ));
+}
+
+#[test]
+fn header_and_query_predicates() {
+    let header = |matcher| {
+        test(Predicate::Header {
+            name: "user-agent".into(),
+            matcher,
+        })
+    };
+    let contains = |text: &str| ValueMatch::Value(StrMatch::Contains(text.into()));
+    let bare = Request::new("GET", "/");
+    assert!(matches(header(ValueMatch::Absent), &bare));
+    assert!(!matches(header(ValueMatch::Present), &bare));
+    assert!(!matches(header(contains("sqlmap")), &bare));
+
+    let request = Request::new("GET", "/")
+        .header("user-agent", "curl/8")
+        .header("user-agent", "sqlmap/1.7")
+        .query("debug", "1")
+        .query("id", "7")
+        .query("id", "8");
+    assert!(!matches(header(ValueMatch::Absent), &request));
+    assert!(matches(header(ValueMatch::Present), &request));
+    assert!(matches(header(contains("sqlmap")), &request));
+    assert!(!matches(header(contains("nikto")), &request));
+
+    let query = |name: &str, matcher| {
+        test(Predicate::Query {
+            name: name.into(),
+            matcher,
+        })
+    };
+    assert!(matches(query("debug", ValueMatch::Present), &request));
+    assert!(matches(query("trace", ValueMatch::Absent), &request));
+    assert!(matches(
+        query("id", ValueMatch::Value(StrMatch::Exact("8".into()))),
+        &request
+    ));
+    assert!(!matches(
+        query("id", ValueMatch::Value(StrMatch::Exact("9".into()))),
+        &request
+    ));
+}
+
+/// Evaluates one route rule against a JSON body on the search route.
+fn body_rule_matches(matcher: JsonMatch, pointer: &str, body: Option<&str>) -> bool {
+    let mut r = search_route();
+    r.rules = vec![rule(
+        "probe",
+        test(Predicate::Json {
+            pointer: pointer.into(),
+            matcher,
+        }),
+    )];
+    let mut p = policy();
+    p.routes = vec![r];
+    let mut request = Request::new("POST", "/v1/search");
+    if let Some(text) = body {
+        request = request.json(text);
+    }
+    run(p, &request).reasons == vec![reason("PROBE")]
+}
+
+#[test]
+fn json_predicates() {
+    let body = Some(r#"{"query":{"type":"match","text":"hello"},"size":50,"exact":true,"n":null}"#);
+    let string = |text: &str| JsonScalar::String(text.into());
+
+    assert!(body_rule_matches(JsonMatch::Present, "/query/type", body));
+    assert!(body_rule_matches(JsonMatch::Present, "/n", body));
+    assert!(!body_rule_matches(JsonMatch::Present, "/missing", body));
+    assert!(body_rule_matches(JsonMatch::Absent, "/missing", body));
+    assert!(!body_rule_matches(JsonMatch::Absent, "/size", body));
+
+    assert!(body_rule_matches(
+        JsonMatch::In(vec![string("term"), string("match")]),
+        "/query/type",
+        body
+    ));
+    assert!(!body_rule_matches(
+        JsonMatch::In(vec![string("term")]),
+        "/query/type",
+        body
+    ));
+    assert!(body_rule_matches(
+        JsonMatch::In(vec![JsonScalar::Number(50.0)]),
+        "/size",
+        body
+    ));
+    assert!(body_rule_matches(
+        JsonMatch::In(vec![JsonScalar::Bool(true)]),
+        "/exact",
+        body
+    ));
+    assert!(!body_rule_matches(
+        JsonMatch::In(vec![string("50")]),
+        "/size",
+        body
+    ));
+
+    assert!(body_rule_matches(JsonMatch::Gt(49.0), "/size", body));
+    assert!(!body_rule_matches(JsonMatch::Gt(50.0), "/size", body));
+    assert!(body_rule_matches(JsonMatch::Lt(51.0), "/size", body));
+    assert!(!body_rule_matches(JsonMatch::Gt(1.0), "/query/type", body));
+    assert!(!body_rule_matches(JsonMatch::Gt(1.0), "/missing", body));
+
+    assert!(body_rule_matches(
+        JsonMatch::Str(StrMatch::Prefix("hel".into())),
+        "/query/text",
+        body
+    ));
+    assert!(!body_rule_matches(
+        JsonMatch::Str(StrMatch::Prefix("50".into())),
+        "/size",
+        body
+    ));
+}
+
+#[test]
+fn request_without_a_body_sees_no_values() {
+    assert!(body_rule_matches(JsonMatch::Absent, "/query", None));
+    assert!(!body_rule_matches(JsonMatch::Present, "/query", None));
+    assert!(!body_rule_matches(JsonMatch::Gt(0.0), "/size", None));
+}
+
+#[test]
+fn allowlist_rule_blocks_a_missing_or_unlisted_value() {
+    let allowlist = || {
+        Condition::Not(Box::new(test(Predicate::Json {
+            pointer: "/query/type".into(),
+            matcher: JsonMatch::In(vec![JsonScalar::String("match".into())]),
+        })))
+    };
+    let blocked = |body: Option<&str>| {
+        let mut r = search_route();
+        r.rules = vec![rule("es-query-type", allowlist())];
+        let mut p = policy();
+        p.routes = vec![r];
+        let mut request = Request::new("POST", "/v1/search");
+        if let Some(text) = body {
+            request = request.json(text);
+        }
+        run(p, &request).stops_request()
+    };
+    assert!(!blocked(Some(r#"{"query":{"type":"match"}}"#)));
+    assert!(blocked(Some(r#"{"query":{"type":"script"}}"#)));
+    assert!(blocked(Some(r#"{"query":{}}"#)));
+    assert!(blocked(None));
+}
+
+#[test]
+fn json_key_anywhere_predicate() {
+    let run_with = |body: &str| {
+        let mut r = search_route();
+        r.rules = vec![rule(
+            "forbidden",
+            test(Predicate::JsonKeyAnywhere {
+                keys: vec!["script".into(), "runtime_mappings".into()],
+            }),
+        )];
+        let mut p = policy();
+        p.routes = vec![r];
+        run(p, &Request::new("POST", "/v1/search").json(body)).stops_request()
+    };
+    assert!(run_with(r#"{"a":[{"b":{"script":{}}}]}"#));
+    assert!(run_with(r#"{"runtime_mappings":{}}"#));
+    assert!(!run_with(r#"{"a":"script"}"#));
+}
+
+fn body_decision(route: Route, request: &Request) -> Decision {
+    let mut p = policy();
+    p.routes = vec![route];
+    run(p, request)
+}
+
+#[test]
+fn oversize_body_follows_the_route_policy() {
+    let mut request = Request::new("POST", "/v1/search");
+    request.oversize = true;
+    let decision = body_decision(search_route(), &request);
+    assert_eq!(decision.action, Action::Block { status: 413 });
+    assert_eq!(decision.reasons, vec![reason(REASON_BODY_OVERSIZE)]);
+    assert_eq!(decision.route.as_deref(), Some("search"));
+
+    let mut pass = search_route();
+    pass.body.as_mut().unwrap().on_oversize = BodyFailure::Pass;
+    assert_eq!(body_decision(pass, &request).action, Action::Allow);
+}
+
+#[test]
+fn body_longer_than_the_limit_is_treated_as_oversize() {
+    let big = format!(r#"{{"pad":"{}"}}"#, "x".repeat(2000));
+    let request = Request::new("POST", "/v1/search").json(&big);
+    let decision = body_decision(search_route(), &request);
+    assert_eq!(decision.reasons, vec![reason(REASON_BODY_OVERSIZE)]);
+}
+
+#[test]
+fn unparseable_body_follows_the_route_policy() {
+    let request = Request::new("POST", "/v1/search").json("{not json");
+    let decision = body_decision(search_route(), &request);
+    assert_eq!(decision.action, Action::Block { status: 400 });
+    assert_eq!(decision.reasons, vec![reason(REASON_BODY_UNPARSEABLE)]);
+
+    let mut pass = search_route();
+    pass.body.as_mut().unwrap().on_unparseable = BodyFailure::Pass;
+    pass.rules = vec![rule(
+        "needs-body",
+        test(Predicate::Json {
+            pointer: "/a".into(),
+            matcher: JsonMatch::Present,
+        }),
+    )];
+    assert_eq!(body_decision(pass, &request).action, Action::Allow);
+}
+
+#[test]
+fn wrong_media_type_is_blocked() {
+    let mut request = Request::new("POST", "/v1/search");
+    request.body = Some(("text/plain", b"{}".to_vec()));
+    let decision = body_decision(search_route(), &request);
+    assert_eq!(decision.action, Action::Block { status: 415 });
+    assert_eq!(decision.reasons, vec![reason(REASON_BODY_CONTENT_TYPE)]);
+}
+
+#[test]
+fn schema_violation_blocks_with_400() {
+    let mut r = search_route();
+    r.body.as_mut().unwrap().schema = Some(Schema::Object {
+        properties: vec![(
+            "size".into(),
+            Schema::Number {
+                minimum: Some(1.0),
+                maximum: Some(100.0),
+                integer: true,
+            },
+        )],
+        required: vec!["size".into()],
+        additional_properties: false,
+    });
+    let ok = Request::new("POST", "/v1/search").json(r#"{"size":10}"#);
+    assert_eq!(body_decision(r.clone(), &ok).action, Action::Allow);
+
+    for bad in [r#"{"size":1000}"#, r#"{}"#, r#"{"size":10,"extra":1}"#] {
+        let decision = body_decision(r.clone(), &Request::new("POST", "/v1/search").json(bad));
+        assert_eq!(decision.action, Action::Block { status: 400 }, "{bad}");
+        assert_eq!(decision.reasons, vec![reason(REASON_BODY_SCHEMA)], "{bad}");
+    }
+
+    // A request without a body is not validated against the schema.
+    let empty = Request::new("POST", "/v1/search");
+    assert_eq!(body_decision(r, &empty).action, Action::Allow);
+}
+
+#[test]
+fn route_without_a_body_section_never_reads_the_body() {
+    let r = route("plain", "POST", PathMatch::Exact("/v1/search".into()));
+    let garbage = Request::new("POST", "/v1/search").json("{not json");
+    assert_eq!(body_decision(r.clone(), &garbage).action, Action::Allow);
+
+    let mut oversize = Request::new("POST", "/v1/search");
+    oversize.oversize = true;
+    assert_eq!(body_decision(r, &oversize).action, Action::Allow);
+}
+
+#[test]
+fn global_rules_do_not_see_the_body() {
+    let mut p = policy();
+    p.rules = vec![rule(
+        "global-json",
+        test(Predicate::JsonKeyAnywhere {
+            keys: vec!["script".into()],
+        }),
+    )];
+    p.routes = vec![search_route()];
+    let request = Request::new("POST", "/v1/search").json(r#"{"script":1}"#);
+    assert_eq!(run(p, &request).action, Action::Allow);
+}
+
+#[test]
+fn form_bodies_are_an_engine_error_for_now() {
+    let mut r = search_route();
+    r.body.as_mut().unwrap().content_type = "application/x-www-form-urlencoded".into();
+    let mut p = policy();
+    p.routes = vec![r];
+    let mut request = Request::new("POST", "/v1/search");
+    request.body = Some(("application/x-www-form-urlencoded", b"a=1".to_vec()));
+    let result = Engine::new(p).unwrap().evaluate(&request.view(), NOW);
+    assert!(matches!(result, Err(EngineError::NotImplemented(_))));
+}
+
+fn exception(id: &str, rule: &str, expires_at: u64) -> Exception {
+    Exception {
+        id: id.into(),
+        rule: rule.into(),
+        when: test(Predicate::Ip {
+            cidrs: vec!["198.51.100.0/24".parse().unwrap()],
+        }),
+        expires_at,
+        owner: "infosec".into(),
+    }
+}
+
+#[test]
+fn active_exception_removes_its_rule() {
+    let mut p = policy();
+    p.rules = vec![
+        rule("admin", path_prefix("/admin")),
+        rule("other", path_prefix("/admin")),
+    ];
+    p.exceptions = vec![exception("vendor", "admin", NOW + 1)];
+    let decision = run(p, &Request::new("GET", "/admin"));
+    // The exception skips `admin`, and the next rule still applies.
+    assert_eq!(decision.matched, vec!["vendor", "other"]);
+    assert_eq!(decision.reasons, vec![reason("OTHER")]);
+}
+
+#[test]
+fn exception_only_applies_when_its_condition_matches() {
+    let mut p = policy();
+    p.rules = vec![rule("admin", path_prefix("/admin"))];
+    p.exceptions = vec![exception("vendor", "admin", NOW + 1)];
+    let mut outsider = Request::new("GET", "/admin");
+    outsider.ip = "203.0.113.9".parse().unwrap();
+    let decision = run(p, &outsider);
+    assert_eq!(decision.matched, vec!["admin"]);
+    assert!(decision.stops_request());
+}
+
+#[test]
+fn expired_exception_has_no_effect() {
+    for expires_at in [NOW, NOW - 1, 0] {
+        let mut p = policy();
+        p.rules = vec![rule("admin", path_prefix("/admin"))];
+        p.exceptions = vec![exception("vendor", "admin", expires_at)];
+        let decision = run(p, &Request::new("GET", "/admin"));
+        assert_eq!(decision.matched, vec!["admin"], "{expires_at}");
+        assert!(decision.stops_request());
+    }
+}
+
+#[test]
+fn exception_applies_to_shadow_and_route_rules() {
+    let mut r = route("r", "", PathMatch::Any);
+    r.rules = vec![shadow("watch", path_prefix("/"))];
+    let mut p = policy();
+    p.routes = vec![r];
+    p.exceptions = vec![exception("vendor", "watch", NOW + 1)];
+    let decision = run(p, &Request::new("GET", "/x"));
+    assert_eq!(decision.matched, vec!["vendor"]);
+    assert!(decision.shadow_reasons.is_empty());
+}
+
+#[test]
+fn rate_limits_are_not_evaluated_yet() {
+    let mut r = route("r", "", PathMatch::Any);
+    r.rate_limits = vec![RateLimit {
+        id: "l".into(),
+        mode: Mode::Enforce,
+        key: vec![KeyPart::ClientIp],
+        limit: 1,
+        per_ms: 60_000,
+        burst: 0,
+        scope: LimitScope::Local,
+        on_store_error: StoreErrorPolicy::Local,
+        action: Action::Block { status: 429 },
+        reason: reason("RL"),
+    }];
+    let mut p = policy();
+    p.routes = vec![r];
+    let engine = Engine::new(p).unwrap();
+    for _ in 0..5 {
+        let decision = engine
+            .evaluate(&Request::new("GET", "/").view(), NOW)
+            .unwrap();
+        assert_eq!(decision.action, Action::Allow);
+    }
+}
+
+#[test]
+fn invalid_pattern_fails_when_the_engine_is_built() {
+    let mut p = policy();
+    p.rules = vec![rule(
+        "bad",
+        test(Predicate::Path {
+            matcher: StrMatch::Regex(Pattern {
+                source: "(unclosed".into(),
+            }),
+        }),
+    )];
+    assert!(matches!(
+        Engine::new(p),
+        Err(EngineError::InvalidPattern { .. })
+    ));
+}
+
+#[test]
+fn engine_is_shareable_across_threads() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Engine>();
+}
