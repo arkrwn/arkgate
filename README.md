@@ -147,12 +147,15 @@ limits. Importing a CRS file does not activate it.
 
 ## CRS coverage and verification
 
-The [offline importer](docs/crs.md) targets a subset of OWASP CRS 4.25.2.
-The [first inventory](https://github.com/arkrwn/arkgate/actions/runs/49538739381)
-recorded 10 passing and 2,803 skipped classified PL1 request cases. The
-[regression target](docs/adr/0010-crs-gate-and-pilot.md) remains unmet.
-The engine has a [bounded XML parser](crates/arkgate-engine/src/xml.rs).
-Mixed rule translation and end-to-end XML enforcement remain pending.
+The [offline importer](docs/crs.md) translates a documented subset of
+OWASP CRS 4.25.2 at paranoia level 1. A
+[CI inventory](https://github.com/arkrwn/arkgate/actions/runs/49553942023)
+recorded 2,727 passing, 0 failing and 86 skipped PL1 request cases out of
+2,813. The inventory evaluates rule matches offline against the official
+fixtures. It does not send requests through the proxy, and the proxy does
+not call the imported rules yet. Response cases, the SQL injection and XSS
+tokenizers and a comparison with Coraza are pending, so the
+[regression gate](docs/adr/0010-crs-gate-and-pilot.md) remains open.
 
 Read the [latest inventory](https://github.com/arkrwn/arkgate/actions/workflows/crs.yml)
 and download `crs-coverage` for individual outcomes. A green inventory job
