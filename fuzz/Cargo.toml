@@ -1,0 +1,58 @@
+[package]
+name = "arkgate-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arkgate-config = { path = "../crates/arkgate-config" }
+arkgate-engine = { path = "../crates/arkgate-engine" }
+
+[workspace]
+
+[[bin]]
+name = "kdl_from_str"
+path = "fuzz_targets/kdl_from_str.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_parse"
+path = "fuzz_targets/json_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "toml_parse"
+path = "fuzz_targets/toml_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "normalize_query"
+path = "fuzz_targets/normalize_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "normalize_path"
+path = "fuzz_targets/normalize_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "body_parse"
+path = "fuzz_targets/body_parse.rs"
+test = false
+doc = false
+bench = false
