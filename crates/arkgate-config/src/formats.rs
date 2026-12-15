@@ -118,16 +118,20 @@ pub(crate) mod tests {
     pub(crate) fn full_policy() -> Policy {
         Policy {
             schema_version: SCHEMA_VERSION,
+            cidr_lists: vec![],
             trust: vec![
                 Ingress {
                     id: "edge".into(),
-                    peer_cidrs: vec!["192.0.2.0/24".into(), "2001:db8::/32".into()],
+                    peer_cidrs: PeerCidrs::Inline(vec![
+                        "192.0.2.0/24".into(),
+                        "2001:db8::/32".into(),
+                    ]),
                     mtls_required: true,
                     client_ip: ClientIpSource::Header("CF-Connecting-IP".into()),
                 },
                 Ingress {
                     id: "internal-lb".into(),
-                    peer_cidrs: vec!["198.51.100.0/24".into()],
+                    peer_cidrs: PeerCidrs::Inline(vec!["198.51.100.0/24".into()]),
                     mtls_required: false,
                     client_ip: ClientIpSource::ForwardedFor { trusted_hops: 1 },
                 },

@@ -115,7 +115,7 @@ fn valid_policy_compiles_and_normalizes() {
     let mut p = policy();
     p.trust.push(Ingress {
         id: "edge".into(),
-        peer_cidrs: vec!["192.0.2.77/24".into(), "198.51.100.9".into()],
+        peer_cidrs: PeerCidrs::Inline(vec!["192.0.2.77/24".into(), "198.51.100.9".into()]),
         mtls_required: true,
         client_ip: ClientIpSource::Header("CF-Connecting-IP".into()),
     });
@@ -649,4 +649,53 @@ fn hash_ignores_spelling_that_compiles_to_the_same_policy() {
         policy_hash(&compile(&a, &fixtures()).unwrap()).unwrap(),
         policy_hash(&compile(&b, &fixtures()).unwrap()).unwrap()
     );
+}
+
+const NAMED: &str = r#"schema-version 1
+cidr-list "edges" "192.0.2.0/24" "2001:db8::/32"
+trust {
+    ingress "one" {
+        peer-cidrs list="edges"
+        client-ip header="X-Real-IP"
+    }
+    ingress "two" {
+        peer-cidrs list="edges"
+        client-ip header="X-Real-IP"
+    }
+}
+"#;
+
+#[test]
+fn named_and_inline_networks_have_identical_hashes() {
+    use arkgate_config::{Format, formats};
+    let policy = arkgate_config::kdl::from_str(NAMED).unwrap();
+    let mut inline = policy.clone();
+    let values = inline.cidr_lists.pop().unwrap().networks;
+    for ingress in &mut inline.trust {
+        ingress.peer_cidrs = PeerCidrs::Inline(values.clone());
+    }
+    let expected = policy_hash(&compile(&inline, &fixtures()).unwrap()).unwrap();
+    for format in [Format::Kdl, Format::Json, Format::Toml] {
+        let text = formats::serialize(format, &policy).unwrap();
+        let parsed = formats::parse(format, &text).unwrap();
+        assert_eq!(parsed, policy);
+        assert_eq!(
+            policy_hash(&compile(&parsed, &fixtures()).unwrap()).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn invalid_or_ambiguous_lists_fail() {
+    use arkgate_config::kdl::from_str;
+    let invalid = NAMED.replace("list=", "\"192.0.2.1\" list=");
+    assert!(from_str(&invalid).is_err());
+    for bad in [
+        NAMED.replace("list=\"edges\"", "list=\"missing\""),
+        NAMED.replace("192.0.2.0/24", "invalid"),
+        format!("{NAMED}cidr-list \"edges\" \"192.0.2.1\"\n"),
+    ] {
+        assert!(!problems(&from_str(&bad).unwrap()).is_empty());
+    }
 }

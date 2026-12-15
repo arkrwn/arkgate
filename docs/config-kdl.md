@@ -9,6 +9,7 @@ Reading is strict. An unknown node, an unknown property, a repeated property, an
 ```kdl
 schema-version 1
 
+cidr-list "edges" "192.0.2.0/24" "2001:db8::/32" // optional shared networks
 trust { ... }        // optional, once
 route "id" { ... }   // any number, first match wins
 rule "id" { ... }    // any number, applies to every request
@@ -33,6 +34,13 @@ trust {
 ```
 
 `client-ip` takes exactly one of `header` or `forwarded-for-hops`. `mtls-required` defaults to `#false`.
+
+An ingress can use `peer-cidrs list="edges"` instead of inline networks.
+Declare the list at the document root with `cidr-list "edges" "192.0.2.0/24"`.
+Names must be unique. Lists must contain at least one valid network.
+JSON and TOML represent `cidr-lists` as an array of objects with `id` and
+`networks`. The `peer-cidrs` value accepts a string array or an object with
+the single property `list`. The compiler resolves references before hashing.
 
 ## Route
 
@@ -173,7 +181,6 @@ The design document sketched KDL before the model existed. The model is the sour
 | `ip cidr="203.0.113.0/28"` | `ip "203.0.113.0/28"` | Same |
 | `json "/p" in="a" "b"` | `json "/p" { in "a" "b" }` | A property cannot hold a list |
 | `key "client.ip"`, `key "body.json:/username" transform="lowercase"` | `key "client-ip"`, `key "json" "/username" lowercase=#true` | Key kinds are explicit instead of a string to parse |
-| `peer-cidrs list="cloudflare-ranges"` | `peer-cidrs "192.0.2.0/24" ...` | Named lists are not in the model yet |
 | `mtls ca="..." required=#true` | `mtls-required #true` | Certificate paths belong to the process configuration |
 | `action ... retry-after=#true` | Not available | Not in the model yet |
 | `test` inside a `route` | `test` at the top level | Tests exercise the whole policy |

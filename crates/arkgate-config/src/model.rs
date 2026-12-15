@@ -20,6 +20,8 @@ pub struct Policy {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trust: Vec<Ingress>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cidr_lists: Vec<CidrList>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<Route>,
     /// Rules that apply to every request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -33,10 +35,24 @@ pub struct Policy {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CidrList {
+    pub id: String,
+    pub networks: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum PeerCidrs {
+    Inline(Vec<String>),
+    Named { list: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Ingress {
     pub id: String,
     /// CIDR strings such as `"192.0.2.0/24"`.
-    pub peer_cidrs: Vec<String>,
+    pub peer_cidrs: PeerCidrs,
     #[serde(default)]
     pub mtls_required: bool,
     pub client_ip: ClientIpSource,

@@ -1,6 +1,6 @@
 //! Validation and compilation of the configuration model.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Component, Path};
 
@@ -149,6 +149,13 @@ impl Compiler<'_> {
             );
         }
 
+        let mut lists = HashMap::new();
+        let mut list_ids = HashSet::new();
+        for group in &policy.cidr_lists {
+            let location = format!("cidr-lists[{}]", group.id);
+            self.unique(&mut list_ids, "CIDR list", &group.id, &location);
+            lists.insert(group.id.as_str(), self.cidrs(&group.networks, &location));
+        }
         let mut ingress_ids = HashSet::new();
         let trust = policy
             .trust
@@ -156,7 +163,7 @@ impl Compiler<'_> {
             .map(|ingress| {
                 let location = format!("trust[{}]", ingress.id);
                 self.unique(&mut ingress_ids, "ingress", &ingress.id, &location);
-                self.ingress(ingress, &location)
+                self.ingress(ingress, &location, &lists)
             })
             .collect();
 
@@ -318,10 +325,28 @@ impl Compiler<'_> {
         pattern
     }
 
-    fn ingress(&mut self, ingress: &m::Ingress, location: &str) -> ir::Ingress {
+    fn ingress(
+        &mut self,
+        ingress: &m::Ingress,
+        location: &str,
+        lists: &HashMap<&str, Vec<IpNet>>,
+    ) -> ir::Ingress {
         ir::Ingress {
             id: ingress.id.clone(),
-            peer_cidrs: self.cidrs(&ingress.peer_cidrs, &format!("{location}.peer-cidrs")),
+            peer_cidrs: match &ingress.peer_cidrs {
+                m::PeerCidrs::Inline(values) => {
+                    self.cidrs(values, &format!("{location}.peer-cidrs"))
+                }
+                m::PeerCidrs::Named { list } => {
+                    lists.get(list.as_str()).cloned().unwrap_or_else(|| {
+                        self.error(
+                            &format!("{location}.peer-cidrs"),
+                            format!("unknown CIDR list `{list}`"),
+                        );
+                        Vec::new()
+                    })
+                }
+            },
             mtls_required: ingress.mtls_required,
             client_ip: match &ingress.client_ip {
                 m::ClientIpSource::Header(name) => ir::ClientIpSource::Header {
