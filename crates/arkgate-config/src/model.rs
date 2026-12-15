@@ -98,6 +98,9 @@ pub struct Crs {
     pub max_inspect_time: String,
     /// What to do with a request that could not be inspected in full.
     pub on_incomplete: BodyFailure,
+    /// Also hold back each response body and run the response rules on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inspect_responses: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

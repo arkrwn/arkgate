@@ -708,6 +708,7 @@ fn crs() -> Crs {
         max_bytes: 4096,
         max_inspect_time: "20ms".into(),
         on_incomplete: BodyFailure::Block { status: 400 },
+        inspect_responses: false,
     }
 }
 

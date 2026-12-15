@@ -83,6 +83,10 @@ fn apply_crs(
 pub const REASON_CRS_SCORE: &str = "CRS_ANOMALY_SCORE";
 /// Reason recorded when the CRS program could not inspect the whole request.
 pub const REASON_CRS_INCOMPLETE: &str = "CRS_INCOMPLETE";
+/// Reason recorded when the CRS anomaly score reaches the response threshold.
+pub const REASON_CRS_RESPONSE_SCORE: &str = "CRS_RESPONSE_SCORE";
+/// Reason recorded when a response body was too large to inspect.
+pub const REASON_CRS_RESPONSE_INCOMPLETE: &str = "CRS_RESPONSE_INCOMPLETE";
 /// Status returned when the CRS anomaly score reaches the request threshold.
 pub const STATUS_CRS: u16 = 403;
 
@@ -90,6 +94,15 @@ pub const STATUS_CRS: u16 = 403;
 pub const STATUS_CONTENT_TYPE: u16 = 415;
 /// Status returned when a body violates the route schema.
 pub const STATUS_SCHEMA: u16 = 400;
+
+/// The outcome of the response rules for one response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseVerdict {
+    pub score: u32,
+    pub matched: Vec<String>,
+    /// The anomaly score reached the response threshold of the program.
+    pub over_threshold: bool,
+}
 
 /// A compiled policy prepared for evaluation.
 ///
@@ -314,6 +327,24 @@ impl Engine {
             apply_crs(program, settings, request, &mut decision);
         }
         Ok(decision)
+    }
+
+    /// Runs the response rules of the CRS program on one complete response.
+    /// Returns `None` when the policy has no program.
+    pub fn evaluate_response(
+        &self,
+        status: u16,
+        headers: &[(String, Vec<u8>)],
+        body: Option<&[u8]>,
+    ) -> Option<ResponseVerdict> {
+        let program = self.crs.as_ref()?;
+        let tx = crate::crs::Transaction::response(status, headers, body);
+        let score = program.evaluate(&tx);
+        Some(ResponseVerdict {
+            score: score.points,
+            matched: score.matched.iter().map(|id| format!("crs-{id}")).collect(),
+            over_threshold: score.blocked,
+        })
     }
 
     /// Applies rules in order. Returns true when an enforced rule stopped the request.

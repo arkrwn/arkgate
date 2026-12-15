@@ -36,6 +36,21 @@ struct Context {
     inspection: Option<Inspection>,
     audit: Option<AuditRecord>,
     authorized: Option<SocketAddr>,
+    response: Option<Held>,
+}
+
+/// A response that is held back until the response rules have seen it.
+struct Held {
+    settings: arkgate_engine::ir::CrsRoute,
+    status: u16,
+    headers: Vec<(String, Vec<u8>)>,
+    body: Vec<u8>,
+    /// The body was too large and the route passes such responses.
+    released: bool,
+}
+
+fn stop(reason: &'static str) -> Box<Error> {
+    Error::explain(ErrorType::Custom(reason), "response withheld")
 }
 
 #[async_trait::async_trait]
@@ -47,6 +62,7 @@ impl ProxyHttp for Proxy {
             inspection: None,
             audit: None,
             authorized: None,
+            response: None,
         }
     }
 
@@ -77,7 +93,115 @@ impl ProxyHttp for Proxy {
             inspection.retry_after.get().copied(),
         )
         .await?;
+        // An allowed request on a route that inspects responses holds the
+        // response back. A diverted request goes to a decoy and is not held.
+        if ctx.authorized.is_some() && a.decision == "allow" {
+            let policy = inspection.snapshot.engine.policy();
+            let route = policy
+                .routes
+                .iter()
+                .find(|r| Some(&r.id) == a.route.as_ref());
+            ctx.response = route
+                .and_then(|r| r.crs.clone())
+                .filter(|settings| settings.inspect_responses)
+                .map(|settings| Held {
+                    settings,
+                    status: 0,
+                    headers: vec![],
+                    body: vec![],
+                    released: false,
+                });
+        }
         Ok(ctx.authorized.is_none())
+    }
+
+    async fn response_filter(
+        &self,
+        _: &mut Session,
+        response: &mut ResponseHeader,
+        ctx: &mut Context,
+    ) -> Result<()> {
+        let Some(held) = ctx.response.as_mut() else {
+            return Ok(());
+        };
+        held.status = response.status.as_u16();
+        held.headers = response
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
+            .collect();
+        // The body may end early, so its length cannot be promised.
+        response.remove_header("content-length");
+        response.insert_header("transfer-encoding", "chunked")?;
+        Ok(())
+    }
+
+    fn response_body_filter(
+        &self,
+        _: &mut Session,
+        body: &mut Option<bytes::Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Context,
+    ) -> Result<Option<Duration>> {
+        use arkgate_engine::eval::{REASON_CRS_RESPONSE_INCOMPLETE, REASON_CRS_RESPONSE_SCORE};
+        use arkgate_engine::{Mode, ir::BodyFailure};
+        let (Some(held), Some(audit), Some(inspection)) = (
+            ctx.response.as_mut(),
+            ctx.audit.as_mut(),
+            ctx.inspection.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        if held.released {
+            return Ok(None);
+        }
+        if let Some(chunk) = body.take() {
+            held.body.extend_from_slice(&chunk);
+        }
+        let enforce = held.settings.mode == Mode::Enforce;
+        let mut record = |reason: &'static str| {
+            if enforce {
+                audit.decision = "block";
+                audit.reasons.push(reason.into());
+            } else {
+                audit.shadow_reasons.push(reason.into());
+            }
+            enforce
+        };
+        if held.body.len() as u64 > held.settings.max_bytes {
+            let block = matches!(held.settings.on_incomplete, BodyFailure::Block { .. });
+            if block && record(REASON_CRS_RESPONSE_INCOMPLETE) {
+                return Err(stop(REASON_CRS_RESPONSE_INCOMPLETE));
+            }
+            held.released = true;
+            *body = Some(std::mem::take(&mut held.body).into());
+            return Ok(None);
+        }
+        if !end_of_stream {
+            return Ok(None);
+        }
+        let engine = &inspection.snapshot.engine;
+        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.evaluate_response(held.status, &held.headers, Some(&held.body))
+        }));
+        match verdict {
+            Ok(Some(verdict)) => {
+                audit.matched.extend(verdict.matched);
+                if verdict.over_threshold && record(REASON_CRS_RESPONSE_SCORE) {
+                    return Err(stop(REASON_CRS_RESPONSE_SCORE));
+                }
+            }
+            Ok(None) => {}
+            // A failing engine never releases a body it did not inspect.
+            Err(_) => {
+                audit.decision = "block";
+                audit.reasons.push("ENGINE_ERROR".into());
+                return Err(stop("ENGINE_ERROR"));
+            }
+        }
+        held.released = true;
+        *body = Some(std::mem::take(&mut held.body).into());
+        Ok(None)
     }
 
     async fn upstream_peer(&self, _: &mut Session, ctx: &mut Context) -> Result<Box<HttpPeer>> {
@@ -97,7 +221,7 @@ impl ProxyHttp for Proxy {
                 status = 403;
                 a.decision = "block";
                 a.reasons.push("DIVERT_FALLBACK_BLOCK".into());
-            } else {
+            } else if ctx.response.is_none() || a.decision != "block" {
                 a.reasons.push("PROXY_ERROR".into());
             }
         } else {
