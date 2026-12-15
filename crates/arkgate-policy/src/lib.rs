@@ -8,6 +8,7 @@
 //! only. `compile`, `hash`, and `selftest` belong to their tasks.
 
 pub mod compile;
+pub mod crs;
 pub mod error;
 pub mod hash;
 pub mod selftest;

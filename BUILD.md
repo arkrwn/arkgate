@@ -2,7 +2,7 @@
 
 This file tracks milestones and their acceptance criteria. A milestone is done when every criterion is met and CI is green, not when the work feels finished. The reasoning behind each milestone is in [DESIGN.md](DESIGN.md).
 
-Order matters: the path that replaces an existing WAF (M1 to M5) comes before the admin UI and the gateway features.
+Complete M4 and synthetic M5 drills before the browser pilot. Track production cutover evidence separately under [ADR 0010](docs/adr/0010-crs-gate-and-pilot.md).
 
 ## Status
 
@@ -12,7 +12,7 @@ Order matters: the path that replaces an existing WAF (M1 to M5) comes before th
 | M1 Engine and policy | Done |
 | M2 Proxy | Done |
 | M3 Rate limit, body, identity | Done |
-| M4 CRS and benchmark | Not started |
+| M4 CRS and benchmark | In progress |
 | M5 Shadow and cutover | Not started |
 | M5a Admin and UI | Not started |
 | M5b Gateway | Not started |
@@ -20,7 +20,7 @@ Order matters: the path that replaces an existing WAF (M1 to M5) comes before th
 
 ## Where things stand
 
-M3 is complete. [GitHub Actions](https://github.com/arkrwn/arkgate/actions/runs/49531678774) passed 167 workspace tests. M4 awaits agreement on the regression threshold (A9). The admin API and browser pilot are still pending.
+M3 is complete. [GitHub Actions](https://github.com/arkrwn/arkgate/actions/runs/49531678774) passed 167 workspace tests. M4 has started with [approved regression thresholds](docs/adr/0010-crs-gate-and-pilot.md) and scoring contracts. The admin API and browser pilot are still pending.
 
 ### Synthetic fixture environment
 
@@ -68,7 +68,7 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 ### Next steps for the captain
 
 1. Confirm the Coraza deployment assumptions A1 and A2 with the owner. This M0 item remains open.
-2. Agree on A9 before starting M4. Use bounded GitHub Actions jobs for T0 to T2 and preserve raw results per ADR 0009.
+2. Implement the offline importer and publish per-family results including skipped cases. Use bounded GitHub Actions jobs for T0 to T2 and preserve raw results per ADR 0009.
 3. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
 
 ### Remaining gaps
