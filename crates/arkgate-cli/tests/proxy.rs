@@ -1,0 +1,341 @@
+//! Wire tests use only ephemeral loopback sockets and synthetic requests.
+use std::{
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::Path,
+    process::{Child, Command},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const LIMIT: Duration = Duration::from_secs(10);
+const MARK: &str = "SYNTHETIC_CANARY";
+const POLICY: &str = r#"schema-version 1
+rule "deny" {
+    when { path exact="/deny" }
+    action "block" status=403 reason="DENY"
+}
+rule "watch" mode="shadow" {
+    when { path exact="/watch" }
+    action "block" status=403 reason="WATCH"
+}
+rule "reply" {
+    when { path exact="/reply" }
+    action "respond" status=429 body="slow" reason="LOCAL"
+}
+rule "trap" {
+    when { path exact="/trap" }
+    action "divert" to="trap" strip-credentials=#true reason="DECOY"
+}
+route "api" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 1024
+        max-inspect-time "1000ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+    rule "body" {
+        when { json "/deny" exact="yes" }
+        action "block" status=403 reason="DENY_BODY"
+    }
+}
+"#;
+
+fn bind() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").unwrap()
+}
+fn eventually(mut ok: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ok() {
+        assert!(
+            start.elapsed() < LIMIT,
+            "local service did not reach expected state"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+struct Mock {
+    addr: SocketAddr,
+    seen: Arc<Mutex<Vec<String>>>,
+    done: Arc<AtomicBool>,
+    task: Option<thread::JoinHandle<()>>,
+}
+impl Mock {
+    fn start() -> Self {
+        let listener = bind();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let mut mock = Self {
+            addr,
+            seen: seen.clone(),
+            done: done.clone(),
+            task: None,
+        };
+        mock.task = Some(thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut socket = conn.unwrap();
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+                socket.set_read_timeout(Some(LIMIT)).unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut raw = String::new();
+                loop {
+                    if reader.read_line(&mut raw).unwrap() == 0 {
+                        break;
+                    }
+                    if raw.ends_with("\r\n\r\n") {
+                        break;
+                    }
+                }
+                if raw.is_empty() {
+                    continue;
+                }
+                let length = raw
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .map_or(0, |(_, v)| v.trim().parse::<usize>().unwrap());
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                raw.push_str(std::str::from_utf8(&body).unwrap());
+                seen.lock().unwrap().push(raw);
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\nSet-Cookie: {MARK}\r\n\r\nok").unwrap();
+            }
+        }));
+        mock
+    }
+}
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.addr);
+        let _ = self.task.take().unwrap().join();
+    }
+}
+
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start(base: &Path, metrics: SocketAddr) -> Process {
+    let log = |name| {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(base.join(name))
+            .unwrap()
+    };
+    let mut p = Process(
+        Command::new(env!("CARGO_BIN_EXE_arkgate"))
+            .args(["serve", "--role", "all", "arkgate.kdl"])
+            .current_dir(base)
+            .stdout(log("out"))
+            .stderr(log("err"))
+            .spawn()
+            .unwrap(),
+    );
+    eventually(|| {
+        assert!(
+            p.0.try_wait().unwrap().is_none(),
+            "{}",
+            fs::read_to_string(base.join("err")).unwrap()
+        );
+        TcpStream::connect(metrics).is_ok()
+    });
+    p
+}
+
+fn send(addr: SocketAddr, raw: &str) -> String {
+    let mut s = TcpStream::connect_timeout(&addr, LIMIT).unwrap();
+    s.set_read_timeout(Some(LIMIT)).unwrap();
+    s.write_all(raw.as_bytes()).unwrap();
+    let mut response = String::new();
+    s.read_to_string(&mut response).unwrap();
+    response
+}
+fn request(addr: SocketAddr, id: &str, path: &str, body: &str) -> String {
+    send(
+        addr,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nX-Case: {id}\r\nAuthorization: {MARK}\r\nCookie: {MARK}\r\nX-Forwarded-For: 192.0.2.1\r\nCF-Connecting-IP: 192.0.2.1\r\nX-Arkgate-Client-IP: 192.0.2.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+fn status(resp: &str) -> u16 {
+    resp.split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing response: {resp}"))
+        .parse()
+        .unwrap()
+}
+fn scrape(addr: SocketAddr) -> String {
+    send(
+        addr,
+        "GET /metrics HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+}
+
+#[test]
+fn real_listeners_and_file_lifecycle() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let app = Mock::start();
+    let trap = Mock::start();
+    let sockets = [bind(), bind(), bind(), bind()];
+    let [waf, combined, gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    let policy = root.join("policy.kdl");
+    fs::write(&policy, POLICY).unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            r#"policy "policy.kdl"
+state "state"
+metrics "{metrics}"
+listener bind="{waf}" mode="waf" fixed="app"
+listener bind="{combined}" mode="waf+gateway"
+listener bind="{gateway}" mode="gateway"
+upstream name="app" address="{}"
+upstream name="trap" address="{}" honeypot=#true
+"#,
+            app.addr, trap.addr
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let process = start(root, metrics);
+    for addr in [waf, combined, gateway] {
+        eventually(|| TcpStream::connect(addr).is_ok())
+    }
+    for addr in [waf, combined] {
+        for (id, path, body, code) in [
+            ("blocked-path", "/deny", "", 403),
+            ("blocked-body", "/input", r#"{"deny":"yes"}"#, 403),
+            ("bad-json", "/input", "{", 400),
+            ("local-reply", "/reply", "", 429),
+            ("shadow", "/watch", "", 200),
+            ("replay", "/input", r#"{"ok":"SYNTHETIC_CANARY"}"#, 200),
+            ("divert", "/trap?q=SYNTHETIC_CANARY", "", 200),
+        ] {
+            let response = request(addr, id, path, body);
+            assert_eq!(status(&response), code, "{addr} {id}: {response}");
+            if code == 429 {
+                assert!(response.ends_with("slow"))
+            }
+        }
+    }
+    assert_eq!(status(&request(gateway, "bypass", "/deny", "{")), 200);
+    let before = scrape(metrics);
+    for addr in [waf, combined, gateway] {
+        let response = send(
+            addr,
+            "POST / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nX-Case: ambiguous\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        );
+        assert_eq!(status(&response), 400);
+    }
+    let count = |text: &str| {
+        text.lines()
+            .find(|l| l.starts_with("arkgate_engine_seconds_count "))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(count(&before), count(&scrape(metrics)));
+    {
+        let seen = app.seen.lock().unwrap();
+        assert_eq!(seen.len(), 5);
+        let observed: std::collections::HashSet<_> = seen
+            .iter()
+            .map(|raw| {
+                raw.lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("x-case"))
+                    .unwrap()
+                    .1
+                    .trim()
+            })
+            .collect();
+        let blocked = std::collections::HashSet::from([
+            "blocked-path",
+            "blocked-body",
+            "bad-json",
+            "local-reply",
+            "ambiguous",
+        ]);
+        assert!(observed.is_disjoint(&blocked));
+        assert_eq!(
+            observed,
+            std::collections::HashSet::from(["shadow", "replay", "bypass"])
+        );
+        for raw in seen.iter() {
+            let headers = raw.to_lowercase();
+            assert!(headers.contains("x-arkgate-client-ip: 127.0.0.1"));
+            assert!(!headers.contains("192.0.2.1"));
+            assert!(!headers.contains("x-forwarded-for:"));
+            assert!(!headers.contains("cf-connecting-ip:"));
+            if headers.contains("x-case: replay") {
+                assert!(raw.ends_with(r#"{"ok":"SYNTHETIC_CANARY"}"#))
+            }
+        }
+        let decoys = trap.seen.lock().unwrap();
+        assert_eq!(decoys.len(), 2);
+        assert!(
+            decoys
+                .iter()
+                .all(|v| v.starts_with("POST /trap ") && !v.contains(MARK))
+        );
+    }
+    let replacement = POLICY.replace("/deny\" }", "/updated\" }");
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..100 {
+                    assert_eq!(status(&request(combined, "load", "/safe", "")), 200);
+                    thread::sleep(Duration::from_millis(15));
+                }
+            });
+        }
+        fs::write(root.join("new"), replacement).unwrap();
+        fs::rename(root.join("new"), &policy).unwrap();
+        eventually(|| status(&request(waf, "update", "/updated", "")) == 403);
+    });
+    fs::write(&policy, "invalid SYNTHETIC_CANARY").unwrap();
+    eventually(|| scrape(metrics).contains("result=\"failure\""));
+    assert_eq!(status(&request(waf, "still-active", "/updated", "")), 403);
+    drop(process);
+    let restart = start(root, metrics);
+    eventually(|| TcpStream::connect(waf).is_ok());
+    assert_eq!(status(&request(waf, "recovered", "/updated", "")), 403);
+    assert!(scrape(metrics).contains("result=\"recovered\""));
+    drop(restart);
+    // Damage the latest persisted generation too. The preceding generation
+    // still denies the original path while the source remains invalid.
+    fs::write(root.join("state/a"), "broken").unwrap();
+    let _fallback = start(root, metrics);
+    eventually(|| TcpStream::connect(combined).is_ok());
+    assert_eq!(status(&request(combined, "previous", "/deny", "")), 403);
+    assert!(scrape(metrics).contains("result=\"recovered\""));
+    for name in ["out", "err"] {
+        let text = fs::read_to_string(root.join(name)).unwrap();
+        assert!(!text.contains(MARK));
+        if name == "out" {
+            assert!(text.contains("INVALID_HTTP"));
+            assert!(text.contains("DENY_BODY"));
+            assert!(text.contains("WATCH"));
+        }
+    }
+}
