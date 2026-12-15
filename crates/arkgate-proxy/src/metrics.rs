@@ -7,6 +7,7 @@ use prometheus::{
 #[derive(Clone)]
 pub struct Metrics {
     registry: Registry,
+    age: prometheus::IntGauge,
     store_up: prometheus::IntGauge,
     evicted: prometheus::IntGauge,
     decisions: IntCounterVec,
@@ -58,7 +59,11 @@ impl Metrics {
             prometheus::IntGauge::new("arkgate_limit_evictions", "Cumulative counter evictions")?;
         registry.register(Box::new(store_up.clone()))?;
         registry.register(Box::new(evicted.clone()))?;
+        let age =
+            prometheus::IntGauge::new("arkgate_geo_age_seconds", "Age of oldest active MMDB")?;
+        registry.register(Box::new(age.clone()))?;
         Ok(Self {
+            age,
             store_up,
             evicted,
             registry,
@@ -69,6 +74,9 @@ impl Metrics {
             engine,
             total,
         })
+    }
+    pub fn geo_age(&self, seconds: u64) {
+        self.age.set(seconds as i64);
     }
     pub fn store(&self, online: bool, evicted: u64) {
         self.store_up.set(i64::from(online));

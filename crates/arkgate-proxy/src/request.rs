@@ -175,6 +175,12 @@ impl Adapter for Inspection {
                 )
             })
             .collect();
+        use crate::geo::GeoSource;
+        let (country, asn) = match self.snapshot.geo.lookup(identity.client) {
+            Ok(values) => values,
+            Err(_) if fail == FailPolicy::FailOpen => (None, None),
+            Err(_) => return Ok(local(503, "GEO_LOOKUP_ERROR", id)),
+        };
         let view = RequestView {
             method: req.method.as_str(),
             host: &target.host,
@@ -186,8 +192,8 @@ impl Adapter for Inspection {
             client: ClientIdentity {
                 ip: identity.client,
                 ingress: identity.ingress.as_deref(),
-                country: None,
-                asn: None,
+                country,
+                asn,
             },
         };
         let start = Instant::now();
@@ -236,7 +242,7 @@ route "api" {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("policy.kdl");
         std::fs::write(&path, POLICY).unwrap();
-        let live = Live::boot(&path, d.path(), Arc::new(|_| Ok(()))).unwrap();
+        let live = Live::boot(&path, d.path(), Arc::new(|_| Ok(Default::default()))).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
