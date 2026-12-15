@@ -153,12 +153,16 @@ summary lists the counts and every rule that only one side matched, and
 The job fails when a case fails or when the two engines differ in a way
 that is not on the list of accepted differences in the report script.
 
-One difference is accepted. The upstream C tokenizer treats an attribute
-name that starts with `xmlns` or `xlink` as dangerous, and the Rust port
-follows it. The Go port inside Coraza only treats the exact names that
-way. Rule 941100 therefore matches some XML namespace declarations in
-Arkgate that Coraza lets through. Expect this on requests that carry XML
-fragments as plain arguments.
+No difference is accepted at the moment.
+
+The first comparison of the XSS tokenizer showed one. The upstream C
+code treats an attribute name that starts with an event handler name,
+with `xmlns` or with `xlink` as dangerous. The Go port inside Coraza
+only treats the exact names that way. Rule 941100 then matched XML
+namespace declarations that Coraza lets through. The engine keeps both
+comparisons. `@detectXSS` uses the exact one, so that a move from Coraza
+does not add false positives. The upstream behavior stays available in
+the engine and is the one the upstream corpus tests.
 
 The comparison covers the fixture messages only. It says nothing about
 traffic that the fixtures do not contain, about rules that were not

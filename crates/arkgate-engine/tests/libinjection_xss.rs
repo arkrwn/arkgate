@@ -282,3 +282,25 @@ fn truncated_samples_do_not_panic() {
         }
     }
 }
+
+#[test]
+fn exact_names_differ_from_upstream_only_on_longer_names() {
+    use arkgate_engine::xss::{Names, is_xss, is_xss_with};
+    // Both comparisons agree on the listed names themselves.
+    for input in [
+        "<a onclick=x>",
+        "<a xmlns=x>",
+        "<a xlink=x>",
+        "<svg/onload=1>",
+        "<a href=javascript:1>",
+    ] {
+        assert!(is_xss(input.as_bytes()), "{input}");
+        assert!(is_xss_with(input.as_bytes(), Names::Exact), "{input}");
+    }
+    // A longer name is only dangerous under the upstream prefix comparison.
+    for input in ["<a xmlns:xi=x>", "<a xlink:type=x>", "<a onclickety=x>"] {
+        assert!(is_xss(input.as_bytes()), "{input}");
+        assert!(!is_xss_with(input.as_bytes(), Names::Exact), "{input}");
+    }
+    assert!(!is_xss_with(b"plain text", Names::Exact));
+}

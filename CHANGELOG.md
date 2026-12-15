@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 No release yet.
 
+### Fixed
+
+- `@detectXSS` compares event handler and namespace attribute names exactly, as Coraza does, so XML namespace declarations no longer match rule 941100
+
 ### Added
 
 - Imported CRS rules enforced per route on requests, in enforce or shadow mode, with the anomaly score and matched rule numbers in the audit record

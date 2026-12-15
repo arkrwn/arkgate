@@ -30,11 +30,7 @@ cases = []
 pending = []
 CORAZA = "target/coraza-diff"
 # Differences that are understood and kept. Any other difference fails the job.
-ACCEPTED = {
-    ("Arkgate only", 941100): "The upstream C tokenizer treats an attribute name that starts "
-                              "with xmlns or xlink as dangerous. The Go port in the reference "
-                              "engine only treats the exact names that way.",
-}
+ACCEPTED = {}
 BODY_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 inputs = [json.dumps(imported["program"])]
 
