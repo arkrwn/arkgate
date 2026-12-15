@@ -123,7 +123,7 @@ fn hex(byte: u8) -> Option<u8> {
 }
 
 /// Reads two hexadecimal digits at `at`.
-fn hex_pair(input: &[u8], at: usize) -> Option<u8> {
+pub(super) fn hex_pair(input: &[u8], at: usize) -> Option<u8> {
     Some(hex(*input.get(at)?)? << 4 | hex(*input.get(at + 1)?)?)
 }
 

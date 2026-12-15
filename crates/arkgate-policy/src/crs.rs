@@ -6,6 +6,8 @@ use std::num::NonZeroU32;
 
 #[derive(Debug, Serialize)]
 pub struct Report {
+    /// Whether attack rules keep their XML attribute targets.
+    pub xml_attributes: bool,
     pub program: Program,
     pub entries: Vec<Entry>,
 }
@@ -23,7 +25,13 @@ pub struct Entry {
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum Outcome {
     Translated,
-    Skipped { reason: String },
+    Skipped {
+        reason: String,
+    },
+    /// A rule that only steers other rules. It never scores.
+    Control {
+        effect: String,
+    },
 }
 
 pub mod import;

@@ -5,7 +5,7 @@
 //! incomplete so that a caller never reads a missing match as a clean result.
 
 use super::Variable;
-use super::transform::url_decode;
+use super::transform::{hex_pair, url_decode};
 use crate::xml;
 
 /// A named value. Scalars use an empty name.
@@ -27,6 +27,7 @@ pub struct Transaction {
     line: Vec<u8>,
     status: Vec<u8>,
     body: Option<Vec<u8>>,
+    processor: &'static str,
     headers: Vec<Item>,
     cookies: Vec<Item>,
     args_get: Vec<Item>,
@@ -41,6 +42,25 @@ fn item(name: &[u8], value: &[u8]) -> Item {
         name: name.to_vec(),
         value: value.to_vec(),
     }
+}
+
+/// Decodes `%XX` in a path. A plus sign stays a plus sign.
+fn percent_decode(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        match hex_pair(input, i + 1).filter(|_| input[i] == b'%') {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(input[i]);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Splits `a=1&b=2` and decodes one layer of percent encoding.
@@ -137,7 +157,7 @@ impl Transaction {
             Some(at) => (&local[..at], &local[at + 1..]),
             None => (local, &local[local.len()..]),
         };
-        tx.filename = path.to_vec();
+        tx.filename = percent_decode(path);
         tx.query = query.to_vec();
         tx.args_get = form_pairs(query);
         for (name, value) in headers {
@@ -145,12 +165,11 @@ impl Transaction {
                 cookie_pairs(value, &mut tx.cookies);
             }
         }
-        if let Some(body) = body.filter(|b| !b.is_empty()) {
-            tx.read_body(body, limits);
-        }
+        tx.read_body(body.unwrap_or_default(), limits);
         tx
     }
 
+    /// The declared media type selects the parser even without a body.
     fn read_body(&mut self, body: &[u8], limits: xml::Limits) {
         let media = self
             .headers
@@ -159,13 +178,31 @@ impl Transaction {
             .map(|h| h.value.trim_ascii().to_ascii_lowercase())
             .unwrap_or_default();
         let is = |prefix: &[u8]| media.starts_with(prefix);
-        if is(b"application/x-www-form-urlencoded") {
-            self.args_post = form_pairs(body);
-            self.body = Some(body.to_vec());
-        } else if is(b"multipart/") {
-            self.incomplete = Some("multipart body");
+        // Structured syntax suffixes such as `application/problem+json`.
+        let essence = media.split(|&b| b == b';').next().unwrap_or_default();
+        let json_suffix =
+            essence.starts_with(b"application/") && essence.trim_ascii_end().ends_with(b"+json");
+        self.processor = if is(b"application/x-www-form-urlencoded") {
+            "URLENCODED"
+        } else if is(b"multipart/form-data") {
+            "MULTIPART"
         } else if is(b"text/xml") || is(b"application/xml") || is(b"application/soap+xml") {
-            match xml::parse(body, limits) {
+            "XML"
+        } else if is(b"application/json") || is(b"application/x-amz-json-1.") || json_suffix {
+            "JSON"
+        } else {
+            ""
+        };
+        if body.is_empty() {
+            return;
+        }
+        match self.processor {
+            "URLENCODED" => {
+                self.args_post = form_pairs(body);
+                self.body = Some(body.to_vec());
+            }
+            "MULTIPART" => self.incomplete = Some("multipart body"),
+            "XML" => match xml::parse(body, limits) {
                 Ok(found) => {
                     let wrap = |values: Vec<String>| {
                         values
@@ -177,14 +214,12 @@ impl Transaction {
                     self.xml_attributes = wrap(found.attributes);
                 }
                 Err(_) => self.incomplete = Some("XML body outside parser limits"),
-            }
-        } else if is(b"application/json") {
-            match serde_json::from_slice::<serde_json::Value>(body) {
+            },
+            "JSON" => match serde_json::from_slice::<serde_json::Value>(body) {
                 Ok(value) => json_pairs("json".into(), &value, &mut self.args_post),
                 Err(_) => self.incomplete = Some("unparseable JSON body"),
-            }
-        } else {
-            self.body = Some(body.to_vec());
+            },
+            _ => self.body = Some(body.to_vec()),
         }
     }
 
@@ -234,6 +269,7 @@ impl Transaction {
             RequestHeadersNames => each(&self.headers, true, &mut visit),
             XmlText => values(&self.xml_text),
             XmlAttributes => values(&self.xml_attributes),
+            ReqbodyProcessor => visit(b"", self.processor.as_bytes()),
             RequestBody | ResponseBody => self.body.as_deref().is_some_and(|b| visit(b"", b)),
             RequestFilename => visit(b"", &self.filename),
             RequestBasename => {
@@ -327,6 +363,15 @@ mod tests {
             ["http://example.com/p?q=1"]
         );
         assert_eq!(values(&tx, Variable::RequestFilename), ["/p"]);
+        let encoded = request("/a%2Fb/%3Bid+%zz%4", &[], None);
+        assert_eq!(
+            values(&encoded, Variable::RequestFilename),
+            ["/a/b/;id+%zz%4"]
+        );
+        assert_eq!(
+            values(&encoded, Variable::RequestUri),
+            ["/a%2Fb/%3Bid+%zz%4"]
+        );
         let bare = request("http://example.com", &[], None);
         assert_eq!(values(&bare, Variable::RequestFilename), [""]);
     }
@@ -373,6 +418,7 @@ mod tests {
         assert_eq!(values(&tx, Variable::Args), ["1", "<", ""]);
         assert_eq!(values(&tx, Variable::ArgsGet), ["1"]);
         assert_eq!(values(&tx, Variable::RequestBody), ["b=%3C&c"]);
+        assert_eq!(values(&tx, Variable::ReqbodyProcessor), ["URLENCODED"]);
 
         let json = [("content-type", "application/json")];
         let tx = request("/", &json, Some(r#"{"a":{"b":[1,"x",null,true]},"c":"d"}"#));
@@ -399,6 +445,18 @@ mod tests {
         assert_eq!(values(&tx, Variable::RequestBody), ["raw <x>"]);
         let tx = request("/", &[], Some("raw"));
         assert_eq!(values(&tx, Variable::RequestBody), ["raw"]);
+        assert_eq!(values(&tx, Variable::ReqbodyProcessor), [""]);
+        let tx = request("/", &[("Content-Type", "application/json")], None);
+        assert_eq!(values(&tx, Variable::ReqbodyProcessor), ["JSON"]);
+        assert!(tx.incomplete().is_none());
+        for media in [
+            "application/problem+json; charset=utf-8",
+            "application/x-amz-json-1.1",
+        ] {
+            let tx = request("/", &[("Content-Type", media)], Some(r#"{"k":"v"}"#));
+            assert_eq!(values(&tx, Variable::Args), ["v"], "{media}");
+            assert_eq!(values(&tx, Variable::ReqbodyProcessor), ["JSON"]);
+        }
     }
 
     #[test]

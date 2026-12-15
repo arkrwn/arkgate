@@ -35,7 +35,7 @@ jobs:
         run: |
           mkdir reports
           git -C corpus rev-parse HEAD > reports/revision.txt
-          target/debug/arkgate import-crs corpus/rules/*.conf > reports/import.json
+          target/debug/arkgate import-crs --xml-attributes corpus/rules/*.conf > reports/import.json
           .venv/bin/python scripts/crs-report.py
           cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

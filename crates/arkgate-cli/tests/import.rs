@@ -1,49 +1,270 @@
+//! Runs `arkgate import-crs` on local rule files and evaluates the result.
 use arkgate_engine::crs::{Program, Transaction};
 use arkgate_engine::xml::Limits;
+use serde_json::Value;
+use std::path::Path;
 use std::process::Command;
 
-#[test]
-fn translates_only_complete_supported_rules() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("rules.conf");
-    let rule = r#"SecRule REQUEST_HEADERS:X-Case "@rx ^example$" \
-    "id:101,phase:1,block,t:none,msg:'sample, case',tag:'paranoia-level/1',severity:'CRITICAL',setvar:'tx.inbound_anomaly_score_pl1=+%{tx.critical_anomaly_score}'""#;
-    let rules = [
-        rule.to_string(),
-        rule.replace("101", "102")
-            .replace("t:none", "t:none,t:lowercase"),
-        rule.replace("101", "103").replace("@rx", "@detectXSS"),
-        rule.replace("101", "104").replace("@rx ^example$", "@rx ("),
-        rule.replace("101", "105").replace("level/1", "level/2"),
-        rule.to_string(),
-        rule.replace("101", "106").replace("block", "chain,block"),
-        rule.replace("101", "107"),
-        rule.replace("101", "108")
-            .replace("REQUEST_HEADERS:X-Case", "RESPONSE_BODY")
-            .replace("phase:1", "phase:4")
-            .replace("inbound", "outbound"),
-    ];
-    std::fs::write(&path, rules.join("\n")).unwrap();
+const SCORE: &str = "setvar:'tx.inbound_anomaly_score_pl1=+%{tx.critical_anomaly_score}'";
+
+/// A scoring rule in the layout that CRS uses, with continuation lines.
+fn rule(id: u32, variables: &str, operator: &str, extra: &str) -> String {
+    format!(
+        "SecRule {variables} \"{operator}\" \\\n    \"id:{id},\\\n    phase:2,\\\n    block,\\\n    \
+         capture,\\\n    t:none,{extra}\\\n    msg:'sample, case',\\\n    tag:'attack-xss',\\\n    \
+         tag:'paranoia-level/1',\\\n    severity:'CRITICAL',\\\n    {SCORE}\""
+    )
+}
+
+fn import(dir: &Path, rules: &[String], flags: &[&str]) -> Value {
+    let path = dir.join("rules.conf");
+    std::fs::write(&path, rules.join("\n\n")).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_arkgate"))
         .arg("import-crs")
+        .args(flags)
         .arg(path)
         .output()
         .unwrap();
     assert!(output.status.success());
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let entries = json["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), rules.len());
-    assert_eq!(entries[1]["line"], 3);
-    for entry in &entries[1..8] {
-        assert_eq!(entry["outcome"]["status"], "skipped");
-        assert!(entry["outcome"]["reason"].is_string());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn outcome(report: &Value, id: u32) -> String {
+    let entry = report["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == id)
+        .unwrap_or_else(|| panic!("no entry for {id}"));
+    let outcome = &entry["outcome"];
+    [&outcome["reason"], &outcome["effect"], &outcome["status"]]
+        .into_iter()
+        .find_map(Value::as_str)
+        .unwrap()
+        .to_string()
+}
+
+fn matched(report: &Value, uri: &str, headers: &[(&str, &str)], body: Option<&str>) -> Vec<u64> {
+    let program: Program = serde_json::from_value(report["program"].clone()).unwrap();
+    let headers: Vec<_> = headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
+        .collect();
+    let tx = Transaction::request(
+        "POST",
+        uri.as_bytes(),
+        "HTTP/1.1",
+        &headers,
+        body.map(str::as_bytes),
+        Limits::default(),
+    );
+    let score = program.prepare().unwrap().evaluate(&tx);
+    score.matched.iter().map(|id| u64::from(id.get())).collect()
+}
+
+#[test]
+fn mixed_targets_transformations_phrases_and_chains() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("words.data"),
+        "# comment\n\nEvil.Thing\n/etc/passwd\n",
+    )
+    .unwrap();
+    let targets = "REQUEST_COOKIES|!REQUEST_COOKIES:/__utm/|ARGS_NAMES|ARGS|XML:/*|XML://@*";
+    let mut chained = rule(104, "REQUEST_METHOD", "@streq POST", "").replace(SCORE, "chain");
+    chained.push_str(&format!(
+        "\n    SecRule &REQUEST_HEADERS:X-Token \"@eq 0\" \\\n        \"t:none,\\\n        {SCORE}\""
+    ));
+    let rules = [
+        rule(
+            101,
+            targets,
+            r"@rx (?i)\<script[^\>]*\>",
+            "t:urlDecodeUni,t:htmlEntityDecode,",
+        ),
+        rule(
+            102,
+            "ARGS|REQUEST_FILENAME",
+            "@pmFromFile words.data",
+            "t:lowercase,",
+        ),
+        rule(103, "REQUEST_HEADERS:User-Agent", r#"!@rx ^a\"b$"#, ""),
+        chained,
+    ];
+    let report = import(dir.path(), &rules, &["--xml-attributes"]);
+    assert_eq!(report["xml_attributes"], true);
+    for id in [101, 102, 103, 104] {
+        assert_eq!(outcome(&report, id), "translated", "{id}");
     }
-    let program: Program = serde_json::from_value(json["program"].clone()).unwrap();
-    assert_eq!(program.rules.len(), 2);
-    let engine = program.prepare().unwrap();
-    let headers = [("x-case".to_string(), b"example".to_vec())];
-    let request = Transaction::request("GET", b"/", "HTTP/1.1", &headers, None, Limits::default());
-    assert!(engine.evaluate(&request).blocked);
-    let response = Transaction::response(200, &[], Some(b"example"));
-    assert!(engine.evaluate(&response).blocked);
+    let entries = report["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[1]["line"], 13);
+
+    let token = ("X-Token", "t");
+    let hit = |uri: &str, headers: &[(&str, &str)], body| matched(&report, uri, headers, body);
+    assert_eq!(hit("/?q=%26lt%3BSCRIPT%3E", &[token], None), [101]);
+    assert_eq!(hit("/", &[token, ("Cookie", "a=<script>")], None), [101]);
+    assert!(hit("/", &[token, ("Cookie", "__utma=<script>")], None).is_empty());
+    let xml = ("Content-Type", "application/xml");
+    assert_eq!(
+        hit("/", &[token, xml], Some("<a b='&lt;script&gt;'/>")),
+        [101]
+    );
+    assert_eq!(
+        hit("/", &[token, xml], Some("<a>&lt;script&gt;</a>")),
+        [101]
+    );
+    assert_eq!(hit("/x/ETC/PASSWD", &[token], None), [102]);
+    assert_eq!(hit("/?a=evil.thing", &[token], None), [102]);
+    assert_eq!(hit("/", &[token, ("User-Agent", "other")], None), [103]);
+    assert!(hit("/", &[token, ("User-Agent", "a\"b")], None).is_empty());
+    assert_eq!(hit("/", &[], None), [104]);
+}
+
+#[test]
+fn stock_default_drops_xml_attributes_from_attack_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = "SecRule TX:crs_xml_attr_inspect \"@eq 0\" \\\n    \"id:90,phase:2,pass,nolog,\\\n    \
+                ctl:ruleRemoveTargetByTag=attack-xss;XML://@*\"";
+    let rules = [
+        gate.to_string(),
+        rule(101, "ARGS|XML:/*|XML://@*", "@contains bad", ""),
+    ];
+    let xml = [("Content-Type", "text/xml")];
+    let attribute = Some("<a b='bad'/>");
+
+    let stock = import(dir.path(), &rules, &[]);
+    assert_eq!(stock["xml_attributes"], false);
+    assert_eq!(outcome(&stock, 90), "resolved at import: always applies");
+    assert!(matched(&stock, "/", &xml, attribute).is_empty());
+    assert_eq!(matched(&stock, "/", &xml, Some("<a>bad</a>")), [101]);
+
+    let opted_in = import(dir.path(), &rules, &["--xml-attributes"]);
+    assert_eq!(outcome(&opted_in, 90), "resolved at import: never applies");
+    assert_eq!(matched(&opted_in, "/", &xml, attribute), [101]);
+}
+
+#[test]
+fn control_rules_become_conditions_of_the_rules_they_cover() {
+    let dir = tempfile::tempdir().unwrap();
+    let pass = |id: u32, condition: &str, action: &str| {
+        format!("SecRule {condition} \\\n    \"id:{id},phase:2,pass,nolog,{action}\"")
+    };
+    let rules = [
+        pass(
+            10,
+            "TX:DETECTION_PARANOIA_LEVEL \"@lt 1\"",
+            "skipAfter:END-ALL",
+        ),
+        pass(
+            11,
+            "REQUEST_FILENAME \"!@validateByteRange 45-57,65-90,97-122\"",
+            "ctl:ruleRemoveTargetByTag=attack-xss;REQUEST_FILENAME",
+        ),
+        pass(12, "REQBODY_PROCESSOR \"@streq JSON\"", "skip:1"),
+        rule(101, "ARGS|REQUEST_FILENAME", "@contains cookie", ""),
+        rule(102, "ARGS", "@contains cookie", ""),
+        pass(13, "TX:unknown_setting \"@eq 1\"", "skipAfter:END-LOCAL"),
+        rule(103, "ARGS", "@contains cookie", ""),
+        "SecMarker \"END-LOCAL\"".to_string(),
+        pass(
+            14,
+            "TX:DETECTION_PARANOIA_LEVEL \"@lt 2\"",
+            "skipAfter:END-ALL",
+        ),
+        rule(104, "ARGS", "@contains cookie", ""),
+        "SecMarker \"END-ALL\"".to_string(),
+        rule(105, "ARGS", "@contains cookie", ""),
+    ];
+    let report = import(dir.path(), &rules, &[]);
+    assert_eq!(outcome(&report, 10), "resolved at import: never applies");
+    assert_eq!(
+        outcome(&report, 11),
+        "carried as a condition of the rules it covers"
+    );
+    assert_eq!(
+        outcome(&report, 12),
+        "carried as a condition of the rules it covers"
+    );
+    assert_eq!(
+        outcome(&report, 13),
+        "not translated: the rules it covers are skipped"
+    );
+    assert_eq!(
+        outcome(&report, 103),
+        "depends on untranslated control rule 13"
+    );
+    assert_eq!(outcome(&report, 14), "resolved at import: always applies");
+    assert_eq!(outcome(&report, 104), "disabled by control rule 14");
+    assert_eq!(outcome(&report, 105), "translated");
+
+    let hit = |uri: &str, headers: &[(&str, &str)]| matched(&report, uri, headers, None);
+    // A path of safe characters is not a target. One odd byte brings it back.
+    assert!(hit("/cookie", &[]).is_empty());
+    assert_eq!(hit("/cookie%3C", &[]), [101]);
+    // The counted skip covers exactly one rule.
+    let json = [("Content-Type", "application/json")];
+    assert_eq!(hit("/?a=cookie", &[]), [101, 102, 105]);
+    assert_eq!(hit("/?a=cookie", &json), [102, 105]);
+}
+
+#[test]
+fn unsupported_rules_are_skipped_whole_with_a_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("secret.data"), "x\n").unwrap();
+    let base = |id| rule(id, "ARGS", "@rx a", "");
+    let rules = [
+        base(201),
+        rule(202, "ARGS|FILES", "@rx a", ""),
+        rule(203, "ARGS", "@rx a", "t:sha1,"),
+        rule(204, "ARGS", "@detectSQLi", ""),
+        rule(205, "ARGS", "@rx (", ""),
+        base(206).replace("level/1", "level/2"),
+        base(201),
+        rule(207, "ARGS", "@within %{tx.allowed}", ""),
+        rule(208, "ARGS", "@pmFromFile ../secret.data", ""),
+        rule(209, "ARGS", "@pmFromFile missing.data", ""),
+        base(210).replace(SCORE, "setvar:'tx.flag=1'"),
+        base(211).replace("block", "deny"),
+        rule(212, "RESPONSE_BODY", "@rx a", ""),
+        rule(213, "ARGS:/(/", "@rx a", ""),
+        base(214).replace("CRITICAL", "INFO"),
+    ];
+    let report = import(dir.path(), &rules, &[]);
+    let expected = [
+        (202, "unsupported variable FILES"),
+        (203, "unsupported transformation sha1"),
+        (204, "tokenizer parity pending"),
+        (205, "unsupported or oversized expression"),
+        (206, "outside explicit PL1"),
+        (207, "macro in operand"),
+        (208, "missing phrase file ../secret.data"),
+        (209, "missing phrase file missing.data"),
+        (210, "unsupported variable update"),
+        (211, "requires block"),
+        (212, "variable RESPONSE_BODY outside phase 2"),
+        (213, "unsupported or oversized expression"),
+        (214, "unsupported severity"),
+    ];
+    for (id, reason) in expected {
+        assert_eq!(outcome(&report, id), reason, "{id}");
+    }
+    let reasons: Vec<_> = report["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["outcome"]["reason"].as_str())
+        .collect();
+    assert!(reasons.contains(&"duplicate rule ID"));
+    assert_eq!(report["program"]["rules"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn unreadable_input_is_a_usage_error() {
+    let output = Command::new(env!("CARGO_BIN_EXE_arkgate"))
+        .args(["import-crs", "does-not-exist.conf"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
 }

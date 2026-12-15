@@ -42,6 +42,8 @@ pub enum Variable {
     RequestProtocol,
     QueryString,
     RequestBody,
+    /// The parser chosen for the request body, or empty.
+    ReqbodyProcessor,
     XmlText,
     XmlAttributes,
     ResponseStatus,
@@ -139,6 +141,16 @@ pub struct Link {
     pub negated: bool,
     /// Also test the value before and between transformations.
     pub multi_match: bool,
+    /// Targets that a control rule takes away for some messages.
+    pub removals: Vec<Removal>,
+}
+
+/// Drops every selector of `variable` while all of `when` match.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Removal {
+    pub variable: Variable,
+    pub when: Vec<Link>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +159,8 @@ pub struct Rule {
     pub id: NonZeroU32,
     pub phase: u8,
     pub links: Vec<Link>,
+    /// The rule is skipped when every link of any one entry matches.
+    pub unless: Vec<Vec<Link>>,
     pub points: NonZeroU32,
 }
 
@@ -189,11 +203,18 @@ struct PreparedLink {
     test: Test,
     negated: bool,
     multi_match: bool,
+    removals: Vec<(Variable, Vec<PreparedLink>)>,
+}
+
+struct PreparedRule {
+    response: bool,
+    links: Vec<PreparedLink>,
+    unless: Vec<Vec<PreparedLink>>,
 }
 
 pub struct Prepared {
     program: Program,
-    rules: Vec<(bool, Vec<PreparedLink>)>,
+    rules: Vec<PreparedRule>,
 }
 
 fn regex(pattern: &Pattern) -> Result<Regex, EngineError> {
@@ -304,7 +325,16 @@ impl PreparedLink {
     }
 
     fn matches(&self, tx: &Transaction) -> bool {
+        let removed: Vec<Variable> = self
+            .removals
+            .iter()
+            .filter(|(_, when)| when.iter().all(|link| link.matches(tx)))
+            .map(|(variable, _)| *variable)
+            .collect();
         self.include.iter().any(|selector| {
+            if removed.contains(&selector.variable) {
+                return false;
+            }
             let mut count = 0usize;
             let found = tx.any(selector.variable, |name, value| {
                 let excluded = self
@@ -326,6 +356,58 @@ impl PreparedLink {
     }
 }
 
+/// Conditions nest through removals. Real rule sets use one level.
+const MAX_NESTING: u8 = 4;
+
+fn prepare_links(
+    links: &[Link],
+    response: bool,
+    depth: u8,
+) -> Result<Vec<PreparedLink>, EngineError> {
+    if links.is_empty() {
+        return Err(EngineError::Rejected("CRS rule without a condition"));
+    }
+    if depth > MAX_NESTING {
+        return Err(EngineError::Rejected("CRS condition nesting"));
+    }
+    let mut out = Vec::with_capacity(links.len());
+    for link in links {
+        if link.include.is_empty() {
+            return Err(EngineError::Rejected("CRS condition without a target"));
+        }
+        let side = |list: &[Selector]| {
+            list.iter()
+                .map(|s| selector(s, response))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let test = match &link.operator {
+            Operator::Rx(pattern) => Test::Rx(regex(pattern)?),
+            Operator::Pm(phrases) => Test::Pm(
+                AhoCorasick::builder()
+                    .ascii_case_insensitive(true)
+                    .build(phrases)
+                    .map_err(|_| EngineError::Rejected("CRS phrase list"))?,
+            ),
+            other => Test::Plain(other.clone()),
+        };
+        let mut removals = Vec::with_capacity(link.removals.len());
+        for removal in &link.removals {
+            let when = prepare_links(&removal.when, response, depth + 1)?;
+            removals.push((removal.variable, when));
+        }
+        out.push(PreparedLink {
+            include: side(&link.include)?,
+            exclude: side(&link.exclude)?,
+            transforms: link.transforms.clone(),
+            test,
+            negated: link.negated,
+            multi_match: link.multi_match,
+            removals,
+        });
+    }
+    Ok(out)
+}
+
 impl Program {
     pub fn prepare(self) -> Result<Prepared, EngineError> {
         let mut seen = HashSet::new();
@@ -339,39 +421,15 @@ impl Program {
                 3 | 4 => true,
                 _ => return Err(EngineError::Rejected("CRS rule phase")),
             };
-            if rule.links.is_empty() {
-                return Err(EngineError::Rejected("CRS rule without a condition"));
+            let mut unless = Vec::with_capacity(rule.unless.len());
+            for condition in &rule.unless {
+                unless.push(prepare_links(condition, response, 1)?);
             }
-            let mut links = Vec::with_capacity(rule.links.len());
-            for link in &rule.links {
-                if link.include.is_empty() {
-                    return Err(EngineError::Rejected("CRS condition without a target"));
-                }
-                let side = |list: &[Selector]| {
-                    list.iter()
-                        .map(|s| selector(s, response))
-                        .collect::<Result<Vec<_>, _>>()
-                };
-                let test = match &link.operator {
-                    Operator::Rx(pattern) => Test::Rx(regex(pattern)?),
-                    Operator::Pm(phrases) => Test::Pm(
-                        AhoCorasick::builder()
-                            .ascii_case_insensitive(true)
-                            .build(phrases)
-                            .map_err(|_| EngineError::Rejected("CRS phrase list"))?,
-                    ),
-                    other => Test::Plain(other.clone()),
-                };
-                links.push(PreparedLink {
-                    include: side(&link.include)?,
-                    exclude: side(&link.exclude)?,
-                    transforms: link.transforms.clone(),
-                    test,
-                    negated: link.negated,
-                    multi_match: link.multi_match,
-                });
-            }
-            rules.push((response, links));
+            rules.push(PreparedRule {
+                response,
+                links: prepare_links(&rule.links, response, 0)?,
+                unless,
+            });
         }
         Ok(Prepared {
             program: self,
@@ -393,8 +451,12 @@ impl Prepared {
         };
         let mut points = 0u32;
         let mut matched = Vec::new();
-        for (rule, (response, links)) in self.program.rules.iter().zip(&self.rules) {
-            if *response == tx.is_response() && links.iter().all(|link| link.matches(tx)) {
+        let all = |links: &[PreparedLink]| links.iter().all(|link| link.matches(tx));
+        for (rule, prepared) in self.program.rules.iter().zip(&self.rules) {
+            if prepared.response == tx.is_response()
+                && all(&prepared.links)
+                && !prepared.unless.iter().any(|condition| all(condition))
+            {
                 points = points.saturating_add(rule.points.get());
                 matched.push(rule.id);
             }
@@ -439,6 +501,7 @@ mod tests {
             operator,
             negated: false,
             multi_match: false,
+            removals: vec![],
         }
     }
 
@@ -453,6 +516,7 @@ mod tests {
             id: n(id),
             phase: 2,
             links,
+            unless: vec![],
             points: n(5),
         }
     }
@@ -618,6 +682,44 @@ mod tests {
     }
 
     #[test]
+    fn control_conditions_remove_targets_and_skip_rules() {
+        // The path is only inspected when it holds a byte outside the safe set.
+        let mut safe_path = link(
+            vec![sel(Variable::RequestFilename)],
+            Operator::ValidateByteRange(vec![(45, 57), (65, 90), (95, 95), (97, 122)]),
+        );
+        safe_path.negated = true;
+        let mut keyword = link(
+            vec![sel(Variable::ArgsGet), sel(Variable::RequestFilename)],
+            Operator::Pm(vec!["document.cookie".into()]),
+        );
+        keyword.removals = vec![Removal {
+            variable: Variable::RequestFilename,
+            when: vec![safe_path],
+        }];
+        let json = link(
+            vec![sel(Variable::ReqbodyProcessor)],
+            Operator::Streq("JSON".into()),
+        );
+        let mut escape = rule(2, vec![link(vec![sel(Variable::ArgsGet)], rx(r"\\u00"))]);
+        escape.unless = vec![vec![json]];
+        let engine = program(vec![rule(1, vec![keyword]), escape]);
+        assert!(ids(&engine, &request("/get/document.cookie", &[], None)).is_empty());
+        assert_eq!(
+            ids(&engine, &request("/get/document.cookie%3C", &[], None)),
+            [1]
+        );
+        assert_eq!(
+            ids(&engine, &request("/x?a=document.cookie", &[], None)),
+            [1]
+        );
+        let uri = "/?a=%5Cu0061";
+        assert_eq!(ids(&engine, &request(uri, &[], None)), [2]);
+        let body = [("Content-Type", "application/vnd.api+json")];
+        assert!(ids(&engine, &request(uri, &body, Some("{}"))).is_empty());
+    }
+
+    #[test]
     fn multi_match_tests_each_changed_stage() {
         let mut staged = link(vec![sel(Variable::ArgsGet)], Operator::Streq("A B".into()));
         staged.transforms = vec![Transform::UrlDecodeUni, Transform::Lowercase];
@@ -688,6 +790,9 @@ mod tests {
             vec![link(vec![sel(Variable::Args)], rx("("))],
         )]);
         reject(vec![rule(1, vec![])]);
+        let mut empty_condition = good();
+        empty_condition.unless = vec![vec![]];
+        reject(vec![empty_condition]);
         reject(vec![rule(1, vec![link(vec![], rx("a"))])]);
         reject(vec![rule(
             1,

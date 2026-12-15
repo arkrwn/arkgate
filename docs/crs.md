@@ -6,16 +6,88 @@ Run `arkgate import-crs rules/*.conf > report.json` on local files from the
 using a program. Exit zero means the report was produced, even if no rules
 translated. Unreadable inputs return exit code 2. Import does not activate a policy.
 
-The first subset accepts standalone PL1 block rules with explicit phases,
-one literal header, method or body target, no transformations and one
-standard anomaly score increment. Default weights are 5, 4, 3 and 2 for
-critical, error, warning and notice. The request threshold is 5 and the
-response threshold is 4. The importer uses the bounded Rust expression
-engine and literal comparison operators. Chained rules, tokenizer-dependent
-operators and runtime controls remain outside this subset.
-
 Translation is distinct from verified detection. See the
 [regression requirements](adr/0005-crs-compile-time-importer.md).
+
+## What is translated
+
+A rule is translated only when every part of it can be represented.
+Otherwise the whole rule is skipped and its entry states the reason.
+Nothing is approximated.
+
+| Part | Supported |
+| --- | --- |
+| Level and phase | Rules tagged `paranoia-level/1` in phases 1 to 4 with `block` and a severity |
+| Request variables | `ARGS`, `ARGS_NAMES`, `ARGS_GET`, `ARGS_GET_NAMES`, `REQUEST_COOKIES`, `REQUEST_COOKIES_NAMES`, `REQUEST_HEADERS`, `REQUEST_HEADERS_NAMES`, `REQUEST_FILENAME`, `REQUEST_BASENAME`, `REQUEST_URI`, `REQUEST_URI_RAW`, `REQUEST_LINE`, `REQUEST_METHOD`, `REQUEST_PROTOCOL`, `QUERY_STRING`, `REQUEST_BODY`, `REQBODY_PROCESSOR`, `XML:/*`, `XML://@*` |
+| Response variables | `RESPONSE_STATUS`, `RESPONSE_HEADERS`, `RESPONSE_BODY` |
+| Selectors | A literal name, a `/expression/` name, `!` exclusions and `&` counts |
+| Operators | `@rx`, `@pm`, `@pmFromFile`, `@streq`, `@contains`, `@beginsWith`, `@endsWith`, `@within`, `@eq`, `@gt`, `@ge`, `@lt`, `@le`, `@validateByteRange`, `@validateUtf8Encoding`, each with optional negation |
+| Transformations | The [engine list](../crates/arkgate-engine/src/crs/transform.rs) |
+| Other actions | `chain`, `capture`, `multiMatch`, `msg`, `logdata`, `tag`, `ver` |
+| Scoring | One standard anomaly score increment at the end of the rule |
+
+Default weights are 5, 4, 3 and 2 for critical, error, warning and notice.
+The request threshold is 5 and the response threshold is 4.
+
+Phrase files named by `@pmFromFile` are read from the directory of the rule
+file. A name with a path separator is rejected.
+
+Expressions run on bytes with a linear time engine. The importer rewrites
+escapes that the engine reads differently from the source dialect:
+`\<`, `\>` and `\_` become literals, and a braced code below 256 becomes
+one byte. An expression that still does not compile skips its rule.
+
+## What is not translated
+
+- `TX` variables, macros in operands, `MATCHED_VARS` and captures used by a later condition
+- `FILES`, `FILES_NAMES`, `MULTIPART_PART_HEADERS` and any multipart parsing
+- `@detectSQLi` and `@detectXSS` until the [tokenizers](adr/0008-rust-sqli-xss-tokenizers.md) pass their corpus
+- Rules above paranoia level 1, persistent collections and phase 5
+
+The per category score counters such as `tx.rce_score` are accepted and
+dropped. Stock rules only read them to write a log line.
+
+## Control rules
+
+Some rules do not score. They skip later rules or remove a target from
+them. The importer resolves these and records each one with the status
+`control`.
+
+- A condition on a setup variable with a known value is decided at import.
+  Known values are detection paranoia level 1, sampling at 100 percent,
+  early blocking off, forced form parsing off, response analysis on and
+  the XML attribute choice below.
+- A condition on the request becomes a condition of every rule it covers.
+  Examples are the removal of `REQUEST_FILENAME` from selected rules when
+  the path holds only safe characters, and the skip of one rule when the
+  body is JSON.
+- A control rule that cannot be translated causes every rule it covers to
+  be skipped with a reason that names it.
+- Two rules that exempt a web server's own loopback probes are not carried.
+  Four rules that choose a body parser are part of the transaction builder.
+
+## XML attribute values
+
+Stock CRS 4.25 removes `XML://@*` from attack rules unless the operator
+sets `tx.crs_xml_attr_inspect=1`. The importer follows the stock default.
+Pass `--xml-attributes` to keep the attribute targets. The report records
+the choice in `xml_attributes`. The official regression setup turns the
+setting on, so the CI inventory imports with the flag.
+
+## Request view
+
+The engine builds the values a rule inspects from complete request parts.
+
+- `REQUEST_FILENAME` is the path with percent escapes decoded once. A plus sign is kept
+- Query and form arguments are decoded once. Invalid escapes are kept as written
+- A form body fills the argument collections and `REQUEST_BODY`
+- A JSON body fills arguments named by their path, such as `json.user.name`
+- An XML body fills the two XML collections under the [XML decision](adr/0011-crs-mixed-targets.md)
+- Any other body is exposed as `REQUEST_BODY` only
+- A multipart body, malformed JSON or XML outside the parser limits marks
+  the request as incompletely inspected
+
+The proxy does not call the imported program yet.
 
 ## Regression inventory
 
@@ -25,7 +97,12 @@ import report and every case outcome. The job checks report integrity. The
 summary records detection results separately. A green inventory job cannot
 establish the regression threshold.
 
-The adapter evaluates single-stage literal request header and method cases
-with one explicit rule ID assertion. It never connects to a fixture address.
-Cases requiring other behavior count as skips. PL comes from the rule tag.
-Cases without a known PL are reported separately and keep the gate incomplete.
+The adapter builds each single stage request the way the reference test
+client does, including default headers and form encoding. It evaluates
+the imported program offline and compares the match of the rule under
+test with the fixture's log assertion. It never connects to a fixture
+address. Cases that need a status assertion, a raw encoded request or a
+response count as skips. A request that was not fully inspected can
+confirm a match. It cannot confirm the absence of one. PL comes from the
+rule tag. Cases without a known PL are reported separately and keep the
+gate incomplete.

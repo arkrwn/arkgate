@@ -28,6 +28,9 @@ struct Cli {
 enum Command {
     /// Translate local SecRule files and print a JSON program and report.
     ImportCrs {
+        /// Inspect XML attribute values in attack rules. Stock CRS 4.25 leaves this off.
+        #[arg(long)]
+        xml_attributes: bool,
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
@@ -52,7 +55,10 @@ struct Failed(u8);
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
-        Command::ImportCrs { files } => import_crs(files),
+        Command::ImportCrs {
+            xml_attributes,
+            files,
+        } => import_crs(files, *xml_attributes),
         Command::Serve { file, role } => serve(file, role),
         Command::Check { file } => check(file),
         Command::Test { file } => test(file),
@@ -64,7 +70,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn import_crs(paths: &[PathBuf]) -> Result<(), Failed> {
+fn import_crs(paths: &[PathBuf], xml_attributes: bool) -> Result<(), Failed> {
     let mut files = Vec::new();
     for path in paths {
         let text = std::fs::read_to_string(path).map_err(|_| {
@@ -73,7 +79,18 @@ fn import_crs(paths: &[PathBuf]) -> Result<(), Failed> {
         })?;
         files.push((path.display().to_string(), text));
     }
-    let report = arkgate_policy::crs::import::compile(&files);
+    // Phrase files are read from the directory of the rule file that names them.
+    let data = |rule_file: &str, name: &str| {
+        if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
+            return None;
+        }
+        std::fs::read_to_string(Path::new(rule_file).parent()?.join(name)).ok()
+    };
+    let report = arkgate_policy::crs::import::compile(
+        &files,
+        &data,
+        arkgate_policy::crs::import::Options { xml_attributes },
+    );
     serde_json::to_writer(std::io::stdout().lock(), &report).map_err(|_| Failed(EXIT_USAGE))
 }
 
