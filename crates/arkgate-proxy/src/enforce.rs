@@ -1,1 +1,148 @@
+//! The only path that can grant a request an upstream address.
+use crate::{
+    AuditRecord,
+    config::{Config, Listener},
+};
+use arkgate_engine::{Action, Decision};
+use pingora::{http::RequestHeader, proxy::Session};
+use std::net::SocketAddr;
 
+fn isolate(req: &mut RequestHeader) -> pingora::Result<()> {
+    // Do not send arbitrary credentials, query parameters or identity to a decoy.
+    let path = req.uri.path().to_owned();
+    let mut clean = RequestHeader::build(req.method.clone(), path.as_bytes(), None)?;
+    clean.insert_header("host", "honeypot.invalid")?;
+    *req = clean;
+    Ok(())
+}
+
+pub async fn apply(
+    s: &mut Session,
+    d: Decision,
+    a: &mut AuditRecord,
+    cfg: &Config,
+    listener: &Listener,
+    policy: &arkgate_engine::CompiledPolicy,
+) -> pingora::Result<Option<SocketAddr>> {
+    a.reasons = d.reasons.iter().map(|v| v.as_str().to_owned()).collect();
+    a.shadow_reasons = d
+        .shadow_reasons
+        .iter()
+        .map(|v| v.as_str().to_owned())
+        .collect();
+    a.matched = d.matched;
+    let (status, body) = match d.action {
+        Action::Block { status } => (status, String::new()),
+        Action::Respond { status, body } => {
+            a.decision = "respond";
+            (status, body)
+        }
+        Action::Divert { upstream, .. } => {
+            if let Some(peer) = cfg.peer(&upstream, true)
+                && s.is_body_empty()
+            {
+                isolate(s.req_header_mut())?;
+                a.decision = "divert";
+                return Ok(Some(peer));
+            }
+            a.reasons.push("DIVERT_FALLBACK_BLOCK".into());
+            (403, String::new())
+        }
+        Action::Allow => {
+            if let Some(peer) = listener
+                .fixed
+                .as_deref()
+                .or_else(|| {
+                    policy
+                        .routes
+                        .iter()
+                        .find(|r| Some(&r.id) == d.route.as_ref())
+                        .map(|r| r.upstream.as_str())
+                })
+                .and_then(|name| cfg.peer(name, false))
+            {
+                a.decision = if a.shadow_reasons.is_empty() {
+                    "allow"
+                } else {
+                    "shadow"
+                };
+                return Ok(Some(peer));
+            }
+            a.reasons.push("NO_ROUTE".into());
+            (404, String::new())
+        }
+    };
+    a.status = status;
+    s.respond_error_with_body(status, body.into()).await?;
+    Ok(None)
+}
+
+#[test]
+fn divert_rebuilds_headers_without_credentials() {
+    let mut req = RequestHeader::build("GET", b"/example?q=private", None).unwrap();
+    for name in ["authorization", "cookie", "x-custom", "proxy-authorization"] {
+        req.insert_header(name, "private").unwrap();
+    }
+    isolate(&mut req).unwrap();
+    assert_eq!(req.headers.len(), 1);
+    assert_eq!(req.headers["host"], "honeypot.invalid");
+    assert_eq!(req.uri, "/example");
+}
+
+#[test]
+fn local_decisions_never_grant_a_peer_even_with_a_fixed_target() {
+    use crate::ListenerMode;
+    let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let cfg = Config::parse(
+        arkgate_config::Format::Kdl,
+        r#"policy "test.kdl"
+state "state"
+metrics "127.0.0.1:9999"
+listener bind="127.0.0.1:8080" mode="waf" fixed="app"
+upstream name="app" address="192.0.2.1:80"
+"#,
+    )
+    .unwrap();
+    let policy = arkgate_policy::compile::compile(
+        &arkgate_config::kdl::from_str("schema-version 1\n").unwrap(),
+        std::path::Path::new("."),
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for action in [
+            Action::Block { status: 403 },
+            Action::Respond {
+                status: 429,
+                body: "slow".into(),
+            },
+            Action::Allow,
+        ] {
+            let mut session = Session::new_h1(Box::new(std::io::Cursor::new(raw.to_vec())));
+            assert!(session.read_request().await.unwrap());
+            let mut audit = AuditRecord::start(
+                ListenerMode::Waf,
+                "192.0.2.1".parse().unwrap(),
+                "test".into(),
+            );
+            let mut decision = Decision::allow(None);
+            let forwards = matches!(action, Action::Allow);
+            decision.action = action;
+            let peer = apply(
+                &mut session,
+                decision,
+                &mut audit,
+                &cfg,
+                &cfg.listeners[0],
+                &policy,
+            )
+            .await
+            .unwrap();
+            assert_eq!(peer.is_some(), forwards);
+            assert_eq!(session.response_written().is_none(), forwards);
+        }
+    });
+}
