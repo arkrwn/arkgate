@@ -16,6 +16,8 @@ static BUFFERS: Semaphore = Semaphore::const_new(512);
 
 pub struct Inspection {
     pub snapshot: Arc<Snapshot>,
+    pub governor: Option<Arc<crate::limits::Governor>>,
+    pub retry_after: OnceLock<u64>,
     mode: ListenerMode,
     verified: bool,
     permit: OnceLock<SemaphorePermit<'static>>,
@@ -42,6 +44,8 @@ impl Inspection {
     pub fn new(snapshot: Arc<Snapshot>, mode: ListenerMode, verified: bool) -> Self {
         Self {
             snapshot,
+            governor: None,
+            retry_after: OnceLock::new(),
             mode,
             verified,
             permit: OnceLock::new(),
@@ -180,14 +184,20 @@ impl Adapter for Inspection {
         }));
         let elapsed = start.elapsed();
         audit.engine_us = (elapsed.as_micros() as u64).max(1);
-        Ok(match result {
+        let mut decision = match result {
             Ok(Ok(d)) if d.stops_request() => d,
             _ if timed_out || deadline.is_some_and(|t| elapsed > t) => {
                 failure(fail, id, "INSPECT_TIMEOUT")
             }
             Ok(Ok(d)) => d,
             _ => failure(fail, id, "ENGINE_ERROR"),
-        })
+        };
+        if let (Some(governor), Some(route)) = (&self.governor, route)
+            && let Some(seconds) = governor.enforce(route, &view, &mut decision)
+        {
+            let _ = self.retry_after.set(seconds);
+        }
+        Ok(decision)
     }
 }
 

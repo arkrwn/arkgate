@@ -27,6 +27,7 @@ struct Proxy {
     listener: Listener,
     live: Arc<Live>,
     audit: Audit,
+    governor: Arc<crate::limits::Governor>,
 }
 
 struct Context {
@@ -62,6 +63,7 @@ impl ProxyHttp for Proxy {
         let inspection =
             ctx.inspection
                 .insert(Inspection::new(snapshot, mode, self.listener.ca.is_some()));
+        inspection.governor = Some(self.governor.clone());
         let decision = inspection.inspect(s, a).await?;
         ctx.authorized = enforce::apply(
             s,
@@ -70,6 +72,7 @@ impl ProxyHttp for Proxy {
             &self.config,
             &self.listener,
             inspection.snapshot.engine.policy(),
+            inspection.retry_after.get().copied(),
         )
         .await?;
         Ok(ctx.authorized.is_none())
@@ -137,6 +140,8 @@ pub fn serve(config: Config) -> Startup<()> {
         &cfg.state,
         Arc::new(move |p| check.check_policy(p)),
     )?);
+    let governor = Arc::new(crate::limits::Governor::new(1));
+    governor.retain(live.get().engine.policy());
     let metrics = Metrics::new()?;
     if live.recovered {
         eprintln!("using last known good policy");
@@ -161,6 +166,7 @@ pub fn serve(config: Config) -> Startup<()> {
             listener: l.clone(),
             live: live.clone(),
             audit: audit.clone(),
+            governor: governor.clone(),
         };
         let bind = l.bind.to_string();
         let mut service = http_proxy_service_with_name(&server.configuration, proxy, &bind);
@@ -184,7 +190,10 @@ pub fn serve(config: Config) -> Startup<()> {
                 std::thread::sleep(Duration::from_secs(1));
                 let result = match live.reload() {
                     Ok(false) => continue,
-                    Ok(true) => "success",
+                    Ok(true) => {
+                        governor.retain(live.get().engine.policy());
+                        "success"
+                    }
                     Err(_) => "failure",
                 };
                 metrics.reload(result, &live.get().version);

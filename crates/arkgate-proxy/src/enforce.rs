@@ -23,6 +23,7 @@ pub async fn apply(
     cfg: &Config,
     listener: &Listener,
     policy: &arkgate_engine::CompiledPolicy,
+    retry_after: Option<u64>,
 ) -> pingora::Result<Option<SocketAddr>> {
     a.reasons = d.reasons.iter().map(|v| v.as_str().to_owned()).collect();
     a.shadow_reasons = d
@@ -73,7 +74,14 @@ pub async fn apply(
         }
     };
     a.status = status;
-    s.respond_error_with_body(status, body.into()).await?;
+    if let Some(seconds) = retry_after {
+        let mut resp = pingora::protocols::http::ServerSession::generate_error(status);
+        resp.set_content_length(body.len())?;
+        resp.insert_header("Retry-After", seconds.to_string())?;
+        s.write_error_response(resp, body.into()).await?;
+    } else {
+        s.respond_error_with_body(status, body.into()).await?;
+    }
     Ok(None)
 }
 
@@ -138,6 +146,7 @@ upstream name="app" address="192.0.2.1:80"
                 &cfg,
                 &cfg.listeners[0],
                 &policy,
+                None,
             )
             .await
             .unwrap();
