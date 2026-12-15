@@ -20,12 +20,13 @@ Order matters: the path that replaces an existing WAF (M1 to M5) comes before th
 
 ## M0 Design and repository
 
-- [ ] `DESIGN.md` is merged
-- [ ] Initial architecture decision records are merged
-- [ ] README, contributing guide, security policy, code of conduct, and changelog are merged
-- [ ] CI runs the documentation checks on every pull request
-- [ ] `main` is protected and requires a pull request with passing CI
-- [ ] Private vulnerability reporting is enabled on the repository
+- [x] `DESIGN.md` is merged
+- [x] Initial architecture decision records are merged
+- [x] README, contributing guide, security policy, code of conduct, and changelog are merged
+- [x] CI runs the documentation checks on every pull request
+- [x] The task workflow in `AGENTS.md` is merged and the task labels exist
+- [x] `main` is protected and requires a pull request with passing CI
+- [x] Private vulnerability reporting is enabled on the repository
 - [ ] The current Coraza deployment form is known (assumptions A1 and A2 in the design)
 
 ## M1 Engine and policy

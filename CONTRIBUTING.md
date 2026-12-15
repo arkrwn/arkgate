@@ -2,6 +2,8 @@
 
 Thank you for considering a contribution. This document describes how work moves through this repository.
 
+Automated contributors must follow [AGENTS.md](AGENTS.md), which defines how tasks are claimed and who merges.
+
 ## Before you start
 
 - Read [DESIGN.md](DESIGN.md) and the records in [docs/adr/](docs/adr/).
@@ -24,6 +26,8 @@ The project uses trunk-based development.
 | `docs/` | Documentation only |
 | `chore/` | Tooling, CI, dependencies |
 | `release/` | Release preparation |
+
+A branch that implements a task uses the exact name written in that task, in the form `<type>/<issue number>-<short-name>`.
 
 ## Commits
 
