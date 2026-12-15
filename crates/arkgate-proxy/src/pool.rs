@@ -99,11 +99,61 @@ fn work(jobs: &Mutex<Receiver<Job>>) {
     }
 }
 
+/// Inspections in progress per worker thread before new requests are refused.
+const INSPECTIONS_PER_WORKER: usize = 32;
+
+/// Limits how many requests are being inspected at one time.
+///
+/// When requests arrive faster than they can be inspected, the number in
+/// progress grows without bound and every one of them gets slower. Past the
+/// limit a new request is refused before any work is done for it.
+pub struct Admission {
+    limit: usize,
+    active: std::sync::atomic::AtomicUsize,
+}
+
+/// One inspection in progress. Dropping it frees the place.
+pub struct Ticket<'a>(&'a Admission);
+
+impl Admission {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            active: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Takes a place, or returns `None` when all are taken.
+    pub fn enter(&self) -> Option<Ticket<'_>> {
+        // The count never goes above the limit, not even for a moment.
+        self.active
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |taken| {
+                (taken < self.limit).then_some(taken + 1)
+            })
+            .ok()
+            .map(|_| Ticket(self))
+    }
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+static ADMISSION: OnceLock<Admission> = OnceLock::new();
+
+/// The process wide admission limit, when the pool was started.
+pub fn admission() -> Option<&'static Admission> {
+    ADMISSION.get()
+}
+
 static SHARED: OnceLock<Option<Pool>> = OnceLock::new();
 
 /// Starts the process wide pool once. Later calls change nothing.
 pub fn start(workers: usize) {
     SHARED.get_or_init(|| Pool::new(workers, workers.max(1) * QUEUE_PER_WORKER).ok());
+    ADMISSION.get_or_init(|| Admission::new(workers.max(1) * INSPECTIONS_PER_WORKER));
 }
 
 /// The process wide pool, when it was started.
@@ -203,5 +253,41 @@ mod tests {
             ));
             assert!(!ran.load(Ordering::Relaxed));
         });
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn tickets_are_limited_and_returned_on_drop() {
+        let gate = Admission::new(2);
+        let first = gate.enter().unwrap();
+        let second = gate.enter().unwrap();
+        assert!(gate.enter().is_none());
+        drop(first);
+        let third = gate.enter().unwrap();
+        assert!(gate.enter().is_none());
+        drop((second, third));
+        assert_eq!(gate.active.load(Ordering::Relaxed), 0);
+        // Many threads never exceed the limit and never leak a ticket.
+        let gate = Arc::new(Admission::new(8));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let workers: Vec<_> = (0..16)
+            .map(|_| {
+                let (gate, peak) = (gate.clone(), peak.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..2000 {
+                        if let Some(_ticket) = gate.enter() {
+                            peak.fetch_max(gate.active.load(Ordering::Relaxed), Ordering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().for_each(|w| w.join().unwrap());
+        assert!(peak.load(Ordering::Relaxed) <= 8);
+        assert_eq!(gate.active.load(Ordering::Relaxed), 0);
     }
 }

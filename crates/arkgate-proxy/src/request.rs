@@ -186,6 +186,13 @@ impl Adapter for Inspection {
             return Ok(Decision::allow(id));
         }
         let fail = route.map_or(FailPolicy::FailClosed, |r| r.on_engine_error);
+        // Past the admission limit a request is answered before its body is
+        // read, so that overload costs as little as possible.
+        let _ticket = match crate::pool::admission().map(|gate| gate.enter()) {
+            Some(None) => return Ok(failure(fail, id, "INSPECT_OVERLOAD")),
+            Some(ticket) => ticket,
+            None => None,
+        };
         // A route buffers the body for its body policy or for the CRS program.
         let policy = route.and_then(|r| {
             let body = r.body.as_ref().map(|p| (p.max_bytes, p.max_inspect_ms));

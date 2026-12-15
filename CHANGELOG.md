@@ -10,6 +10,7 @@ No release yet.
 
 ### Fixed
 
+- Under overload requests piled up and timed out. A limit on inspections in progress now refuses the excess at once with `INSPECT_OVERLOAD`
 - An expression on `REQUEST_BODY` did not see a body that an earlier rule had forced open
 - A listener ran on one worker thread whatever the machine had. It now uses one thread per available CPU, or the `threads` setting of the process file
 - A request target with a scheme and host is rejected by the strict HTTP check. It was accepted and its original form was lost
