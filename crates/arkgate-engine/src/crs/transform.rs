@@ -68,23 +68,32 @@ impl Transform {
     /// True when the transformation certainly leaves `input` as it is. A
     /// cheap scan that lets ordinary values skip the work and the copy.
     pub fn keeps(self, input: &[u8]) -> bool {
-        let none = |unwanted: fn(&u8) -> bool| !input.iter().any(unwanted);
+        self.keeps_with(Summary::of(input), input)
+    }
+
+    /// Like [`Self::keeps`], with the summary of `input` already at hand.
+    pub fn keeps_with(self, summary: Summary, input: &[u8]) -> bool {
+        let none = |classes: u16| summary.0 & classes == 0;
         match self {
-            Self::Lowercase => none(u8::is_ascii_uppercase),
-            Self::Uppercase => none(u8::is_ascii_lowercase),
-            Self::UrlDecode | Self::UrlDecodeUni => none(|b| matches!(b, b'%' | b'+')),
-            Self::HtmlEntityDecode => none(|b| *b == b'&'),
-            Self::JsDecode | Self::CssDecode => none(|b| *b == b'\\'),
-            Self::RemoveNulls | Self::ReplaceNulls => none(|b| *b == 0),
-            Self::Utf8ToUnicode => input.is_ascii(),
-            Self::RemoveWhitespace | Self::CompressWhitespace => none(|b| is_space(*b)),
-            Self::CmdLine => none(|b| b.is_ascii_uppercase() || b"\"'\\^ ,;\t\r\n/(".contains(b)),
-            Self::ReplaceComments => !input.windows(2).any(|pair| pair == b"/*"),
-            Self::RemoveCommentsChar => none(|b| matches!(b, b'*' | b'-' | b'#')),
+            Self::Lowercase => none(UPPER),
+            Self::Uppercase => none(LOWER),
+            Self::UrlDecode | Self::UrlDecodeUni => none(ESCAPE),
+            Self::HtmlEntityDecode => none(AMPERSAND),
+            Self::JsDecode | Self::CssDecode => none(BACKSLASH),
+            Self::RemoveNulls | Self::ReplaceNulls => none(NUL),
+            Self::Utf8ToUnicode => none(HIGH),
+            Self::RemoveWhitespace | Self::CompressWhitespace => none(SPACE),
+            Self::CmdLine => none(UPPER | COMMAND),
+            // A comment needs both characters. Having only one is safe.
+            Self::ReplaceComments => none(SLASH) || none(STAR),
+            Self::RemoveCommentsChar => none(STAR | MARKER),
             Self::Trim => {
                 let edge = |b: Option<&u8>| b.is_none_or(|b| !matches!(b, 9..=13 | b' '));
                 edge(input.first()) && edge(input.last())
             }
+            // Without a separator there is one segment, and only `.` is dropped.
+            Self::NormalizePath => none(SLASH) && input != b".",
+            Self::NormalizePathWin => none(SLASH | BACKSLASH) && input != b".",
             _ => false,
         }
     }
@@ -131,6 +140,75 @@ impl Transform {
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
+
+const UPPER: u16 = 1;
+const LOWER: u16 = 1 << 1;
+const ESCAPE: u16 = 1 << 2;
+const AMPERSAND: u16 = 1 << 3;
+const BACKSLASH: u16 = 1 << 4;
+const NUL: u16 = 1 << 5;
+const HIGH: u16 = 1 << 6;
+const SPACE: u16 = 1 << 7;
+const COMMAND: u16 = 1 << 8;
+const SLASH: u16 = 1 << 9;
+const STAR: u16 = 1 << 10;
+const MARKER: u16 = 1 << 11;
+
+/// The classes of every byte value, for [`Summary`].
+const CLASSES: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let b = byte as u8;
+        let mut classes = 0;
+        if b.is_ascii_uppercase() {
+            classes |= UPPER;
+        }
+        if b.is_ascii_lowercase() {
+            classes |= LOWER;
+        }
+        if b >= 0x80 {
+            classes |= HIGH;
+        }
+        if matches!(b, 9..=13 | b' ' | 0xa0) {
+            classes |= SPACE;
+        }
+        if matches!(
+            b,
+            b'"' | b'\'' | b'\\' | b'^' | b' ' | b',' | b';' | b'\t' | b'\r' | b'\n' | b'/' | b'('
+        ) {
+            classes |= COMMAND;
+        }
+        classes |= match b {
+            b'%' | b'+' => ESCAPE,
+            b'&' => AMPERSAND,
+            b'\\' => BACKSLASH,
+            0 => NUL,
+            b'/' => SLASH,
+            b'*' => STAR,
+            b'-' | b'#' => MARKER,
+            _ => 0,
+        };
+        table[byte] = classes;
+        byte += 1;
+    }
+    table
+};
+
+/// Which classes of bytes a value contains. One pass over the value answers
+/// the unchanged check of every transformation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Summary(u16);
+
+impl Summary {
+    pub fn of(input: &[u8]) -> Self {
+        Self(
+            input
+                .iter()
+                .fold(0, |classes, &b| classes | CLASSES[usize::from(b)]),
+        )
+    }
+}
 
 /// C `isspace` plus the non-breaking space byte.
 fn is_space(byte: u8) -> bool {
@@ -689,6 +767,14 @@ mod tests {
                 }
             }
         }
+        for path in [&b"."[..], b"..", b"a.b", b"a\\..\\b", b"plain", b"a/b"] {
+            for transform in [NormalizePath, NormalizePathWin] {
+                if transform.keeps(path) {
+                    assert_eq!(transform.apply(path), path, "{path:?}");
+                }
+            }
+        }
+        assert!(NormalizePath.keeps(b"a.b") && !NormalizePathWin.keeps(b"a\\b"));
         // The check has to be useful as well as safe.
         assert!(kept > 80, "{kept}");
     }
