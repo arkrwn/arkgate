@@ -1,1 +1,194 @@
+//! Pingora transport for the file-backed data plane.
+use crate::{
+    Adapter, AuditRecord,
+    audit::Audit,
+    config::{Config, Listener},
+    enforce,
+    metrics::Metrics,
+    request::Inspection,
+    snapshot::{Live, Result as Startup},
+};
+use openssl::ssl::SslVerifyMode;
+use pingora::{
+    listeners::tls::TlsSettings,
+    prelude::*,
+    proxy::{FailToProxy, ProxyWarnLogContext, http_proxy_service_with_name},
+    server::Server,
+    services::listening::Service,
+};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
+struct Proxy {
+    config: Arc<Config>,
+    listener: Listener,
+    live: Arc<Live>,
+    audit: Audit,
+}
+
+struct Context {
+    start: Instant,
+    inspection: Option<Inspection>,
+    audit: Option<AuditRecord>,
+    authorized: Option<SocketAddr>,
+}
+
+#[async_trait::async_trait]
+impl ProxyHttp for Proxy {
+    type CTX = Context;
+    fn new_ctx(&self) -> Context {
+        Context {
+            start: Instant::now(),
+            inspection: None,
+            audit: None,
+            authorized: None,
+        }
+    }
+
+    async fn request_filter(&self, s: &mut Session, ctx: &mut Context) -> Result<bool> {
+        let Some(peer) = s.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()) else {
+            s.respond_error(400).await?;
+            return Ok(true);
+        };
+        let snapshot = self.live.get();
+        let mode = self.listener.mode;
+        let a = ctx
+            .audit
+            .insert(AuditRecord::start(mode, peer, snapshot.version.clone()));
+        // A listener with a client CA requires successful verification at handshake.
+        let inspection =
+            ctx.inspection
+                .insert(Inspection::new(snapshot, mode, self.listener.ca.is_some()));
+        let decision = inspection.inspect(s, a).await?;
+        ctx.authorized = enforce::apply(
+            s,
+            decision,
+            a,
+            &self.config,
+            &self.listener,
+            inspection.snapshot.engine.policy(),
+        )
+        .await?;
+        Ok(ctx.authorized.is_none())
+    }
+
+    async fn upstream_peer(&self, _: &mut Session, ctx: &mut Context) -> Result<Box<HttpPeer>> {
+        let Some(addr) = ctx.authorized else {
+            return Error::e_explain(ErrorType::HTTPStatus(403), "no forwarding decision");
+        };
+        let mut peer = HttpPeer::new(addr, false, String::new());
+        peer.options.connection_timeout = Some(Duration::from_secs(3));
+        peer.options.read_timeout = Some(Duration::from_secs(30));
+        Ok(Box::new(peer))
+    }
+
+    async fn fail_to_proxy(&self, s: &mut Session, _: &Error, ctx: &mut Context) -> FailToProxy {
+        let mut status = 502;
+        if let Some(a) = ctx.audit.as_mut() {
+            if a.decision == "divert" {
+                status = 403;
+                a.decision = "block";
+                a.reasons.push("DIVERT_FALLBACK_BLOCK".into());
+            } else {
+                a.reasons.push("PROXY_ERROR".into());
+            }
+        } else {
+            status = 400;
+        }
+        let _ = s.respond_error(status).await;
+        FailToProxy {
+            error_code: status,
+            can_reuse_downstream: false,
+        }
+    }
+
+    fn suppress_error_log(&self, _: &Session, _: &Context, _: &Error) -> bool {
+        true
+    }
+    fn suppress_proxy_warn_log(
+        &self,
+        _: &Session,
+        _: &Context,
+        _: &Error,
+        _: ProxyWarnLogContext,
+    ) -> bool {
+        true
+    }
+
+    async fn logging(&self, s: &mut Session, _: Option<&Error>, ctx: &mut Context) {
+        if let Some(mut event) = ctx.audit.take() {
+            if let Some(resp) = s.response_written() {
+                event.status = resp.status.as_u16();
+            }
+            event.total_us = ctx.start.elapsed().as_micros() as u64;
+            self.audit.submit(event);
+        }
+    }
+}
+
+pub fn serve(config: Config) -> Startup<()> {
+    let cfg = Arc::new(config);
+    let check = cfg.clone();
+    let live = Arc::new(Live::boot(
+        &cfg.policy,
+        &cfg.state,
+        Arc::new(move |p| check.check_policy(p)),
+    )?);
+    let metrics = Metrics::new()?;
+    if live.recovered {
+        eprintln!("using last known good policy");
+    }
+    metrics.reload(
+        if live.recovered {
+            "recovered"
+        } else {
+            "startup"
+        },
+        &live.get().version,
+    );
+    let audit = Audit::new(std::io::stdout(), metrics.clone())?;
+    let mut server = Server::new(None)?;
+    server.bootstrap();
+    let mut exporter = Service::new("metrics".into(), metrics.clone());
+    exporter.add_tcp(&cfg.metrics.to_string());
+    server.add_service(exporter);
+    for l in &cfg.listeners {
+        let proxy = Proxy {
+            config: cfg.clone(),
+            listener: l.clone(),
+            live: live.clone(),
+            audit: audit.clone(),
+        };
+        let bind = l.bind.to_string();
+        let mut service = http_proxy_service_with_name(&server.configuration, proxy, &bind);
+        if let (Some(cert), Some(key)) = (&l.cert, &l.key) {
+            let mut tls = TlsSettings::intermediate(cert, key)?;
+            tls.check_private_key()?;
+            if let Some(ca) = &l.ca {
+                tls.set_ca_file(ca)?;
+                tls.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+            }
+            service.add_tls_with_settings(&bind, None, tls);
+        } else {
+            service.add_tcp(&bind);
+        }
+        server.add_service(service);
+    }
+    std::thread::Builder::new()
+        .name("policy-reload".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let result = match live.reload() {
+                    Ok(false) => continue,
+                    Ok(true) => "success",
+                    Err(_) => "failure",
+                };
+                metrics.reload(result, &live.get().version);
+            }
+        })?;
+    server.run_forever()
+}
