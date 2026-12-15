@@ -1,1 +1,255 @@
+//! One inspection owns one immutable policy generation until logging.
+use crate::{Adapter, AuditRecord, ListenerMode, identity, snapshot::Snapshot, strict};
+use arkgate_engine::{
+    Action, BodyView, ClientIdentity, Decision, EngineError, ReasonCode, RequestView,
+    ir::FailPolicy,
+};
+use pingora::proxy::Session;
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
+// Pingora 0.9.1 retains up to 64 KiB for replay. Never forward a partial copy.
+static BUFFERS: Semaphore = Semaphore::const_new(512);
+
+pub struct Inspection {
+    pub snapshot: Arc<Snapshot>,
+    mode: ListenerMode,
+    verified: bool,
+    permit: OnceLock<SemaphorePermit<'static>>,
+}
+
+fn local(status: u16, reason: &str, route: Option<String>) -> Decision {
+    let mut decision = Decision::allow(route);
+    decision.action = Action::Block { status };
+    decision
+        .reasons
+        .push(ReasonCode::new(reason).expect("static reason"));
+    decision
+}
+
+fn failure(policy: FailPolicy, route: Option<String>, reason: &str) -> Decision {
+    let mut d = local(503, reason, route);
+    if policy == FailPolicy::FailOpen {
+        d.action = Action::Allow
+    }
+    d
+}
+
+impl Inspection {
+    pub fn new(snapshot: Arc<Snapshot>, mode: ListenerMode, verified: bool) -> Self {
+        Self {
+            snapshot,
+            mode,
+            verified,
+            permit: OnceLock::new(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Adapter for Inspection {
+    fn evaluate(&self, request: &RequestView<'_>, now: u64) -> Result<Decision, EngineError> {
+        self.snapshot.engine.evaluate(request, now)
+    }
+
+    async fn inspect(&self, s: &mut Session, audit: &mut AuditRecord) -> pingora::Result<Decision> {
+        let Some(target) = strict::validate(s.req_header(), &s.to_h1_raw()) else {
+            return Ok(local(400, "INVALID_HTTP", None));
+        };
+        let engine = &self.snapshot.engine;
+        let identity = identity::resolve(
+            s.req_header_mut(),
+            audit.peer,
+            self.verified,
+            &engine.policy().trust,
+        )?;
+        audit.client = identity.client;
+        audit.ingress = identity.ingress.clone();
+        audit.identity_discarded = identity.discarded;
+        let req = s.req_header();
+        let route = engine.route(req.method.as_str(), &target.host, &target.path);
+        let id = route.map(|r| r.id.clone());
+        audit.route = id.clone();
+        if self.mode == ListenerMode::Gateway {
+            return Ok(Decision::allow(id));
+        }
+        let fail = route.map_or(FailPolicy::FailClosed, |r| r.on_engine_error);
+        let policy = route.and_then(|r| r.body.as_ref());
+        let deadline = policy.map(|p| Duration::from_millis(p.max_inspect_ms.into()));
+        let mut oversize = false;
+        let mut timed_out = false;
+        if let Some(p) = policy {
+            oversize = req
+                .headers
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                .is_some_and(|n| n > p.max_bytes);
+            if !oversize && !s.is_body_done() {
+                let Ok(permit) = BUFFERS.try_acquire() else {
+                    return Ok(local(503, "BUFFER_LIMIT", id));
+                };
+                let _ = self.permit.set(permit);
+                if s.req_header().headers.contains_key("expect") {
+                    s.write_continue_response().await?;
+                }
+                s.req_header_mut().remove_header("expect");
+                s.enable_retry_buffering();
+                let read = async {
+                    let mut size = 0u64;
+                    while let Some(chunk) = s.read_request_body().await? {
+                        size += chunk.len() as u64;
+                        if size > p.max_bytes {
+                            oversize = true;
+                            break;
+                        }
+                        if s.retry_buffer_truncated() {
+                            break;
+                        }
+                    }
+                    pingora::Result::<()>::Ok(())
+                };
+                let result = tokio::time::timeout(deadline.unwrap(), read).await;
+                if s.retry_buffer_truncated() {
+                    return Ok(local(413, "REPLAY_LIMIT", id));
+                }
+                match result {
+                    Err(_) if fail == FailPolicy::FailOpen => timed_out = true,
+                    Err(_) => return Ok(failure(fail, id, "INSPECT_TIMEOUT")),
+                    Ok(Err(_)) => return Ok(local(400, "BODY_READ_ERROR", id)),
+                    Ok(Ok(())) => {}
+                }
+            }
+        }
+        let req = s.req_header();
+        let data = s.get_retry_buffer();
+        let body = if timed_out {
+            BodyView::Absent
+        } else if oversize {
+            BodyView::Oversize
+        } else if let Some(bytes) = data.as_deref().filter(|b| !b.is_empty()) {
+            BodyView::Bytes {
+                content_type: req
+                    .headers
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or(""),
+                data: bytes,
+            }
+        } else {
+            BodyView::Absent
+        };
+        let headers: Vec<_> = req
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_owned(),
+                    v.to_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        let view = RequestView {
+            method: req.method.as_str(),
+            host: &target.host,
+            path: &target.path,
+            raw_path: req.uri.path(),
+            headers: &headers,
+            query: &target.query,
+            body,
+            client: ClientIdentity {
+                ip: identity.client,
+                ingress: identity.ingress.as_deref(),
+                country: None,
+                asn: None,
+            },
+        };
+        let start = Instant::now();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.evaluate(&view, audit.timestamp)
+        }));
+        let elapsed = start.elapsed();
+        audit.engine_us = (elapsed.as_micros() as u64).max(1);
+        Ok(match result {
+            Ok(Ok(d)) if d.stops_request() => d,
+            _ if timed_out || deadline.is_some_and(|t| elapsed > t) => {
+                failure(fail, id, "INSPECT_TIMEOUT")
+            }
+            Ok(Ok(d)) => d,
+            _ => failure(fail, id, "ENGINE_ERROR"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::Live;
+    const POLICY: &str = r#"schema-version 1
+route "api" {
+    match path="/api"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 32
+        max-inspect-time "500ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+}
+"#;
+    #[test]
+    fn early_decisions_and_replay() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("policy.kdl");
+        std::fs::write(&path, POLICY).unwrap();
+        let live = Live::boot(&path, d.path(), Arc::new(|_| Ok(()))).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let check = async {
+            use ListenerMode::*;
+            for (mode, path, body, status) in [
+                (Waf, "/api", "{}", 0),
+                (Combined, "/api", "{", 400),
+                (Waf, "/api", "012345678901234567890123456789012", 413),
+                (Gateway, "/api", "{", 0),
+                (Gateway, "/%zz", "{}", 400),
+            ] {
+                let raw = format!(
+                    "POST {path} HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut s = Session::new_h1(Box::new(std::io::Cursor::new(raw.into_bytes())));
+                assert!(s.read_request().await.unwrap());
+                let mut audit = AuditRecord::start(
+                    mode,
+                    "192.0.2.1".parse().unwrap(),
+                    live.get().version.clone(),
+                );
+                let decision = Inspection::new(live.get(), mode, false)
+                    .inspect(&mut s, &mut audit)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    decision.action,
+                    if status == 0 {
+                        Action::Allow
+                    } else {
+                        Action::Block { status }
+                    }
+                );
+                if status == 0 && mode == Waf {
+                    assert_eq!(s.get_retry_buffer().unwrap().as_ref(), body.as_bytes())
+                }
+                if mode == Gateway {
+                    assert_eq!(audit.engine_us, 0)
+                }
+            }
+        };
+        runtime.block_on(check);
+    }
+}
