@@ -1,4 +1,4 @@
-//! Bounded JSON body parsing, JSON Pointer lookup, and schema validation.
+//! Bounded JSON and URL-encoded form body parsing, JSON Pointer lookup, and schema validation.
 
 use std::fmt;
 
@@ -43,6 +43,32 @@ pub fn parse(
     if !media_type.eq_ignore_ascii_case(&policy.content_type) {
         return Ok(Err(BodyError::ContentTypeMismatch));
     }
+    let budget = policy.max_keys.unwrap_or(1024);
+    if data.len() as u64 > policy.max_bytes {
+        return Ok(Err(BodyError::Unparseable));
+    }
+    if media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        let Ok(text) = std::str::from_utf8(data) else {
+            return Ok(Err(BodyError::Unparseable));
+        };
+        let mut fields = Map::new();
+        for pair in text.split('&').filter(|v| !v.is_empty()) {
+            if fields.len() >= budget as usize || policy.max_depth == 0 {
+                return Ok(Err(BodyError::Unparseable));
+            }
+            let Ok(parts) = crate::normalize::query(pair) else {
+                return Ok(Err(BodyError::Unparseable));
+            };
+            for (key, value) in parts {
+                if key.is_empty() || fields.insert(key, Value::String(value)).is_some() {
+                    return Ok(Err(BodyError::Unparseable));
+                }
+            }
+        }
+        return Ok(Ok(ParsedBody {
+            value: Value::Object(fields),
+        }));
+    }
     if !media_type.eq_ignore_ascii_case(JSON) {
         return Err(EngineError::NotImplemented(
             "body::parse for non-JSON bodies",
@@ -52,7 +78,7 @@ pub fn parse(
     // serde_json stops at a fixed recursion depth, so deep input cannot
     // overflow the stack before the policy limit is checked below.
     let mut deserializer = serde_json::Deserializer::from_slice(data);
-    let value = match StrictValue.deserialize(&mut deserializer) {
+    let value = match StrictValue(&std::cell::Cell::new(budget)).deserialize(&mut deserializer) {
         Ok(value) => value,
         Err(_) => return Ok(Err(BodyError::Unparseable)),
     };
@@ -307,9 +333,10 @@ fn depth(root: &Value) -> usize {
 }
 
 /// Deserializes a JSON value and fails on a duplicate object key.
-struct StrictValue;
+#[derive(Clone, Copy)]
+struct StrictValue<'a>(&'a std::cell::Cell<u32>);
 
-impl<'de> DeserializeSeed<'de> for StrictValue {
+impl<'de> DeserializeSeed<'de> for StrictValue<'_> {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
@@ -317,7 +344,7 @@ impl<'de> DeserializeSeed<'de> for StrictValue {
     }
 }
 
-impl<'de> Visitor<'de> for StrictValue {
+impl<'de> Visitor<'de> for StrictValue<'_> {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -356,7 +383,7 @@ impl<'de> Visitor<'de> for StrictValue {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
         let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(StrictValue)? {
+        while let Some(item) = seq.next_element_seed(self)? {
             items.push(item);
         }
         Ok(Value::Array(items))
@@ -365,7 +392,13 @@ impl<'de> Visitor<'de> for StrictValue {
     fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
         let mut map = Map::new();
         while let Some(key) = access.next_key::<String>()? {
-            let value = access.next_value_seed(StrictValue)?;
+            self.0.set(
+                self.0
+                    .get()
+                    .checked_sub(1)
+                    .ok_or_else(|| A::Error::custom("key limit"))?,
+            );
+            let value = access.next_value_seed(self)?;
             if map.insert(key, value).is_some() {
                 return Err(A::Error::custom("duplicate object key"));
             }
@@ -384,6 +417,7 @@ mod tests {
             content_type: JSON.into(),
             max_bytes: 65536,
             max_depth,
+            max_keys: None,
             max_inspect_ms: 5,
             on_oversize: BodyFailure::Block { status: 413 },
             on_unparseable: BodyFailure::Block { status: 400 },
@@ -434,13 +468,31 @@ mod tests {
     }
 
     #[test]
-    fn non_json_policy_is_not_implemented() {
+    fn form_fields_use_strict_decoding_and_bounded_keys() {
         let mut p = policy(8);
         p.content_type = "application/x-www-form-urlencoded".into();
-        assert!(matches!(
-            parse(&p, "application/x-www-form-urlencoded", b"a=1"),
-            Err(EngineError::NotImplemented(_))
-        ));
+        p.max_keys = Some(2);
+        let parse_form = |s: &str| parse(&p, &p.content_type, s.as_bytes()).unwrap();
+        let form = parse_form("name=one+two&tag=%2B").unwrap();
+        assert_eq!(
+            form.pointer("/name"),
+            Some(&Value::String("one two".into()))
+        );
+        assert_eq!(form.pointer("/tag"), Some(&Value::String("+".into())));
+        for bad in ["=x", "a=1&%61=2", "a=%zz", "a=%FF", "a=b&b=c&c=d"] {
+            assert_eq!(parse_form(bad), Err(BodyError::Unparseable));
+        }
+    }
+
+    #[test]
+    fn json_key_limit_counts_objects_inside_arrays() {
+        let mut p = policy(8);
+        p.max_keys = Some(2);
+        assert!(parse(&p, JSON, br#"{"a":[{"b":1}]}"#).unwrap().is_ok());
+        assert_eq!(
+            parse(&p, JSON, br#"{"a":[{"b":1},{"c":2}]}"#).unwrap(),
+            Err(BodyError::Unparseable)
+        );
     }
 
     #[test]

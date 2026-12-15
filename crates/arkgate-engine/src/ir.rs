@@ -82,6 +82,8 @@ pub struct BodyPolicy {
     /// Media type without parameters, lowercase.
     pub content_type: String,
     pub max_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_keys: Option<u32>,
     pub max_depth: u16,
     pub max_inspect_ms: u32,
     pub on_oversize: BodyFailure,

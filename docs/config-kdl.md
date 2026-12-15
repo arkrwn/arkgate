@@ -53,6 +53,7 @@ route "auth-login" {
     body content-type="application/json" {
         max-bytes 8192
         max-depth 8
+        max-keys 1024
         max-inspect-time "5ms"
         on-oversize "block" status=413
         on-unparseable "pass"
@@ -67,7 +68,8 @@ route "auth-login" {
 - `match` takes `host`, `method`, `path`, and `path-prefix`. For several methods, use a block: `match path="/x" { methods "GET" "POST" }`.
 - `on-engine-error` is `"fail-open"` or `"fail-closed"`.
 - `on-oversize` and `on-unparseable` are `"block" status=<code>` or `"pass"`.
-- `max-depth` and `schema` are optional.
+- `max-depth`, `max-keys` and `schema` are optional. The default key budget is 1024 across all nested objects, including objects in arrays.
+- For `application/x-www-form-urlencoded`, decoded fields form an object of strings. Use JSON pointers for field matches. Duplicate decoded names, empty names, invalid encoding and key budget violations follow `on-unparseable`. Compressed request bodies on inspected routes return 415.
 
 ## Rule
 

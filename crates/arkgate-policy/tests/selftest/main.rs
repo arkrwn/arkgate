@@ -73,6 +73,7 @@ fn policy() -> Policy {
             body: Some(Body {
                 content_type: "application/json".into(),
                 max_bytes: 4096,
+                max_keys: None,
                 max_depth: Some(8),
                 max_inspect_time: "5ms".into(),
                 on_oversize: BodyFailure::Block { status: 413 },

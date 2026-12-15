@@ -82,6 +82,14 @@ impl Adapter for Inspection {
         let mut oversize = false;
         let mut timed_out = false;
         if let Some(p) = policy {
+            if req
+                .headers
+                .get_all("content-encoding")
+                .iter()
+                .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+            {
+                return Ok(local(415, "BODY_ENCODING", id));
+            }
             oversize = req
                 .headers
                 .get("content-length")
@@ -193,6 +201,7 @@ route "api" {
     upstream "app"
     on-engine-error "fail-closed"
     body content-type="application/json" {
+        max-keys 1
         max-bytes 32
         max-inspect-time "500ms"
         on-oversize "block" status=413
@@ -216,6 +225,8 @@ route "api" {
                 (Waf, "/api", "{}", 0),
                 (Combined, "/api", "{", 400),
                 (Waf, "/api", "012345678901234567890123456789012", 413),
+                (Waf, "/api", r#"{"a":1,"b":2}"#, 400),
+                (Waf, "/api", "compressed", 415),
                 (Gateway, "/api", "{", 0),
                 (Gateway, "/%zz", "{}", 400),
             ] {
@@ -223,6 +234,14 @@ route "api" {
                     "POST {path} HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
+                let raw = if body == "compressed" {
+                    raw.replace(
+                        "Content-Length:",
+                        "Content-Encoding: gzip\r\nContent-Length:",
+                    )
+                } else {
+                    raw
+                };
                 let mut s = Session::new_h1(Box::new(std::io::Cursor::new(raw.into_bytes())));
                 assert!(s.read_request().await.unwrap());
                 let mut audit = AuditRecord::start(
@@ -251,5 +270,17 @@ route "api" {
             }
         };
         runtime.block_on(check);
+    }
+}
+
+#[test]
+fn inspection_deadline_obeys_failure_policy() {
+    for (policy, expected) in [
+        (FailPolicy::FailClosed, Action::Block { status: 503 }),
+        (FailPolicy::FailOpen, Action::Allow),
+    ] {
+        let decision = failure(policy, None, "INSPECT_TIMEOUT");
+        assert_eq!(decision.action, expected);
+        assert_eq!(decision.reasons[0].as_str(), "INSPECT_TIMEOUT");
     }
 }

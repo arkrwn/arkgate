@@ -109,6 +109,8 @@ pub struct Body {
     pub content_type: String,
     pub max_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_keys: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_depth: Option<u16>,
     /// A duration such as `"5ms"`.
     pub max_inspect_time: String,
@@ -377,6 +379,7 @@ mod tests {
                 body: Some(Body {
                     content_type: "application/json".into(),
                     max_bytes: 65536,
+                    max_keys: None,
                     max_depth: Some(8),
                     max_inspect_time: "5ms".into(),
                     on_oversize: BodyFailure::Block { status: 413 },

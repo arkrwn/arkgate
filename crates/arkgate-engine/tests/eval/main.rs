@@ -115,6 +115,7 @@ fn body_policy() -> BodyPolicy {
     BodyPolicy {
         content_type: JSON.into(),
         max_bytes: 1024,
+        max_keys: None,
         max_depth: 8,
         max_inspect_ms: 5,
         on_oversize: BodyFailure::Block { status: 413 },
@@ -674,15 +675,20 @@ fn global_rules_do_not_see_the_body() {
 }
 
 #[test]
-fn form_bodies_are_an_engine_error_for_now() {
+fn form_bodies_follow_the_route_policy() {
     let mut r = search_route();
     r.body.as_mut().unwrap().content_type = "application/x-www-form-urlencoded".into();
     let mut p = policy();
-    p.routes = vec![r];
+    p.routes = vec![r.clone()];
     let mut request = Request::new("POST", "/v1/search");
     request.body = Some(("application/x-www-form-urlencoded", b"a=1".to_vec()));
     let result = Engine::new(p).unwrap().evaluate(&request.view(), NOW);
-    assert!(matches!(result, Err(EngineError::NotImplemented(_))));
+    assert_eq!(result.unwrap().action, Action::Allow);
+    request.body = Some(("application/x-www-form-urlencoded", b"a=1&%61=2".to_vec()));
+    assert_eq!(
+        body_decision(r, &request).action,
+        Action::Block { status: 400 }
+    );
 }
 
 fn exception(id: &str, rule: &str, expires_at: u64) -> Exception {
