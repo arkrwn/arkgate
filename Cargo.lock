@@ -113,8 +113,10 @@ dependencies = [
  "arkgate-config",
  "arkgate-engine",
  "arkgate-policy",
+ "arkgate-proxy",
  "clap",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
