@@ -10,6 +10,7 @@ No release yet.
 
 ### Added
 
+- Strict bounded `multipart/form-data` parsing for CRS upload rules, with file names, part headers and fields exposed to rules
 - CRS chains that read matched values, captures, setup defaults and request headers, with rules evaluated in phase order
 - CRS import of mixed target rules, chains, phrase files and control rules that skip rules or remove targets, with an opt-in for XML attribute inspection
 - CRS rule evaluation over request collections with SecLang transformations, chained conditions, exclusions and counts

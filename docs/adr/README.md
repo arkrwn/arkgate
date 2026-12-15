@@ -13,6 +13,9 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0007](0007-failure-policy-per-route.md) | Failure policy per route | Accepted |
 | [0008](0008-rust-sqli-xss-tokenizers.md) | SQL injection and XSS tokenizers written in Rust | Accepted |
 | [0009](0009-ci-only-verification.md) | GitHub CI verification and bounded benchmarks | Accepted |
+| [0010](0010-crs-gate-and-pilot.md) | CRS regression gate and browser pilot sequence | Accepted |
+| [0011](0011-crs-mixed-targets.md) | Bounded XML before mixed CRS targets | Accepted |
+| [0012](0012-bounded-multipart.md) | Bounded multipart parsing for CRS upload rules | Accepted |
 
 ## Template
 
