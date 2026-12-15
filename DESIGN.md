@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Status | Draft v0.2, keputusan review pertama dan kedua sudah masuk (bagian 25). Belum ada kode. |
+| Status | Draft untuk review. Keputusan review ada di bagian 25. Belum ada kode. |
 | Tanggal | 2026-12-15 |
 | Lisensi | Apache-2.0 |
 | Cakupan dokumen | Arsitektur, policy, CRS, benchmark, milestone, keputusan terbuka |
@@ -844,7 +844,7 @@ Proses engineering:
 | Branching | Trunk-based. `main` selalu bisa dirilis dan dilindungi. Kerja di branch pendek: `feat/`, `fix/`, `docs/`, `chore/`, `release/`. |
 | Pull request | Semua perubahan ke `main` lewat PR dengan CI hijau, termasuk dokumen desain pertama. Squash merge, satu PR satu perubahan logis. |
 | Commit | Conventional Commits, bahasa Inggris. |
-| Versi | Semantic Versioning 2.0.0. Selama `0.y.z`, perubahan yang memutus kompatibilitas menaikkan `y`. Skema konfigurasi punya nomor versinya sendiri. |
+| Versi | Semantic Versioning 2.0.0, dimulai saat kode pertama dirilis. Selama `0.y.z`, perubahan yang memutus kompatibilitas menaikkan `y`. Skema konfigurasi punya nomor versinya sendiri. Dokumen tidak diberi nomor versi, riwayatnya ada di git. |
 | Rilis | Tag `vX.Y.Z` memicu CI yang membangun binary, image container, checksum, dan SBOM. `CHANGELOG.md` mengikuti format Keep a Changelog. |
 | Dependensi | `Cargo.lock` di-commit, MSRV dinyatakan dan diuji di CI, `cargo deny` di tiap PR. |
 | Tulisan | Tanpa em-dash. Tanpa tanda tangan atau atribusi alat bantu di commit, PR, komentar, dan isi file. |
