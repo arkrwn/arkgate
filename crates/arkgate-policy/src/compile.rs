@@ -16,6 +16,9 @@ use crate::error::{Diagnostic, PolicyError};
 /// Depth used when a body section does not set `max-depth`.
 pub const DEFAULT_MAX_DEPTH: u16 = 32;
 
+/// Largest CRS import report that is read, in bytes.
+const MAX_CRS_BYTES: u64 = 16 << 20;
+
 /// Largest schema file that is read, in bytes.
 pub const MAX_SCHEMA_BYTES: u64 = 1 << 20;
 
@@ -227,12 +230,26 @@ impl Compiler<'_> {
             })
             .collect();
 
+        let crs = policy
+            .crs
+            .as_ref()
+            .and_then(|path| self.crs_program(path, "crs"));
+        if policy.crs.is_none() {
+            for route in policy.routes.iter().filter(|route| route.crs.is_some()) {
+                self.error(
+                    &format!("routes[{}].crs", route.id),
+                    "the policy has no top level `crs` program",
+                );
+            }
+        }
+
         CompiledPolicy {
             schema_version: policy.schema_version,
             trust,
             routes,
             rules,
             exceptions,
+            crs,
         }
     }
 
@@ -440,7 +457,91 @@ impl Compiler<'_> {
             body,
             rules,
             rate_limits,
+            crs: route.crs.as_ref().map(|crs| {
+                let crs_location = format!("{location}.crs");
+                if route.body.is_some() {
+                    self.error(
+                        &crs_location,
+                        "`body` and `crs` cannot be set on the same route",
+                    );
+                }
+                if crs.max_bytes == 0 {
+                    self.error(&format!("{crs_location}.max-bytes"), "must be positive");
+                }
+                let time_location = format!("{crs_location}.max-inspect-time");
+                let inspect_ms = self.duration(&crs.max_inspect_time, &time_location);
+                ir::CrsRoute {
+                    mode: mode(crs.mode),
+                    max_bytes: crs.max_bytes,
+                    max_inspect_ms: u32::try_from(inspect_ms).unwrap_or_else(|_| {
+                        self.error(&time_location, "duration is too large");
+                        0
+                    }),
+                    on_incomplete: self
+                        .body_failure(crs.on_incomplete, &format!("{crs_location}.on-incomplete")),
+                }
+            }),
         }
+    }
+
+    /// Reads the program from an `arkgate import-crs` report.
+    fn crs_program(
+        &mut self,
+        relative: &str,
+        location: &str,
+    ) -> Option<arkgate_engine::crs::Program> {
+        let path = Path::new(relative);
+        let stays_inside = path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+        if relative.is_empty() || !stays_inside {
+            self.error(
+                location,
+                format!("path `{relative}` must be relative and stay inside the policy directory"),
+            );
+            return None;
+        }
+        let full = self.base_dir.join(path);
+        let readable = std::fs::metadata(&full)
+            .map_err(|error| error.to_string())
+            .and_then(|meta| {
+                if meta.len() > MAX_CRS_BYTES {
+                    Err(format!("larger than {MAX_CRS_BYTES} bytes"))
+                } else {
+                    std::fs::read_to_string(&full).map_err(|error| error.to_string())
+                }
+            });
+        let text = match readable {
+            Ok(text) => text,
+            Err(message) => {
+                self.error(
+                    location,
+                    format!("cannot read CRS report `{relative}`: {message}"),
+                );
+                return None;
+            }
+        };
+        let program = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|mut report| report.get_mut("program").map(Value::take))
+            .and_then(|program| {
+                serde_json::from_value::<arkgate_engine::crs::Program>(program).ok()
+            });
+        let Some(program) = program else {
+            self.error(
+                location,
+                format!("`{relative}` is not a report written by `arkgate import-crs`"),
+            );
+            return None;
+        };
+        if let Err(error) = program.clone().prepare() {
+            self.error(
+                location,
+                format!("CRS program in `{relative}` is rejected: {error}"),
+            );
+            return None;
+        }
+        Some(program)
     }
 
     fn route_path(&mut self, path: &str, location: &str) {

@@ -83,6 +83,9 @@ pub struct Decision {
     pub shadow_reasons: Vec<ReasonCode>,
     /// Identifiers of rules and limits that matched, enforced or shadow.
     pub matched: Vec<String>,
+    /// The CRS anomaly score, when the route ran the CRS program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<u32>,
 }
 
 impl Decision {
@@ -94,6 +97,7 @@ impl Decision {
             reasons: Vec::new(),
             shadow_reasons: Vec::new(),
             matched: Vec::new(),
+            score: None,
         }
     }
 

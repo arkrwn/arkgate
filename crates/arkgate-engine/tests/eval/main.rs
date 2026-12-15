@@ -76,6 +76,8 @@ impl Request {
                 (Some((content_type, data)), false) => BodyView::Bytes { content_type, data },
                 (None, false) => BodyView::Absent,
             },
+            protocol: "HTTP/1.1",
+            raw_query: None,
         }
     }
 }
@@ -141,6 +143,7 @@ fn route(id: &str, method: &str, path: PathMatch) -> Route {
         body: None,
         rules: Vec::new(),
         rate_limits: Vec::new(),
+        crs: None,
     }
 }
 
@@ -151,6 +154,7 @@ fn policy() -> CompiledPolicy {
         routes: Vec::new(),
         rules: Vec::new(),
         exceptions: Vec::new(),
+        crs: None,
     }
 }
 

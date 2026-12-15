@@ -24,6 +24,12 @@ pub struct Inspection {
     permit: OnceLock<SemaphorePermit<'static>>,
 }
 
+/// How much of a request body is read before the engine runs.
+struct Buffering {
+    max_bytes: u64,
+    max_inspect_ms: u32,
+}
+
 fn local(status: u16, reason: &str, route: Option<String>) -> Decision {
     let mut decision = Decision::allow(route);
     decision.action = Action::Block { status };
@@ -93,8 +99,18 @@ impl Adapter for Inspection {
             return Ok(Decision::allow(id));
         }
         let fail = route.map_or(FailPolicy::FailClosed, |r| r.on_engine_error);
-        let policy = route.and_then(|r| r.body.as_ref());
-        let deadline = policy.map(|p| Duration::from_millis(p.max_inspect_ms.into()));
+        // A route buffers the body for its body policy or for the CRS program.
+        let policy = route.and_then(|r| {
+            let body = r.body.as_ref().map(|p| (p.max_bytes, p.max_inspect_ms));
+            body.or(r.crs.as_ref().map(|c| (c.max_bytes, c.max_inspect_ms)))
+        });
+        let policy = policy.map(|(max_bytes, max_inspect_ms)| Buffering {
+            max_bytes,
+            max_inspect_ms,
+        });
+        let deadline = policy
+            .as_ref()
+            .map(|p| Duration::from_millis(p.max_inspect_ms.into()));
         let mut oversize = false;
         let mut timed_out = false;
         if let Some(p) = policy {
@@ -186,6 +202,13 @@ impl Adapter for Inspection {
             host: &target.host,
             path: &target.path,
             raw_path: req.uri.path(),
+            raw_query: req.uri.query(),
+            protocol: match req.version {
+                pingora::http::Version::HTTP_10 => "HTTP/1.0",
+                pingora::http::Version::HTTP_2 => "HTTP/2.0",
+                pingora::http::Version::HTTP_3 => "HTTP/3.0",
+                _ => "HTTP/1.1",
+            },
             headers: &headers,
             query: &target.query,
             body,

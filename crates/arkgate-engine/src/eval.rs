@@ -22,6 +22,70 @@ pub const REASON_BODY_CONTENT_TYPE: &str = "BODY_CONTENT_TYPE";
 /// Reason recorded when a body violates the route schema.
 pub const REASON_BODY_SCHEMA: &str = "BODY_SCHEMA";
 
+/// Runs the imported CRS program on a request and records the outcome.
+///
+/// A shadow route records what would have happened and changes nothing.
+fn apply_crs(
+    program: &crate::crs::Prepared,
+    settings: &ir::CrsRoute,
+    request: &RequestView<'_>,
+    decision: &mut Decision,
+) {
+    let mut target = request.raw_path.as_bytes().to_vec();
+    if let Some(query) = request.raw_query {
+        target.push(b'?');
+        target.extend_from_slice(query.as_bytes());
+    }
+    let headers: Vec<(String, Vec<u8>)> = request
+        .headers
+        .iter()
+        .map(|(name, value)| (name.clone(), value.as_bytes().to_vec()))
+        .collect();
+    let (body, oversize) = match request.body {
+        BodyView::Bytes { data, .. } => (Some(data), false),
+        BodyView::Absent => (None, false),
+        BodyView::Oversize => (None, true),
+    };
+    let tx = crate::crs::Transaction::request(
+        request.method,
+        &target,
+        request.protocol,
+        &headers,
+        body,
+        crate::xml::Limits::default(),
+    );
+    let score = program.evaluate(&tx);
+    decision.score = Some(score.points);
+    decision
+        .matched
+        .extend(score.matched.iter().map(|id| format!("crs-{id}")));
+    let enforce = settings.mode == Mode::Enforce;
+    let record = |code: &'static str, status: u16, decision: &mut Decision| {
+        let reason = reason_code(code);
+        if enforce && !decision.stops_request() {
+            decision.action = Action::Block { status };
+            decision.reasons.push(reason);
+        } else if !enforce {
+            decision.shadow_reasons.push(reason);
+        }
+    };
+    if score.blocked {
+        record(REASON_CRS_SCORE, STATUS_CRS, decision);
+    }
+    if (oversize || tx.incomplete().is_some())
+        && let ir::BodyFailure::Block { status } = settings.on_incomplete
+    {
+        record(REASON_CRS_INCOMPLETE, status, decision);
+    }
+}
+
+/// Reason recorded when the CRS anomaly score reaches the request threshold.
+pub const REASON_CRS_SCORE: &str = "CRS_ANOMALY_SCORE";
+/// Reason recorded when the CRS program could not inspect the whole request.
+pub const REASON_CRS_INCOMPLETE: &str = "CRS_INCOMPLETE";
+/// Status returned when the CRS anomaly score reaches the request threshold.
+pub const STATUS_CRS: u16 = 403;
+
 /// Status returned when the media type differs from the one the route declares.
 pub const STATUS_CONTENT_TYPE: u16 = 415;
 /// Status returned when a body violates the route schema.
@@ -31,13 +95,23 @@ pub const STATUS_SCHEMA: u16 = 400;
 ///
 /// Building an engine compiles every pattern once. Evaluation takes `&self`,
 /// allocates as little as possible, and never blocks.
-#[derive(Debug)]
 pub struct Engine {
     policy: CompiledPolicy,
     rules: Vec<Rule>,
     routes: Vec<Route>,
     /// Exceptions grouped by the rule they apply to.
     exceptions: HashMap<String, Vec<Exception>>,
+    crs: Option<crate::crs::Prepared>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("routes", &self.routes.len())
+            .field("rules", &self.rules.len())
+            .field("crs", &self.crs.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -134,11 +208,20 @@ impl Engine {
                     expires_at: exception.expires_at,
                 });
         }
+        let uses_crs = policy.routes.iter().any(|route| route.crs.is_some());
+        let crs = match policy.crs.clone() {
+            Some(program) => Some(program.prepare()?),
+            None if uses_crs => {
+                return Err(EngineError::Rejected("route uses CRS without a program"));
+            }
+            None => None,
+        };
         Ok(Self {
             policy,
             rules,
             routes,
             exceptions,
+            crs,
         })
     }
 
@@ -224,7 +307,12 @@ impl Engine {
             }
         }
 
-        self.apply_rules(&prepared.rules, &ctx, now, &mut decision);
+        if self.apply_rules(&prepared.rules, &ctx, now, &mut decision) {
+            return Ok(decision);
+        }
+        if let (Some(program), Some(settings)) = (&self.crs, &route.crs) {
+            apply_crs(program, settings, request, &mut decision);
+        }
         Ok(decision)
     }
 

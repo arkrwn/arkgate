@@ -10,6 +10,7 @@ No release yet.
 
 ### Added
 
+- Imported CRS rules enforced per route on requests, in enforce or shadow mode, with the anomaly score and matched rule numbers in the audit record
 - SQL injection and XSS tokenizers ported from libinjection 4.0.3 to Rust, verified with the upstream corpus and used by `@detectSQLi` and `@detectXSS`
 - Offline differential against Coraza 3.8.1 on every CRS fixture message, and evaluation of response fixtures, in the CI inventory
 - Strict bounded `multipart/form-data` parsing for CRS upload rules, with file names, part headers and fields exposed to rules

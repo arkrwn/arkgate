@@ -45,10 +45,11 @@ pub fn run(policy: &CompiledPolicy, tests: &[TestCase], now: u64) -> Result<(), 
 
 fn run_one(engine: &Engine, test: &TestCase, now: u64) -> Result<(), String> {
     let request = &test.request;
-    let (raw_path, raw_query) = request
-        .path
-        .split_once('?')
-        .unwrap_or((request.path.as_str(), ""));
+    let (raw_path, sent_query) = match request.path.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (request.path.as_str(), None),
+    };
+    let raw_query = sent_query.unwrap_or("");
     let path =
         normalize::path(raw_path).map_err(|error| format!("invalid request path: {error}"))?;
     let query =
@@ -83,6 +84,8 @@ fn run_one(engine: &Engine, test: &TestCase, now: u64) -> Result<(), String> {
         host: request.host.as_deref().unwrap_or(""),
         path: &path,
         raw_path,
+        raw_query: sent_query,
+        protocol: "HTTP/1.1",
         query: &query,
         headers: &headers,
         client: ClientIdentity {

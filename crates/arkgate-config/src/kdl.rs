@@ -59,6 +59,9 @@ pub fn to_string(policy: &Policy) -> Result<String, ConfigError> {
         }
         nodes.push(trust);
     }
+    if let Some(path) = &policy.crs {
+        nodes.push(leaf("crs", text(path)));
+    }
     nodes.extend(policy.routes.iter().map(write_route));
     nodes.extend(policy.rules.iter().map(write_rule));
     nodes.extend(policy.exceptions.iter().map(write_exception));
@@ -180,6 +183,20 @@ fn write_route(route: &Route) -> KdlNode {
     );
     if let Some(body) = &route.body {
         push_child(&mut node, write_body(body));
+    }
+    if let Some(crs) = &route.crs {
+        let mut child = KdlNode::new("crs");
+        write_mode(&mut child, crs.mode);
+        push_child(&mut child, leaf("max-bytes", int(crs.max_bytes)));
+        push_child(
+            &mut child,
+            leaf("max-inspect-time", text(&crs.max_inspect_time)),
+        );
+        push_child(
+            &mut child,
+            write_body_failure("on-incomplete", crs.on_incomplete),
+        );
+        push_child(&mut node, child);
     }
     for rule in &route.rules {
         push_child(&mut node, write_rule(rule));
@@ -741,6 +758,12 @@ impl Reader<'_> {
                         }
                     }
                 }
+                "crs" => {
+                    if policy.crs.is_some() {
+                        return self.at_node(node, "`crs` is set more than once");
+                    }
+                    policy.crs = Some(self.single_string(node)?);
+                }
                 "route" => policy.routes.push(self.route(node)?),
                 "rule" => policy.rules.push(self.rule(node)?),
                 "exception" => policy.exceptions.push(self.exception(node)?),
@@ -825,8 +848,13 @@ impl Reader<'_> {
         let id = self.string(entries.args[0])?;
         let (mut matcher, mut upstream, mut on_engine_error, mut body) = (None, None, None, None);
         let (mut rules, mut rate_limits) = (Vec::new(), Vec::new());
+        let mut crs = None;
         for child in self.children(node)? {
             match child.name().value() {
+                "crs" => {
+                    let value = self.crs(child)?;
+                    self.set_once(&mut crs, child, value)?;
+                }
                 "match" => {
                     let value = self.route_match(child)?;
                     self.set_once(&mut matcher, child, value)?;
@@ -867,6 +895,38 @@ impl Reader<'_> {
             body,
             rules,
             rate_limits,
+            crs,
+        })
+    }
+
+    fn crs(&self, node: &KdlNode) -> Res<Crs> {
+        let entries = self.entries(node, 0, 0, &["mode"])?;
+        let mode = self.mode(&entries)?;
+        let (mut max_bytes, mut max_inspect_time, mut on_incomplete) = (None, None, None);
+        for child in self.children(node)? {
+            match child.name().value() {
+                "max-bytes" => {
+                    let entries = self.entries(child, 1, 1, &[])?;
+                    self.no_children(child)?;
+                    let value = self.integer::<u64>(entries.args[0])?;
+                    self.set_once(&mut max_bytes, child, value)?;
+                }
+                "max-inspect-time" => {
+                    let value = self.single_string(child)?;
+                    self.set_once(&mut max_inspect_time, child, value)?;
+                }
+                "on-incomplete" => {
+                    let value = self.body_failure(child)?;
+                    self.set_once(&mut on_incomplete, child, value)?;
+                }
+                _ => return self.unknown(child, "crs"),
+            }
+        }
+        Ok(Crs {
+            mode,
+            max_bytes: self.require(max_bytes, node, "max-bytes")?,
+            max_inspect_time: self.require(max_inspect_time, node, "max-inspect-time")?,
+            on_incomplete: self.require(on_incomplete, node, "on-incomplete")?,
         })
     }
 
@@ -1572,6 +1632,61 @@ mod tests {
 
         let text = to_string(&policy).unwrap();
         assert_eq!(from_str(&text), Ok(policy), "{text}");
+    }
+
+    #[test]
+    fn crs_settings_round_trip_in_every_format() {
+        let text = r#"schema-version 1
+crs "crs/report.json"
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    crs mode="shadow" {
+        max-bytes 4096
+        max-inspect-time "20ms"
+        on-incomplete "pass"
+    }
+}
+route "strict" {
+    match path="/x"
+    upstream "app"
+    on-engine-error "fail-open"
+    crs {
+        max-bytes 1
+        max-inspect-time "1s"
+        on-incomplete "block" status=400
+    }
+}
+"#;
+        let policy = from_str(text).unwrap();
+        assert_eq!(policy.crs.as_deref(), Some("crs/report.json"));
+        let crs = policy.routes[0].crs.as_ref().unwrap();
+        assert_eq!((crs.mode, crs.max_bytes), (Mode::Shadow, 4096));
+        assert_eq!(crs.on_incomplete, BodyFailure::Pass);
+        assert_eq!(policy.routes[1].crs.as_ref().unwrap().mode, Mode::Enforce);
+        assert_eq!(from_str(&to_string(&policy).unwrap()), Ok(policy.clone()));
+        let json = serde_json::to_string(&policy).unwrap();
+        assert_eq!(serde_json::from_str::<Policy>(&json).unwrap(), policy);
+        let toml = toml::to_string(&policy).unwrap();
+        assert_eq!(toml::from_str::<Policy>(&toml).unwrap(), policy);
+
+        for (broken, fragment) in [
+            (text.replace("max-bytes 4096", ""), "max-bytes"),
+            (
+                text.replace("on-incomplete \"pass\"", "on-incomplete \"drop\""),
+                "expected",
+            ),
+            (
+                text.replace("max-bytes 1\n", "max-bytes 1\n        extra 1\n"),
+                "extra",
+            ),
+            (format!("{text}crs \"again.json\"\n"), "more than once"),
+            (text.replace("mode=\"shadow\"", "mode=\"off\""), "expected"),
+        ] {
+            let (message, _, _) = error_of(&broken);
+            assert!(message.contains(fragment), "{message}");
+        }
     }
 
     #[test]

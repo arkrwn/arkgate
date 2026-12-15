@@ -64,6 +64,7 @@ fn route(id: &str) -> Route {
         body: Some(body()),
         rules: Vec::new(),
         rate_limits: Vec::new(),
+        crs: None,
     }
 }
 
@@ -698,5 +699,74 @@ fn invalid_or_ambiguous_lists_fail() {
         format!("{NAMED}cidr-list \"edges\" \"192.0.2.1\"\n"),
     ] {
         assert!(!problems(&from_str(&bad).unwrap()).is_empty());
+    }
+}
+
+fn crs() -> Crs {
+    Crs {
+        mode: Mode::Shadow,
+        max_bytes: 4096,
+        max_inspect_time: "20ms".into(),
+        on_incomplete: BodyFailure::Block { status: 400 },
+    }
+}
+
+#[test]
+fn crs_report_is_compiled_into_the_policy() {
+    let mut p = policy();
+    p.crs = Some("crs-report.json".into());
+    p.routes[0].body = None;
+    p.routes[0].crs = Some(crs());
+    let compiled = compile(&p, &fixtures()).unwrap();
+    assert_eq!(compiled.crs.as_ref().unwrap().rules.len(), 1);
+    let route = compiled.routes[0].crs.as_ref().unwrap();
+    assert_eq!(route.mode, arkgate_engine::Mode::Shadow);
+    assert_eq!((route.max_bytes, route.max_inspect_ms), (4096, 20));
+    assert_eq!(route.on_incomplete, ir::BodyFailure::Block { status: 400 });
+    // The program is part of the hash.
+    let mut without = p.clone();
+    without.crs = None;
+    without.routes[0].crs = None;
+    let plain = compile(&without, &fixtures()).unwrap();
+    assert_ne!(
+        policy_hash(&compiled).unwrap(),
+        policy_hash(&plain).unwrap()
+    );
+    arkgate_engine::Engine::new(compiled).unwrap();
+}
+
+#[test]
+fn crs_settings_are_validated() {
+    let mut p = policy();
+    p.routes[0].body = None;
+    p.routes[0].crs = Some(crs());
+    let id = p.routes[0].id.clone();
+    let at = |part: &str| format!("routes[{id}].crs{part}");
+    assert_problem(&p, &at(""), "no top level `crs` program");
+
+    p.crs = Some("crs-report.json".into());
+    p.routes[0].body = Some(body());
+    assert_problem(&p, &at(""), "cannot be set on the same route");
+    p.routes[0].body = None;
+
+    p.routes[0].crs.as_mut().unwrap().max_bytes = 0;
+    assert_problem(&p, &at(".max-bytes"), "must be positive");
+    p.routes[0].crs.as_mut().unwrap().max_bytes = 1;
+    p.routes[0].crs.as_mut().unwrap().max_inspect_time = "soon".into();
+    assert!(
+        problems(&p)
+            .iter()
+            .any(|line| line.starts_with(&at(".max-inspect-time")))
+    );
+    p.routes[0].crs = Some(crs());
+
+    for (path, fragment) in [
+        ("../crs-report.json", "must be relative and stay inside"),
+        ("missing.json", "cannot read CRS report"),
+        ("crs-broken.json", "not a report written by"),
+        ("search.json", "not a report written by"),
+    ] {
+        p.crs = Some(path.into());
+        assert_problem(&p, "crs", fragment);
     }
 }
