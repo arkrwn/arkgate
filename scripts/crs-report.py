@@ -1,4 +1,5 @@
 """Measure offline rule coverage. Never replay fixture destinations."""
+import base64
 import collections
 import json
 import pathlib
@@ -75,6 +76,22 @@ def build(request):
             headers, data or None], None
 
 
+def reflect(built):
+    """Return the response that the fixture backend builds from a request."""
+    _, uri, _, _, data = built
+    if uri != "/reflect":
+        return None, "requires a backend other than the reflector"
+    try:
+        spec = json.loads(data or "")
+        body = spec.get("body")
+        if "encodedBody" in spec:
+            body = base64.b64decode(spec["encodedBody"]).decode()
+        headers = [[str(k), str(v)] for k, v in spec.get("headers", {}).items()]
+        return [int(spec.get("status", 200)), headers, body], None
+    except (ValueError, AttributeError, UnicodeDecodeError):
+        return None, "unreadable reflector instruction"
+
+
 def evaluate(case, test):
     rid = case["rule"]
     if case["pl"] is None:
@@ -84,8 +101,6 @@ def evaluate(case, test):
     if rid not in rules:
         outcome = entries.get(rid, {}).get("outcome", {})
         return outcome.get("reason") or outcome.get("effect") or "no translation"
-    if case["direction"] != "request":
-        return "response adapter pending"
     stages = test.get("stages", [])
     if len(stages) != 1:
         return "requires stateful sequence"
@@ -104,6 +119,8 @@ def evaluate(case, test):
                        "data", "autocomplete_headers"}:
         return "requires transport or encoded input"
     built, reason = build(request)
+    if not reason and case["direction"] == "response":
+        built, reason = reflect(built)
     if reason:
         return reason
     inputs.append(json.dumps(built))
@@ -152,6 +169,8 @@ for case in cases:
 request = [c for c in cases if c["direction"] == "request" and c["pl"] == 1]
 passed = sum(c["status"] == "passed" for c in request)
 failed = sum(c["status"] == "failed" for c in request)
+response = [c for c in cases if c["direction"] == "response" and c["pl"] == 1]
+answered = sum(c["status"] == "passed" for c in response)
 reasons = collections.Counter(c["reason"] for c in request if c["status"] != "passed")
 unknown = sum(c["pl"] is None for c in cases)
 if not request or sum(t.total() for t in totals.values()) != len(cases):
@@ -161,6 +180,8 @@ summary = [
     "",
     f"PL1 request cases passed: {passed}/{len(request)} ({passed/len(request):.2%}).",
     f"PL1 request cases failed: {failed}. Skipped: {len(request) - passed - failed}.",
+    f"PL1 response cases passed: {answered}/{len(response)}. "
+    f"Failed: {sum(c['status'] == 'failed' for c in response)}.",
     f"Unclassified cases: {unknown}. Total cases: {len(cases)}.",
     f"Files without YAML documents: {len(empty_files)}. See empty-files.json.",
     "The import uses the fixture setup, which inspects XML attribute values.",
@@ -173,7 +194,8 @@ summary = [
 for (family, phase, pl), counts in sorted(totals.items(), key=lambda item: str(item[0])):
     summary.append(f"| {family} | {phase} | {pl} | {counts['passed']} | "
                    f"{counts['failed']} | {counts['skipped']} |")
-summary += ["", "## PL1 request cases that did not pass", "", "| Reason | Cases |", "| --- | --- |"]
+summary += ["", "## PL1 cases that did not pass", "", "| Reason | Cases |", "| --- | --- |"]
+reasons.update(c["reason"] for c in response if c["status"] != "passed")
 summary += [f"| {reason} | {count} |" for reason, count in reasons.most_common()]
 (reports / "summary.md").write_text("\n".join(summary) + "\n")
-print(*summary[:6], sep="\n")
+print(*summary[:7], sep="\n")
