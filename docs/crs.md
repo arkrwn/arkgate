@@ -134,3 +134,19 @@ skipped. A request that was not fully inspected can
 confirm a match. It cannot confirm the absence of one. PL comes from the
 rule tag. Cases without a known PL are reported separately and keep the
 gate incomplete.
+
+## Differential against Coraza
+
+The same job builds a [small adapter](../tools/coraza-diff/main.go) around
+Coraza 3.8.1 and loads the same pinned rules with the setup of the
+official regression suite, in detection only mode. Both engines evaluate
+the same messages offline. A message counts as the same when both report
+the same set of translated rules, not only the rule under test. The
+summary lists the counts and every rule that only one side matched, and
+`differential.json` in the artifact holds each differing message.
+
+The job fails when a case fails or when the two engines differ.
+
+The comparison covers the fixture messages only. It says nothing about
+traffic that the fixtures do not contain, about rules that were not
+translated, or about performance.

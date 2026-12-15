@@ -130,7 +130,7 @@ impl Transaction {
     /// The body is interpreted by its declared media type. Form bodies fill
     /// the argument collections, JSON bodies become arguments named by their
     /// path under `json`, and XML bodies fill the two XML collections. Any
-    /// other body is exposed as raw bytes only.
+    /// other body is exposed as raw bytes and also read as form pairs.
     pub fn request(
         method: &str,
         uri: &[u8],
@@ -253,7 +253,13 @@ impl Transaction {
                     Err(_) => self.incomplete = Some("unparseable JSON body"),
                 }
             }
-            _ => self.body = Some(body.to_vec()),
+            // A body of any other type is read as form pairs too. This is what
+            // the reference engine does once the raw body is forced.
+            _ => {
+                self.processor = "URLENCODED";
+                self.args_post = form_pairs(body);
+                self.body = Some(body.to_vec());
+            }
         }
     }
 
@@ -492,6 +498,12 @@ mod tests {
         assert_eq!(values(&tx, Variable::RequestBody), ["raw <x>"]);
         let tx = request("/", &[], Some("raw"));
         assert_eq!(values(&tx, Variable::RequestBody), ["raw"]);
+        assert_eq!(values(&tx, Variable::ReqbodyProcessor), ["URLENCODED"]);
+        assert_eq!(
+            collect(&tx, Variable::Args),
+            [("raw".to_string(), String::new())]
+        );
+        let tx = request("/", &[("Content-Type", "text/plain")], None);
         assert_eq!(values(&tx, Variable::ReqbodyProcessor), [""]);
         let tx = request("/", &[("Content-Type", "application/json")], None);
         assert_eq!(values(&tx, Variable::ReqbodyProcessor), ["JSON"]);

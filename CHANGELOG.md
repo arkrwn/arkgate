@@ -10,6 +10,7 @@ No release yet.
 
 ### Added
 
+- Offline differential against Coraza 3.8.1 on every CRS fixture message, and evaluation of response fixtures, in the CI inventory
 - Strict bounded `multipart/form-data` parsing for CRS upload rules, with file names, part headers and fields exposed to rules
 - CRS chains that read matched values, captures, setup defaults and request headers, with rules evaluated in phase order
 - CRS import of mixed target rules, chains, phrase files and control rules that skip rules or remove targets, with an opt-in for XML attribute inspection

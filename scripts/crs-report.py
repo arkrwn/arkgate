@@ -2,6 +2,7 @@
 import base64
 import collections
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -27,6 +28,7 @@ for path in sorted(pathlib.Path("corpus/rules").glob("*.conf")):
 empty_files = []
 cases = []
 pending = []
+CORAZA = "target/coraza-diff"
 BODY_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 inputs = [json.dumps(imported["program"])]
 
@@ -147,8 +149,31 @@ for path in sorted(root.rglob("*.y*ml")):
 result = subprocess.run(["target/debug/examples/crs-eval"],
                         input="\n".join(inputs) + "\n", text=True,
                         capture_output=True, check=True)
-for (case, expected), line in zip(pending, result.stdout.splitlines(), strict=True):
+# The reference engine evaluates the same messages when its adapter was built.
+reference = [None] * len(pending)
+if pathlib.Path(CORAZA).exists():
+    other = subprocess.run([CORAZA, "corpus"], input="\n".join(inputs[1:]) + "\n",
+                           text=True, capture_output=True, check=True)
+    reference = [json.loads(line) for line in other.stdout.splitlines()]
+translated = set(rules)
+differences = []
+agreement = collections.Counter()
+for (case, expected), line, theirs in zip(pending, result.stdout.splitlines(), reference,
+                                          strict=True):
     outcome = json.loads(line)
+    if theirs is not None:
+        ours = translated & set(outcome["matched"])
+        found = translated & set(theirs["matched"])
+        case["reference"] = case["rule"] in found
+        if theirs["error"] or outcome["incomplete"]:
+            agreement["not compared"] += 1
+        elif ours == found:
+            agreement["same"] += 1
+        else:
+            agreement["different"] += 1
+            differences.append(dict(file=case["file"], index=case["index"],
+                                    rule=case["rule"], only_arkgate=sorted(ours - found),
+                                    only_reference=sorted(found - ours)))
     matched = case["rule"] in outcome["matched"]
     if outcome["incomplete"] and not (matched and expected):
         # A request that was not fully inspected cannot prove a clean result.
@@ -197,5 +222,34 @@ for (family, phase, pl), counts in sorted(totals.items(), key=lambda item: str(i
 summary += ["", "## PL1 cases that did not pass", "", "| Reason | Cases |", "| --- | --- |"]
 reasons.update(c["reason"] for c in response if c["status"] != "passed")
 summary += [f"| {reason} | {count} |" for reason, count in reasons.most_common()]
+(reports / "differential.json").write_text(json.dumps(differences, indent=2))
+if agreement:
+    by_rule = collections.Counter()
+    for item in differences:
+        by_rule.update(("Arkgate only", rule) for rule in item["only_arkgate"])
+        by_rule.update(("Coraza only", rule) for rule in item["only_reference"])
+    compared = agreement["same"] + agreement["different"]
+    agree = sum(1 for case, _ in pending if case.get("reference") is not None
+                and case["status"] != "skipped"
+                and (case["status"] == "passed") == (case["reference"] == _))
+    summary += [
+        "", "## Differential against Coraza", "",
+        "Both engines evaluate the same messages offline with the same pinned rules.",
+        "A message counts as the same when both report the same set of translated rules.",
+        "",
+        f"Messages compared: {compared}. Same: {agreement['same']}. "
+        f"Different: {agreement['different']}. Not compared: {agreement['not compared']}.",
+        f"Cases where both engines agree with each other on the rule under test: {agree}.",
+        f"Cases where Coraza meets the fixture expectation: "
+        f"{sum(1 for case, want in pending if case.get('reference') == want)}/{len(pending)}.",
+        "", "| Side | Rule | Messages |", "| --- | --- | --- |",
+    ]
+    summary += [f"| {side} | {rule} | {count} |" for (side, rule), count in by_rule.most_common(40)]
+else:
+    summary += ["", "## Differential against Coraza", "", "Not run. The reference adapter was not built."]
 (reports / "summary.md").write_text("\n".join(summary) + "\n")
 print(*summary[:7], sep="\n")
+broken = sum(c["status"] == "failed" for c in cases)
+if os.environ.get("CRS_STRICT") and (broken or agreement["different"] or not agreement):
+    raise SystemExit(f"{broken} failed cases, {agreement['different']} differences, "
+                     f"reference compared: {bool(agreement)}")

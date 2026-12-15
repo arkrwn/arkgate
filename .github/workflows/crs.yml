@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/crs.yml'
       - 'scripts/crs-report.py'
+      - 'tools/coraza-diff/**'
       - 'crates/**'
       - 'Cargo.lock'
   workflow_dispatch:
@@ -31,7 +32,10 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install --only-binary=:all: PyYAML==6.0.3
           cargo build --locked -p arkgate-cli --bins --example crs-eval
+          (cd tools/coraza-diff && go build -o ../../target/coraza-diff .)
       - name: Inventory and evaluate fixtures without network requests
+        env:
+          CRS_STRICT: '1'
         run: |
           mkdir reports
           git -C corpus rev-parse HEAD > reports/revision.txt
