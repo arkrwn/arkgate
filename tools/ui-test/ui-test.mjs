@@ -504,8 +504,14 @@ async function main() {
       await page.fill("#summary", "Enforce the deny rule");
       const savedDraft = await page.js(`sessionStorage.getItem("arkgate:draft")`);
       assert(savedDraft && savedDraft.includes("Enforce the deny rule"), "the draft was not saved to sessionStorage");
+      // Without a real click Chrome refuses the question before leaving the page.
+      for (const type of ["mousePressed", "mouseReleased"]) {
+        await page.send("Input.dispatchMouseEvent", { type, x: 5, y: 5, button: "left", clickCount: 1 });
+      }
+      // The mark goes away with the old page, which shows the same text.
+      await page.js(`window.beforeReload = true`);
       await page.send("Page.reload", {});
-      await page.waitFor("the restored editor", `document.getElementById("summary")?.value === "Enforce the deny rule"`);
+      await page.waitFor("the restored editor", `!window.beforeReload && document.getElementById("summary")?.value === "Enforce the deny rule"`);
       const restoredText = await page.js(`document.getElementById("policy-text").value`);
       assert(restoredText === next, "the policy draft text was not restored after reload");
       await page.click("Policy", "nav a");
@@ -551,7 +557,7 @@ async function main() {
       const policyControls = await page.js(`[...document.querySelectorAll("main button, main a.button")].map((one) => one.textContent.trim())`);
       assert(!policyControls.some((label) => label.startsWith("Change the policy")), `the viewer sees: ${policyControls.join(", ")}`);
       await page.click("Changes", "nav a");
-      await page.waitFor("the changes page", `location.hash === "#/changes" && document.body.innerText.includes("Enforce the deny rule")`);
+      await page.waitFor("the changes page", `document.querySelector("main tbody a")?.textContent.includes("Enforce the deny rule")`);
       const listControls = await page.js(`[...document.querySelectorAll("main button, main a.button")].map((one) => one.textContent.trim())`);
       assert(listControls.length === 0, `the viewer sees: ${listControls.join(", ")}`);
       await page.click("Enforce the deny rule", "main tbody a");
@@ -565,7 +571,7 @@ async function main() {
       await signOut(page);
       await signIn(page, "approver", passwords.approver);
       await page.click("Changes", "nav a");
-      await page.waitFor("the changes page", `location.hash === "#/changes" && document.body.innerText.includes("Enforce the deny rule")`);
+      await page.waitFor("the changes page", `document.querySelector("main tbody a")?.textContent.includes("Enforce the deny rule")`);
       await page.click("Enforce the deny rule", "main tbody a");
       await page.waitFor("the approve button", `[...document.querySelectorAll("button")].some((one) => one.textContent.trim().startsWith("Approve and activate version 2"))`);
       await page.click("Approve and activate version 2", "button");
