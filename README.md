@@ -50,7 +50,7 @@ python3 testkit/test.py -target 127.0.0.1 -port 18080
 This starts a proxy with the rules of the OWASP Core Rule Set in front of a
 small sample application, and the web UI. Everything listens on loopback only.
 
-- **Web UI:** `https://localhost/`. The second to last command shows the
+- **Web UI:** `https://localhost/`. The `logs accounts` command shows the
   accounts and their random passwords. The certificate is self-signed, so the
   browser warns. If port 443 is in use, start with `ARKGATE_ADMIN_PORT=9443`
   in front of `docker compose` and open that port.
