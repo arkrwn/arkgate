@@ -23,6 +23,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A connection that nobody uses is closed after this time. Firewalls and load
+/// balancers on the way drop idle connections without a word, often after a few
+/// minutes, and the next request on such a connection would fail.
+const UPSTREAM_IDLE: Duration = Duration::from_secs(60);
+
+fn plain_peer(addr: SocketAddr) -> HttpPeer {
+    let mut peer = HttpPeer::new(addr, false, String::new());
+    peer.options.connection_timeout = Some(Duration::from_secs(3));
+    peer.options.read_timeout = Some(Duration::from_secs(30));
+    peer.options.idle_timeout = Some(UPSTREAM_IDLE);
+    peer
+}
+
 struct Proxy {
     config: Arc<Config>,
     listener: Listener,
@@ -72,9 +85,7 @@ impl Proxy {
         use arkgate_engine::eval::{REASON_CRS_RESPONSE_INCOMPLETE, REASON_CRS_RESPONSE_SCORE};
         use arkgate_engine::{Mode, ir::BodyFailure};
         let enforce = settings.mode == Mode::Enforce;
-        let mut peer = HttpPeer::new(addr, false, String::new());
-        peer.options.connection_timeout = Some(Duration::from_secs(3));
-        peer.options.read_timeout = Some(Duration::from_secs(30));
+        let peer = plain_peer(addr);
         let (mut upstream, _) = self.connector.get_http_session(&peer).await?;
         let mut request = s.req_header().clone();
         let body = s.get_retry_buffer().filter(|body| !body.is_empty());
@@ -151,7 +162,7 @@ impl Proxy {
         let done = upstream.response_done();
         if done {
             self.connector
-                .release_http_session(upstream, &peer, Some(Duration::from_secs(60)))
+                .release_http_session(upstream, &peer, Some(UPSTREAM_IDLE))
                 .await;
         }
         let status = header.status.as_u16();
@@ -359,10 +370,7 @@ impl ProxyHttp for Proxy {
         let Some(addr) = ctx.authorized else {
             return Error::e_explain(ErrorType::HTTPStatus(403), "no forwarding decision");
         };
-        let mut peer = HttpPeer::new(addr, false, String::new());
-        peer.options.connection_timeout = Some(Duration::from_secs(3));
-        peer.options.read_timeout = Some(Duration::from_secs(30));
-        Ok(Box::new(peer))
+        Ok(Box::new(plain_peer(addr)))
     }
 
     async fn fail_to_proxy(&self, s: &mut Session, _: &Error, ctx: &mut Context) -> FailToProxy {
