@@ -1,0 +1,69 @@
+schema-version 1
+
+// The imported OWASP Core Rule Set, on every route.
+crs "crs.json" {
+    max-bytes 32768
+    max-inspect-time "1000ms"
+    on-incomplete "block" status=400
+}
+
+route "login" {
+    match path="/login"
+    upstream "app"
+    on-engine-error "fail-closed"
+    rate-limit "per-client" {
+        key "client-ip"
+        limit 5 per="1m" burst=3
+        scope "local"
+        on-store-error "local"
+        action "block" status=429 reason="LOGIN_LIMIT"
+    }
+}
+
+route "orders" {
+    match method="POST" path="/orders"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 4096
+        max-inspect-time "1000ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+    rule "quantity" {
+        when { json "/quantity" gt=100 }
+        action "block" status=422 reason="ORDER_TOO_LARGE"
+    }
+}
+
+route "local" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    rule "deny" {
+        when { path exact="/deny" }
+        action "block" status=403 reason="LOCAL_DENY"
+    }
+    rule "watch" mode="shadow" {
+        when { path exact="/watch" }
+        action "block" status=403 reason="LOCAL_SHADOW"
+    }
+    rule "respond" {
+        when { path exact="/reply" }
+        action "respond" status=429 body="slow" reason="LOCAL_REPLY"
+    }
+    rule "divert" {
+        when { path exact="/trap" }
+        action "divert" to="decoy" strip-credentials=#true reason="LOCAL_DIVERT"
+    }
+}
+
+test "block locally" {
+    request method="GET" path="/deny" host="example.com" ip="192.0.2.1"
+    expect "block" reason="LOCAL_DENY"
+}
+
+test "a large order is refused" {
+    request method="POST" path="/orders" body="{\"quantity\":5000}"
+    expect "block" reason="ORDER_TOO_LARGE"
+}

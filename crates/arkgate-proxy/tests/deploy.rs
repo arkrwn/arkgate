@@ -10,7 +10,7 @@ fn deploy(file: &str) -> std::path::PathBuf {
 
 #[test]
 fn compose_process_files_load() {
-    for file in ["compose/config/arkgate.kdl", "compose/prod/arkgate.kdl"] {
+    for file in ["compose/dev/arkgate.kdl", "compose/prod/arkgate.kdl"] {
         let config = Config::load(&deploy(file)).unwrap_or_else(|error| panic!("{file}: {error}"));
         assert!(!config.listeners.is_empty(), "{file}");
     }

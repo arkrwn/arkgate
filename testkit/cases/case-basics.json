@@ -1,0 +1,55 @@
+{
+  "about": "Plain traffic and the four example rules of the dev policy",
+  "steps": [
+    {
+      "name": "a plain request reaches the application",
+      "request": {
+        "path": "/"
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "a rule blocks a path",
+      "request": {
+        "path": "/deny"
+      },
+      "expect": {
+        "status": 403,
+        "body": ""
+      }
+    },
+    {
+      "name": "a shadow rule only records its match",
+      "request": {
+        "path": "/watch"
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "a rule answers by itself",
+      "request": {
+        "path": "/reply"
+      },
+      "expect": {
+        "status": 429,
+        "body": "slow"
+      }
+    },
+    {
+      "name": "a suspicious request goes to the honeypot",
+      "request": {
+        "path": "/trap"
+      },
+      "expect": {
+        "status": 200,
+        "body": "honeypot"
+      }
+    }
+  ]
+}

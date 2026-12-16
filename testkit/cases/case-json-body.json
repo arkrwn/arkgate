@@ -1,0 +1,55 @@
+{
+  "about": "The route /orders checks its JSON body",
+  "steps": [
+    {
+      "name": "a normal order",
+      "request": {
+        "path": "/orders",
+        "json": {
+          "quantity": 2
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "an order that is too large",
+      "request": {
+        "path": "/orders",
+        "json": {
+          "quantity": 500
+        }
+      },
+      "expect": {
+        "status": 422
+      }
+    },
+    {
+      "name": "broken JSON",
+      "request": {
+        "path": "/orders",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"quantity\":"
+      },
+      "expect": {
+        "status": 400
+      }
+    },
+    {
+      "name": "a body above the limit",
+      "request": {
+        "path": "/orders",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body-size": 5000
+      },
+      "expect": {
+        "status": 413
+      }
+    }
+  ]
+}

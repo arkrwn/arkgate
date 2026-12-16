@@ -33,6 +33,104 @@ a rule in shadow mode, inspect its matches in the audit log, then enforce it.
 
 ## Quickstart
 
+### Try it with Docker Compose
+
+You need Docker with Compose, Git and Python 3.9 or later. The first build
+compiles Arkgate and takes some minutes.
+
+```sh
+git clone https://github.com/arkrwn/arkgate.git
+cd arkgate/deploy/compose
+docker compose --profile dev up -d --build
+docker compose --profile dev logs accounts
+cd ../..
+python3 testkit/test.py -target 127.0.0.1 -port 18080
+```
+
+This starts a proxy with the rules of the OWASP Core Rule Set in front of a
+small sample application, and the web UI. Everything listens on loopback only.
+
+- **Web UI:** `https://localhost/`. The second to last command shows the
+  accounts and their random passwords. The certificate is self-signed, so the
+  browser warns. If port 443 is in use, start with `ARKGATE_ADMIN_PORT=9443`
+  in front of `docker compose` and open that port.
+- **Test cases:** the last command sends harmless requests and requests that
+  look like attacks, and compares the answers. The steps are below.
+
+| Listener | Loopback port | Routing | What happens to `GET /deny` |
+| --- | --- | --- | --- |
+| `waf` | 18080 | Fixed application upstream | Local 403 |
+| `waf+gateway` | 18081 | Route selects the upstream | Local 403 |
+| `gateway` | 18082 | Route selects the upstream, WAF rules off | Reaches the sample application |
+
+Stop it with `docker compose --profile dev down` in `deploy/compose`. Add `-v`
+to remove the accounts and policies too. See the
+[Compose guide](deploy/compose/README.md) for more.
+
+### Test it
+
+The script needs Python only. Run every case, or one of them:
+
+```sh
+python3 testkit/test.py -target 127.0.0.1 -port 18080
+python3 testkit/test.py -target 127.0.0.1 -port 18080 -case testkit/cases/case-sqli.json
+```
+
+`-target` is the address of Arkgate and `-port` the port of its listener. Each
+line shows what was sent and the status that came back. A wrong answer is
+marked `FAIL` with the expected one next to it:
+
+```text
+case-sqli.json: SQL injection, blocked by the OWASP rules
+  ok    always true condition  [403]
+  ok    union select  [403]
+  ok    always true condition in a form  [403]
+  ok    always true condition in JSON  [403]
+
+4 passed, 0 failed, target 127.0.0.1:18080
+```
+
+| Case | What it checks |
+| --- | --- |
+| `case-basics.json` | Allow, block, shadow, local answer and honeypot |
+| `case-harmless.json` | Text that looks suspicious and must pass |
+| `case-xss.json`, `case-sqli.json`, `case-other-attacks.json` | The OWASP rules, in the address, in forms and in JSON |
+| `case-json-body.json` | Limits on a JSON body |
+| `case-rate-limit.json` | Slowing down repeated sign-ins |
+| `case-strict-http.json` | Requests that two servers could read differently |
+| `case-my-change.json` | The rule of the next section |
+
+The page Events of the web UI shows the decision and the reason for each
+request. The [testkit guide](testkit/README.md) explains how to write your own
+cases. Send them only to an Arkgate that you run yourself.
+
+### Change the policy and test it
+
+1. Run the case for the new rule. It fails, because the rule is not there yet:
+
+   ```sh
+   python3 testkit/test.py -case testkit/cases/case-my-change.json
+   ```
+
+2. Open `https://localhost/` and sign in as `editor`.
+3. Choose Policy, then Change the policy. Add this rule inside
+   `route "local"`, above `rule "deny"`:
+
+   ```kdl
+   rule "mine" {
+       when { path exact="/blocked-by-me" }
+       action "block" status=403 reason="MY_RULE"
+   }
+   ```
+
+4. Choose Check, write a summary, and choose Propose change. You cannot
+   approve it yourself.
+5. Sign out, sign in as `approver`, open the change under Changes and approve
+   it. Overview shows when the proxy runs version 2.
+6. Run the case again. It passes now.
+
+To go back, open version 1 under Policy and choose Propose this version again.
+
 ### Inspect a policy without starting a server
 
 Use Rust stable 1.95 or newer, a C/C++ toolchain, CMake, pkg-config and OpenSSL
@@ -40,8 +138,6 @@ development files. The [container build](deploy/compose/Dockerfile) lists the
 Debian packages.
 
 ```sh
-git clone https://github.com/arkrwn/arkgate.git
-cd arkgate
 cargo build --release --locked -p arkgate-cli
 ./target/release/arkgate check examples/search.kdl
 ./target/release/arkgate explain examples/search.kdl
@@ -52,34 +148,9 @@ and compiled policy as JSON. Compare the [KDL](examples/search.kdl),
 [JSON](examples/search.json) and [TOML](examples/search.toml) versions of
 the search policy. Equivalent inputs produce the same hash.
 
-### Explore the proxy fixture
-
-The [Compose dev profile](deploy/compose/README.md) starts one proxy with
-three listeners, a mock application, an isolated decoy and a store. Only
-loopback ports are published. The fixture has no external backend.
-
-```sh
-cd deploy/compose
-docker compose --profile dev up -d --build
-docker compose --profile dev logs proxy
-docker compose --profile dev down
-```
-
-| Listener | Loopback port | Routing | What happens to `GET /deny` |
-| --- | --- | --- | --- |
-| `waf` | 18080 | Fixed application upstream | Local 403 |
-| `waf+gateway` | 18081 | Route selects the upstream | Local 403 |
-| `gateway` | 18082 | Route selects the upstream, WAF rules off | Reaches the mock application |
-
-Strict HTTP checks and client identity resolution apply to all three modes.
-On the two WAF listeners, `/watch` records a shadow match and continues,
-`/reply` returns a local 429 with body `slow`, and a bodyless `GET /trap`
-goes to the decoy. See the [fixture policy](deploy/compose/config/policy.kdl)
-and [upstream recording tests](crates/arkgate-cli/tests/proxy.rs).
-
 ## Write a policy
 
-A policy defines request handling. A separate [process file](deploy/compose/config/arkgate.kdl)
+A policy defines request handling. A separate [process file](deploy/compose/dev/arkgate.kdl)
 defines listener addresses, upstreams, metrics and state. This smaller version
 of the fixture includes an assertion that must pass before activation.
 
