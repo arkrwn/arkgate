@@ -7,6 +7,7 @@ use crate::{
     fleet::Fleet,
     tls,
 };
+use arkgate_state::remote;
 use pingora::{
     apps::http_app::ServeHttp,
     listeners::tls::TlsSettings,
@@ -14,7 +15,9 @@ use pingora::{
     server::{Server, configuration::ServerConf},
     services::listening::Service,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    fs::File, io::Read, os::unix::fs::MetadataExt, path::PathBuf, sync::Arc, time::Duration,
+};
 
 /// A policy of the largest size, with every character escaped in JSON.
 const MAX_BODY: usize = 2 * crate::policies::MAX_TEXT + 4096;
@@ -58,7 +61,66 @@ const HEADERS: [(&str, &str); 7] = [
     ("cache-control", "no-store"),
 ];
 
-struct App(Arc<Api>);
+struct App {
+    api: Arc<Api>,
+    snapshots: Option<Arc<Snapshots>>,
+}
+
+/// What proxies on other hosts may read.
+struct Snapshots {
+    file: PathBuf,
+    token: PathBuf,
+}
+
+impl Snapshots {
+    fn answer(&self, authorization: &str, known: &str) -> http::Response<Vec<u8>> {
+        let plain = |status, text: &str| respond(status, "text/plain", None, text.into());
+        let expected = match remote::token(&self.token) {
+            Ok(token) => format!("Bearer {token}"),
+            Err(error) => {
+                eprintln!("admin: {error}");
+                return plain(500, "The snapshot token is not usable.\n");
+            }
+        };
+        let given = authorization.as_bytes();
+        if given.len() != expected.len() || !openssl::memcmp::eq(given, expected.as_bytes()) {
+            return plain(401, "The snapshot token is not valid.\n");
+        }
+        match self.read(known) {
+            Ok((tag, bytes)) => {
+                let status = if bytes.is_some() { 200 } else { 304 };
+                let body = bytes.unwrap_or_default();
+                let mut response = respond(status, "application/json", None, body);
+                response.headers_mut().insert("etag", tag);
+                response
+            }
+            Err(error) => {
+                eprintln!("admin: cannot serve the snapshot: {error}");
+                plain(500, "The snapshot cannot be read.\n")
+            }
+        }
+    }
+
+    /// The tag of the active snapshot, and its bytes unless the tag is known.
+    /// Publishing replaces the file, so one open file never changes.
+    fn read(&self, known: &str) -> Result<(http::HeaderValue, Option<Vec<u8>>)> {
+        let mut file = File::open(&self.file)?;
+        let meta = file.metadata()?;
+        let changed = (meta.mtime(), meta.mtime_nsec());
+        let tag = format!(
+            "\"{:x}-{:x}-{:x}-{:x}\"",
+            meta.ino(),
+            changed.0,
+            changed.1,
+            meta.len()
+        );
+        let mut bytes = None;
+        if tag != known {
+            file.read_to_end(bytes.insert(Vec::new()))?;
+        }
+        Ok((tag.parse()?, bytes))
+    }
+}
 
 fn respond(
     status: u16,
@@ -106,6 +168,20 @@ impl ServeHttp for App {
     async fn response(&self, session: &mut ServerSession) -> http::Response<Vec<u8>> {
         let head = session.req_header();
         let path = head.uri.path().to_owned();
+        if let (remote::PATH, "GET", Some(snapshots)) =
+            (path.as_str(), head.method.as_str(), &self.snapshots)
+        {
+            let text = |name: &str| {
+                let value = head.headers.get(name).and_then(|v| v.to_str().ok());
+                value.unwrap_or("").to_owned()
+            };
+            let (given, known) = (text("authorization"), text("if-none-match"));
+            let snapshots = snapshots.clone();
+            let work = tokio::task::spawn_blocking(move || snapshots.answer(&given, &known));
+            return work
+                .await
+                .unwrap_or_else(|_| respond(500, "text/plain", None, Vec::new()));
+        }
         if !path.starts_with("/api/") {
             let page = PAGES.iter().find(|(name, _, _)| *name == path);
             return match (head.method.as_str(), page) {
@@ -138,7 +214,7 @@ impl ServeHttp for App {
                 return send(reply);
             }
         };
-        let api = self.0.clone();
+        let api = self.api.clone();
         // Passwords and policies take time on the CPU and files on the disk.
         let work = tokio::task::spawn_blocking(move || api.handle(&request));
         send(work.await.unwrap_or_else(|_| {
@@ -162,6 +238,16 @@ pub fn serve(config: Config) -> Result<()> {
     let lock = std::fs::File::create(config.state.join("lock"))?;
     lock.try_lock()
         .map_err(|_| "another admin process uses this state directory")?;
+    let snapshots = match &config.snapshot_token {
+        Some(token) => {
+            remote::token(token)?;
+            Some(Arc::new(Snapshots {
+                file: config.store.join(arkgate_state::ACTIVE),
+                token: token.clone(),
+            }))
+        }
+        None => None,
+    };
     let certificate = tls::certificate(&config)?;
     let fleet = Fleet::new(&config.proxies);
     let api = Api::open(&config, fleet.clone())?;
@@ -193,7 +279,11 @@ pub fn serve(config: Config) -> Result<()> {
     };
     let mut server = Server::new_with_opt_and_conf(None, conf);
     server.bootstrap();
-    let mut service = Service::new("admin".into(), App(Arc::new(api)));
+    let app = App {
+        api: Arc::new(api),
+        snapshots,
+    };
+    let mut service = Service::new("admin".into(), app);
     service.add_tls_with_settings(&config.bind.to_string(), None, settings);
     server.add_service(service);
     server.run_forever()

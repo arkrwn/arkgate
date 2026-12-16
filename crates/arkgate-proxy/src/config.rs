@@ -39,10 +39,34 @@ pub struct Config {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Managed {
-    /// Directory that the admin role publishes into.
-    pub store: PathBuf,
+    /// Directory that the admin role publishes into, on the same host.
+    #[serde(default)]
+    pub store: Option<PathBuf>,
     /// The public key that snapshots are verified with.
     pub key: PathBuf,
+    /// Address of an admin role on another host, as `https://host:port`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// The authority that signed the certificate of that admin role.
+    #[serde(default)]
+    pub ca: Option<PathBuf>,
+    /// File with the token that the admin role expects.
+    #[serde(default)]
+    pub token: Option<PathBuf>,
+}
+
+impl Managed {
+    fn is_complete(&self) -> bool {
+        let named = |p: &Option<PathBuf>| p.as_ref().is_some_and(|p| !p.as_os_str().is_empty());
+        let source = match &self.url {
+            None => named(&self.store) && self.ca.is_none() && self.token.is_none(),
+            Some(url) => {
+                let valid = arkgate_state::remote::address(url).is_ok();
+                valid && self.store.is_none() && named(&self.ca) && named(&self.token)
+            }
+        };
+        source && !self.key.as_os_str().is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -157,8 +181,13 @@ impl Config {
         }
         config.policy = config.policy.map(|p| base.join(p));
         if let Some(m) = &mut config.managed {
-            m.store = base.join(&m.store);
             m.key = base.join(&m.key);
+            for path in [&mut m.store, &mut m.ca, &mut m.token]
+                .into_iter()
+                .flatten()
+            {
+                *path = base.join(&*path);
+            }
         }
         config.state = base.join(config.state);
         for l in &mut config.listeners {
@@ -198,12 +227,8 @@ impl Config {
         if cfg.policy.is_some() == cfg.managed.is_some() {
             return Err("exactly one of policy and managed is required".into());
         }
-        if cfg
-            .managed
-            .as_ref()
-            .is_some_and(|m| m.store.as_os_str().is_empty() || m.key.as_os_str().is_empty())
-        {
-            return Err("managed requires a store and a key".into());
+        if cfg.managed.as_ref().is_some_and(|m| !m.is_complete()) {
+            return Err("managed requires a key, and either a store or url, ca and token".into());
         }
         let mut routes = HashSet::new();
         for i in &cfg.jwt {
@@ -339,11 +364,18 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
         let cfg = Config::load(&file).unwrap();
         assert!(cfg.policy.is_none());
         let managed = cfg.managed.unwrap();
-        assert_eq!(managed.store, dir.path().join("store"));
+        assert_eq!(managed.store, Some(dir.path().join("store")));
         assert_eq!(managed.key, dir.path().join("signing.pub"));
     }
+    fn remote(url: &str, rest: &str) -> String {
+        let line = format!("managed key=\"k\" url=\"{url}\" {rest}");
+        KDL.replace("policy \"policy.kdl\"", &line)
+    }
+
     #[test]
     fn invalid_settings_are_rejected() {
+        let valid = remote("https://admin:443", "ca=\"c\" token=\"t\"");
+        assert!(Config::parse(Format::Kdl, &valid).is_ok());
         let inside = KDL.replace("127.0.0.1:9000", "172.28.193.2:9000");
         assert!(Config::parse(Format::Kdl, &inside).is_ok());
         for text in [
@@ -359,6 +391,15 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
             format!("{KDL}managed store=\"store\" key=\"signing.pub\"\n"),
             KDL.replace("policy \"policy.kdl\"", "managed store=\"store\""),
             KDL.replace("policy \"policy.kdl\"", "managed store=\"store\" key=\"\""),
+            KDL.replace("policy \"policy.kdl\"", "managed key=\"k\""),
+            KDL.replace(
+                "policy \"policy.kdl\"",
+                "managed store=\"s\" key=\"k\" token=\"t\"",
+            ),
+            remote("https://admin:443", "store=\"s\" ca=\"c\" token=\"t\""),
+            remote("https://admin:443", "ca=\"c\""),
+            remote("https://admin:443", "token=\"t\""),
+            remote("http://admin:443", "ca=\"c\" token=\"t\""),
         ] {
             assert!(Config::parse(Format::Kdl, &text).is_err(), "{text}");
         }

@@ -8,6 +8,7 @@ use crate::{
     request::Inspection,
     snapshot::{Live, Result as Startup, Source},
 };
+use arkgate_state::remote::Remote;
 use openssl::ssl::SslVerifyMode;
 use pingora::{
     listeners::tls::TlsSettings,
@@ -400,15 +401,78 @@ impl ProxyHttp for Proxy {
     }
 }
 
+/// Time between two questions to the admin role. It doubles with each
+/// failure up to the second value.
+const ASK: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs(30));
+
+/// Asks the admin role once. The log names the first failure of a series.
+fn fetch(remote: &mut Remote, reached: bool) -> bool {
+    match remote.refresh() {
+        Ok(_) => {
+            if !reached {
+                eprintln!("policy: the admin role answers again");
+            }
+            true
+        }
+        Err(error) => {
+            if reached {
+                eprintln!("policy: {error}");
+            }
+            false
+        }
+    }
+}
+
+/// Keeps the local copy current. The reload thread picks up what changes.
+fn follow(
+    mut remote: Remote,
+    mut reached: bool,
+    live: Arc<Live>,
+    metrics: Metrics,
+) -> std::io::Result<()> {
+    let run = move || {
+        let mut pause = ASK.0;
+        loop {
+            std::thread::sleep(pause);
+            reached = fetch(&mut remote, reached);
+            pause = if reached {
+                ASK.0
+            } else {
+                metrics.reload("unreachable", &live.get().version);
+                ASK.1.min(pause * 2)
+            };
+        }
+    };
+    let thread = std::thread::Builder::new().name("policy-fetch".into());
+    thread.spawn(run).map(|_| ())
+}
+
 pub fn serve(config: Config) -> Startup<()> {
     let cfg = Arc::new(config);
     let check = cfg.clone();
     let geo = std::sync::Mutex::new(crate::geo::Geo::default());
+    let mut remote = None;
     let source = match (&cfg.policy, &cfg.managed) {
         (Some(file), None) => Source::File(file.clone()),
-        (None, Some(m)) => Source::Managed(arkgate_state::Reader::open(&m.store, &m.key)?),
+        (None, Some(m)) => {
+            let store = match &m.url {
+                None => m.store.clone().ok_or("managed requires a store")?,
+                Some(url) => {
+                    let store = cfg.state.join("fetched");
+                    let (ca, token) =
+                        m.ca.as_ref()
+                            .zip(m.token.as_ref())
+                            .ok_or("no ca or token")?;
+                    remote = Some(Remote::open(url, ca, token, &store)?);
+                    store
+                }
+            };
+            Source::Managed(arkgate_state::Reader::open(&store, &m.key)?)
+        }
         _ => return Err("exactly one policy source is required".into()),
     };
+    // Without an answer the proxy starts with the last policy it had.
+    let reached = remote.as_mut().is_none_or(|remote| fetch(remote, true));
     let live = Arc::new(Live::boot(
         source,
         &cfg.state,
@@ -478,6 +542,9 @@ pub fn serve(config: Config) -> Startup<()> {
             service.add_tcp(&bind);
         }
         server.add_service(service);
+    }
+    if let Some(remote) = remote {
+        follow(remote, reached, live.clone(), metrics.clone())?;
     }
     std::thread::Builder::new()
         .name("policy-reload".into())
