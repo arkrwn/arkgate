@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"sort"
 	"strings"
@@ -106,8 +107,11 @@ func shapes(attacks bool) []shape {
 type sample struct {
 	kind    string
 	latency time.Duration
-	status  int
-	second  int
+	// When the request had been written to a connection, counted from the
+	// scheduled time. Zero when it never was: it waited in this process.
+	sent   time.Duration
+	status int
+	second int
 }
 
 func percentile(sorted []time.Duration, p float64) float64 {
@@ -130,6 +134,7 @@ func load(args []string) {
 	timeout := flags.Duration("timeout", 2*time.Second, "per request timeout")
 	limit := flags.Int64("max-in-flight", 1000, "requests in flight above which new ones are not sent")
 	conns := flags.Int("connections", 0, "connections per target at most, 0 for no limit")
+	queue := flags.Bool("queue", true, "let requests wait for a free connection; false counts them as not sent")
 	flags.Parse(args)
 	hosts := strings.Split(*targets, ",")
 	mix := shapes(*attacks)
@@ -158,15 +163,18 @@ func load(args []string) {
 		s := mix[wheel[(i*7919)%len(wheel)]]
 		// A target that has stopped answering must not make this process grow
 		// without bound. A request that is not sent counts as not answered.
-		if atomic.LoadInt64(&inFlight) >= *limit {
-			samples[i] = sample{s.kind, 0, 0, int(time.Since(start).Seconds())}
+		// Without a queue the same holds when every connection is in use:
+		// waiting here would age the request before the target can see it.
+		full := !*queue && *conns > 0 && atomic.LoadInt64(&inFlight) >= int64(*conns*len(hosts))
+		if full || atomic.LoadInt64(&inFlight) >= *limit {
+			samples[i] = sample{s.kind, 0, 0, 0, int(time.Since(start).Seconds())}
 			atomic.AddInt64(&shed, 1)
 			continue
 		}
 		wg.Add(1)
+		now := atomic.AddInt64(&inFlight, 1)
 		go func(i int, s shape) {
 			defer wg.Done()
-			now := atomic.AddInt64(&inFlight, 1)
 			for {
 				old := atomic.LoadInt64(&peak)
 				if now <= old || atomic.CompareAndSwapInt64(&peak, old, now) {
@@ -195,6 +203,14 @@ func load(args []string) {
 			if body != nil {
 				req.Header.Set("Content-Type", "application/json")
 			}
+			// Written by a goroutine of the transport, which can outlive the call.
+			var sent atomic.Int64
+			trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					sent.Store(int64(time.Since(due)))
+				}
+			}}
+			req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 			status := 0
 			if resp, err := client.Do(req); err == nil {
 				io.Copy(io.Discard, resp.Body)
@@ -204,7 +220,7 @@ func load(args []string) {
 				count, _ := failures.LoadOrStore(reason(err), new(int64))
 				atomic.AddInt64(count.(*int64), 1)
 			}
-			samples[i] = sample{s.kind, time.Since(due), status, int(time.Since(start).Seconds())}
+			samples[i] = sample{s.kind, time.Since(due), time.Duration(sent.Load()), status, int(time.Since(start).Seconds())}
 		}(i, s)
 	}
 	wg.Wait()
@@ -245,6 +261,24 @@ func load(args []string) {
 			"count": len(list), "p50_ms": percentile(list, 0.50), "p99_ms": percentile(list, 0.99),
 		}
 	}
+	// The wait for a connection happens in this process. Without it the
+	// numbers say how long the target took once it had the request.
+	var waits, served []time.Duration
+	unsent, unanswered := 0, 0
+	for _, s := range samples {
+		switch {
+		case s.sent == 0 && s.status == 0:
+			unsent++
+		case s.status == 0:
+			unanswered++
+		default:
+			waits = append(waits, s.sent)
+			served = append(served, s.latency-s.sent)
+		}
+	}
+	for _, list := range [][]time.Duration{waits, served} {
+		sort.Slice(list, func(a, b int) bool { return list[a] < list[b] })
+	}
 	var series []map[string]any
 	for second := 0; second <= int(elapsed); second++ {
 		list := perSecond[second]
@@ -256,6 +290,9 @@ func load(args []string) {
 		"answered": len(ok), "no_answer": total - len(ok),
 		"achieved_rps": float64(len(ok)) / elapsed, "peak_in_flight": peak, "not_sent": shed,
 		"p50_ms": percentile(ok, 0.50), "p95_ms": percentile(ok, 0.95), "p99_ms": percentile(ok, 0.99),
+		"never_written": unsent, "written_no_answer": unanswered,
+		"wait_p50_ms": percentile(waits, 0.50), "wait_p99_ms": percentile(waits, 0.99),
+		"after_write_p50_ms": percentile(served, 0.50), "after_write_p99_ms": percentile(served, 0.99),
 		"max_ms": percentile(ok, 1), "failures": failed, "statuses": statuses, "answers": answers, "kinds": kinds, "series": series,
 	})
 }

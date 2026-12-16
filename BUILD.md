@@ -36,18 +36,18 @@ The [CI inventory on main](https://github.com/arkrwn/arkgate/actions/runs/496359
 
 The owner [closed the CRS gate](docs/adr/0017-crs-gate-closed.md) on 2026-12-16 for this subset, measured against stock Coraza with the official setup. The comparison with the real Coraza configuration (assumptions A1 and A2) is a criterion of M5 and stays open.
 
-The [bounded benchmark on main](https://github.com/arkrwn/arkgate/actions/runs/49635964340) ran on a shared runner with 4 logical CPUs. Read [how to read it](docs/benchmark.md) first. In that run:
+The [bounded benchmark of pull request 149](https://github.com/arkrwn/arkgate/actions/runs/49798523557) ran on a shared runner with 4 logical CPUs. Read [how to read it](docs/benchmark.md) first. In that run:
 
 - Without rules, the upstream alone, Arkgate and the Coraza reverse proxy all held 8000 requests per second, the top of the ladder.
-- With the imported rules, Arkgate held 4000 requests per second with repeated bodies and 2000 with values that no earlier request carried. At 1000 per second p99 was 3.8 ms and 13.0 ms. The Coraza reverse proxy with the full rule set did not hold the first step of 200.
+- With the imported rules, Arkgate held 8000 requests per second with repeated bodies, the top of the ladder, and 4000 with values that no earlier request carried. At 1000 per second p99 was 2.4 ms and 8.2 ms. The Coraza reverse proxy with the full rule set did not hold the first step of 200.
 - No attack request reached the upstream through Arkgate at any rate.
-- Arkgate with the rules used about 185 MiB of resident memory at 300 requests per second, and 300 MiB over a 90 second sample at 2000 per second, flat from start to end.
+- Arkgate with the rules used about 110 MiB of resident memory at 300 requests per second, and 266 MiB over a 90 second sample at 4000 per second, flat from start to end.
 
-Earlier the same day one process held 500. Three changes account for the difference: a listener now uses one worker thread per CPU instead of one in total, large bodies are inspected on [bounded worker threads](docs/adr/0018-inspection-workers.md), and the evaluator skips values it has already found clean.
+Earlier the same day one process held 500. Four changes account for the difference: a listener now uses one worker thread per CPU instead of one in total, large bodies are inspected on [bounded worker threads](docs/adr/0018-inspection-workers.md), the evaluator skips values it has already found clean, and an unchanged policy is no longer compiled every second.
 
 These numbers come from one short run and are not a sizing estimate. The two engines do different amounts of work, so the report is no basis for a claim about relative speed.
 
-Overload is not handled well yet. In [a later run](https://github.com/arkrwn/arkgate/actions/runs/49727430980) the overload step sent new values at 8000 requests per second, four times the rate that held. The proxy answered about 10000 of 80000 requests, with a median of about 3 seconds, and most requests got no answer in 2 seconds. Its resident memory went from about 190 MiB to 962 MiB and stayed there. Right after, at 100 per second, p99 was 3.4 ms. The [limit on inspections in progress](docs/adr/0019-admission-limit.md) refuses work but does not fix this, because the time is lost before a request reaches it. [Issue 146](https://github.com/arkrwn/arkgate/issues/146) holds the data and the leads.
+Under overload the proxy keeps answering at about its capacity, but slowly. In the same run, at 16000 requests per second with new values and 1000 connections, it answered 45924 requests in 10 seconds and lost none that was sent. The median took 212 ms. When the clients themselves queue requests until they time out, most of the work is wasted and 19537 were answered. [ADR 0020](docs/adr/0020-overload-refusal-keeps-connection.md) has the details and [issue 146](https://github.com/arkrwn/arkgate/issues/146) the open part, faster refusals.
 
 The [admin role and its web UI](docs/admin.md) can be tried on one machine with `scripts/admin-demo.sh`. The browser pilot is still pending.
 
@@ -97,7 +97,7 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 ### Next steps for the captain
 
 1. Confirm the Coraza deployment assumptions A1 and A2 with the owner. This M0 item remains open.
-2. Find by measurement why throughput collapses under overload and fix it, [issue 146](https://github.com/arkrwn/arkgate/issues/146).
+2. Refuse small requests earlier under overload, so that refusals take less than 100 ms, [issue 146](https://github.com/arkrwn/arkgate/issues/146).
 3. Start M5 with synthetic drills: shadow mode in front of a local Coraza, failure tests under load against the failure matrix, and a rollback drill.
 4. Finish M5a: sign-in through OIDC.
 5. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
@@ -108,9 +108,9 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 | --- | --- | --- |
 | Compile errors carry a model location, not a line and column in the source file | `arkgate check` | Later |
 | Regular expression size limits for policies are starting values. Imported CRS expressions use separate, larger limits that every PL1 expression fits | `matcher.rs`, `crs.rs` | M4 |
-| With values that no earlier request carried, CRS evaluation held 2000 requests per second on a 4 CPU runner. The SQL injection tokenizer and the scan of new values are the cost | `crs.rs` | Later |
+| With values that no earlier request carried, CRS evaluation held 4000 requests per second on a 4 CPU runner. The SQL injection tokenizer and the scan of new values are the cost | `crs.rs` | Later |
 | Remembered clean values are per process. A new replica or a new policy generation starts empty | `crs.rs` | Later |
-| Under overload throughput collapses, refusals take seconds and memory is not returned | `service.rs`, `request.rs` | Next |
+| Under overload small requests wait for their turn instead of being refused, so answers take hundreds of milliseconds | `service.rs`, `request.rs` | Next |
 | A request whose body is not buffered in full still gets the cut off form of a refused response | `service.rs` | See ADR 0015 |
 | Rules that depend on optional operator limits, such as argument length checks, are skipped | `import-crs` | Later |
 | The dollar quoted string search in the SQL injection tokenizer is quadratic in the worst case, as upstream. Inputs are bounded by the body limit | `sqli.rs` | M4 benchmark |

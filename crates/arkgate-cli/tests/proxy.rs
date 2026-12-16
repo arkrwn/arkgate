@@ -337,6 +337,15 @@ upstream name="trap" address="{}" honeypot=#true
             .iter()
             .any(|raw| raw.contains("rotated"))
     );
+    // A client that is gone before its request is looked at gets no work done.
+    // The state of a connection is only read on Linux.
+    #[cfg(target_os = "linux")]
+    eventually(|| {
+        let mut client = TcpStream::connect(waf).unwrap();
+        let _ = client.write_all(b"GET /left HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        !scrape(metrics).contains("arkgate_abandoned_requests_total 0\n")
+    });
     let events = local(metrics, "/events");
     let events = events.split_once("\r\n\r\n").unwrap().1;
     let events: Vec<serde_json::Value> = serde_json::from_str(events).unwrap();

@@ -22,6 +22,7 @@ pub struct Metrics {
     decisions: IntCounterVec,
     dropped: IntCounterVec,
     reloads: IntCounterVec,
+    abandoned: prometheus::IntCounter,
     active: IntGaugeVec,
     engine: Histogram,
     total: Histogram,
@@ -42,6 +43,11 @@ impl Metrics {
             Opts::new("arkgate_reload_total", "Policy updates"),
             &["result"],
         )?;
+        let abandoned = prometheus::IntCounter::new(
+            "arkgate_abandoned_requests_total",
+            "Requests dropped before inspection because the client had closed the connection",
+        )?;
+        registry.register(Box::new(abandoned.clone()))?;
         let active = IntGaugeVec::new(
             Opts::new("arkgate_policy_info", "Current policy"),
             &["version"],
@@ -80,6 +86,7 @@ impl Metrics {
             decisions,
             dropped,
             reloads,
+            abandoned,
             active,
             engine,
             total,
@@ -114,6 +121,9 @@ impl Metrics {
         self.reloads.with_label_values(&[result]).inc();
         self.active.reset();
         self.active.with_label_values(&[version]).set(1);
+    }
+    pub fn abandoned(&self) {
+        self.abandoned.inc();
     }
     pub fn dropped(&self, decision: &'static str) {
         self.dropped.with_label_values(&[decision]).inc();
