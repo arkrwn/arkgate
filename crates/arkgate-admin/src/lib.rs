@@ -10,6 +10,7 @@ pub mod api;
 pub mod config;
 pub mod fleet;
 pub mod journal;
+mod oidc;
 pub mod policies;
 pub mod server;
 pub mod sessions;

@@ -3,7 +3,7 @@
 
 use crate::{
     Result,
-    accounts::{Account, Accounts, Role},
+    accounts::{Accounts, Role},
     config::Config,
     fleet::Fleet,
     journal::Journal,
@@ -115,6 +115,7 @@ struct Decision {
 }
 
 pub struct Api {
+    pub(crate) oidc: Option<crate::oidc::Provider>,
     accounts: Accounts,
     sessions: Sessions,
     attempts: Attempts,
@@ -126,7 +127,8 @@ pub struct Api {
 
 /// The signed-in person behind a request.
 struct Caller<'a> {
-    account: Account,
+    name: String,
+    roles: Vec<Role>,
     peer: IpAddr,
     token: &'a str,
     csrf: String,
@@ -134,7 +136,7 @@ struct Caller<'a> {
 
 impl Caller<'_> {
     fn needs(&self, role: Role, message: &str) -> std::result::Result<(), Reply> {
-        if self.account.has(role) {
+        if self.roles.contains(&role) {
             Ok(())
         } else {
             Err(Reply::error(403, message))
@@ -142,7 +144,7 @@ impl Caller<'_> {
     }
     fn actor(&self) -> Actor<'_> {
         Actor {
-            name: &self.account.name,
+            name: &self.name,
             peer: self.peer,
         }
     }
@@ -167,6 +169,11 @@ impl Api {
         std::fs::create_dir_all(&config.state)?;
         let journal = Journal::open(&config.state)?;
         Ok(Self {
+            oidc: config
+                .oidc
+                .clone()
+                .map(crate::oidc::Provider::open)
+                .transpose()?,
             accounts: Accounts::open(&config.state),
             sessions: Sessions::default(),
             attempts: Attempts::default(),
@@ -207,12 +214,13 @@ impl Api {
         let rest = path.strip_prefix("/api/v1/").unwrap_or("");
         let parts: Vec<&str> = rest.split('/').collect();
         match (request.method.as_str(), parts.as_slice()) {
-            ("GET", ["session"]) => {
-                Ok(Reply::new(200, self.session(&caller.account, &caller.csrf)))
-            }
+            ("GET", ["session"]) => Ok(Reply::new(
+                200,
+                json!({"name":caller.name,"roles":caller.roles,"csrf":caller.csrf}),
+            )),
             ("DELETE", ["session"]) => {
                 self.sessions.end(caller.token);
-                let name = &caller.account.name;
+                let name = &caller.name;
                 let logged = self.journal.write(name, Some(peer), "sign-out", "", "");
                 logged.map_err(failed)?;
                 let mut reply = Reply::new(200, json!({}));
@@ -306,8 +314,23 @@ impl Api {
         }
     }
 
-    fn session(&self, account: &Account, csrf: &str) -> Value {
-        json!({ "name": account.name, "roles": account.roles, "csrf": csrf })
+    pub(crate) fn oidc_return(&self, query: &str, cookies: &str, peer: IpAddr) -> Result<String> {
+        let provider = self.oidc.as_ref().ok_or("OIDC disabled")?;
+        let busy = self.sign_ins.fetch_add(1, Ordering::Relaxed) >= MAX_SIGN_INS;
+        let result = if busy {
+            Err("busy".into())
+        } else {
+            provider.finish(query, cookies)
+        };
+        self.sign_ins.fetch_sub(1, Ordering::Relaxed);
+        let Ok((name, roles)) = result else {
+            self.journal
+                .write("oidc:unknown", Some(peer), "sign-in-failed", "", "")?;
+            return Err("sign-in failed".into());
+        };
+        self.journal.write(&name, Some(peer), "sign-in", "", "")?;
+        let session = self.sessions.create(&name, "", Some(roles), now())?;
+        Ok(cookie(&session.token, 1800))
     }
 
     fn caller<'a>(
@@ -321,10 +344,20 @@ impl Api {
         let session = session.ok_or_else(refused)?;
         // Read every time, so that a removed account or a changed role or
         // password counts from the next request on.
-        let account = self.accounts.find(&session.name).map_err(failed)?;
-        let account = account.filter(|a| a.credential == session.credential);
+        let roles = match session.roles {
+            Some(roles) => roles,
+            None => {
+                self.accounts
+                    .find(&session.name)
+                    .map_err(failed)?
+                    .filter(|a| a.credential == session.credential)
+                    .ok_or_else(refused)?
+                    .roles
+            }
+        };
         Ok(Caller {
-            account: account.ok_or_else(refused)?,
+            name: session.name,
+            roles,
             peer,
             token,
             csrf: session.csrf,
@@ -369,7 +402,10 @@ impl Api {
         let logged = self.journal.write(&name, Some(peer), "sign-in", "", "");
         logged.map_err(failed)?;
         let started = self.sessions.start(&account, now()).map_err(failed)?;
-        let mut reply = Reply::new(200, self.session(&account, &started.csrf));
+        let mut reply = Reply::new(
+            200,
+            json!({"name":account.name,"roles":account.roles,"csrf":started.csrf}),
+        );
         reply.cookie = Some(cookie(&started.token, 12 * 60 * 60));
         Ok(reply)
     }

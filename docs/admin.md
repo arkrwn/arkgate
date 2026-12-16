@@ -134,9 +134,33 @@ sessions.
 | `editor` | Also check a policy and propose a change |
 | `approver` | Also approve or reject a change of somebody else |
 
-A session ends after 30 minutes without use and after 12 hours in any case.
+A local session ends after 30 minutes without use and after 12 hours in any case.
 After five wrong passwords for a name from one address there is a pause
 that grows up to 15 minutes.
+
+## OpenID Connect
+
+To add a sign-in button, register a confidential web client with the exact
+HTTPS callback below. Add one node to the admin process file and restart.
+JSON and TOML use an object named `oidc` with the same fields.
+
+```kdl
+oidc issuer="https://id.example.com" authorize="https://id.example.com/authorize" token="https://id.example.com/token" jwks="https://id.example.com/keys" client-id="arkgate" secret="private/client-secret" ca="trust/provider.pem" redirect="https://admin.example.com/oidc/callback" claim="arkgate_roles"
+```
+
+Use the configured admin hostname to start sign-in. Keep the secret file
+outside the policy directory, readable only by the admin process. The
+process reads it at startup and on each exchange. The PEM file supplies
+the trusted authorities for both back-channel endpoints. Configure direct
+URLs without queries or redirects. The provider must support HTTP/1.0
+requests with Content-Length responses, client_secret_basic, PKCE S256
+and an RS256 ID token with a key ID and a single audience.
+
+Request the roles in the ID token for the `openid` scope. The claim must
+be a nonempty array such as `["editor", "approver"]`. Unknown roles refuse
+sign-in. Sessions expire after 30 minutes even if the user remains active.
+The audit name binds issuer and subject. See [ADR 0025](adr/0025-oidc-sign-in.md)
+for revocation, key rotation and account separation.
 
 ## Audit log
 
@@ -146,6 +170,5 @@ the process.
 
 ## Not there yet
 
-- OIDC sign-in
 - More than one admin process for the same state
 - Events of a replica that is gone leave the page. The log has them

@@ -41,6 +41,8 @@ pub struct Config {
     pub names: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<Tls>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<crate::oidc::Settings>,
     /// The proxies whose status the dashboard shows.
     #[serde(default)]
     pub proxies: Vec<Proxy>,
@@ -104,7 +106,7 @@ fn kdl_config(text: &str) -> Result<Config> {
         }
         match name {
             "proxy" => proxies.push(Value::Object(fields)),
-            "tls" if !object.contains_key(name) => {
+            "tls" | "oidc" if !object.contains_key(name) => {
                 object.insert(name.into(), Value::Object(fields));
             }
             _ if fields.len() == 1 => {
@@ -147,6 +149,12 @@ impl Config {
             .chain(&mut config.initial)
             .chain(&mut config.public_key)
             .chain(&mut config.snapshot_token)
+            .chain(
+                config
+                    .oidc
+                    .iter_mut()
+                    .flat_map(|c| [&mut c.ca, &mut c.secret]),
+            )
             .chain(tls)
         {
             *path = base.join(&*path);

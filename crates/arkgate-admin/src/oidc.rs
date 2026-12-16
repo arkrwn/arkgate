@@ -1,0 +1,388 @@
+//! One explicitly configured OpenID provider. Never follow a URL from a token.
+use crate::{Result, accounts::Role, hex, now, random_hex, sessions::same};
+use arkgate_state::remote::address;
+use openssl::{
+    base64::{decode_block, encode_block},
+    bn::BigNum,
+    hash::MessageDigest,
+    pkey::PKey,
+    rsa::Rsa,
+    sha::sha256,
+    sign::Verifier,
+    ssl::{SslConnector, SslMethod},
+    x509::{X509, store::X509StoreBuilder},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    fs,
+    io::{Read, Write},
+    net::{TcpStream, ToSocketAddrs},
+    path::PathBuf,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+const TTL: u64 = 300;
+const FLOW: &str = "__Host-arkgate-flow";
+const REFUSED: &str = "OIDC sign-in refused";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Settings {
+    pub issuer: String,
+    pub authorize: String,
+    pub token: String,
+    pub jwks: String,
+    pub client_id: String,
+    pub secret: PathBuf,
+    pub ca: PathBuf,
+    pub redirect: String,
+    pub claim: String,
+}
+
+struct Flow {
+    until: Instant,
+    browser: [u8; 32],
+    nonce: String,
+    verifier: String,
+}
+
+#[derive(Default)]
+struct Cache {
+    attempted: Option<Instant>,
+    keys: Vec<Value>,
+}
+
+pub struct Provider {
+    cfg: Settings,
+    tls: SslConnector,
+    pending: Mutex<HashMap<String, Flow>>,
+    cache: Mutex<Cache>,
+}
+
+fn endpoint(value: &str) -> Result<http::Uri> {
+    let uri: http::Uri = value.parse()?;
+    let authority = uri.authority().ok_or(REFUSED)?;
+    address(&format!("https://{authority}"))?;
+    if uri.scheme_str() != Some("https")
+        || value.contains(['?', '#', '\\', '@'])
+        || !value.is_ascii()
+    {
+        return Err(REFUSED.into());
+    }
+    Ok(uri)
+}
+
+fn url64(bytes: &[u8]) -> String {
+    encode_block(bytes)
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_")
+}
+fn decode(text: &str) -> Result<Vec<u8>> {
+    if text.is_empty()
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(REFUSED.into());
+    }
+    let mut padded = text.replace('-', "+").replace('_', "/");
+    while !padded.len().is_multiple_of(4) {
+        padded.push('=')
+    }
+    let bytes = decode_block(&padded)?;
+    if url64(&bytes) != text {
+        return Err(REFUSED.into());
+    }
+    Ok(bytes)
+}
+fn encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b))
+        } else {
+            out.push_str(&format!("%{b:02X}"))
+        }
+    }
+    out
+}
+
+impl Provider {
+    pub fn open(cfg: Settings) -> Result<Self> {
+        for url in [&cfg.issuer, &cfg.authorize, &cfg.token, &cfg.jwks] {
+            endpoint(url)?;
+        }
+        if endpoint(&cfg.redirect)?.path() != "/oidc/callback"
+            || cfg.client_id.trim().is_empty()
+            || cfg.claim.trim().is_empty()
+        {
+            return Err("invalid OIDC settings".into());
+        }
+        let mut tls = SslConnector::builder(SslMethod::tls())?;
+        let mut store = X509StoreBuilder::new()?;
+        for cert in X509::stack_from_pem(&fs::read(&cfg.ca)?)? {
+            store.add_cert(cert)?
+        }
+        tls.set_cert_store(store.build());
+        let provider = Self {
+            cfg,
+            tls: tls.build(),
+            pending: Mutex::default(),
+            cache: Mutex::default(),
+        };
+        provider.secret()?;
+        Ok(provider)
+    }
+
+    fn secret(&self) -> Result<String> {
+        let value = fs::read_to_string(&self.cfg.secret).map_err(|_| "cannot read OIDC secret")?;
+        let value = value.trim();
+        if value.is_empty() || value.len() > 4096 {
+            return Err("invalid OIDC secret file".into());
+        }
+        Ok(encode(value))
+    }
+
+    pub fn begin(&self) -> Result<(String, String)> {
+        let mut pending = self.pending.lock().map_err(|_| REFUSED)?;
+        let time = Instant::now();
+        pending.retain(|_, f| time < f.until);
+        if pending.len() >= 256 {
+            return Err(REFUSED.into());
+        }
+        let (state, browser, nonce, verifier) = (
+            random_hex(32)?,
+            random_hex(32)?,
+            random_hex(32)?,
+            random_hex(32)?,
+        );
+        let challenge = url64(&sha256(verifier.as_bytes()));
+        let c = &self.cfg;
+        let url = format!(
+            "{}?response_type=code&scope=openid&client_id={}&redirect_uri={}&state={state}&nonce={nonce}&code_challenge={challenge}&code_challenge_method=S256",
+            c.authorize,
+            encode(&c.client_id),
+            encode(&c.redirect)
+        );
+        pending.insert(
+            state,
+            Flow {
+                until: time + Duration::from_secs(TTL),
+                browser: sha256(browser.as_bytes()),
+                nonce,
+                verifier,
+            },
+        );
+        Ok((
+            url,
+            format!("{FLOW}={browser}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={TTL}"),
+        ))
+    }
+
+    pub fn finish(&self, query: &str, cookies: &str) -> Result<(String, Vec<Role>)> {
+        let mut args = HashMap::new();
+        for (k, v) in arkgate_engine::normalize::query(query)? {
+            if args.insert(k, v).is_some() {
+                return Err(REFUSED.into());
+            }
+        }
+        let state = args.get("state").ok_or(REFUSED)?;
+        let browser = cookies
+            .split(';')
+            .filter_map(|p| p.trim().split_once('='))
+            .find(|(k, _)| *k == FLOW)
+            .ok_or(REFUSED)?
+            .1;
+        let flow = {
+            let mut pending = self.pending.lock().map_err(|_| REFUSED)?;
+            let f = pending.get(state).ok_or(REFUSED)?;
+            if Instant::now() >= f.until
+                || !openssl::memcmp::eq(&f.browser, &sha256(browser.as_bytes()))
+            {
+                return Err(REFUSED.into());
+            }
+            pending.remove(state).ok_or(REFUSED)?
+        };
+        let code = args.get("code").filter(|s| !s.is_empty()).ok_or(REFUSED)?;
+        if args.contains_key("error") || args.get("iss").is_some_and(|v| v != &self.cfg.issuer) {
+            return Err(REFUSED.into());
+        }
+        let body = format!(
+            "grant_type=authorization_code&code={}&redirect_uri={}&code_verifier={}",
+            encode(code),
+            encode(&self.cfg.redirect),
+            flow.verifier
+        );
+        let response = self.exchange(&self.cfg.token, Some(&body))?;
+        self.verify(response["id_token"].as_str().ok_or(REFUSED)?, &flow.nonce)
+    }
+
+    // Serialize refreshes. A missing kid cannot force another fetch within the minute.
+    fn key(&self, kid: &str) -> Result<Value> {
+        let mut cache = self.cache.lock().map_err(|_| REFUSED)?;
+        cache.refresh(Instant::now(), || self.exchange(&self.cfg.jwks, None))?;
+        let mut keys = cache.keys.iter().filter(|k| k["kid"] == kid);
+        let key = keys.next().ok_or(REFUSED)?;
+        if keys.next().is_some()
+            || key["kty"] != "RSA"
+            || key.get("alg").is_some_and(|v| v != "RS256")
+            || key.get("use").is_some_and(|v| v != "sig")
+            || key
+                .get("key_ops")
+                .is_some_and(|v| v != &serde_json::json!(["verify"]))
+        {
+            return Err(REFUSED.into());
+        }
+        Ok(key.clone())
+    }
+
+    fn verify(&self, jwt: &str, nonce: &str) -> Result<(String, Vec<Role>)> {
+        let (signed, sig) = jwt.rsplit_once('.').ok_or(REFUSED)?;
+        let (header, payload) = signed.split_once('.').ok_or(REFUSED)?;
+        let h: Value = serde_json::from_slice(&decode(header)?)?;
+        if h["alg"] != "RS256" || h.get("crit").is_some() || h.get("b64").is_some() {
+            return Err(REFUSED.into());
+        }
+        let key = self.key(h["kid"].as_str().filter(|v| !v.is_empty()).ok_or(REFUSED)?)?;
+        let number = |field: &str| -> Result<BigNum> {
+            Ok(BigNum::from_slice(&decode(
+                key[field].as_str().ok_or(REFUSED)?,
+            )?)?)
+        };
+        let public = PKey::from_rsa(Rsa::from_public_components(number("n")?, number("e")?)?)?;
+        if !(2048..=8192).contains(&public.bits()) {
+            return Err(REFUSED.into());
+        }
+        let mut verifier = Verifier::new(MessageDigest::sha256(), &public)?;
+        if !verifier.verify_oneshot(&decode(sig)?, signed.as_bytes())? {
+            return Err(REFUSED.into());
+        }
+        let claims: Value = serde_json::from_slice(&decode(payload)?)?;
+        let sub = claims["sub"].as_str().ok_or(REFUSED)?;
+        let time = now();
+        let c = &self.cfg;
+        if sub.is_empty()
+            || sub.len() > 255
+            || !sub.is_ascii()
+            || claims["iss"] != c.issuer
+            || !(claims["aud"] == c.client_id || claims["aud"] == serde_json::json!([c.client_id]))
+            || claims.get("azp").is_some_and(|v| v != &c.client_id)
+            || claims["exp"].as_u64().is_none_or(|t| t <= time)
+            || claims["iat"]
+                .as_u64()
+                .is_none_or(|t| t > time + 30 || t < time.saturating_sub(TTL))
+            || claims
+                .get("nbf")
+                .is_some_and(|v| v.as_u64().is_none_or(|t| t > time))
+            || !same(claims["nonce"].as_str().ok_or(REFUSED)?, nonce)
+        {
+            return Err(REFUSED.into());
+        }
+        let roles: Vec<Role> = serde_json::from_value(claims[&c.claim].clone())?;
+        if roles.is_empty() {
+            return Err(REFUSED.into());
+        }
+        let pair = serde_json::to_vec(&(&c.issuer, sub))?;
+        Ok((format!("oidc:{}", hex(&sha256(&pair))), roles))
+    }
+
+    // HTTP/1.0 with a bounded Content-Length. No redirects or ambient credentials.
+    fn exchange(&self, url: &str, body: Option<&str>) -> Result<Value> {
+        let uri = endpoint(url)?;
+        let authority = uri.authority().ok_or(REFUSED)?;
+        let (host, port) = address(&format!("https://{authority}"))?;
+        let timeout = Duration::from_secs(5);
+        let socket = (host.as_str(), port)
+            .to_socket_addrs()?
+            .take(3)
+            .find_map(|addr| TcpStream::connect_timeout(&addr, timeout).ok())
+            .ok_or(REFUSED)?;
+        socket.set_read_timeout(Some(timeout))?;
+        socket.set_write_timeout(Some(timeout))?;
+        let mut stream = self.tls.connect(&host, socket).map_err(|_| REFUSED)?;
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let mut request = format!(
+            "{method} {} HTTP/1.0\r\nHost: {authority}\r\nAccept: application/json\r\nConnection: close\r\n",
+            uri.path()
+        );
+        if let Some(data) = body {
+            let credentials = format!("{}:{}", encode(&self.cfg.client_id), self.secret()?);
+            request += &format!(
+                "Authorization: Basic {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n",
+                encode_block(credentials.as_bytes()),
+                data.len()
+            );
+        }
+        stream.write_all(format!("{request}\r\n{}", body.unwrap_or_default()).as_bytes())?;
+        let mut bytes = Vec::new();
+        let mut buf = [0; 8192];
+        let start = Instant::now();
+        while start.elapsed() < timeout && bytes.len() < 256 * 1024 {
+            let n = stream.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+            let Some(end) = bytes.windows(4).position(|s| s == b"\r\n\r\n") else {
+                continue;
+            };
+            let mut lines = std::str::from_utf8(&bytes[..end])?.lines();
+            if lines.next().and_then(|line| line.split_whitespace().nth(1)) != Some("200") {
+                return Err(REFUSED.into());
+            }
+            let size = lines
+                .filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .ok_or(REFUSED)?
+                .1
+                .trim()
+                .parse::<usize>()?;
+            if bytes.len() - end - 4 == size {
+                return Ok(serde_json::from_slice(&bytes[end + 4..])?);
+            }
+        }
+        Err(REFUSED.into())
+    }
+}
+
+impl Cache {
+    fn refresh(&mut self, time: Instant, fetch: impl FnOnce() -> Result<Value>) -> Result<()> {
+        if self
+            .attempted
+            .is_none_or(|at| time.duration_since(at).as_secs() >= 60)
+        {
+            self.attempted = Some(time);
+            self.keys.clear();
+            self.keys = fetch()?["keys"].as_array().ok_or(REFUSED)?.clone();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rotation_and_outages_share_the_refresh_limit() {
+        let time = Instant::now();
+        let mut cache = Cache::default();
+        for (secs, id) in [(0, "one"), (60, "two")] {
+            let at = time + Duration::from_secs(secs);
+            cache
+                .refresh(at, || Ok(serde_json::json!({"keys":[{"kid":id}]})))
+                .unwrap();
+            cache
+                .refresh(at + Duration::from_secs(59), || panic!("too soon"))
+                .unwrap();
+            assert_eq!(cache.keys[0]["kid"], id);
+        }
+        let later = time + Duration::from_secs(120);
+        assert!(cache.refresh(later, || Err(REFUSED.into())).is_err());
+        cache.refresh(later, || panic!("too soon")).unwrap();
+        assert!(cache.keys.is_empty());
+    }
+}
