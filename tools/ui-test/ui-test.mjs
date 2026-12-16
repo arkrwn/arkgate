@@ -1,0 +1,611 @@
+#!/usr/bin/env node
+// A browser test of the admin web UI.
+//
+// It starts the arkgate binary with its own temporary directory, free ports
+// and random passwords: an admin role, two proxies and a small upstream, all
+// on loopback. Headless Chrome then gets a wrong password refused, signs in,
+// proposes a change, cannot approve its own change, and a second account
+// approves it. The test ends when both proxies run the new version.
+//
+// Needs Node 22 or later and a Chrome. Uses no packages from npm.
+
+import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import http, { createServer } from "node:http";
+import https from "node:https";
+import { createServer as createTcpServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const BIN = process.env.ARKGATE_BIN ?? join(ROOT, "target/debug/arkgate");
+const ARTIFACTS = process.env.UI_TEST_ARTIFACTS ?? join(ROOT, "target/ui-test");
+// A page that does not reach the expected state in this time is a failure.
+const PAGE_WAIT = 20_000;
+// The admin role reads each proxy every five seconds.
+const FLEET_WAIT = 90_000;
+
+const POLICY = `schema-version 1
+
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    rule "deny" mode="shadow" {
+        when {
+            path exact="/deny"
+        }
+        action "block" status=403 reason="DENY"
+    }
+}
+
+test "a normal request passes" {
+    request method="GET" path="/ok"
+    expect "allow"
+}
+`;
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+// Polls a condition. Never waits for a fixed time instead of a state.
+async function waitFor(what, check, limit = PAGE_WAIT) {
+  const start = Date.now();
+  let last = null;
+  while (Date.now() - start < limit) {
+    try {
+      const value = await check();
+      if (value) return value;
+      last = null;
+    } catch (error) {
+      last = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(
+    `timed out after ${limit / 1000}s waiting for ${what}${last ? `: ${last.message}` : ""}`,
+  );
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = createTcpServer();
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+// One HTTP request. With `ca` it is HTTPS and only that certificate is trusted.
+function get(port, path, ca) {
+  return new Promise((resolve, reject) => {
+    const options = { host: "127.0.0.1", port, path, method: "GET", timeout: 3000 };
+    if (ca) options.ca = ca;
+    const request = (ca ? https : http).request(options, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (part) => (body += part));
+      response.on("end", () => resolve({ status: response.statusCode, body }));
+    });
+    request.on("timeout", () => request.destroy(new Error(`no answer from 127.0.0.1:${port}${path}`)));
+    request.on("error", reject);
+    request.end();
+  });
+}
+
+// The base64 SHA-256 of the subjectPublicKeyInfo of a PEM certificate, which
+// Chrome compares with --ignore-certificate-errors-spki-list. So only the
+// certificate of this run is trusted, and nothing else about TLS is turned off.
+function spkiHash(pem) {
+  const block = pem.match(/-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/);
+  assert(block, "the certificate file has no PEM block");
+  const der = Buffer.from(block[1].replace(/\s+/g, ""), "base64");
+  const tlv = (at) => {
+    const tag = der[at];
+    let size = der[at + 1];
+    let body = at + 2;
+    if (size & 0x80) {
+      const count = size & 0x7f;
+      size = 0;
+      for (let i = 0; i < count; i += 1) size = size * 256 + der[body + i];
+      body += count;
+    }
+    return { tag, start: at, body, end: body + size };
+  };
+  const certificate = tlv(0);
+  const tbs = tlv(certificate.body);
+  let at = tbs.body;
+  let node = tlv(at);
+  if (node.tag === 0xa0) {
+    at = node.end;
+    node = tlv(at); // version
+  }
+  at = node.end; // serial number
+  // signature, issuer, validity and subject come before the public key
+  for (let i = 0; i < 4; i += 1) {
+    node = tlv(at);
+    at = node.end;
+  }
+  const spki = tlv(at);
+  return createHash("sha256").update(der.subarray(spki.start, spki.end)).digest("base64");
+}
+
+const children = [];
+
+function start(label, command, args, cwd, logDir) {
+  const log = join(logDir, `${label}.log`);
+  const output = openSync(log, "a");
+  const proc = spawn(command, args, { cwd, stdio: ["ignore", output, output] });
+  closeSync(output);
+  children.push({ label, proc, log });
+  return proc;
+}
+
+// A proxy that gets SIGTERM drains for minutes. Nothing here needs that.
+async function stopAll() {
+  const exits = children.map(({ proc }) => {
+    if (proc.exitCode !== null || proc.signalCode !== null || proc.pid === undefined) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => proc.once("exit", resolve));
+  });
+  for (const { proc } of children) {
+    if (proc.exitCode === null && proc.signalCode === null && proc.pid !== undefined) {
+      proc.kill("SIGKILL");
+    }
+  }
+  await Promise.all(exits);
+  children.length = 0;
+}
+
+function account(args, password, cwd) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(BIN, args, { cwd });
+    let error = "";
+    child.stderr.on("data", (part) => (error += part));
+    child.on("error", reject);
+    child.on("exit", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`arkgate ${args.join(" ")} exited with ${code}: ${error.trim()}`));
+    });
+    child.stdin.end(`${password}\n`);
+  });
+}
+
+function findChrome() {
+  const candidates = [
+    process.env.CHROME_BIN,
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ].filter(Boolean);
+  const found = candidates.find((path) => existsSync(path));
+  assert(found, "no Chrome found, set CHROME_BIN");
+  return found;
+}
+
+function describe(message) {
+  if (message.kind === "log") {
+    return `log ${message.level} (${message.source}): ${message.text}${message.url ? ` ${message.url}` : ""}`;
+  }
+  if (message.kind === "console") return `console.${message.type}: ${message.text}`;
+  return `exception: ${message.text}`;
+}
+
+// The sign-in page asks for the session before anybody has one, and a wrong
+// password is a 401 by design. Chrome logs both as a failed resource load, and
+// they are the only errors that the test lets pass.
+function expected(message) {
+  return (
+    message.kind === "log" &&
+    message.level === "error" &&
+    message.source === "network" &&
+    (message.url ?? "").endsWith("/api/v1/session") &&
+    message.text.includes("401")
+  );
+}
+
+class Browser {
+  constructor(ws, proc) {
+    this.ws = ws;
+    this.proc = proc;
+    this.calls = new Map();
+    this.next = 0;
+    this.messages = [];
+    ws.addEventListener("message", (event) => this.receive(JSON.parse(event.data)));
+    ws.addEventListener("close", () => {
+      for (const call of this.calls.values()) call.reject(new Error("the browser connection closed"));
+      this.calls.clear();
+    });
+  }
+
+  static async launch(chrome, dir, spki) {
+    const profile = join(dir, "chrome");
+    mkdirSync(profile, { recursive: true });
+    const log = openSync(join(dir, "chrome.log"), "a");
+    const proc = spawn(
+      chrome,
+      [
+        "--headless=new",
+        "--remote-debugging-port=0",
+        `--user-data-dir=${profile}`,
+        `--ignore-certificate-errors-spki-list=${spki}`,
+        "--window-size=1280,900",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--password-store=basic",
+        "about:blank",
+      ],
+      { stdio: ["ignore", log, log] },
+    );
+    closeSync(log);
+    try {
+      const portFile = join(profile, "DevToolsActivePort");
+      const port = await waitFor(
+        "Chrome's debugging port",
+        () => existsSync(portFile) && readFileSync(portFile, "utf8").split("\n")[0],
+        30_000,
+      );
+      const target = await waitFor(
+        "Chrome's page",
+        async () => {
+          const response = await fetch(`http://127.0.0.1:${port}/json`);
+          const list = await response.json();
+          return list.find((one) => one.type === "page");
+        },
+        30_000,
+      );
+      const ws = new WebSocket(target.webSocketDebuggerUrl);
+      await new Promise((resolve, reject) => {
+        ws.addEventListener("open", resolve, { once: true });
+        ws.addEventListener("error", () => reject(new Error("the browser did not open a debugging connection")), { once: true });
+      });
+      const browser = new Browser(ws, proc);
+      for (const domain of ["Page", "Runtime", "Log"]) await browser.send(`${domain}.enable`);
+      return browser;
+    } catch (error) {
+      proc.kill("SIGKILL");
+      throw error;
+    }
+  }
+
+  send(method, params = {}) {
+    const id = (this.next += 1);
+    return new Promise((resolve, reject) => {
+      this.calls.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  receive(message) {
+    if (message.id) {
+      const call = this.calls.get(message.id);
+      this.calls.delete(message.id);
+      if (!call) return;
+      if (message.error) call.reject(new Error(message.error.message));
+      else call.resolve(message.result);
+      return;
+    }
+    const { method, params } = message;
+    if (method === "Runtime.exceptionThrown") {
+      this.messages.push({ kind: "exception", text: params.exceptionDetails.exception?.description ?? params.exceptionDetails.text });
+    } else if (method === "Runtime.consoleAPICalled") {
+      this.messages.push({ kind: "console", type: params.type, text: params.args.map((arg) => arg.value ?? arg.description ?? arg.type).join(" ") });
+    } else if (method === "Log.entryAdded") {
+      this.messages.push({ kind: "log", level: params.entry.level, source: params.entry.source, text: params.entry.text, url: params.entry.url });
+    } else if (method === "Page.javascriptDialogOpening") {
+      this.send("Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
+    }
+  }
+
+  async js(expression) {
+    const result = await this.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    if (result.exceptionDetails) {
+      throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    }
+    return result.result.value;
+  }
+
+  waitFor(what, expression, limit = PAGE_WAIT) {
+    return waitFor(what, () => this.js(expression), limit);
+  }
+
+  // Sets a value the way a person would, so that the page's input handlers run.
+  fill(selector, value) {
+    return this.js(`(() => {
+      const node = document.querySelector(${JSON.stringify(selector)});
+      if (!node) throw new Error("no element for " + ${JSON.stringify(selector)});
+      const prototype = node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(prototype, "value").set.call(node, ${JSON.stringify(value)});
+      node.dispatchEvent(new Event("input", { bubbles: true }));
+      return node.value;
+    })()`);
+  }
+
+  click(text, selector = "button, a") {
+    return this.js(`(() => {
+      const nodes = [...document.querySelectorAll(${JSON.stringify(selector)})];
+      const node = nodes.find((one) => one.textContent.trim().startsWith(${JSON.stringify(text)}));
+      if (!node) throw new Error("nothing in " + ${JSON.stringify(selector)} + " starts with " + ${JSON.stringify(text)} + ": " + nodes.map((one) => one.textContent.trim()).join(", "));
+      node.click();
+      return true;
+    })()`);
+  }
+
+  submit(selector = "form") {
+    return this.js(`document.querySelector(${JSON.stringify(selector)}).requestSubmit(), true`);
+  }
+
+  async screenshot(file) {
+    const { data } = await this.send("Page.captureScreenshot", { format: "png" });
+    writeFileSync(file, Buffer.from(data, "base64"));
+  }
+
+  async close() {
+    this.ws.close();
+    if (this.proc.exitCode !== null || this.proc.signalCode !== null) return;
+    const exited = new Promise((resolve) => this.proc.once("exit", resolve));
+    this.proc.kill("SIGKILL");
+    await exited;
+  }
+}
+
+async function step(name, work) {
+  process.stdout.write(`- ${name} ... `);
+  try {
+    await work();
+    console.log("ok");
+  } catch (error) {
+    console.log("FAILED");
+    throw error;
+  }
+}
+
+async function signIn(page, name, password) {
+  await page.waitFor("the sign-in form", `!!document.querySelector(".sign-in form")`);
+  await page.fill("#name", name);
+  await page.fill("#password", password);
+  await page.submit();
+  await page.waitFor(`the page of ${name}`, `!!document.querySelector("header nav")`);
+}
+
+async function signOut(page) {
+  await page.click("Sign out", "button");
+  await page.waitFor("the sign-in form", `!!document.querySelector(".sign-in form")`);
+}
+
+function tail(text, lines = 40) {
+  return text.trimEnd().split("\n").slice(-lines).join("\n");
+}
+
+async function main() {
+  assert(existsSync(BIN), `no arkgate binary at ${BIN}. Run cargo build -p arkgate-cli first.`);
+  assert(
+    typeof WebSocket === "function" && typeof fetch === "function",
+    `Node 22 or later is needed, this is ${process.version}`,
+  );
+  const chrome = findChrome();
+  const dir = mkdtempSync(join(tmpdir(), "arkgate-ui-"));
+  mkdirSync(join(dir, "files"));
+  const passwords = Object.fromEntries(
+    ["editor", "approver", "viewer"].map((name) => [name, randomBytes(16).toString("hex")]),
+  );
+
+  let upstream = null;
+  let browser = null;
+  let failed = true;
+
+  try {
+    upstream = createServer((request, response) => {
+      response.writeHead(200, { "content-type": "text/plain" });
+      response.end("upstream\n");
+    });
+    await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const app = upstream.address().port;
+    const [adminPort, aPort, aMetrics, bPort, bMetrics] = await Promise.all([
+      freePort(),
+      freePort(),
+      freePort(),
+      freePort(),
+      freePort(),
+    ]);
+
+    writeFileSync(join(dir, "files/policy.kdl"), POLICY);
+    writeFileSync(
+      join(dir, "admin.kdl"),
+      `state "admin"\nstore "store"\nfiles "files"\ninitial "files/policy.kdl"\nbind "127.0.0.1:${adminPort}"\nproxy name="proxy-a" metrics="127.0.0.1:${aMetrics}"\nproxy name="proxy-b" metrics="127.0.0.1:${bMetrics}"\n`,
+    );
+    for (const [name, port, metrics] of [
+      ["a", aPort, aMetrics],
+      ["b", bPort, bMetrics],
+    ]) {
+      writeFileSync(
+        join(dir, `proxy-${name}.kdl`),
+        `managed store="store" key="admin/signing.pub"\nstate "state-${name}"\nmetrics "127.0.0.1:${metrics}"\nthreads 1\nlistener bind="127.0.0.1:${port}" mode="waf" fixed="app"\nupstream name="app" address="127.0.0.1:${app}"\n`,
+      );
+    }
+
+    for (const [name, role] of [
+      ["editor", "editor"],
+      ["approver", "approver"],
+      ["viewer", "viewer"],
+    ]) {
+      await account(["account", "admin.kdl", "set", name, "--role", role], passwords[name], dir);
+    }
+
+    start("admin", BIN, ["serve", "--role", "admin", "admin.kdl"], dir, dir);
+    const certFile = join(dir, "admin/tls/self-signed.crt");
+    await waitFor("the certificate of the admin role", () => existsSync(certFile), 30_000);
+    const pem = readFileSync(certFile, "utf8");
+    await waitFor("the admin page over TLS", async () => (await get(adminPort, "/", pem)).status === 200, 30_000);
+
+    for (const name of ["a", "b"]) start(`proxy-${name}`, BIN, ["serve", `proxy-${name}.kdl`], dir, dir);
+    for (const [port, metrics] of [
+      [aPort, aMetrics],
+      [bPort, bMetrics],
+    ]) {
+      await waitFor(`the proxy on 127.0.0.1:${port}`, async () => (await get(port, "/")).status === 200, 30_000);
+      await waitFor(
+        `version 1 on the metrics listener 127.0.0.1:${metrics}`,
+        async () => (await get(metrics, "/metrics")).body.includes('arkgate_policy_info{version="1-'),
+        30_000,
+      );
+    }
+
+    browser = await Browser.launch(chrome, dir, spkiHash(pem));
+    const page = browser;
+    await page.send("Page.navigate", { url: `https://127.0.0.1:${adminPort}/` });
+
+    await step("a wrong password is refused", async () => {
+      await page.waitFor("the sign-in form", `!!document.querySelector(".sign-in form")`);
+      await page.fill("#name", "editor");
+      await page.fill("#password", "not-the-password");
+      await page.submit();
+      await page.waitFor("the refusal", `document.querySelector(".error")?.innerText.includes("The name or the password is wrong.")`);
+    });
+
+    await step("the editor signs in", async () => {
+      await page.fill("#password", passwords.editor);
+      await page.submit();
+      await page.waitFor("the overview", `!!document.querySelector("header nav") && !!document.querySelector("main h1")`);
+    });
+
+    await step("the editor proposes a change", async () => {
+      await page.click("Policy", "nav a");
+      await page.waitFor("the policy page", `document.body.innerText.includes("Version 1 is active")`);
+      await page.click("Change the policy", "a");
+      await page.waitFor("the editor", `!!document.getElementById("policy-text")`);
+      const text = await page.js(`document.getElementById("policy-text").value`);
+      const next = text.replace('mode="shadow"', 'mode="enforce"');
+      assert(next !== text, "the policy text has no shadow rule to change");
+      await page.fill("#policy-text", next);
+      await page.fill("#summary", "Enforce the deny rule");
+      await page.click("Check", "button");
+      await page.waitFor("the check", `document.body.innerText.includes("The policy compiles and 1 test passed.")`);
+      await page.click("Propose change", "button");
+      await page.waitFor("the change page", `location.hash === "#/changes/1" && document.querySelector("main h1")?.innerText.includes("Enforce the deny rule")`);
+    });
+
+    await step("the editor cannot approve their own change", async () => {
+      await page.waitFor("the hint", `document.body.innerText.includes("Somebody else has to approve your own change.")`);
+      const buttons = await page.js(`[...document.querySelectorAll("main button")].map((one) => one.textContent.trim())`);
+      assert(!buttons.some((label) => label.startsWith("Approve")), `an approve button is shown: ${buttons.join(", ")}`);
+    });
+
+    await step("a viewer sees no action buttons", async () => {
+      await signOut(page);
+      await signIn(page, "viewer", passwords.viewer);
+      await page.click("Policy", "nav a");
+      await page.waitFor("the policy page", `document.body.innerText.includes("Version 1 is active")`);
+      const policyControls = await page.js(`[...document.querySelectorAll("main button, main a.button")].map((one) => one.textContent.trim())`);
+      assert(!policyControls.some((label) => label.startsWith("Change the policy")), `the viewer sees: ${policyControls.join(", ")}`);
+      await page.click("Changes", "nav a");
+      await page.waitFor("the changes page", `location.hash === "#/changes" && document.body.innerText.includes("Enforce the deny rule")`);
+      const listControls = await page.js(`[...document.querySelectorAll("main button, main a.button")].map((one) => one.textContent.trim())`);
+      assert(listControls.length === 0, `the viewer sees: ${listControls.join(", ")}`);
+      await page.click("Enforce the deny rule", "main tbody a");
+      await page.waitFor("the change page", `document.querySelector("main h1")?.innerText.includes("Enforce the deny rule")`);
+      const changeControls = await page.js(`[...document.querySelectorAll("main button")].map((one) => one.textContent.trim())`);
+      assert(changeControls.length === 0, `the viewer sees: ${changeControls.join(", ")}`);
+      await page.waitFor("the hint for a viewer", `document.body.innerText.includes("An approver decides on this change.")`);
+    });
+
+    await step("a second account approves the change", async () => {
+      await signOut(page);
+      await signIn(page, "approver", passwords.approver);
+      await page.click("Changes", "nav a");
+      await page.waitFor("the changes page", `location.hash === "#/changes" && document.body.innerText.includes("Enforce the deny rule")`);
+      await page.click("Enforce the deny rule", "main tbody a");
+      await page.waitFor("the approve button", `[...document.querySelectorAll("button")].some((one) => one.textContent.trim().startsWith("Approve and activate version 2"))`);
+      await page.click("Approve and activate version 2", "button");
+      await page.waitFor("the approved state", `[...document.querySelectorAll(".state")].some((one) => one.textContent.trim() === "Approved")`);
+    });
+
+    await step("both proxies run version 2", async () => {
+      await page.click("Overview", "nav a");
+      await page.waitFor("the fleet", `document.querySelector("main h1")?.innerText.includes("Both proxies run version 2")`, FLEET_WAIT);
+      for (const port of [aPort, bPort]) {
+        await waitFor(`the new policy on 127.0.0.1:${port}`, async () => (await get(port, "/deny")).status === 403, FLEET_WAIT);
+      }
+    });
+
+    await step("the events show the blocked requests", async () => {
+      await page.click("Events", "nav a");
+      await page.waitFor(
+        "both proxies in the events",
+        `document.body.innerText.includes("DENY") && document.body.innerText.includes("proxy-a") && document.body.innerText.includes("proxy-b")`,
+        FLEET_WAIT,
+      );
+    });
+
+    await step("no console error and no policy violation", async () => {
+      const bad = page.messages.filter((message) => !expected(message));
+      assert(bad.length === 0, bad.map(describe).join("\n"));
+    });
+
+    failed = false;
+    console.log("\npassed");
+  } catch (error) {
+    console.error(`\nFAILED: ${error.message}`);
+    if (browser) {
+      const lines = browser.messages.map(describe);
+      console.error(`\nconsole messages (${lines.length}):`);
+      for (const line of lines) console.error(`  ${line}`);
+      mkdirSync(ARTIFACTS, { recursive: true });
+      writeFileSync(join(ARTIFACTS, "console.txt"), `${lines.join("\n")}\n`);
+      try {
+        const where = await browser.js("location.href");
+        const text = await browser.js(`document.querySelector("main")?.innerText ?? ""`);
+        console.error(`\npage: ${where}\n${tail(text, 30)}`);
+      } catch {
+        // The page may be gone already.
+      }
+      try {
+        const file = join(ARTIFACTS, "failure.png");
+        await browser.screenshot(file);
+        console.error(`\nscreenshot: ${file}`);
+      } catch (shot) {
+        console.error(`\nno screenshot: ${shot.message}`);
+      }
+    }
+    for (const { label, log } of children) {
+      if (existsSync(log)) console.error(`\n${label} log (${log}):\n${tail(readFileSync(log, "utf8"))}`);
+    }
+    throw error;
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    await stopAll();
+    if (upstream) await new Promise((resolve) => upstream.close(resolve));
+    if (failed) console.error(`\nthe temporary directory is kept: ${dir}`);
+    else rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
+main().then(
+  () => process.exit(0),
+  (error) => {
+    console.error(error.stack ?? error.message);
+    process.exit(1);
+  },
+);

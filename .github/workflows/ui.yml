@@ -1,0 +1,39 @@
+name: UI
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ui.yml'
+      - 'crates/arkgate-admin/**'
+      - 'tools/ui-test/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  browser:
+    name: Browser test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the binary
+        run: cargo build --locked -p arkgate-cli
+      - name: Drive the web UI in headless Chrome
+        run: |
+          node --version
+          node tools/ui-test/ui-test.mjs
+      - name: Keep the screenshot and the console messages
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ui-test
+          path: target/ui-test/
+          if-no-files-found: ignore

@@ -148,6 +148,9 @@ function signIn(message) {
       el("h1", {}, "Arkgate admin"),
       el("p", {}, "Accounts are created on the host with ", el("code", {}, "arkgate account"), "."),
       form,
+      document.body.hasAttribute("data-oidc") && el("button", {
+        type: "button", onclick: () => location.assign("/oidc/start"),
+      }, "Sign in with OpenID Connect"),
     ),
   );
   name.focus();

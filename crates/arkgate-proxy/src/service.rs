@@ -79,7 +79,9 @@ impl Proxy {
         let mut request = s.req_header().clone();
         let body = s.get_retry_buffer().filter(|body| !body.is_empty());
         // The body is sent in one piece with its length.
-        request.remove_header("transfer-encoding");
+        for name in crate::strict::HOP_BY_HOP {
+            request.remove_header(name);
+        }
         request.remove_header("content-length");
         if let Some(body) = &body {
             request.insert_header("content-length", body.len().to_string())?;

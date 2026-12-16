@@ -10,6 +10,7 @@ No release yet.
 
 ### Fixed
 
+- A `Connection` header that names another field of the request, or one that Arkgate adds, is refused. The next hop would drop that field, such as the client address. On routes that inspect responses, fields that concern one connection are no longer forwarded
 - The proxy pods of the Helm chart did not start, because the entry point of the image was not replaced
 - A proxy rebuilt an unchanged policy every second. With the CRS imported an idle process used about a quarter of a core for it
 - A request whose client has already closed the connection is dropped before inspection (Linux), counted in `arkgate_abandoned_requests_total`
@@ -33,8 +34,10 @@ No release yet.
 ### Added
 
 - The Helm chart can run the admin role with `admin.enabled`, and opens the metrics port behind a network policy
+- Optional OpenID Connect sign-in for the admin UI with PKCE and roles from a signed claim
 - The dashboard can find replicas by a service name with `proxy name="..." find="name:port"`, and a proxy can serve metrics on every address with `any_metrics_address #true`
 - A proxy on another host can fetch policy snapshots from the admin role over HTTPS with `managed url=...`
+- A browser test of the admin web UI in headless Chrome, run in CI for changes of the admin crate
 - `deploy/compose/admin.yaml` adds the admin role and its web UI to the Compose `prod` profile
 - The metrics listener can use a private address, and the admin role can write a copy of its public key with `public-key`
 - Admin role with an admin API and a web UI over TLS: overview, events, policy editor, changes that need a second person, versions and an audit log. `arkgate account` manages its local accounts
@@ -70,3 +73,5 @@ No release yet.
 - `arkgate` command line tool with `check`, `test`, and `explain`
 - Example policies for login rate limiting, admin geo and header filtering, and search body validation
 - Architecture design, decision records, build plan, and contributor workflow
+- A release workflow with binaries and an image for amd64 and arm64, checksums, component lists and build provenance. Dependencies are checked for advisories and licences
+- `ATTRIBUTION.md` names the projects that Arkgate builds on and their licenses

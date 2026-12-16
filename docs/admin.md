@@ -29,6 +29,26 @@ A walk through:
 4. The overview shows both proxies on version 2, and the events show the
    requests as blocked
 
+## Browser test
+
+`tools/ui-test/ui-test.mjs` drives these pages in headless Chrome, without
+packages from npm. It starts a throwaway admin role, two proxies and an
+upstream on loopback, with free ports and random passwords. It then gets a
+wrong password refused, proposes a change, checks that its author cannot
+approve it, approves it as a second account and waits until both proxies run
+the new version.
+
+```bash
+cargo build -p arkgate-cli
+node tools/ui-test/ui-test.mjs
+```
+
+It needs Node 22 or later and a Chrome. Set `CHROME_BIN` if Chrome is not in a
+usual place, or `ARKGATE_BIN` for another binary. A failure keeps a screenshot
+and the console messages under `target/ui-test` and prints the log of every
+process that it started. `.github/workflows/ui.yml` runs it for changes of the
+admin crate.
+
 ## Process file
 
 ```kdl
@@ -134,9 +154,48 @@ sessions.
 | `editor` | Also check a policy and propose a change |
 | `approver` | Also approve or reject a change of somebody else |
 
-A session ends after 30 minutes without use and after 12 hours in any case.
+A local session ends after 30 minutes without use and after 12 hours in any case.
 After five wrong passwords for a name from one address there is a pause
 that grows up to 15 minutes.
+
+## OpenID Connect
+
+To add a sign-in button, register a confidential web client with the exact
+HTTPS callback below. Add one node to the admin process file and restart.
+JSON and TOML use an object named `oidc` with the same fields.
+
+```kdl
+oidc issuer="https://id.example.com" authorize="https://id.example.com/authorize" token="https://id.example.com/token" jwks="https://id.example.com/keys" client-id="arkgate" secret="private/client-secret" ca="trust/provider.pem" redirect="https://admin.example.com/oidc/callback" scope="openid email groups" claim="groups" viewer="waf-viewers" editor="waf-editors" approver="waf-approvers"
+```
+
+Use the configured admin hostname to start sign-in. Keep the secret file
+outside the policy directory, readable only by the admin process. The
+process reads it at startup and on each exchange. The PEM file supplies
+the trusted authorities for both back-channel endpoints. Configure direct
+URLs without queries or redirects. The provider must support
+client_secret_basic, PKCE S256 and an RS256 ID token with a key ID and
+a single audience. Token and key responses may use Content-Length,
+chunked encoding or a clean TLS close. Each response has a five-second
+read deadline and a 256 KiB limit including headers and framing.
+
+The optional `scope` setting defaults to `openid`. Use a space-separated
+list containing `openid`. Add only the scopes your provider requires to
+include the role claim and optional contact information in the ID token.
+The claim can be one string or a list. In this example, `["staff", "waf-editors"]`
+grants editor access. Each omitted mapping defaults to its role name.
+Unknown values are ignored. Sign-in requires at least one match. Everyone
+signed in can read. Sessions expire after 30 minutes even with activity.
+
+At most 16 sign-ins per source address and 256 in total can wait for
+callbacks for five minutes. Password sign-in has its own capacity.
+For a failed exchange, check the admin process stderr. Only consumed
+browser attempts can produce a failed sign-in audit entry. Successful
+entries include the claimed subject and email or preferred username.
+These labels are stripped of control characters and limited to 128
+characters each. Protect the audit log as personal data.
+
+The audit name binds issuer and subject. See [ADR 0025](adr/0025-oidc-sign-in.md)
+for revocation, key rotation and account separation.
 
 ## Audit log
 
@@ -146,6 +205,5 @@ the process.
 
 ## Not there yet
 
-- OIDC sign-in
 - More than one admin process for the same state
 - Events of a replica that is gone leave the page. The log has them

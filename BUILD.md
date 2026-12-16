@@ -14,7 +14,7 @@ M4 is done. Complete the synthetic M5 drills before the browser pilot. Track pro
 | M3 Rate limit, body, identity | Done |
 | M4 CRS and benchmark | Done |
 | M5 Shadow and cutover | Not started |
-| M5a Admin and UI | In progress. The admin role and web UI work. OIDC is open |
+| M5a Admin and UI | Done |
 | M5b Gateway | Not started |
 | M6 Later work | Not planned in detail |
 
@@ -49,7 +49,7 @@ These numbers come from one short run and are not a sizing estimate. The two eng
 
 Under overload the proxy keeps answering at about its capacity, but slowly. In the same run, at 16000 requests per second with new values and 1000 connections, it answered 45924 requests in 10 seconds and lost none that was sent. The median took 212 ms. When the clients themselves queue requests until they time out, most of the work is wasted and 19537 were answered. [ADR 0020](docs/adr/0020-overload-refusal-keeps-connection.md) has the details and [issue 146](https://github.com/arkrwn/arkgate/issues/146) the open part, faster refusals.
 
-The [admin role and its web UI](docs/admin.md) can be tried on one machine with `scripts/admin-demo.sh`. The browser pilot is still pending.
+The [admin role and its web UI](docs/admin.md) can be tried on one machine with `scripts/admin-demo.sh`. Local accounts work with or without [OIDC sign-in](docs/adr/0025-oidc-sign-in.md). The browser pilot is still pending.
 
 ### Synthetic fixture environment
 
@@ -99,7 +99,7 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 1. Confirm the Coraza deployment assumptions A1 and A2 with the owner. This M0 item remains open.
 2. Refuse small requests earlier under overload, so that refusals take less than 100 ms, [issue 146](https://github.com/arkrwn/arkgate/issues/146).
 3. Start M5 with synthetic drills: shadow mode in front of a local Coraza, failure tests under load against the failure matrix, and a rollback drill.
-4. Finish M5a: sign-in through OIDC.
+4. Finish the [0.1.0 release checks](https://github.com/arkrwn/arkgate/issues/170).
 5. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
 
 ### Remaining gaps
@@ -201,11 +201,15 @@ Owner requirement for the web UI, recorded on 2026-12-15: the dashboard is serve
 - [x] A proxy keeps serving when the admin role is stopped
 - [x] The admin role runs from the Compose `prod` profile
 - [x] The admin role runs from the Helm chart
-- [ ] People can sign in through OIDC
+- [x] People can sign in through OIDC
 
 ## M5b Gateway
 
 Scope: aggregation, transformation, cache, header and path rewrite, CORS.
+
+All of it is written for Arkgate, without code of another gateway. Each feature
+starts as [experimental](docs/release.md#experimental-features) and does not
+hold up a release.
 
 - [ ] Each feature has an end to end test
 - [ ] A blocked request never touches the cache and never triggers a fan-out

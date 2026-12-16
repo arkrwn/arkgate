@@ -207,6 +207,14 @@ fn a_change_in_the_admin_role_reaches_two_proxies_that_outlive_it() {
     let empty = json!({});
     eventually(|| admin.send(&nobody, "GET", "/", &empty).is_some());
     let (head, page) = admin.send(&nobody, "GET", "/", &empty).unwrap();
+    assert!(!page.contains("data-oidc"));
+    assert!(
+        admin
+            .send(&nobody, "GET", "/oidc/start", &empty)
+            .unwrap()
+            .0
+            .contains(" 404 ")
+    );
     assert!(head.contains("default-src 'none'") && page.contains("<!doctype html>"));
     assert_eq!(admin.api(&nobody, "GET", "policy", &empty).0, 401);
     assert!(!plain(addr, "/").contains("200 OK"));
@@ -382,4 +390,253 @@ fn a_proxy_without_the_store_fetches_snapshots_over_tls() {
     eventually(up);
     change(2, POLICY);
     eventually(|| answers(" 200 "));
+}
+
+#[test]
+fn oidc_uses_a_browser_bound_code_and_a_separate_identity() {
+    use openssl::{
+        base64::encode_block,
+        hash::MessageDigest,
+        pkey::PKey,
+        rsa::Rsa,
+        sha::sha256,
+        sign::Signer,
+        ssl::{SslAcceptor, SslMethod},
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+    fn b64(data: &[u8]) -> String {
+        encode_block(data)
+            .trim_end_matches('=')
+            .replace('+', "-")
+            .replace('/', "_")
+    }
+    fn header<'a>(head: &'a str, key: &str) -> &'a str {
+        head.lines()
+            .filter_map(|l| l.split_once(": "))
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .unwrap()
+            .1
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("files")).unwrap();
+    fs::write(dir.join("files/policy.kdl"), POLICY).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let issuer = format!("https://{}", listener.local_addr().unwrap());
+    let addr = free();
+    admin_file(dir, addr, "");
+    let config = arkgate_admin::config::Config::load(&dir.join("admin.kdl")).unwrap();
+    let cert = arkgate_admin::tls::certificate(&config).unwrap();
+    let mut server = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
+    server.set_certificate_chain_file(cert.cert).unwrap();
+    server
+        .set_private_key_file(cert.key, openssl::ssl::SslFiletype::PEM)
+        .unwrap();
+    let tls = server.build();
+    let mut bytes = [0; 32];
+    openssl::rand::rand_bytes(&mut bytes).unwrap();
+    let secret = b64(&bytes);
+    fs::write(dir.join("secret"), &secret).unwrap();
+    let auth = encode_block(format!("test:{secret}").as_bytes());
+    admin_file(
+        dir,
+        addr,
+        &format!(
+            r#"oidc issuer="{issuer}" authorize="{issuer}/authorize" token="{issuer}/token" jwks="{issuer}/keys" client-id="test" secret="secret" ca="admin/tls/self-signed.crt" redirect="https://localhost:{}/oidc/callback" claim="permissions" scope="openid email groups" editor="waf-editors" approver="waf-approvers"
+"#,
+            addr.port()
+        ),
+    );
+    assert!(account(dir, "ada", "viewer", PASSWORD));
+    let admin = Admin {
+        addr,
+        cert: dir.join("admin/tls/self-signed.crt"),
+    };
+    let stderr = dir.join("admin.log");
+    let running = Process(
+        arkgate(&["serve", "--role", "admin", "admin.kdl"], dir)
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let empty = json!({});
+    let nobody = Person::default();
+    eventually(|| admin.send(&nobody, "GET", "/", &empty).is_some());
+    let (_, page) = admin.send(&nobody, "GET", "/", &empty).unwrap();
+    assert!(page.contains("data-oidc"));
+    let rsa = Rsa::generate(2048).unwrap();
+    let jwks = json!({"keys":[{"kid":"one","kty":"RSA","n":b64(&rsa.n().to_vec()),"e":b64(&rsa.e().to_vec())}]});
+    let key = PKey::from_rsa(rsa).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut fetched = false;
+    for case in [
+        "ok",
+        "single",
+        "unclean",
+        "nonce",
+        "signature",
+        "alg",
+        "iss",
+        "aud",
+        "exp",
+        "roles",
+        "missing",
+        "unknown",
+        "kid",
+        "kid",
+    ] {
+        let (head, _) = admin.send(&nobody, "GET", "/oidc/start", &empty).unwrap();
+        let location = header(&head, "location");
+        assert!(location.contains("&scope=openid%20email%20groups&"));
+        assert!(location.starts_with(&format!("{issuer}/authorize?")));
+        assert!(location.contains(&format!(
+            "redirect_uri=https%3A%2F%2Flocalhost%3A{}%2Foidc%2Fcallback",
+            addr.port()
+        )));
+        let params = arkgate_engine::normalize::query(location.split_once('?').unwrap().1).unwrap();
+        let param = |k: &str| {
+            params
+                .iter()
+                .find(|(name, _)| name == k)
+                .unwrap()
+                .1
+                .as_str()
+        };
+        assert_eq!(param("code_challenge_method"), "S256");
+        let cookie = header(&head, "set-cookie");
+        assert!(cookie.contains("SameSite=Lax"));
+        let mut user = Person {
+            cookie: cookie.split(';').next().unwrap().into(),
+            csrf: String::new(),
+        };
+        let callback = format!("/oidc/callback?state={}&code=synthetic", param("state"));
+        let refused = |who: &Person, path: &str| {
+            assert!(
+                admin
+                    .send(who, "GET", path, &empty)
+                    .unwrap()
+                    .0
+                    .contains(" 401 ")
+            )
+        };
+        refused(&nobody, &callback);
+        refused(&user, "/oidc/callback?state=wrong&code=synthetic");
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut claims = json!({"iss":issuer,"sub":"ada","aud":"test","iat":time,"exp":time+300,"nonce":param("nonce"),"permissions":["unrelated","waf-editors","waf-approvers"],"email":"ada\r\n@example.com"});
+        let mut h = json!({"kid":"one","alg":"RS256"});
+        match case {
+            "single" => {
+                claims["permissions"] = json!("viewer");
+                claims["email"] = Value::Null;
+                claims["preferred_username"] = json!("u".repeat(200));
+            }
+            "alg" => h["alg"] = json!("HS256"),
+            "kid" => h["kid"] = json!("absent"),
+            "exp" => claims["exp"] = json!(time - 1),
+            "missing" => {
+                claims.as_object_mut().unwrap().remove("permissions");
+            }
+            "unknown" => claims["permissions"] = json!(["owner"]),
+            "roles" => claims["permissions"] = json!([]),
+            "iss" | "aud" | "nonce" => claims[case] = json!("wrong"),
+            _ => {}
+        }
+        let signed = format!(
+            "{}.{}",
+            b64(h.to_string().as_bytes()),
+            b64(claims.to_string().as_bytes())
+        );
+        let mut signer = Signer::new(MessageDigest::sha256(), &key).unwrap();
+        let mut sig = signer.sign_oneshot_to_vec(signed.as_bytes()).unwrap();
+        if case == "signature" {
+            sig[0] ^= 1;
+        }
+        let token = json!({"id_token":format!("{signed}.{}",b64(&sig))});
+        let (head, body) = thread::scope(|scope| {
+            let response = scope.spawn(|| admin.send(&user, "GET", &callback, &empty).unwrap());
+            for reply in [&token, &jwks] {
+                if reply == &jwks && fetched {
+                    break;
+                }
+                let mut socket = None;
+                eventually(|| {
+                    socket = listener.accept().ok();
+                    socket.is_some()
+                });
+                let (stream, _) = socket.unwrap();
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(LIMIT)).unwrap();
+                let mut stream = tls.accept(stream).unwrap();
+                let mut request = vec![0; 8192];
+                let count = stream.read(&mut request).unwrap();
+                let text = std::str::from_utf8(&request[..count]).unwrap();
+                if reply == &token {
+                    assert!(text.starts_with("POST /token "));
+                    assert!(text.contains(&format!("Authorization: Basic {auth}")));
+                    let verifier = text.split_once("code_verifier=").unwrap().1;
+                    assert_eq!(b64(&sha256(verifier.as_bytes())), param("code_challenge"));
+                } else {
+                    assert!(text.starts_with("GET /keys "));
+                    assert!(!text.contains(&auth));
+                    fetched = true;
+                }
+                let len = reply.to_string().len();
+                match case{
+                    "ok" if reply==&token=>write!(stream,"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{len:x}\r\n{reply}\r\n0\r\n\r\n").unwrap(),
+                    "single"|"unclean"=>{
+                        write!(stream,"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{reply}").unwrap();
+                        if case=="single"{stream.shutdown().unwrap();}
+                    }
+                    _=>write!(stream,"HTTP/1.0 200 OK\r\nContent-Length: {len}\r\n\r\n{reply}").unwrap(),
+                }
+            }
+            response.join().unwrap()
+        });
+        assert!(!format!("{head}{body}").contains(&secret));
+        refused(&user, &callback);
+        if !matches!(case, "ok" | "single") {
+            assert!(head.contains(" 401 "), "{case}");
+            continue;
+        }
+        assert_eq!(header(&head, "location"), "/");
+        let cookie = header(&head, "set-cookie");
+        assert!(cookie.contains("SameSite=Strict"));
+        user.cookie = cookie.split(';').next().unwrap().into();
+        let (status, session) = admin.api(&user, "GET", "session", &empty);
+        assert_eq!(status, 200);
+        assert!(session["name"].as_str().unwrap().starts_with("oidc:"));
+        if case == "single" {
+            assert_eq!(session["roles"], json!(["viewer"]));
+            continue;
+        }
+        assert_eq!(session["roles"], json!(["editor", "approver"]));
+        user.csrf = session["csrf"].as_str().unwrap().into();
+        let change =
+            json!({"base":1,"summary":"Synthetic","text":POLICY.replace("shadow","enforce")});
+        assert_eq!(admin.api(&user, "POST", "proposals", &change).0, 201);
+        assert_eq!(
+            admin.api(&user, "POST", "proposals/1/approve", &empty).0,
+            403
+        );
+        let local = admin.sign_in("ada");
+        assert_eq!(admin.api(&local, "GET", "session", &empty).1["name"], "ada");
+    }
+    for i in 0..17 {
+        let head = admin.send(&nobody, "GET", "/oidc/start", &empty).unwrap().0;
+        assert!(head.contains(if i == 16 { " 401 " } else { " 303 " }));
+    }
+    drop(running);
+    let errors = fs::read_to_string(stderr).unwrap();
+    assert!(errors.contains("nonce mismatch") && errors.contains("wrong audience"));
+    for forbidden in [&secret, &auth, "synthetic", "id_token"] {
+        assert!(!errors.contains(forbidden));
+    }
+    let log = fs::read_to_string(dir.join("admin/audit.jsonl")).unwrap();
+    assert_eq!(log.matches("sign-in-failed").count(), 12);
+    assert!(log.contains("claimed subject") && log.contains("ada@example.com"));
+    assert!(log.contains(&"u".repeat(128)) && !log.contains(&"u".repeat(129)));
+    assert!(log.contains("oidc:") && !log.contains(&secret) && !log.contains(&auth));
 }
