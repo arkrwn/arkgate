@@ -10,6 +10,7 @@ No release yet.
 
 ### Fixed
 
+- Inspections in progress are limited per worker thread. A request past the limit is refused with `INSPECT_OVERLOAD` before its body is read. Overload behaviour as a whole is still open work
 - An expression on `REQUEST_BODY` did not see a body that an earlier rule had forced open
 - A listener ran on one worker thread whatever the machine had. It now uses one thread per available CPU, or the `threads` setting of the process file
 - A request target with a scheme and host is rejected by the strict HTTP check. It was accepted and its original form was lost
