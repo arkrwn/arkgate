@@ -80,7 +80,7 @@ jobs:
       - name: Pack
         run: |
           mkdir -p "dist/$NAME"
-          cp target/release/arkgate LICENSE README.md CHANGELOG.md "dist/$NAME/"
+          cp target/release/arkgate LICENSE ATTRIBUTION.md README.md CHANGELOG.md "dist/$NAME/"
           cp -r examples "dist/$NAME/"
           cargo about generate --locked --fail about.hbs -o "dist/$NAME/THIRD-PARTY.txt"
           # Code that was ported into the crates is unknown to cargo.
@@ -128,7 +128,7 @@ jobs:
             mkdir -p "image/bin/$arch"
             tar -xzf "dist/arkgate-$VERSION-linux-$arch.tar.gz" -C image
             mv "image/arkgate-$VERSION-linux-$arch/arkgate" "image/bin/$arch/"
-            mv "image/arkgate-$VERSION-linux-$arch"/{LICENSE,THIRD-PARTY.txt} image/
+            mv "image/arkgate-$VERSION-linux-$arch"/{LICENSE,ATTRIBUTION.md,THIRD-PARTY.txt} image/
           done
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
       - &qemu

@@ -10,6 +10,19 @@ files, the admin API or the stored state. The changelog then says what to
 do. A patch version never needs a change on your side. Only the latest minor
 version gets fixes.
 
+## Experimental features
+
+A feature that is marked experimental is off unless a policy or process file
+turns it on, and its documentation says so. It can change or go away in any
+release. It becomes a normal feature when it has end to end tests, limits for
+everything that a client can make grow, a drill for its failures, and has run
+in the soak test. Its name then stays the same.
+
+The checks that protect traffic apply to experimental features too. A request
+that the WAF refuses never reaches them.
+
+## Updates
+
 Releases can be skipped. Update the admin role first and the proxies after
 it, because a proxy refuses a snapshot that it does not understand and keeps
 the one it has.

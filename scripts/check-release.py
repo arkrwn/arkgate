@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Check that crates, chart, changelog and tag name the same version.
+"""Check that crates, chart, changelog and tag name the same version, and that
+ATTRIBUTION.md names every module that the crates use.
 
-Without an argument only the crates and the chart are compared. With a tag,
+Without an argument the changelog is not checked. With a tag,
 such as v0.1.0, the changelog must also have a dated section for it. Prints
 the version.
 """
@@ -30,6 +31,12 @@ def problems(tag: str | None) -> tuple[str, list[str]]:
     for package in lock:
         if package["name"].startswith("arkgate-") and package["version"] != version:
             found.append(f"Cargo.lock has {package['name']} {package['version']}")
+    thanks = (ROOT / "ATTRIBUTION.md").read_text()
+    for manifest in sorted(ROOT.glob("crates/*/Cargo.toml")):
+        crate = tomllib.loads(manifest.read_text())
+        for name in {**crate.get("dependencies", {}), **crate.get("dev-dependencies", {})}:
+            if not name.startswith("arkgate-") and not re.search(rf"\b{re.escape(name)}\b", thanks):
+                found.append(f"ATTRIBUTION.md does not name {name}, used by {manifest.parent.name}")
     if tag is not None:
         if tag != f"v{version}":
             found.append(f"the tag is {tag}, the crates have {version}")

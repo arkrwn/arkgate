@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/dependencies.yml'
+      - 'ATTRIBUTION.md'
       - 'Cargo.lock'
       - '**/Cargo.toml'
       - 'deny.toml'
@@ -27,3 +28,5 @@ jobs:
         with:
           tool: cargo-deny@0.20.2
       - run: cargo deny --locked check
+      - name: Every module is named in ATTRIBUTION.md
+        run: scripts/check-release.py
