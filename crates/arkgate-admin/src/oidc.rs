@@ -17,8 +17,8 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     fs,
-    io::{Read, Write},
-    net::{TcpStream, ToSocketAddrs},
+    io::Write,
+    net::{IpAddr, TcpStream, ToSocketAddrs},
     path::PathBuf,
     sync::Mutex,
     time::{Duration, Instant},
@@ -40,9 +40,14 @@ pub struct Settings {
     pub ca: PathBuf,
     pub redirect: String,
     pub claim: String,
+    pub viewer: Option<String>,
+    pub editor: Option<String>,
+    pub approver: Option<String>,
 }
 
-struct Flow {
+pub struct Flow {
+    peer: IpAddr,
+    args: HashMap<String, String>,
     until: Instant,
     browser: [u8; 32],
     nonce: String,
@@ -147,11 +152,11 @@ impl Provider {
         Ok(encode(value))
     }
 
-    pub fn begin(&self) -> Result<(String, String)> {
+    pub fn begin(&self, peer: IpAddr) -> Result<(String, String)> {
         let mut pending = self.pending.lock().map_err(|_| REFUSED)?;
         let time = Instant::now();
         pending.retain(|_, f| time < f.until);
-        if pending.len() >= 256 {
+        if pending.len() >= 256 || pending.values().filter(|f| f.peer == peer).count() >= 16 {
             return Err(REFUSED.into());
         }
         let (state, browser, nonce, verifier) = (
@@ -171,6 +176,8 @@ impl Provider {
         pending.insert(
             state,
             Flow {
+                peer,
+                args: HashMap::new(),
                 until: time + Duration::from_secs(TTL),
                 browser: sha256(browser.as_bytes()),
                 nonce,
@@ -183,7 +190,7 @@ impl Provider {
         ))
     }
 
-    pub fn finish(&self, query: &str, cookies: &str) -> Result<(String, Vec<Role>)> {
+    pub fn consume(&self, query: &str, cookies: &str) -> Result<Flow> {
         let mut args = HashMap::new();
         for (k, v) in arkgate_engine::normalize::query(query)? {
             if args.insert(k, v).is_some() {
@@ -197,7 +204,7 @@ impl Provider {
             .find(|(k, _)| *k == FLOW)
             .ok_or(REFUSED)?
             .1;
-        let flow = {
+        let mut flow = {
             let mut pending = self.pending.lock().map_err(|_| REFUSED)?;
             let f = pending.get(state).ok_or(REFUSED)?;
             if Instant::now() >= f.until
@@ -207,9 +214,21 @@ impl Provider {
             }
             pending.remove(state).ok_or(REFUSED)?
         };
-        let code = args.get("code").filter(|s| !s.is_empty()).ok_or(REFUSED)?;
+        flow.args = args;
+        Ok(flow)
+    }
+
+    pub fn finish(
+        &self,
+        flow: Flow,
+    ) -> std::result::Result<(String, Vec<Role>, String), &'static str> {
+        let args = flow.args;
+        let code = args
+            .get("code")
+            .filter(|s| !s.is_empty())
+            .ok_or("provider returned no authorization code")?;
         if args.contains_key("error") || args.get("iss").is_some_and(|v| v != &self.cfg.issuer) {
-            return Err(REFUSED.into());
+            return Err("provider refused authorization or returned another issuer");
         }
         let body = format!(
             "grant_type=authorization_code&code={}&redirect_uri={}&code_verifier={}",
@@ -217,8 +236,13 @@ impl Provider {
             encode(&self.cfg.redirect),
             flow.verifier
         );
-        let response = self.exchange(&self.cfg.token, Some(&body))?;
-        self.verify(response["id_token"].as_str().ok_or(REFUSED)?, &flow.nonce)
+        let response = self
+            .exchange(&self.cfg.token, Some(&body))
+            .map_err(|_| "token exchange failed, check endpoint, TLS and client credentials")?;
+        self.verify(
+            response["id_token"].as_str().ok_or("missing ID token")?,
+            &flow.nonce,
+        )
     }
 
     // Serialize refreshes. A missing kid cannot force another fetch within the minute.
@@ -240,7 +264,7 @@ impl Provider {
         Ok(key.clone())
     }
 
-    fn verify(&self, jwt: &str, nonce: &str) -> Result<(String, Vec<Role>)> {
+    fn signed_claims(&self, jwt: &str) -> Result<Value> {
         let (signed, sig) = jwt.rsplit_once('.').ok_or(REFUSED)?;
         let (header, payload) = signed.split_once('.').ok_or(REFUSED)?;
         let h: Value = serde_json::from_slice(&decode(header)?)?;
@@ -261,36 +285,82 @@ impl Provider {
         if !verifier.verify_oneshot(&decode(sig)?, signed.as_bytes())? {
             return Err(REFUSED.into());
         }
-        let claims: Value = serde_json::from_slice(&decode(payload)?)?;
-        let sub = claims["sub"].as_str().ok_or(REFUSED)?;
+        Ok(serde_json::from_slice(&decode(payload)?)?)
+    }
+
+    fn verify(
+        &self,
+        jwt: &str,
+        nonce: &str,
+    ) -> std::result::Result<(String, Vec<Role>, String), &'static str> {
+        let claims = self
+            .signed_claims(jwt)
+            .map_err(|_| "ID token verification failed, check signing keys, RS256 and signature")?;
+        let sub = claims["sub"].as_str().ok_or("missing subject")?;
         let time = now();
         let c = &self.cfg;
-        if sub.is_empty()
-            || sub.len() > 255
-            || !sub.is_ascii()
-            || claims["iss"] != c.issuer
-            || !(claims["aud"] == c.client_id || claims["aud"] == serde_json::json!([c.client_id]))
+        if sub.is_empty() || sub.len() > 255 || !sub.is_ascii() {
+            return Err("invalid subject");
+        }
+        if claims["iss"] != c.issuer {
+            return Err("unexpected issuer");
+        }
+        if !(claims["aud"] == c.client_id || claims["aud"] == serde_json::json!([c.client_id]))
             || claims.get("azp").is_some_and(|v| v != &c.client_id)
-            || claims["exp"].as_u64().is_none_or(|t| t <= time)
+        {
+            return Err("wrong audience or authorized party");
+        }
+        if claims["exp"].as_u64().is_none_or(|t| t <= time)
             || claims["iat"]
                 .as_u64()
                 .is_none_or(|t| t > time + 30 || t < time.saturating_sub(TTL))
             || claims
                 .get("nbf")
                 .is_some_and(|v| v.as_u64().is_none_or(|t| t > time))
-            || !same(claims["nonce"].as_str().ok_or(REFUSED)?, nonce)
         {
-            return Err(REFUSED.into());
+            return Err("ID token expired or invalid token times");
         }
-        let roles: Vec<Role> = serde_json::from_value(claims[&c.claim].clone())?;
+        if !same(claims["nonce"].as_str().unwrap_or_default(), nonce) {
+            return Err("nonce mismatch");
+        }
+        let claim = &claims[&c.claim];
+        let roles: Vec<_> = [
+            (Role::Viewer, c.viewer.as_deref().unwrap_or("viewer")),
+            (Role::Editor, c.editor.as_deref().unwrap_or("editor")),
+            (Role::Approver, c.approver.as_deref().unwrap_or("approver")),
+        ]
+        .into_iter()
+        .filter_map(|(role, name)| {
+            let found = claim == name
+                || claim
+                    .as_array()
+                    .is_some_and(|vs| vs.iter().any(|v| v == name));
+            (found && !name.is_empty()).then_some(role)
+        })
+        .collect();
         if roles.is_empty() {
-            return Err(REFUSED.into());
+            return Err("role claim missing or no configured role matched");
         }
-        let pair = serde_json::to_vec(&(&c.issuer, sub))?;
-        Ok((format!("oidc:{}", hex(&sha256(&pair))), roles))
+        let pair = serde_json::to_vec(&(&c.issuer, sub)).map_err(|_| "invalid identity")?;
+        let label = claims["email"]
+            .as_str()
+            .or_else(|| claims["preferred_username"].as_str())
+            .unwrap_or_default();
+        let clean = |s: &str| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect::<String>()
+        };
+        let detail = format!(
+            "claimed subject {:?}, contact {:?}",
+            clean(sub),
+            clean(label)
+        );
+        Ok((format!("oidc:{}", hex(&sha256(&pair))), roles, detail))
     }
 
-    // HTTP/1.0 with a bounded Content-Length. No redirects or ambient credentials.
+    // HTTP/1.1 with bounded replies. No redirects or ambient credentials.
     fn exchange(&self, url: &str, body: Option<&str>) -> Result<Value> {
         let uri = endpoint(url)?;
         let authority = uri.authority().ok_or(REFUSED)?;
@@ -306,7 +376,7 @@ impl Provider {
         let mut stream = self.tls.connect(&host, socket).map_err(|_| REFUSED)?;
         let method = if body.is_some() { "POST" } else { "GET" };
         let mut request = format!(
-            "{method} {} HTTP/1.0\r\nHost: {authority}\r\nAccept: application/json\r\nConnection: close\r\n",
+            "{method} {} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/json\r\nConnection: close\r\n",
             uri.path()
         );
         if let Some(data) = body {
@@ -318,34 +388,7 @@ impl Provider {
             );
         }
         stream.write_all(format!("{request}\r\n{}", body.unwrap_or_default()).as_bytes())?;
-        let mut bytes = Vec::new();
-        let mut buf = [0; 8192];
-        let start = Instant::now();
-        while start.elapsed() < timeout && bytes.len() < 256 * 1024 {
-            let n = stream.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&buf[..n]);
-            let Some(end) = bytes.windows(4).position(|s| s == b"\r\n\r\n") else {
-                continue;
-            };
-            let mut lines = std::str::from_utf8(&bytes[..end])?.lines();
-            if lines.next().and_then(|line| line.split_whitespace().nth(1)) != Some("200") {
-                return Err(REFUSED.into());
-            }
-            let size = lines
-                .filter_map(|l| l.split_once(':'))
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                .ok_or(REFUSED)?
-                .1
-                .trim()
-                .parse::<usize>()?;
-            if bytes.len() - end - 4 == size {
-                return Ok(serde_json::from_slice(&bytes[end + 4..])?);
-            }
-        }
-        Err(REFUSED.into())
+        super::provider_http::receive(&mut stream, timeout)
     }
 }
 

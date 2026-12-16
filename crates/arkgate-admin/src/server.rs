@@ -207,7 +207,10 @@ impl ServeHttp for App {
                     .map(|a| a.ip().to_canonical());
                 let work = tokio::task::spawn_blocking(move || -> Result<_> {
                     let (location, cookie) = if path == "/oidc/start" {
-                        api.oidc.as_ref().ok_or("disabled")?.begin()?
+                        api.oidc
+                            .as_ref()
+                            .ok_or("disabled")?
+                            .begin(peer.ok_or("missing peer")?)?
                     } else {
                         (
                             "/".into(),

@@ -12,6 +12,7 @@ pub mod fleet;
 pub mod journal;
 mod oidc;
 pub mod policies;
+mod provider_http;
 pub mod server;
 pub mod sessions;
 pub mod tls;

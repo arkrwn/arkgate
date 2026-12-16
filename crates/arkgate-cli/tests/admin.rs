@@ -442,7 +442,7 @@ fn oidc_uses_a_browser_bound_code_and_a_separate_identity() {
         dir,
         addr,
         &format!(
-            r#"oidc issuer="{issuer}" authorize="{issuer}/authorize" token="{issuer}/token" jwks="{issuer}/keys" client-id="test" secret="secret" ca="admin/tls/self-signed.crt" redirect="https://localhost:{}/oidc/callback" claim="permissions"
+            r#"oidc issuer="{issuer}" authorize="{issuer}/authorize" token="{issuer}/token" jwks="{issuer}/keys" client-id="test" secret="secret" ca="admin/tls/self-signed.crt" redirect="https://localhost:{}/oidc/callback" claim="permissions" editor="waf-editors" approver="waf-approvers"
 "#,
             addr.port()
         ),
@@ -452,7 +452,13 @@ fn oidc_uses_a_browser_bound_code_and_a_separate_identity() {
         addr,
         cert: dir.join("admin/tls/self-signed.crt"),
     };
-    let running = start(&["serve", "--role", "admin", "admin.kdl"], dir);
+    let stderr = dir.join("admin.log");
+    let running = Process(
+        arkgate(&["serve", "--role", "admin", "admin.kdl"], dir)
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
     let empty = json!({});
     let nobody = Person::default();
     eventually(|| admin.send(&nobody, "GET", "/", &empty).is_some());
@@ -465,6 +471,8 @@ fn oidc_uses_a_browser_bound_code_and_a_separate_identity() {
     let mut fetched = false;
     for case in [
         "ok",
+        "single",
+        "unclean",
         "nonce",
         "signature",
         "alg",
@@ -516,9 +524,14 @@ fn oidc_uses_a_browser_bound_code_and_a_separate_identity() {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let mut claims = json!({"iss":issuer,"sub":"ada","aud":"test","iat":time,"exp":time+300,"nonce":param("nonce"),"permissions":["editor","approver"]});
+        let mut claims = json!({"iss":issuer,"sub":"ada","aud":"test","iat":time,"exp":time+300,"nonce":param("nonce"),"permissions":["unrelated","waf-editors","waf-approvers"],"email":"ada\r\n@example.com"});
         let mut h = json!({"kid":"one","alg":"RS256"});
         match case {
+            "single" => {
+                claims["permissions"] = json!("viewer");
+                claims["email"] = Value::Null;
+                claims["preferred_username"] = json!("u".repeat(200));
+            }
             "alg" => h["alg"] = json!("HS256"),
             "kid" => h["kid"] = json!("absent"),
             "exp" => claims["exp"] = json!(time - 1),
@@ -569,18 +582,21 @@ fn oidc_uses_a_browser_bound_code_and_a_separate_identity() {
                     assert!(!text.contains(&auth));
                     fetched = true;
                 }
-                write!(
-                    stream,
-                    "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",
-                    reply.to_string().len()
-                )
-                .unwrap();
+                let len = reply.to_string().len();
+                match case{
+                    "ok" if reply==&token=>write!(stream,"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{len:x}\r\n{reply}\r\n0\r\n\r\n").unwrap(),
+                    "single"|"unclean"=>{
+                        write!(stream,"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{reply}").unwrap();
+                        if case=="single"{stream.shutdown().unwrap();}
+                    }
+                    _=>write!(stream,"HTTP/1.0 200 OK\r\nContent-Length: {len}\r\n\r\n{reply}").unwrap(),
+                }
             }
             response.join().unwrap()
         });
         assert!(!format!("{head}{body}").contains(&secret));
         refused(&user, &callback);
-        if case != "ok" {
+        if !matches!(case, "ok" | "single") {
             assert!(head.contains(" 401 "), "{case}");
             continue;
         }
@@ -591,6 +607,11 @@ fn oidc_uses_a_browser_bound_code_and_a_separate_identity() {
         let (status, session) = admin.api(&user, "GET", "session", &empty);
         assert_eq!(status, 200);
         assert!(session["name"].as_str().unwrap().starts_with("oidc:"));
+        if case == "single" {
+            assert_eq!(session["roles"], json!(["viewer"]));
+            continue;
+        }
+        assert_eq!(session["roles"], json!(["editor", "approver"]));
         user.csrf = session["csrf"].as_str().unwrap().into();
         let change =
             json!({"base":1,"summary":"Synthetic","text":POLICY.replace("shadow","enforce")});
@@ -602,7 +623,19 @@ fn oidc_uses_a_browser_bound_code_and_a_separate_identity() {
         let local = admin.sign_in("ada");
         assert_eq!(admin.api(&local, "GET", "session", &empty).1["name"], "ada");
     }
+    for i in 0..17 {
+        let head = admin.send(&nobody, "GET", "/oidc/start", &empty).unwrap().0;
+        assert!(head.contains(if i == 16 { " 401 " } else { " 303 " }));
+    }
     drop(running);
+    let errors = fs::read_to_string(stderr).unwrap();
+    assert!(errors.contains("nonce mismatch") && errors.contains("wrong audience"));
+    for forbidden in [&secret, &auth, "synthetic", "id_token"] {
+        assert!(!errors.contains(forbidden));
+    }
     let log = fs::read_to_string(dir.join("admin/audit.jsonl")).unwrap();
+    assert_eq!(log.matches("sign-in-failed").count(), 12);
+    assert!(log.contains("claimed subject") && log.contains("ada@example.com"));
+    assert!(log.contains(&"u".repeat(128)) && !log.contains(&"u".repeat(129)));
     assert!(log.contains("oidc:") && !log.contains(&secret) && !log.contains(&auth));
 }

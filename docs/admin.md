@@ -145,20 +145,33 @@ HTTPS callback below. Add one node to the admin process file and restart.
 JSON and TOML use an object named `oidc` with the same fields.
 
 ```kdl
-oidc issuer="https://id.example.com" authorize="https://id.example.com/authorize" token="https://id.example.com/token" jwks="https://id.example.com/keys" client-id="arkgate" secret="private/client-secret" ca="trust/provider.pem" redirect="https://admin.example.com/oidc/callback" claim="arkgate_roles"
+oidc issuer="https://id.example.com" authorize="https://id.example.com/authorize" token="https://id.example.com/token" jwks="https://id.example.com/keys" client-id="arkgate" secret="private/client-secret" ca="trust/provider.pem" redirect="https://admin.example.com/oidc/callback" claim="groups" viewer="waf-viewers" editor="waf-editors" approver="waf-approvers"
 ```
 
 Use the configured admin hostname to start sign-in. Keep the secret file
 outside the policy directory, readable only by the admin process. The
 process reads it at startup and on each exchange. The PEM file supplies
 the trusted authorities for both back-channel endpoints. Configure direct
-URLs without queries or redirects. The provider must support HTTP/1.0
-requests with Content-Length responses, client_secret_basic, PKCE S256
-and an RS256 ID token with a key ID and a single audience.
+URLs without queries or redirects. The provider must support
+client_secret_basic, PKCE S256 and an RS256 ID token with a key ID and
+a single audience. Token and key responses may use Content-Length,
+chunked encoding or a clean TLS close. Each response has a five-second
+read deadline and a 256 KiB limit including headers and framing.
 
-Request the roles in the ID token for the `openid` scope. The claim must
-be a nonempty array such as `["editor", "approver"]`. Unknown roles refuse
-sign-in. Sessions expire after 30 minutes even if the user remains active.
+Configure the provider to include the signed claim with the `openid` scope.
+The claim can be one string or a list. In this example, `["staff", "waf-editors"]`
+grants editor access. Each omitted mapping defaults to its role name.
+Unknown values are ignored. Sign-in requires at least one match. Everyone
+signed in can read. Sessions expire after 30 minutes even with activity.
+
+At most 16 sign-ins per source address and 256 in total can wait for
+callbacks for five minutes. Password sign-in has its own capacity.
+For a failed exchange, check the admin process stderr. Only consumed
+browser attempts can produce a failed sign-in audit entry. Successful
+entries include the claimed subject and email or preferred username.
+These labels are stripped of control characters and limited to 128
+characters each. Protect the audit log as personal data.
+
 The audit name binds issuer and subject. See [ADR 0025](adr/0025-oidc-sign-in.md)
 for revocation, key rotation and account separation.
 

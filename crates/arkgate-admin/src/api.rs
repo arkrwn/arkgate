@@ -123,6 +123,7 @@ pub struct Api {
     policies: Policies,
     fleet: Fleet,
     sign_ins: AtomicUsize,
+    oidc_sign_ins: AtomicUsize,
 }
 
 /// The signed-in person behind a request.
@@ -136,7 +137,7 @@ struct Caller<'a> {
 
 impl Caller<'_> {
     fn needs(&self, role: Role, message: &str) -> std::result::Result<(), Reply> {
-        if self.roles.contains(&role) {
+        if role.granted_by(&self.roles) {
             Ok(())
         } else {
             Err(Reply::error(403, message))
@@ -181,6 +182,7 @@ impl Api {
             journal,
             fleet,
             sign_ins: AtomicUsize::new(0),
+            oidc_sign_ins: AtomicUsize::new(0),
         })
     }
 
@@ -316,19 +318,25 @@ impl Api {
 
     pub(crate) fn oidc_return(&self, query: &str, cookies: &str, peer: IpAddr) -> Result<String> {
         let provider = self.oidc.as_ref().ok_or("OIDC disabled")?;
-        let busy = self.sign_ins.fetch_add(1, Ordering::Relaxed) >= MAX_SIGN_INS;
+        let flow = provider.consume(query, cookies)?;
+        let busy = self.oidc_sign_ins.fetch_add(1, Ordering::Relaxed) >= MAX_SIGN_INS;
         let result = if busy {
-            Err("busy".into())
+            Err("too many concurrent exchanges")
         } else {
-            provider.finish(query, cookies)
+            provider.finish(flow)
         };
-        self.sign_ins.fetch_sub(1, Ordering::Relaxed);
-        let Ok((name, roles)) = result else {
-            self.journal
-                .write("oidc:unknown", Some(peer), "sign-in-failed", "", "")?;
-            return Err("sign-in failed".into());
+        self.oidc_sign_ins.fetch_sub(1, Ordering::Relaxed);
+        let (name, roles, detail) = match result {
+            Ok(identity) => identity,
+            Err(reason) => {
+                eprintln!("admin: OIDC sign-in failed: {reason}");
+                self.journal
+                    .write("oidc:unknown", Some(peer), "sign-in-failed", "", "")?;
+                return Err("sign-in failed".into());
+            }
         };
-        self.journal.write(&name, Some(peer), "sign-in", "", "")?;
+        self.journal
+            .write(&name, Some(peer), "sign-in", "", &detail)?;
         let session = self.sessions.create(&name, "", Some(roles), now())?;
         Ok(cookie(&session.token, 1800))
     }
@@ -577,6 +585,20 @@ mod tests {
             actions,
             ["approve", "propose", "sign-in", "sign-in", "publish"]
         );
+    }
+
+    #[test]
+    fn local_login_has_its_own_capacity_and_all_callers_can_read() {
+        let admin = admin();
+        admin
+            .api
+            .oidc_sign_ins
+            .store(MAX_SIGN_INS, Ordering::Relaxed);
+        let editor = admin.sign_in("ada");
+        let mut req = request("GET", "session", json!({}));
+        req.cookie = editor.cookie;
+        let caller = admin.api.caller(&req, req.peer.unwrap()).unwrap();
+        assert!(caller.needs(Role::Viewer, "read").is_ok());
     }
 
     #[test]
