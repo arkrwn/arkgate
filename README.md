@@ -203,6 +203,13 @@ and [maintainers](MAINTAINERS.md). Automated contributors should follow
 **Report vulnerabilities privately** using the [security policy](SECURITY.md).
 Keep credentials, customer data and live traffic out of fixtures and issues.
 
+## Attribution
+
+Arkgate is built on [Pingora](https://github.com/cloudflare/pingora) and
+ports the detection of [libinjection](https://github.com/libinjection/libinjection).
+It contains no code of Coraza or KrakenD.
+[ATTRIBUTION.md](ATTRIBUTION.md) thanks all projects and names their licenses.
+
 <p align="center">
   <a href="docs/assets/arkgate-mark.jpeg"><img src="docs/assets/arkgate-mark.jpeg" width="40" alt="Arkgate gate icon"></a><br>
   <a href="LICENSE">Apache License 2.0</a> · <a href="docs/assets/arkgate-logo.jpeg">Logo</a> · <a href="docs/assets/arkgate-mark.jpeg">Icon</a>

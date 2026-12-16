@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Arkgate has no release yet. Once releases exist, security fixes will be provided for the latest minor version and shipped as patch releases.
+Security fixes are provided for the latest minor version and shipped as patch releases. Until the first release only `main` is maintained. [How releases are built and verified](docs/release.md) explains how to check what you installed.
 
 ## Reporting a vulnerability
 

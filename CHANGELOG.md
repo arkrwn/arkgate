@@ -69,3 +69,5 @@ No release yet.
 - `arkgate` command line tool with `check`, `test`, and `explain`
 - Example policies for login rate limiting, admin geo and header filtering, and search body validation
 - Architecture design, decision records, build plan, and contributor workflow
+- A release workflow with binaries and an image for amd64 and arm64, checksums, component lists and build provenance. Dependencies are checked for advisories and licences
+- `ATTRIBUTION.md` names the projects that Arkgate builds on and their licenses
