@@ -4,6 +4,7 @@ Needs kubectl, helm, openssl and a throwaway cluster that knows the image
 `arkgate:local`. Uses its own namespace, certificates and accounts. Refuses
 any context that is not a local `kind` cluster.
 """
+import ast
 import http.client
 import json
 import pathlib
@@ -13,6 +14,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = pathlib.Path(__file__).parent
 sys.path.insert(0, str(HERE.parent))
@@ -43,6 +45,31 @@ def kubectl(*args, **options):
 
 def read(*args):
     return kubectl(*args, capture_output=True).stdout
+
+
+# Runs in the cluster, because a forwarded port belongs to one pod. Each request
+# opens a connection. Every status is an answer, also the 502 of no upstream.
+CLIENT = """
+import collections, http.client, pathlib, ssl, threading
+tls = ssl.create_default_context(cafile="/tls/ca.crt")
+tls.check_hostname = False
+tls.load_cert_chain("/tls/tls.crt", "/tls/tls.key")
+seen = collections.Counter()
+def loop():
+    while not pathlib.Path("/tmp/stop").exists():
+        try:
+            c = http.client.HTTPSConnection("%s", 443, context=tls, timeout=10)
+            c.request("GET", "/x")
+            c.getresponse().read()
+            c.close()
+            seen["answers"] += 1
+        except Exception as e:
+            seen[repr(e)] += 1
+threads = [threading.Thread(target=loop) for _ in range(4)]
+[t.start() for t in threads]
+[t.join() for t in threads]
+print(dict(seen))
+"""
 
 
 class Forward:
@@ -143,10 +170,32 @@ def check(home):
         eventually(lambda: everyone(admin, editor, 3))
     print("ok: a new admin pod goes on where the old one stopped")
 
+    print("ok: no request was lost in three rolling updates,", rolling(), "answers")
+
     closed = probe(read("get", "pods", "-l", "app.kubernetes.io/component=proxy", "-o",
                         "jsonpath={.items[0].status.podIP}"))
     assert closed, "a pod outside the network policy can read the metrics"
     print("ok: the metrics port is closed for other pods")
+
+
+def rolling():
+    """Replaces every proxy three times under load and returns the number of answers."""
+    spec = {"apiVersion": "v1", "spec": {
+        "containers": [{"name": "client", "image": "python:3.13-alpine", "command": ["python3", "-c", CLIENT % NAME],
+                        "volumeMounts": [{"name": "tls", "mountPath": "/tls"}]}],
+        "volumes": [{"name": "tls", "secret": {"secretName": "listener"}}]}}
+    kubectl("run", "client", "--image=python:3.13-alpine", "--restart=Never", f"--overrides={json.dumps(spec)}")
+    kubectl("wait", "--for=condition=Ready", "pod/client", "--timeout=120s")
+    for _ in range(3):
+        kubectl("rollout", "restart", f"deployment/{NAME}")
+        kubectl("rollout", "status", f"deployment/{NAME}", "--timeout=180s")
+    # The last old pod is still on its way out.
+    time.sleep(10)
+    kubectl("exec", "client", "--", "touch", "/tmp/stop")
+    kubectl("wait", "--for=jsonpath={.status.phase}=Succeeded", "pod/client", "--timeout=60s")
+    seen = ast.literal_eval(read("logs", "client"))
+    assert list(seen) == ["answers"] and seen["answers"] > 500, seen
+    return seen["answers"]
 
 
 def probe(address):
