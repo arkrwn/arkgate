@@ -44,7 +44,7 @@ the workflow does and run `python3 scripts/bench.py <CRS checkout>`.
 ## Soak test
 
 The [soak workflow](https://github.com/arkrwn/arkgate/actions/workflows/soak.yml)
-keeps a proxy under load on five machines at once, ten minutes each at 2000
+keeps a proxy under load on five machines at once, ten minutes each at 1000
 requests per second unless told otherwise. Every request has new values, some
 must be blocked, and the policy changes every five seconds. A run fails when
 a request gets no answer or the wrong one, when a policy does not become

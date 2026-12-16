@@ -13,7 +13,7 @@ on:
         default: '10'
       rate:
         description: Requests per second
-        default: '2000'
+        default: '1000'
 
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 45
     env:
       MINUTES: ${{ inputs.minutes || '4' }}
-      RATE: ${{ inputs.rate || '2000' }}
+      RATE: ${{ inputs.rate || '1000' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

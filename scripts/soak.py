@@ -14,6 +14,7 @@ Usage: soak.py <directory of the pinned CRS rule set> <minutes> <requests per se
 """
 import collections
 import json
+import os
 import resource
 import shutil
 import statistics
@@ -99,6 +100,15 @@ class Watch(threading.Thread):
             self.reloads.append(took)
 
 
+def stolen():
+    """Seconds in which the host of a virtual machine kept the CPU for others."""
+    try:
+        with open("/proc/stat") as stat:
+            return int(stat.readline().split()[8]) / os.sysconf("SC_CLK_TCK")
+    except OSError:
+        return 0.0
+
+
 def quarter(values, number):
     size = len(values) // 4
     return values[number * size:(number + 1) * size]
@@ -123,9 +133,11 @@ def main():
     watch.start()
     parts, rests, sent, offset = [], [], 0, MACHINE * 100_000_000
     while len(parts) < 8:
+        taken = stolen()
         result = bench.load([proxy], RATE, PART, True, novel=True, first=offset + sent)
         sent += result["sent"]
         result.pop("series")
+        result["stolen_s"] = round(stolen() - taken, 1)
         parts.append(result)
         (OUT / "parts.json").write_text(json.dumps(parts, indent=1))
         time.sleep(REST)
@@ -184,6 +196,8 @@ def main():
               f"- Resident memory {REST} s after each part, MiB: {', '.join(str(r['rss_kib'] // 1024) for r in rests)}",
               f"- Policies replaced: {len(watch.reloads)}, slowest {max(watch.reloads, default=0):.1f} s until active",
               f"- Highest resident memory: {max(memory, default=0):.1f} MiB",
+              f"- p99 of each part, ms: {', '.join(format(p, '.0f') for p in p99)}",
+              f"- CPU seconds that the host took away in each part: {', '.join(str(p['stolen_s']) for p in parts)}",
               f"- Slowest part: p99 {max(p99):.1f} ms, slowest answer {max(p['max_ms'] for p in parts):.0f} ms", ""]
     (OUT / "report.md").write_text("\n".join(lines))
     print("\n".join(lines))
