@@ -250,16 +250,26 @@ func load(args []string) {
 	sort.Slice(ok, func(a, b int) bool { return ok[a] < ok[b] })
 	// How long each kind of answer took, so that a fast refusal shows as one.
 	byStatus := map[int][]time.Duration{}
+	beforeWrite := map[int][]time.Duration{}
+	afterWrite := map[int][]time.Duration{}
 	for _, s := range samples {
 		if s.status != 0 {
 			byStatus[s.status] = append(byStatus[s.status], s.latency)
+			if s.sent > 0 && s.sent <= s.latency {
+				beforeWrite[s.status] = append(beforeWrite[s.status], s.sent)
+				afterWrite[s.status] = append(afterWrite[s.status], s.latency-s.sent)
+			}
 		}
 	}
 	answers := map[string]map[string]any{}
 	for status, list := range byStatus {
-		sort.Slice(list, func(a, b int) bool { return list[a] < list[b] })
+		for _, values := range [][]time.Duration{list, beforeWrite[status], afterWrite[status]} {
+			sort.Slice(values, func(a, b int) bool { return values[a] < values[b] })
+		}
 		answers[fmt.Sprint(status)] = map[string]any{
 			"count": len(list), "p50_ms": percentile(list, 0.50), "p99_ms": percentile(list, 0.99),
+			"timed": len(beforeWrite[status]), "wait_p99_ms": percentile(beforeWrite[status], 0.99),
+			"after_write_p99_ms": percentile(afterWrite[status], 0.99),
 		}
 	}
 	// The wait for a connection happens in this process. Without it the
