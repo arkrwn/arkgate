@@ -11,7 +11,7 @@ RUN CARGO_PROFILE_DEV_DEBUG=0 cargo build -j 3 --locked -p arkgate-cli --profile
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends libssl3 \
-    && rm -rf /var/lib/apt/lists/* && install -d -o 10001 -g 10001 -m 0700 /state
+    && rm -rf /var/lib/apt/lists/* && install -d -o 10001 -g 10001 -m 0700 /state /store /trust
 COPY --from=build /arkgate /usr/local/bin/arkgate
 USER 10001:10001
 ENTRYPOINT ["arkgate", "serve", "--role", "all", "/config/arkgate.kdl"]

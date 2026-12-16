@@ -47,6 +47,7 @@ Paths are relative to the file. JSON and TOML work as well. Start it with
 | Setting | Meaning |
 | --- | --- |
 | `bind` | A loopback or private address |
+| `public-key "trust/signing.pub"` | A copy of the public key for proxies that cannot read `state`. Not allowed inside `store` |
 | `any-address #true` | Allows `0.0.0.0` or `[::]`, for a container whose port is published on a private address |
 | `name "waf.example.com"` | An extra name or address in the self-signed certificate. Can be repeated |
 | `tls cert="..." key="..."` | Your own certificate chain and key in PEM form |
@@ -65,6 +66,15 @@ managed store="store" key="admin/signing.pub"
 
 Keep `state` private to the admin role. It holds the signing key. Give the
 proxies a copy of `signing.pub` and read access to `store`.
+
+The metrics listener of a proxy on another host or in another container
+needs a private address. It has no authentication and its events hold
+client addresses, so let only the admin role and your monitoring reach it.
+
+## Docker Compose
+
+`deploy/compose/admin.yaml` adds the admin role to the `prod` profile. See
+the [Compose guide](../deploy/compose/README.md#admin-role).
 
 ## Certificate
 
@@ -109,7 +119,6 @@ the process.
 ## Not there yet
 
 - OIDC sign-in
-- The admin role in Compose and in the Helm chart
+- The admin role in the Helm chart
 - More than one admin process for the same state
-- Proxy metrics listen on loopback only, so the dashboard sees proxies on
-  the same host or in the same network namespace
+- Proxies are listed by address. Host names are not resolved

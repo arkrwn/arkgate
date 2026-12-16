@@ -14,7 +14,7 @@ M4 is done. Complete the synthetic M5 drills before the browser pilot. Track pro
 | M3 Rate limit, body, identity | Done |
 | M4 CRS and benchmark | Done |
 | M5 Shadow and cutover | Not started |
-| M5a Admin and UI | In progress. The admin role and web UI work. OIDC, Compose and Helm are open |
+| M5a Admin and UI | In progress. The admin role and web UI work. OIDC and Helm are open |
 | M5b Gateway | Not started |
 | M6 Later work | Not planned in detail |
 
@@ -99,7 +99,7 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 1. Confirm the Coraza deployment assumptions A1 and A2 with the owner. This M0 item remains open.
 2. Find by measurement why throughput collapses under overload and fix it, [issue 146](https://github.com/arkrwn/arkgate/issues/146).
 3. Start M5 with synthetic drills: shadow mode in front of a local Coraza, failure tests under load against the failure matrix, and a rollback drill.
-4. Finish M5a: the admin role in Compose and Helm, then OIDC. Both need a way to read proxy metrics from outside its pod.
+4. Finish M5a: the admin role in Helm, which needs a decision on how snapshots travel between nodes, then OIDC.
 5. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
 
 ### Remaining gaps
@@ -111,7 +111,7 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 | With values that no earlier request carried, CRS evaluation held 2000 requests per second on a 4 CPU runner. The SQL injection tokenizer and the scan of new values are the cost | `crs.rs` | Later |
 | Remembered clean values are per process. A new replica or a new policy generation starts empty | `crs.rs` | Later |
 | Under overload throughput collapses, refusals take seconds and memory is not returned | `service.rs`, `request.rs` | Next |
-| Metrics listen on loopback only, so a pod or container cannot be scraped from outside | `config.rs`, Helm chart | M5 |
+| The Helm chart keeps metrics on loopback, so a pod cannot be scraped from outside | Helm chart | M5 |
 | A request whose body is not buffered in full still gets the cut off form of a refused response | `service.rs` | See ADR 0015 |
 | Rules that depend on optional operator limits, such as argument length checks, are skipped | `import-crs` | Later |
 | The dollar quoted string search in the SQL injection tokenizer is quadratic in the worst case, as upstream. Inputs are bounded by the body limit | `sqli.rs` | M4 benchmark |
@@ -200,7 +200,8 @@ Owner requirement for the web UI, recorded on 2026-12-15: the dashboard is serve
 - [x] An enforcing change without a second approver is rejected
 - [x] A proxy rejects a snapshot with a bad signature
 - [x] A proxy keeps serving when the admin role is stopped
-- [ ] The admin role runs from the Compose `prod` profile and the Helm chart
+- [x] The admin role runs from the Compose `prod` profile
+- [ ] The admin role runs from the Helm chart
 - [ ] People can sign in through OIDC
 
 ## M5b Gateway

@@ -68,7 +68,45 @@ A listener uses one worker thread per CPU that the container can see. Add `threa
 | `ARKGATE_IMAGE` | `arkgate:local` | Image name to build or pull |
 
 Audit records go to the container log as JSON lines. Metrics listen on
-loopback inside the container only. The `snapshots` volume holds the last
+loopback inside the container only, unless the admin role is added. The `snapshots` volume holds the last
 known good policy and its signing key. This profile has not been run under
 production traffic. For Kubernetes see the [Helm chart](../helm/arkgate).
 
+
+## Admin role
+
+`admin.yaml` adds the [admin role](../../docs/admin.md) and its web UI. The
+proxy then follows the policy that is approved there.
+
+1. Edit `managed/arkgate.kdl` and set the upstream. `managed/policy.kdl` is
+   published as version 1 on the first start and is not read after that.
+2. Start both roles.
+3. Create at least one editor and one approver. Nobody can approve their
+   own change.
+
+```sh
+cd deploy/compose
+export ARKGATE_TLS=/path/to/tls
+alias arkgate-prod='docker compose -f prod.yaml -f admin.yaml --profile prod'
+arkgate-prod up -d --build
+arkgate-prod exec -T admin arkgate account /config/admin.kdl set ada --role editor < password-of-ada
+arkgate-prod exec -T admin arkgate account /config/admin.kdl set ben --role approver < password-of-ben
+arkgate-prod logs admin
+```
+
+Open `https://localhost/`. The log shows the fingerprint of the
+self-signed certificate. To use your own, mount it and add a `tls` line to
+`managed/admin.kdl`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ARKGATE_ADMIN_BIND`, `ARKGATE_ADMIN_PORT` | `127.0.0.1`, `443` | Host address and port of the web UI |
+| `ARKGATE_CONFIG` | `./managed` | Directory with `arkgate.kdl`, `admin.kdl` and `policy.kdl` |
+
+The volume `admin-state` holds the accounts, every version, the audit log
+and the signing key. Back it up together with `store`. The network
+`control` uses the subnet 172.28.193.0/24. If that is taken, change it in
+`admin.yaml` and in both process files.
+
+`admin-smoke.py` starts everything with throwaway certificates and
+accounts, takes a change through the API and removes it all again.

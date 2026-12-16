@@ -155,6 +155,16 @@ impl Policies {
             &config.state.join("signing.pem"),
             &config.state.join("signing.pub"),
         )?;
+        if let Some(copy) = &config.public_key {
+            if copy.starts_with(&config.store) {
+                return Err("a key in the store would vouch for itself, use another place".into());
+            }
+            if let Some(parent) = copy.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let key = fs::read(config.state.join("signing.pub"))?;
+            file::replace(copy, &key, 0o644)?;
+        }
         let dir = |name: &str| config.state.join(name);
         let mut proposals: Vec<Proposal> = read_all(&dir("proposals"))?;
         let mut versions: Vec<Version> = read_all(&dir("versions"))?;
