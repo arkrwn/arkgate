@@ -10,6 +10,7 @@ No release yet.
 
 ### Fixed
 
+- The proxy pods of the Helm chart did not start, because the entry point of the image was not replaced
 - A proxy rebuilt an unchanged policy every second. With the CRS imported an idle process used about a quarter of a core for it
 - The memory of remembered clean values was bounded per selector only, and small values were counted too cheaply. One program now keeps at most about 64 MiB, and learning never waits for a lock
 - Inspections in progress are limited per worker thread. A request past the limit is refused with `INSPECT_OVERLOAD` before its body is read. Overload behaviour as a whole is still open work

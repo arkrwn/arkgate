@@ -39,6 +39,8 @@ spec:
         - name: proxy
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The entry point of the image starts another role.
+          command: ["arkgate"]
           args: ["serve", "--role", "proxy", "/config/arkgate.kdl"]
           ports:
             - name: https
