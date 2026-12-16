@@ -50,7 +50,7 @@ python3 testkit/test.py -target 127.0.0.1 -port 18080
 This starts a proxy with the rules of the OWASP Core Rule Set in front of a
 small sample application, and the web UI. Everything listens on loopback only.
 
-- **Web UI:** `https://localhost/`. The second to last command shows the
+- **Web UI:** `https://localhost/`. The `logs accounts` command shows the
   accounts and their random passwords. The certificate is self-signed, so the
   browser warns. If port 443 is in use, start with `ARKGATE_ADMIN_PORT=9443`
   in front of `docker compose` and open that port.
@@ -134,8 +134,9 @@ To go back, open version 1 under Policy and choose Propose this version again.
 ### Install a release
 
 The [releases](https://github.com/arkrwn/arkgate/releases) have a binary for
-Linux on `amd64` and `arm64`. It needs glibc 2.35 and OpenSSL 3, which Debian
-12, Ubuntu 22.04 and later versions have.
+Linux on `amd64` and `arm64`. It needs glibc 2.34 or later, which
+Debian 12, Ubuntu 22.04, Rocky Linux 9, Amazon Linux 2023 and Fedora have.
+Alpine has musl in place of glibc, so use the image there.
 
 ```sh
 VERSION=0.1.0-rc.1
@@ -327,6 +328,63 @@ Arkgate is built on [Pingora](https://github.com/cloudflare/pingora) and
 ports the detection of [libinjection](https://github.com/libinjection/libinjection).
 It contains no code of Coraza or KrakenD.
 [ATTRIBUTION.md](ATTRIBUTION.md) thanks all projects and names their licenses.
+
+## Features
+
+State of version 0.1.0-rc.1.
+
+- **Ready:** built, documented and meant for use
+- **Tested:** automated tests run it through a real process or container.
+  "Unit tests" means that only its code is tested
+- **Experimental:** off by default and can still change or go away, see the
+  [rules](docs/release.md#experimental-features). Nothing in this version is
+  experimental. The gateway features will start there
+- **Upcoming:** planned, not built
+
+No production traffic has run through any of it yet.
+
+| Feature | Description | Ready | Tested | Experimental | Upcoming |
+| --- | --- | --- | --- | --- | --- |
+| **Traffic** | | | | | |
+| Listener modes | `waf` in front of one upstream, `waf+gateway` and `gateway` that route by path, method or host | Yes | Yes | | |
+| Strict HTTP validation | Refuses requests that two servers could read differently | Yes | Yes | | |
+| Mutual TLS and trusted ingress | Client certificates, and the client address only from peers you trust | Yes | Yes | | |
+| WebSocket | Inspects the handshake. Messages after it pass without inspection | Yes | Unit tests | | |
+| Overload protection | Limits inspections in progress and refuses the rest with 503. Refusals under heavy overload are still slow, see [#146](https://github.com/arkrwn/arkgate/issues/146) | Partly | Yes | | |
+| **Detection** | | | | | |
+| Own rules | Conditions on address, method, host, path, query, headers and JSON fields | Yes | Yes | | |
+| Actions | Block, own answer, or diversion to a honeypot | Yes | Yes | | |
+| Shadow mode | Records what a rule would do without doing it | Yes | Yes | | |
+| OWASP Core Rule Set | Import of CRS 4.25.2 at paranoia level 1, except the rules that the report lists as skipped | Yes | Yes | | |
+| SQL injection and XSS | Port of the libinjection detection to Rust | Yes | Yes | | |
+| Body inspection | JSON, forms, multipart and XML with limits on size and time. The content of uploaded files is not inspected | Yes | Yes | | |
+| JSON Schema | Checks a body against a subset of JSON Schema | Yes | Unit tests | | |
+| Response inspection | Holds a response back until the CRS response rules have seen it, per route | Yes | Yes | | |
+| Country and network rules | Lookups in MMDB files that you supply | Yes | Yes | | |
+| **Access** | | | | | |
+| Local rate limits | Per client or other key, with bursts and `Retry-After` | Yes | Yes | | |
+| Shared rate limits | Replicas share counters through Redis and go on without it. Can admit some requests too many | Yes | Yes | | |
+| JWT check | RS256 tokens per route with rotating local keys | Yes | Yes | | |
+| **Policy and operation** | | | | | |
+| KDL, JSON and TOML | One policy model, the same hash in every format, with tests inside the policy | Yes | Yes | | |
+| Reload and recovery | Replaces a policy without a restart and starts from the last good one when the new one is broken | Yes | Yes | | |
+| Signed snapshots | Proxies accept only signed policies, from a shared directory or over HTTPS | Yes | Yes | | |
+| Web UI and admin API | Overview, events, policy editor, versions and audit log, over TLS | Yes | Yes | | |
+| Roles and approval | Editor, approver and viewer. An enforcing change needs a second person | Yes | Yes | | |
+| OpenID Connect | Sign-in for the web UI with PKCE and roles from a claim | Yes | Yes | | |
+| Audit log and metrics | JSON records on stdout and Prometheus metrics | Yes | Yes | | |
+| Docker Compose | Profiles `dev` and `prod`, with or without the web UI | Yes | Yes | | |
+| Helm chart | Proxy and admin role on Kubernetes | Yes | Yes | | |
+| Binaries and image | Linux on amd64 and arm64 with build provenance. The first one is the release candidate | Partly | Yes | | |
+| **Planned** | | | | | |
+| CORS, header and path rewrite | First of the [gateway features](https://github.com/arkrwn/arkgate/issues/175) | | | | Yes |
+| Body transformation | Changes fields of requests and responses by declaration | | | | Yes |
+| Aggregation | One answer from several backends | | | | Yes |
+| Response cache | Never reached by a blocked request | | | | Yes |
+| More than one admin process | For the same state | | | | Yes |
+| Combined scoring | One score from several signals | | | | Yes |
+| AI scoring | Asynchronous and in shadow mode only | | | | Yes |
+| Weighted traffic split and response compression | Planned in detail later | | | | Yes |
 
 <p align="center">
   <a href="docs/assets/arkgate-mark.jpeg"><img src="docs/assets/arkgate-mark.jpeg" width="40" alt="Arkgate gate icon"></a><br>
