@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{Read, Write},
-    net::TcpStream,
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -17,6 +17,8 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ANSWER: u64 = 16 << 20;
 const MINUTES: usize = 60;
 const MAX_EVENTS: usize = 500;
+/// Most replicas that one service name can stand for.
+const MAX_FOUND: usize = 200;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Replica {
@@ -54,10 +56,24 @@ struct Counters {
 
 #[derive(Default)]
 struct Inner {
-    replicas: Vec<Replica>,
-    last: Vec<Option<Counters>>,
+    members: Vec<Member>,
     minutes: VecDeque<Minute>,
-    events: Vec<Vec<Value>>,
+}
+
+/// One replica and what it last answered.
+#[derive(Default)]
+struct Member {
+    replica: Replica,
+    last: Option<Counters>,
+    events: Vec<Value>,
+}
+
+impl Member {
+    fn new(name: String) -> Self {
+        let mut member = Self::default();
+        member.replica.name = name;
+        member
+    }
 }
 
 #[derive(Clone)]
@@ -91,45 +107,67 @@ pub struct Overview {
 
 impl Fleet {
     pub fn new(proxies: &[Proxy]) -> Self {
-        Self(Arc::new(Mutex::new(Inner {
-            replicas: proxies
-                .iter()
-                .map(|p| Replica {
-                    name: p.name.clone(),
-                    ..Replica::default()
-                })
-                .collect(),
-            last: vec![None; proxies.len()],
-            minutes: VecDeque::new(),
-            events: vec![Vec::new(); proxies.len()],
-        })))
+        let fleet = Self(Arc::default());
+        // A service name stands for its replicas until they are found.
+        fleet.list(proxies.iter().map(|p| p.name.clone()).collect());
+        fleet
+    }
+
+    /// Sets who belongs to the fleet. Who stays keeps the last answer.
+    fn list(&self, names: Vec<String>) {
+        let Ok(mut inner) = self.0.lock() else { return };
+        let mut old = std::mem::take(&mut inner.members);
+        let keep = |name: String| match old.iter().position(|m| m.replica.name == name) {
+            Some(at) => old.swap_remove(at),
+            None => Member::new(name),
+        };
+        inner.members = names.into_iter().map(keep).collect();
     }
 
     pub fn watch(&self, proxies: Vec<Proxy>) -> Result<()> {
         let fleet = self.clone();
-        std::thread::Builder::new()
-            .name("fleet".into())
-            .spawn(move || {
-                loop {
-                    for (at, proxy) in proxies.iter().enumerate() {
-                        let answer = fetch(proxy, "/metrics").map(|t| parse(&t));
-                        let events = fetch(proxy, "/events")
-                            .and_then(|t| Ok(serde_json::from_str::<Vec<Value>>(&t)?));
-                        fleet.record(at, answer.ok(), events.ok(), now());
+        let mut found = vec![Vec::new(); proxies.len()];
+        let run = move || {
+            loop {
+                for (proxy, targets) in proxies.iter().zip(&mut found) {
+                    // A failed lookup says nothing about the replicas.
+                    if let Ok(now) = locate(proxy) {
+                        *targets = now;
                     }
-                    std::thread::sleep(EVERY);
                 }
-            })?;
+                let names = proxies.iter().zip(&found).flat_map(|(proxy, targets)| {
+                    let missing = targets.is_empty().then(|| proxy.name.clone());
+                    missing
+                        .into_iter()
+                        .chain(targets.iter().map(|t| t.0.clone()))
+                });
+                fleet.list(names.collect());
+                for (name, addr) in found.iter().flatten() {
+                    let answer = fetch(*addr, "/metrics").map(|t| parse(&t)).ok();
+                    let events = answer.as_ref().and_then(|_| {
+                        let text = fetch(*addr, "/events").ok()?;
+                        serde_json::from_str::<Vec<Value>>(&text).ok()
+                    });
+                    fleet.record(name, answer, events, now());
+                }
+                std::thread::sleep(EVERY);
+            }
+        };
+        let thread = std::thread::Builder::new().name("fleet".into());
+        thread.spawn(run)?;
         Ok(())
     }
 
-    fn record(&self, at: usize, answer: Option<Counters>, events: Option<Vec<Value>>, now: u64) {
+    fn record(&self, name: &str, answer: Option<Counters>, events: Option<Vec<Value>>, now: u64) {
         let Ok(mut guard) = self.0.lock() else { return };
         let inner = &mut *guard;
+        let Some(member) = inner.members.iter_mut().find(|m| m.replica.name == name) else {
+            return;
+        };
         if let Some(events) = events {
-            inner.events[at] = events;
+            member.events = events;
         }
-        let replica = &mut inner.replicas[at];
+        let replica = &mut member.replica;
         replica.up = answer.is_some();
         let Some(next) = answer else { return };
         replica.seen = now;
@@ -149,7 +187,7 @@ impl Fleet {
         }
         // The first reading only sets the starting point: the counters may
         // cover days before this process started.
-        if let (Some(last), Some(minute)) = (&inner.last[at], inner.minutes.back_mut()) {
+        if let (Some(last), Some(minute)) = (&member.last, inner.minutes.back_mut()) {
             // A counter that went down belongs to a restarted proxy.
             let since = |new: u64, old: u64| if new >= old { new - old } else { new };
             for (group, &count) in &next.groups {
@@ -168,7 +206,7 @@ impl Fleet {
             }
             replica.reload_failing = next.reload_failures > last.reload_failures;
         }
-        inner.last[at] = Some(next);
+        member.last = Some(next);
     }
 
     pub fn overview(&self, now: u64) -> Overview {
@@ -225,7 +263,7 @@ impl Fleet {
         let wanted = total - total / 100;
         let bound = engine.iter().find(|v| v.1 >= wanted).map(|v| v.0 * 1000.0);
         Overview {
-            replicas: inner.replicas.clone(),
+            replicas: inner.members.iter().map(|m| m.replica.clone()).collect(),
             points,
             reasons,
             // Infinity is the last bucket and has no useful bound.
@@ -239,10 +277,10 @@ impl Fleet {
             return Vec::new();
         };
         let mut events = Vec::new();
-        for (replica, list) in inner.replicas.iter().zip(&inner.events) {
-            for event in list.iter().filter(|e| e.is_object()) {
+        for member in &inner.members {
+            for event in member.events.iter().filter(|e| e.is_object()) {
                 let mut event = event.clone();
-                event["replica"] = Value::from(replica.name.as_str());
+                event["replica"] = Value::from(member.replica.name.as_str());
                 events.push(event);
             }
         }
@@ -253,14 +291,28 @@ impl Fleet {
     }
 }
 
-fn fetch(proxy: &Proxy, path: &str) -> Result<String> {
-    let mut stream = TcpStream::connect_timeout(&proxy.metrics, TIMEOUT)?;
+/// The replicas behind a `proxy` line, by name and metrics address.
+fn locate(proxy: &Proxy) -> Result<Vec<(String, SocketAddr)>> {
+    if let Some(addr) = proxy.metrics {
+        return Ok(vec![(proxy.name.clone(), addr)]);
+    }
+    let service = proxy.find.as_deref().ok_or("no address")?;
+    let mut found: Vec<SocketAddr> = service.to_socket_addrs()?.collect();
+    found.sort();
+    found.dedup();
+    found.truncate(MAX_FOUND);
+    let name = |addr: &SocketAddr| format!("{} {}", proxy.name, addr.ip());
+    Ok(found.iter().map(|addr| (name(addr), *addr)).collect())
+}
+
+fn fetch(addr: SocketAddr, path: &str) -> Result<String> {
+    let mut stream = TcpStream::connect_timeout(&addr, TIMEOUT)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        proxy.metrics
+        addr
     )?;
     let mut bytes = Vec::new();
     stream.take(MAX_ANSWER).read_to_end(&mut bytes)?;
@@ -360,7 +412,8 @@ mod tests {
     fn fleet(names: &[&str]) -> Fleet {
         let proxy = |name: &&str| Proxy {
             name: (*name).into(),
-            metrics: "127.0.0.1:1".parse().unwrap(),
+            metrics: Some("127.0.0.1:1".parse().unwrap()),
+            find: None,
         };
         Fleet::new(&names.iter().map(proxy).collect::<Vec<_>>())
     }
@@ -369,15 +422,15 @@ mod tests {
     fn only_growth_since_the_first_reading_counts() {
         let fleet = fleet(&["a", "b"]);
         let at = 1_000_020;
-        fleet.record(0, Some(metrics(1000, 50, "3-abc")), None, at);
-        fleet.record(1, None, None, at);
+        fleet.record("a", Some(metrics(1000, 50, "3-abc")), None, at);
+        fleet.record("b", None, None, at);
         let view = fleet.overview(at);
         assert_eq!(view.points[0].total, 0);
         assert!(view.replicas[0].up && !view.replicas[1].up);
         assert_eq!(view.replicas[0].sequence, 3);
-        fleet.record(0, Some(metrics(1100, 51, "4-def")), None, at + 5);
+        fleet.record("a", Some(metrics(1100, 51, "4-def")), None, at + 5);
         // Restarted: the new counters start at zero.
-        fleet.record(0, Some(metrics(10, 2, "4-def")), None, at + 60);
+        fleet.record("a", Some(metrics(10, 2, "4-def")), None, at + 60);
         let view = fleet.overview(at + 60);
         let seen: Vec<_> = view.points.iter().map(|p| (p.total, p.blocked)).collect();
         assert_eq!(seen, [(101, 1), (12, 2)]);
@@ -392,14 +445,46 @@ mod tests {
     fn events_are_merged_and_named() {
         let fleet = fleet(&["a", "b"]);
         let event = |time: u64| serde_json::json!({"timestamp": time, "request_id": 1});
-        fleet.record(0, None, Some(vec![event(1), event(3)]), 10);
-        fleet.record(1, None, Some(vec![event(2), Value::Null]), 10);
+        fleet.record("a", None, Some(vec![event(1), event(3)]), 10);
+        fleet.record("b", None, Some(vec![event(2), Value::Null]), 10);
         let events = fleet.events();
         let order: Vec<_> = events
             .iter()
             .map(|e| e["replica"].as_str().unwrap())
             .collect();
         assert_eq!(order, ["a", "b", "a"]);
+    }
+
+    #[test]
+    fn replicas_come_and_go_and_their_requests_stay() {
+        let fleet = fleet(&["a", "b"]);
+        let at = 1_000_020;
+        let event = serde_json::json!({"timestamp": 1, "request_id": 1});
+        fleet.record("a", Some(metrics(10, 0, "1-a")), None, at);
+        fleet.record("a", Some(metrics(15, 0, "1-a")), Some(vec![event]), at);
+        fleet.list(vec!["c".into(), "a".into()]);
+        let view = fleet.overview(at);
+        let names: Vec<_> = view.replicas.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["c", "a"]);
+        assert!(!view.replicas[0].up && view.replicas[1].up);
+        fleet.record("a", Some(metrics(16, 0, "1-a")), None, at);
+        fleet.record("b", Some(metrics(99, 0, "1-a")), None, at);
+        fleet.list(vec!["c".into()]);
+        assert_eq!(fleet.overview(at).points[0].total, 6);
+        assert!(fleet.events().is_empty());
+    }
+
+    #[test]
+    fn a_service_name_stands_for_each_of_its_addresses() {
+        let proxy = |find: &str| Proxy {
+            name: "pod".into(),
+            metrics: None,
+            find: Some(find.into()),
+        };
+        let found = locate(&proxy("127.0.0.1:9090")).unwrap();
+        let addr = "127.0.0.1:9090".parse().unwrap();
+        assert_eq!(found, [("pod 127.0.0.1".to_owned(), addr)]);
+        assert!(locate(&proxy("name.invalid:9090")).is_err());
     }
 
     #[test]

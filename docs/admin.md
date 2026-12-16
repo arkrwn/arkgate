@@ -52,7 +52,8 @@ Paths are relative to the file. JSON and TOML work as well. Start it with
 | `any-address #true` | Allows `0.0.0.0` or `[::]`, for a container whose port is published on a private address |
 | `name "waf.example.com"` | An extra name or address in the self-signed certificate. Can be repeated |
 | `tls cert="..." key="..."` | Your own certificate chain and key in PEM form |
-| `proxy` | A proxy whose status the dashboard shows. Only its metrics listener is read |
+| `proxy name="..." metrics="..."` | A proxy whose status the dashboard shows. Only its metrics listener is read |
+| `proxy name="..." find="name:port"` | The same for every address behind a name, such as a headless Kubernetes service. The name is looked up every 5 seconds |
 
 Ports below 1024 need a privilege on most systems. On Linux give the
 process `CAP_NET_BIND_SERVICE`. macOS does not let a normal user bind
@@ -89,6 +90,9 @@ answer. The reasons are in [ADR 0024](adr/0024-snapshots-over-https.md).
 The metrics listener of a proxy on another host or in another container
 needs a private address. It has no authentication and its events hold
 client addresses, so let only the admin role and your monitoring reach it.
+A pod does not know its address in advance. There `metrics "0.0.0.0:9090"`
+works together with `any_metrics_address #true`. Protect that port with a
+network policy.
 
 ## Docker Compose
 
@@ -140,4 +144,4 @@ the process.
 - OIDC sign-in
 - The admin role in the Helm chart
 - More than one admin process for the same state
-- Proxies are listed by address. Host names are not resolved
+- Events of a replica that is gone leave the page. The log has them
