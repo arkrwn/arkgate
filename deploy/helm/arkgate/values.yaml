@@ -106,6 +106,8 @@ podDisruptionBudget:
   enabled: true
   minAvailable: 1
 
+# The pod waits 5 seconds for the cluster to send connections elsewhere, then
+# up to 20 for its open requests.
 terminationGracePeriodSeconds: 30
 podAnnotations: {}
 nodeSelector: {}
