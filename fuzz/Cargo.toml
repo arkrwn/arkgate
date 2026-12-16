@@ -10,8 +10,12 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+arkgate-admin = { path = "../crates/arkgate-admin" }
 arkgate-config = { path = "../crates/arkgate-config" }
 arkgate-engine = { path = "../crates/arkgate-engine" }
+arkgate-proxy = { path = "../crates/arkgate-proxy" }
+arkgate-state = { path = "../crates/arkgate-state" }
+pingora-http = "0.9.1"
 
 [workspace]
 
@@ -88,6 +92,34 @@ bench = false
 [[bin]]
 name = "sqli_detect"
 path = "fuzz_targets/sqli_detect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "state_snapshot"
+path = "fuzz_targets/state_snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "format_roundtrip"
+path = "fuzz_targets/format_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "admin_policy_check"
+path = "fuzz_targets/admin_policy_check.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "strict_request"
+path = "fuzz_targets/strict_request.rs"
 test = false
 doc = false
 bench = false
