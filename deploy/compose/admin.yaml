@@ -6,11 +6,7 @@ services:
   admin:
     profiles: [prod]
     image: ${ARKGATE_IMAGE:-arkgate:local}
-    build:
-      context: ../..
-      dockerfile: deploy/compose/Dockerfile
-      args:
-        PROFILE: release
+    # Built by the service proxy of prod.yaml.
     entrypoint: ["arkgate"]
     command: ["serve", "--role", "admin", "/config/admin.kdl"]
     restart: unless-stopped
