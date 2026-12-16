@@ -31,6 +31,7 @@ No release yet.
 ### Added
 
 - The Helm chart can run the admin role with `admin.enabled`, and opens the metrics port behind a network policy
+- Optional OpenID Connect sign-in for the admin UI with PKCE and roles from a signed claim
 - The dashboard can find replicas by a service name with `proxy name="..." find="name:port"`, and a proxy can serve metrics on every address with `any_metrics_address #true`
 - A proxy on another host can fetch policy snapshots from the admin role over HTTPS with `managed url=...`
 - `deploy/compose/admin.yaml` adds the admin role and its web UI to the Compose `prod` profile

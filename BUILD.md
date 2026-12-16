@@ -14,7 +14,7 @@ M4 is done. Complete the synthetic M5 drills before the browser pilot. Track pro
 | M3 Rate limit, body, identity | Done |
 | M4 CRS and benchmark | Done |
 | M5 Shadow and cutover | Not started |
-| M5a Admin and UI | In progress. The admin role and web UI work. OIDC is open |
+| M5a Admin and UI | Done |
 | M5b Gateway | Not started |
 | M6 Later work | Not planned in detail |
 
@@ -49,7 +49,7 @@ These numbers come from one short run and are not a sizing estimate. The two eng
 
 Overload is not handled well yet. In [a later run](https://github.com/arkrwn/arkgate/actions/runs/49727430980) the overload step sent new values at 8000 requests per second, four times the rate that held. The proxy answered about 10000 of 80000 requests, with a median of about 3 seconds, and most requests got no answer in 2 seconds. Its resident memory went from about 190 MiB to 962 MiB and stayed there. Right after, at 100 per second, p99 was 3.4 ms. The [limit on inspections in progress](docs/adr/0019-admission-limit.md) refuses work but does not fix this, because the time is lost before a request reaches it. [Issue 146](https://github.com/arkrwn/arkgate/issues/146) holds the data and the leads.
 
-The [admin role and its web UI](docs/admin.md) can be tried on one machine with `scripts/admin-demo.sh`. The browser pilot is still pending.
+The [admin role and its web UI](docs/admin.md) can be tried on one machine with `scripts/admin-demo.sh`. Local accounts work with or without [OIDC sign-in](docs/adr/0025-oidc-sign-in.md). The browser pilot is still pending.
 
 ### Synthetic fixture environment
 
@@ -99,7 +99,7 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 1. Confirm the Coraza deployment assumptions A1 and A2 with the owner. This M0 item remains open.
 2. Find by measurement why throughput collapses under overload and fix it, [issue 146](https://github.com/arkrwn/arkgate/issues/146).
 3. Start M5 with synthetic drills: shadow mode in front of a local Coraza, failure tests under load against the failure matrix, and a rollback drill.
-4. Finish M5a: sign-in through OIDC.
+4. Finish the [0.1.0 release checks](https://github.com/arkrwn/arkgate/issues/170).
 5. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
 
 ### Remaining gaps
@@ -201,7 +201,7 @@ Owner requirement for the web UI, recorded on 2026-12-15: the dashboard is serve
 - [x] A proxy keeps serving when the admin role is stopped
 - [x] The admin role runs from the Compose `prod` profile
 - [x] The admin role runs from the Helm chart
-- [ ] People can sign in through OIDC
+- [x] People can sign in through OIDC
 
 ## M5b Gateway
 
