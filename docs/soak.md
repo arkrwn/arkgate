@@ -47,6 +47,36 @@ limit of a machine that also runs the load generator, so the test now uses
 Earlier runs found connections to the upstream that stayed open when idle.
 That was fixed before the runs above.
 
+## Ten minutes on eleven machines at five providers
+
+The binaries of the release archive, from a rehearsal of the 0.1.0-rc.1 release
+with the same source as its tag. Before the load, each machine ran the 37 steps of the
+[test kit](../testkit/README.md), and a killed proxy with a broken policy had to
+start from the last good one. All eleven passed every check.
+
+| Provider and system | CPUs and memory | Requests per second | Highest memory | p99 of the slowest part |
+| --- | --- | --- | --- | --- |
+| E2B, Debian 12 | 1, 1 GB | 100 | 274 MiB | 8 ms |
+| E2B, Debian 12 | 2, 2 GB | 300 | 303 MiB | 8 ms |
+| E2B, Debian 12 | 4, 4 GB | 1000 | 285 MiB | 8 ms |
+| E2B, Debian 12 | 8, 8 GB | 2000 | 348 MiB | 8 ms |
+| Daytona, Debian 12 | 1, 2 GB | 100 | 277 MiB | 24 ms |
+| Daytona, Debian 12 | 4, 8 GB | 1000 | 329 MiB | 18 ms |
+| Modal, Debian 12 on gVisor | 2, 2 GB | 300 | 289 MiB | 58 ms |
+| Modal, Debian 12 on gVisor | 4, 8 GB | 1000 | 302 MiB | 12 ms |
+| Modal, Debian 12 on gVisor | 8, 8 GB | 2000 | 333 MiB | 8 ms |
+| Blaxel, Debian 13 | 2, 4 GB | 300 | 287 MiB | 9 ms |
+| Upstash, Debian 13 on ARM64 | 2, 4 GB | 300 | 260 MiB | 9 ms |
+
+The load generator and the upstream share each machine, and the providers count
+CPUs in different ways. The table shows that it works there, not which one is
+faster.
+
+The archive for `amd64` was also tried on other systems. Ubuntu 22.04, Ubuntu
+24.04 and Debian 13 passed the test kit and the recovery. On Fedora 43, Rocky
+Linux 9, Amazon Linux 2023 and Debian 12 slim only the start and the check of a
+policy were tried, and they work. On Alpine 3.22 the binary does not start.
+
 ## What it does not show
 
 TLS, a real network, real traffic, and what only a long time brings, such as
