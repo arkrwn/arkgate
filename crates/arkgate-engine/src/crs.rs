@@ -358,9 +358,17 @@ impl Base {
 /// Longest value that is remembered as clean.
 const CLEAN_VALUE_LIMIT: usize = 256;
 
-/// Bytes of clean values kept per selector. When the limit is reached the
-/// set starts again, so memory stays bounded whatever a client sends.
+/// Bytes of clean values kept per selector at most. When the limit is
+/// reached the set starts again, so memory stays bounded whatever a
+/// client sends.
 const CLEAN_BYTES_LIMIT: usize = 4 << 20;
+
+/// Bytes of clean values kept by one prepared program, over all selectors.
+const CLEAN_TOTAL_LIMIT: usize = 64 << 20;
+
+/// What one remembered value costs besides its bytes: the box, its place
+/// in the table and the allocator's share.
+const CLEAN_VALUE_COST: usize = 64;
 
 /// Values of one selector that no screened condition matches.
 ///
@@ -368,23 +376,27 @@ const CLEAN_BYTES_LIMIT: usize = 4 << 20;
 /// evaluated on it without a match. The set holds the values themselves,
 /// not a digest, so two values can never be taken for one another. It
 /// belongs to one prepared program and is gone with it.
-#[derive(Default)]
 struct Clean {
     values: RwLock<(HashSet<Box<[u8]>>, usize)>,
+    /// Bytes this selector may keep.
+    limit: usize,
 }
 
 impl Clean {
     fn learn<'v>(&self, fresh: impl Iterator<Item = &'v [u8]>) {
-        let Ok(mut guard) = self.values.write() else {
+        // Learning is an optimization. When another thread holds the set,
+        // this message teaches nothing and nobody waits.
+        let Ok(mut guard) = self.values.try_write() else {
             return;
         };
         for value in fresh.filter(|v| v.len() <= CLEAN_VALUE_LIMIT) {
-            if guard.1 > CLEAN_BYTES_LIMIT {
-                guard.0.clear();
+            if guard.1 > self.limit {
+                // A new table, so that the old one's memory is returned.
+                guard.0 = HashSet::new();
                 guard.1 = 0;
             }
             if guard.0.insert(value.into()) {
-                guard.1 += value.len() + 16;
+                guard.1 += value.len() + CLEAN_VALUE_COST;
             }
         }
     }
@@ -1118,10 +1130,22 @@ impl Program {
                 walk(condition, &mut visit);
             }
         }
+        let learned = |(ok, count): (&bool, &u32)| *ok && *count > 0;
+        let sets = learnable
+            .iter()
+            .zip(&expected)
+            .filter(|&p| learned(p))
+            .count();
+        let limit = (CLEAN_TOTAL_LIMIT / sets.max(1)).min(CLEAN_BYTES_LIMIT);
         let clean = learnable
             .iter()
             .zip(&expected)
-            .map(|(ok, count)| (*ok && *count > 0).then(Clean::default))
+            .map(|pair| {
+                learned(pair).then(|| Clean {
+                    values: RwLock::default(),
+                    limit,
+                })
+            })
             .collect();
         let sources = Sources { clean, expected };
         let mut order: Vec<usize> = (0..rules.len()).collect();
@@ -1939,5 +1963,30 @@ mod tests {
         let mut numeric = link(vec![sel(Variable::Args)], Operator::Eq(1));
         numeric.operand_header = Some("Host".into());
         reject(vec![rule(1, vec![numeric])]);
+    }
+}
+
+#[cfg(test)]
+mod clean_tests {
+    use super::*;
+
+    #[test]
+    fn a_set_of_clean_values_stays_within_its_limit() {
+        let clean = Clean {
+            values: RwLock::default(),
+            limit: 4096,
+        };
+        for round in 0..2000u32 {
+            let value = format!("value-{round}");
+            clean.learn(std::iter::once(value.as_bytes()));
+            let guard = clean.values.read().unwrap();
+            assert!(guard.1 <= 4096 + value.len() + CLEAN_VALUE_COST);
+            assert!(guard.0.len() * CLEAN_VALUE_COST <= guard.1);
+        }
+        // A set that another thread holds is left alone and nobody waits.
+        let held = clean.values.read().unwrap();
+        let before = held.0.len();
+        clean.learn(std::iter::once(&b"while-held"[..]));
+        assert_eq!(held.0.len(), before);
     }
 }
