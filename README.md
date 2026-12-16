@@ -203,6 +203,17 @@ and [maintainers](MAINTAINERS.md). Automated contributors should follow
 **Report vulnerabilities privately** using the [security policy](SECURITY.md).
 Keep credentials, customer data and live traffic out of fixtures and issues.
 
+## Credits
+
+- The detection of SQL injection and XSS is a Rust port of
+  [libinjection](https://github.com/libinjection/libinjection), under its
+  [BSD-3-Clause license](licenses/libinjection.txt).
+- `arkgate import-crs` reads rules of the
+  [OWASP Core Rule Set](https://github.com/coreruleset/coreruleset), which
+  is Apache-2.0. The rules are not part of this repository or of a release.
+- [Coraza](https://github.com/corazawaf/coraza) is the reference that tests
+  and benchmarks compare with. Arkgate contains no code of it.
+
 <p align="center">
   <a href="docs/assets/arkgate-mark.jpeg"><img src="docs/assets/arkgate-mark.jpeg" width="40" alt="Arkgate gate icon"></a><br>
   <a href="LICENSE">Apache License 2.0</a> · <a href="docs/assets/arkgate-logo.jpeg">Logo</a> · <a href="docs/assets/arkgate-mark.jpeg">Icon</a>

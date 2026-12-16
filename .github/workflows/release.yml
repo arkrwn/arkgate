@@ -9,6 +9,7 @@ on:
       - '.github/workflows/release.yml'
       - 'about.*'
       - 'deploy/image/**'
+      - 'licenses/**'
       - 'scripts/check-release.py'
   workflow_dispatch:
 
@@ -82,6 +83,12 @@ jobs:
           cp target/release/arkgate LICENSE README.md CHANGELOG.md "dist/$NAME/"
           cp -r examples "dist/$NAME/"
           cargo about generate --locked --fail about.hbs -o "dist/$NAME/THIRD-PARTY.txt"
+          # Code that was ported into the crates is unknown to cargo.
+          for file in licenses/*.txt; do
+            printf '\n%s\nPorted code: %s\n\n' "$(printf -- '-%.0s' {1..79})" "$(basename "$file" .txt)"
+            cat "$file"
+          done >> "dist/$NAME/THIRD-PARTY.txt"
+          grep -q "Ported code: libinjection" "dist/$NAME/THIRD-PARTY.txt"
           cargo cyclonedx --manifest-path crates/arkgate-cli/Cargo.toml --format json \
             --target ${{ matrix.target }} --override-filename sbom
           mv crates/arkgate-cli/sbom.json "dist/$NAME.cdx.json"
