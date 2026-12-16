@@ -6,6 +6,7 @@ on:
       - 'deploy/**'
       - 'crates/arkgate-admin/**'
       - 'crates/arkgate-state/**'
+      - 'crates/arkgate-proxy/src/config.rs'
 
 permissions:
   contents: read
@@ -25,6 +26,7 @@ jobs:
           helm lint --strict . -f ci/test-values.yaml
           helm template arkgate . -f ci/test-values.yaml > /tmp/rendered.yaml
           grep -q 'listener bind="0.0.0.0:8443" mode="waf" fixed="app"' /tmp/rendered.yaml
+          helm lint --strict . -f ci/test-values.yaml -f ci/admin-values.yaml
       - name: Values outside the schema are refused
         run: |
           cd deploy/helm/arkgate
@@ -32,6 +34,8 @@ jobs:
           ! helm template arkgate . -f ci/test-values.yaml --set listener.mode=other
           ! helm template arkgate . -f ci/test-values.yaml --set upstreams[0].address=app.internal:80
           ! helm template arkgate . -f ci/test-values.yaml --set unknown=1
+          ! helm template arkgate . -f ci/test-values.yaml -f ci/admin-values.yaml --set admin.publicKey=
+          ! helm template arkgate . -f ci/test-values.yaml -f ci/admin-values.yaml --set admin.tokenSecretName=
       - name: Check the Compose profiles
         run: |
           cd deploy/compose
@@ -50,3 +54,19 @@ jobs:
           persist-credentials: false
       - name: Take a change through both containers
         run: python3 deploy/compose/admin-smoke.py
+
+  chart:
+    name: Admin role in Helm
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build the image and start a throwaway cluster
+        run: |
+          docker build -t arkgate:local -f deploy/compose/Dockerfile .
+          kind create cluster --wait 120s
+          kind load docker-image arkgate:local
+      - name: Install the chart and take a change through it
+        run: python3 deploy/helm/smoke.py

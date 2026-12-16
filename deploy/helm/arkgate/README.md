@@ -1,8 +1,8 @@
 # Arkgate Helm chart
 
 Deploys the proxy role: a deployment, a service, a config map with the
-process file and the policy, and a disruption budget. It does not deploy
-the admin role, which does not exist yet.
+process file and the policy, and a disruption budget. The
+[admin role](../../../docs/admin.md) with its web UI can be added.
 
 ```sh
 helm lint --strict deploy/helm/arkgate -f deploy/helm/arkgate/ci/test-values.yaml
@@ -23,9 +23,52 @@ install. The pod runs as user 10001 with a read only root file system and
 no capabilities. Snapshots are kept in an `emptyDir`, so a new pod compiles
 the policy again. A policy change is a new config map and a rolling update.
 
+## Admin role
+
+The proxies then follow the policy that is approved in the web UI, and
+`policy` is only version 1. Provide two secrets:
+
+| Value | Meaning |
+| --- | --- |
+| `admin.tlsSecretName` | `tls.crt` and `tls.key` for the name `<release>-arkgate-admin.<namespace>.svc`, and `ca.crt` with the authority that signed them. The proxies trust only that authority. Add the name that people use in the browser |
+| `admin.tokenSecretName` | `token` with 32 to 256 visible characters, for example from `openssl rand -hex 32`. The proxies fetch the policy with it |
+
+The signing key is created inside the volume of the admin role and stays
+there. The proxies need its public half, so the first installation has two
+steps:
+
+```sh
+helm install waf deploy/helm/arkgate -n waf -f my-values.yaml --set replicaCount=0
+kubectl -n waf exec waf-arkgate-admin-0 -- cat /data/state/signing.pub > signing.pub
+helm upgrade waf deploy/helm/arkgate -n waf -f my-values.yaml --set-file admin.publicKey=signing.pub
+```
+
+Keep `signing.pub` with your values. It is not a secret, but who can change
+it decides which policies the proxies accept. Then create accounts and open
+the web UI:
+
+```sh
+kubectl -n waf exec -i waf-arkgate-admin-0 -- arkgate account /config/admin.kdl set ada --role editor < password-of-ada
+kubectl -n waf port-forward service/waf-arkgate-admin 8444:443
+```
+
+Back up the volume. Without it the key is lost, and a new key needs the two
+steps again. Removing the release keeps the volume.
+
+A proxy pod that starts while the admin role is away waits in restarts until
+it is back, because a new pod has no policy yet. Pods that run go on.
+
+## Metrics
+
+With `admin.enabled` or `metrics.expose` the metrics listen on port 9090 of
+each pod, and a network policy admits the admin role and what
+`metrics.allowFrom` names. The port has no authentication and shows client
+addresses. Check that your cluster enforces network policies. On GKE that
+needs Dataplane V2 or network policy enforcement. Otherwise metrics listen on
+loopback inside the pod.
+
 ## Limits
 
-- Metrics listen on loopback inside the pod. Scraping them needs a sidecar or a later change.
 - Probes only check that the listener accepts connections.
 - Shared rate limits need `store`, a Redis compatible service on a private address.
-- The chart has been linted and rendered in CI. It has not been installed on a cluster by this project.
+- CI installs the chart on a single node `kind` cluster. It has not been run on a managed cluster or under production traffic.

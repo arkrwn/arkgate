@@ -1,0 +1,156 @@
+{{- if .Values.admin.enabled }}
+{{- $name := printf "%s-admin" (include "arkgate.name" .) }}
+{{- if and (gt (int .Values.replicaCount) 0) (not .Values.admin.publicKey) }}
+{{- fail "admin.publicKey is required for the proxies. Install with replicaCount=0 first, see the README" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels: {{- include "arkgate.adminLabels" . | nindent 4 }}
+data:
+  signing.pub: {{ .Values.admin.publicKey | quote }}
+  admin.kdl: |
+    state "/data/state"
+    store "/data/store"
+    files "/policy"
+    initial "/policy/policy.kdl"
+    snapshot-token "/token/token"
+    bind "0.0.0.0:8443"
+    any-address #true
+    tls cert="/tls/tls.crt" key="/tls/tls.key"
+    proxy name="proxy" find="{{ include "arkgate.name" . }}-metrics:9090"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{- include "arkgate.adminLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector: {{- include "arkgate.adminLabels" . | nindent 4 }}
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+---
+# One pod at most, because two would overwrite each other's versions. The
+# volume stays when the release is removed, because it holds the signing key.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels: {{- include "arkgate.adminLabels" . | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ $name }}
+  selector:
+    matchLabels: {{- include "arkgate.adminLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "arkgate.adminLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        # The default would make the signing key readable for the group on
+        # each mount, and the admin role refuses such a key.
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: admin
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["arkgate"]
+          args: ["serve", "--role", "admin", "/config/admin.kdl"]
+          ports:
+            - name: https
+              containerPort: 8443
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          startupProbe:
+            tcpSocket:
+              port: https
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            tcpSocket:
+              port: https
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: https
+            periodSeconds: 10
+            failureThreshold: 3
+          resources: {{- toYaml .Values.admin.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: policy
+              mountPath: /policy
+              readOnly: true
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            - name: token
+              mountPath: /token
+              readOnly: true
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}
+            items:
+              - key: admin.kdl
+                path: admin.kdl
+        - name: policy
+          {{- include "arkgate.policyFiles" . | nindent 10 }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.admin.tlsSecretName }}
+        - name: token
+          secret:
+            secretName: {{ .Values.admin.tokenSecretName }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.admin.storage.className }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.admin.storage.size }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  labels: {{- include "arkgate.adminLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "arkgate.adminLabels" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - port: https
+      from:
+        - podSelector:
+            matchLabels: {{- include "arkgate.labels" . | nindent 14 }}
+        {{- with .Values.admin.allowFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}
