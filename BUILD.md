@@ -45,7 +45,9 @@ The [bounded benchmark on main](https://github.com/arkrwn/arkgate/actions/runs/4
 
 Earlier the same day one process held 500. Three changes account for the difference: a listener now uses one worker thread per CPU instead of one in total, large bodies are inspected on [bounded worker threads](docs/adr/0018-inspection-workers.md), and the evaluator skips values it has already found clean.
 
-These numbers come from one short run and are not a sizing estimate. The two engines do different amounts of work, so the report is no basis for a claim about relative speed. The overload step did not exercise the admission limit, because the load generator held requests back itself.
+These numbers come from one short run and are not a sizing estimate. The two engines do different amounts of work, so the report is no basis for a claim about relative speed.
+
+Overload is not handled well yet. In [a later run](https://github.com/arkrwn/arkgate/actions/runs/49727430980) the overload step sent new values at 8000 requests per second, four times the rate that held. The proxy answered about 10000 of 80000 requests, with a median of about 3 seconds, and most requests got no answer in 2 seconds. Its resident memory went from about 190 MiB to 962 MiB and stayed there. Right after, at 100 per second, p99 was 3.4 ms. The [limit on inspections in progress](docs/adr/0019-admission-limit.md) refuses work but does not fix this, because the time is lost before a request reaches it. [Issue 146](https://github.com/arkrwn/arkgate/issues/146) holds the data and the leads.
 
 The admin API and browser pilot are still pending.
 
@@ -95,7 +97,7 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 ### Next steps for the captain
 
 1. Confirm the Coraza deployment assumptions A1 and A2 with the owner. This M0 item remains open.
-2. Exercise overload for real in the benchmark, with a load generator that keeps sending, so that `INSPECT_OVERLOAD` and `INSPECT_TIMEOUT` are measured and not only unit tested.
+2. Find by measurement why throughput collapses under overload and fix it, [issue 146](https://github.com/arkrwn/arkgate/issues/146).
 3. Start M5 with synthetic drills: shadow mode in front of a local Coraza, failure tests under load against the failure matrix, and a rollback drill.
 4. Start M5a. The web UI requirement on TLS is recorded in that section.
 5. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
@@ -108,6 +110,7 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 | Regular expression size limits for policies are starting values. Imported CRS expressions use separate, larger limits that every PL1 expression fits | `matcher.rs`, `crs.rs` | M4 |
 | With values that no earlier request carried, CRS evaluation held 2000 requests per second on a 4 CPU runner. The SQL injection tokenizer and the scan of new values are the cost | `crs.rs` | Later |
 | Remembered clean values are per process. A new replica or a new policy generation starts empty | `crs.rs` | Later |
+| Under overload throughput collapses, refusals take seconds and memory is not returned | `service.rs`, `request.rs` | Next |
 | Metrics listen on loopback only, so a pod or container cannot be scraped from outside | `config.rs`, Helm chart | M5 |
 | A request whose body is not buffered in full still gets the cut off form of a refused response | `service.rs` | See ADR 0015 |
 | Rules that depend on optional operator limits, such as argument length checks, are skipped | `import-crs` | Later |
