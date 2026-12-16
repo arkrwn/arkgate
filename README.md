@@ -221,6 +221,11 @@ limits. Importing a CRS file does not activate it.
 - **Bodies.** JSON and URL-encoded form inspection support explicit limits.
   Set route behavior for oversized and unparseable bodies. The current
   proxy replay buffer is 64 KiB. A diversion with a body falls back to a block.
+- **Overload.** Past a limit on requests in inspection the proxy refuses new
+  ones with 503 and `INSPECT_OVERLOAD` on a route that fails closed. A short
+  stall of the machine can be enough for that. Far above the rate it holds, it
+  answers late or not at all, see [issue 146](https://github.com/arkrwn/arkgate/issues/146).
+  Size it for half the held rate and limit connections in front of it.
 - **WebSocket.** The handshake is inspected, the messages after it are not.
   Other protocol upgrades are not forwarded. A route that inspects responses
   forwards no upgrade.
