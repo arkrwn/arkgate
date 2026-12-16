@@ -189,7 +189,12 @@ impl Adapter for Inspection {
         // Past the admission limit a request is answered before its body is
         // read, so that overload costs as little as possible.
         let _ticket = match crate::pool::admission().map(|gate| gate.enter()) {
-            Some(None) => return Ok(failure(fail, id, "INSPECT_OVERLOAD")),
+            Some(None) => {
+                if fail != FailPolicy::FailOpen {
+                    discard_body(s).await;
+                }
+                return Ok(failure(fail, id, "INSPECT_OVERLOAD"));
+            }
             Some(ticket) => ticket,
             None => None,
         };
@@ -456,4 +461,38 @@ fn inspection_deadline_obeys_failure_policy() {
         assert_eq!(decision.action, expected);
         assert_eq!(decision.reasons[0].as_str(), "INSPECT_TIMEOUT");
     }
+}
+
+/// Largest request body that is read and thrown away before a refusal.
+const DISCARD_LIMIT: u64 = 64 * 1024;
+
+/// Longest time spent on reading a body that is thrown away.
+const DISCARD_TIME: Duration = Duration::from_millis(200);
+
+/// Reads a small request body and throws it away.
+///
+/// A refusal that is sent while the client is still writing its body ends
+/// in a connection reset on most systems, and the client never sees the
+/// answer. Reading the body first costs little and lets the answer arrive.
+/// A large or slow body is left alone.
+async fn discard_body(s: &mut Session) {
+    let small = s
+        .req_header()
+        .headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|n| n <= DISCARD_LIMIT);
+    if !small || s.is_body_done() || s.req_header().headers.contains_key("expect") {
+        return;
+    }
+    let read = async {
+        let mut size = 0u64;
+        while let Ok(Some(chunk)) = s.read_request_body().await {
+            size += chunk.len() as u64;
+            if size > DISCARD_LIMIT {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(DISCARD_TIME, read).await;
 }

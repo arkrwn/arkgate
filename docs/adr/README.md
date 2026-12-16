@@ -22,6 +22,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0016](0016-crs-default-for-every-route.md) | A policy wide CRS setting with a per route override | Accepted |
 | [0018](0018-inspection-workers.md) | Large requests are inspected on bounded worker threads | Accepted |
 | [0019](0019-admission-limit.md) | A limit on inspections in progress | Accepted |
+| [0020](0020-overload-refusal-keeps-connection.md) | An overload refusal keeps the connection | Accepted |
 | [0021](0021-managed-policy-distribution.md) | Signed snapshots in a shared directory | Accepted |
 | [0022](0022-admin-role.md) | Admin API and web UI in one binary, with local accounts | Accepted |
 | [0023](0023-admin-in-compose.md) | Admin role in Compose, and metrics on a private address | Accepted |

@@ -28,6 +28,7 @@ struct Proxy {
     listener: Listener,
     live: Arc<Live>,
     audit: Audit,
+    metrics: Metrics,
     keys: Arc<crate::auth::Keys>,
     governor: Arc<crate::limits::Governor>,
     /// Upstream connections for responses that are fetched whole before
@@ -199,6 +200,11 @@ impl ProxyHttp for Proxy {
     }
 
     async fn request_filter(&self, s: &mut Session, ctx: &mut Context) -> Result<bool> {
+        if client_gone(s) {
+            self.metrics.abandoned();
+            s.set_keepalive(None);
+            return Ok(true);
+        }
         let Some(peer) = s.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()) else {
             s.respond_error(400).await?;
             return Ok(true);
@@ -449,6 +455,24 @@ fn follow(
     thread.spawn(run).map(|_| ())
 }
 
+/// Whether the client has closed its side of the connection. Under overload
+/// a request can wait until its client gave up, and work on it only delays
+/// the requests that somebody still waits for.
+#[cfg(target_os = "linux")]
+fn client_gone(s: &Session) -> bool {
+    const ESTABLISHED: u8 = 1;
+    let socket = s.digest().and_then(|d| d.socket_digest.as_ref());
+    socket
+        .and_then(|socket| socket.tcp_info())
+        .is_some_and(|info| info.tcpi_state != ESTABLISHED)
+}
+
+/// The state of a connection is only read on Linux.
+#[cfg(not(target_os = "linux"))]
+fn client_gone(_: &Session) -> bool {
+    false
+}
+
 pub fn serve(config: Config) -> Startup<()> {
     let cfg = Arc::new(config);
     let check = cfg.clone();
@@ -526,6 +550,7 @@ pub fn serve(config: Config) -> Startup<()> {
             listener: l.clone(),
             live: live.clone(),
             audit: audit.clone(),
+            metrics: metrics.clone(),
             keys: keys.clone(),
             governor: governor.clone(),
             connector: connector.clone(),

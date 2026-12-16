@@ -13,6 +13,8 @@ No release yet.
 - A `Connection` header that names another field of the request, or one that Arkgate adds, is refused. The next hop would drop that field, such as the client address. On routes that inspect responses, fields that concern one connection are no longer forwarded
 - The proxy pods of the Helm chart did not start, because the entry point of the image was not replaced
 - A proxy rebuilt an unchanged policy every second. With the CRS imported an idle process used about a quarter of a core for it
+- A request whose client has already closed the connection is dropped before inspection (Linux), counted in `arkgate_abandoned_requests_total`
+- An overload refusal reads a small request body first and keeps the connection. Before, the refusal closed the connection while the client was still writing, the client saw a reset and connected again, and throughput collapsed
 - The memory of remembered clean values was bounded per selector only, and small values were counted too cheaply. One program now keeps at most about 64 MiB, and learning never waits for a lock
 - Inspections in progress are limited per worker thread. A request past the limit is refused with `INSPECT_OVERLOAD` before its body is read. Overload behaviour as a whole is still open work
 - An expression on `REQUEST_BODY` did not see a body that an earlier rule had forced open
