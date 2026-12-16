@@ -18,6 +18,10 @@ pub struct Config {
     pub state: PathBuf,
     /// Directory that proxies read snapshots from.
     pub store: PathBuf,
+    /// Where to put a copy of the public key, for proxies that cannot read
+    /// `state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<PathBuf>,
     /// Directory of the files that a policy refers to, such as a CRS report.
     pub files: PathBuf,
     /// Policy that is published when the store is empty.
@@ -115,7 +119,12 @@ impl Config {
             .tls
             .iter_mut()
             .flat_map(|t| [&mut t.cert, &mut t.key]);
-        for path in paths.into_iter().chain(&mut config.initial).chain(tls) {
+        for path in paths
+            .into_iter()
+            .chain(&mut config.initial)
+            .chain(&mut config.public_key)
+            .chain(tls)
+        {
             *path = base.join(&*path);
         }
         Ok(config)
@@ -164,6 +173,7 @@ mod tests {
 store "store"
 files "policy"
 initial "policy/policy.kdl"
+public-key "trust/signing.pub"
 bind "127.0.0.1:443"
 name "waf.example.com"
 tls cert="tls.crt" key="tls.key"

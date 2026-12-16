@@ -29,6 +29,8 @@ No release yet.
 
 ### Added
 
+- `deploy/compose/admin.yaml` adds the admin role and its web UI to the Compose `prod` profile
+- The metrics listener can use a private address, and the admin role can write a copy of its public key with `public-key`
 - Admin role with an admin API and a web UI over TLS: overview, events, policy editor, changes that need a second person, versions and an audit log. `arkgate account` manages its local accounts
 - A proxy can take its policy from signed snapshots with `managed store="..." key="..."` in the process file, in place of a policy file
 - The metrics listener answers `/events` with the latest audit lines that were not a plain allow

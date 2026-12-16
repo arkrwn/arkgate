@@ -4,6 +4,8 @@ on:
     paths:
       - '.github/workflows/deploy.yml'
       - 'deploy/**'
+      - 'crates/arkgate-admin/**'
+      - 'crates/arkgate-state/**'
 
 permissions:
   contents: read
@@ -36,3 +38,15 @@ jobs:
           docker compose --profile dev config --quiet
           ARKGATE_TLS=/tmp docker compose -f prod.yaml --profile prod config --quiet
           ! docker compose -f prod.yaml --profile prod config --quiet
+          ARKGATE_TLS=/tmp docker compose -f prod.yaml -f admin.yaml --profile prod config --quiet
+
+  admin:
+    name: Admin role in Compose
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Take a change through both containers
+        run: python3 deploy/compose/admin-smoke.py

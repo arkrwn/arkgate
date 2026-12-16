@@ -1,0 +1,67 @@
+# Adds the admin role to prod.yaml. The proxy then follows the policy that is
+# approved in the web UI, in place of a policy file.
+#
+#   docker compose -f prod.yaml -f admin.yaml --profile prod up -d --build
+services:
+  admin:
+    profiles: [prod]
+    image: ${ARKGATE_IMAGE:-arkgate:local}
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile
+      args:
+        PROFILE: release
+    entrypoint: ["arkgate"]
+    command: ["serve", "--role", "admin", "/config/admin.kdl"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "10001:10001"
+    ports:
+      - "${ARKGATE_ADMIN_BIND:-127.0.0.1}:${ARKGATE_ADMIN_PORT:-443}:443"
+    volumes:
+      - ${ARKGATE_CONFIG:-./managed}:/config:ro
+      - admin-state:/state
+      - store:/store
+      - trust:/trust
+    networks:
+      default: {}
+      control:
+        ipv4_address: 172.28.193.3
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/443'"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          # Each of the four sign-ins at one time takes 64 MiB.
+          memory: 1g
+  proxy:
+    depends_on:
+      admin:
+        condition: service_healthy
+        # A stopped admin role must not stop traffic.
+        required: false
+    volumes:
+      - ${ARKGATE_CONFIG:-./managed}:/config:ro
+      - store:/store:ro
+      - trust:/trust:ro
+    networks:
+      default: {}
+      control:
+        ipv4_address: 172.28.193.2
+
+volumes:
+  admin-state:
+  store:
+  trust:
+
+networks:
+  control:
+    internal: true
+    ipam:
+      config: [{subnet: 172.28.193.0/24}]

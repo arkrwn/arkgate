@@ -23,6 +23,8 @@ pub struct Config {
     #[serde(default)]
     pub managed: Option<Managed>,
     pub state: PathBuf,
+    /// Metrics and recent events, without authentication. A loopback address,
+    /// or a private one for an admin role on another host or container.
     pub metrics: SocketAddr,
     pub store: Option<SocketAddr>,
     pub replicas: Option<u32>,
@@ -181,7 +183,7 @@ impl Config {
         }
         if cfg.listeners.is_empty()
             || cfg.upstreams.is_empty()
-            || !cfg.metrics.ip().is_loopback()
+            || !private(cfg.metrics.ip())
             || cfg.metrics.port() == 0
             || cfg.state.as_os_str().is_empty()
             || cfg
@@ -190,7 +192,7 @@ impl Config {
                 .is_some_and(|p| p.as_os_str().is_empty())
         {
             return Err(
-                "missing listeners, upstreams, file settings or local metrics address".into(),
+                "missing listeners, upstreams, file settings or internal metrics address".into(),
             );
         }
         if cfg.policy.is_some() == cfg.managed.is_some() {
@@ -342,6 +344,8 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
     }
     #[test]
     fn invalid_settings_are_rejected() {
+        let inside = KDL.replace("127.0.0.1:9000", "172.28.193.2:9000");
+        assert!(Config::parse(Format::Kdl, &inside).is_ok());
         for text in [
             KDL.replace("127.0.0.1:8080", "0.0.0.0:8080"),
             KDL.replace("waf", "gateway"),
@@ -350,6 +354,7 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
             KDL.replace("192.0.2.1:80", "127.0.0.1:8080"),
             KDL.replace("fixed=", "fixed=\"app\" fixed="),
             KDL.replace("127.0.0.1:9000", "0.0.0.0:9000"),
+            KDL.replace("127.0.0.1:9000", "192.0.2.1:9000"),
             KDL.replace("policy \"policy.kdl\"\n", ""),
             format!("{KDL}managed store=\"store\" key=\"signing.pub\"\n"),
             KDL.replace("policy \"policy.kdl\"", "managed store=\"store\""),
