@@ -409,7 +409,7 @@ async function main() {
   const dir = mkdtempSync(join(tmpdir(), "arkgate-ui-"));
   mkdirSync(join(dir, "files"));
   const passwords = Object.fromEntries(
-    ["editor", "approver", "viewer"].map((name) => [name, randomBytes(16).toString("hex")]),
+    ["editor", "editor2", "approver", "viewer"].map((name) => [name, randomBytes(16).toString("hex")]),
   );
 
   let upstream = null;
@@ -448,6 +448,7 @@ async function main() {
 
     for (const [name, role] of [
       ["editor", "editor"],
+      ["editor2", "editor"],
       ["approver", "approver"],
       ["viewer", "viewer"],
     ]) {
@@ -499,8 +500,28 @@ async function main() {
       const text = await page.js(`document.getElementById("policy-text").value`);
       const next = text.replace('mode="shadow"', 'mode="enforce"');
       assert(next !== text, "the policy text has no shadow rule to change");
-      await page.fill("#policy-text", next);
+      // Without a change there is no draft to save, and the editor stays usable.
       await page.fill("#summary", "Enforce the deny rule");
+      await page.fill("#policy-text", next);
+      await page.fill("#policy-text", text);
+      assert((await page.js(`sessionStorage.getItem("arkgate:draft")`)) === null, "a draft without a change was saved");
+      await page.fill("#policy-text", next);
+      const savedDraft = await page.js(`sessionStorage.getItem("arkgate:draft")`);
+      assert(savedDraft && savedDraft.includes("Enforce the deny rule"), "the draft was not saved to sessionStorage");
+      // Without a real click Chrome refuses the question before leaving the page.
+      for (const type of ["mousePressed", "mouseReleased"]) {
+        await page.send("Input.dispatchMouseEvent", { type, x: 5, y: 5, button: "left", clickCount: 1 });
+      }
+      // The mark goes away with the old page, which shows the same text.
+      await page.js(`window.beforeReload = true`);
+      await page.send("Page.reload", {});
+      await page.waitFor("the restored editor", `!window.beforeReload && document.getElementById("summary")?.value === "Enforce the deny rule"`);
+      const restoredText = await page.js(`document.getElementById("policy-text").value`);
+      assert(restoredText === next, "the policy draft text was not restored after reload");
+      await page.click("Policy", "nav a");
+      await page.waitFor("Continue your draft on Policy", `document.body.innerText.includes("Continue your draft")`);
+      await page.click("Continue your draft", "a");
+      await page.waitFor("the editor", `document.getElementById("summary")?.value === "Enforce the deny rule"`);
       await page.click("Check", "button");
       await page.waitFor("the check", `document.body.innerText.includes("The policy compiles and 1 test passed.")`);
       await page.click("Propose change", "button");
@@ -513,6 +534,25 @@ async function main() {
       assert(!buttons.some((label) => label.startsWith("Approve")), `an approve button is shown: ${buttons.join(", ")}`);
     });
 
+    await step("a second editor does not see the previous editor's draft", async () => {
+      await page.click("Policy", "nav a");
+      await page.waitFor("the policy page", `document.body.innerText.includes("Version 1 is active")`);
+      await page.click("Change the policy", "a");
+      await page.waitFor("the editor", `!!document.getElementById("policy-text")`);
+      await page.fill("#policy-text", `${await page.js(`document.getElementById("policy-text").value`)}\n// unsaved draft\n`);
+      assert(await page.js(`!!sessionStorage.getItem("arkgate:draft")`), "the draft was not saved before sign out");
+      await signOut(page);
+      assert((await page.js(`sessionStorage.getItem("arkgate:draft")`)) === null, "the draft was not cleared on sign out");
+      await signIn(page, "editor2", passwords.editor2);
+      await page.click("Policy", "nav a");
+      await page.waitFor("the policy page", `document.body.innerText.includes("Version 1 is active")`);
+      assert(!(await page.js(`document.body.innerText.includes("Continue your draft")`)), "the second editor sees Continue your draft");
+      await page.click("Change the policy", "a");
+      await page.waitFor("the clean editor", `!!document.getElementById("policy-text")`);
+      const text2 = await page.js(`document.getElementById("policy-text").value`);
+      assert(!text2.includes("// unsaved draft"), "the second editor sees the previous editor's draft");
+    });
+
     await step("a viewer sees no action buttons", async () => {
       await signOut(page);
       await signIn(page, "viewer", passwords.viewer);
@@ -521,7 +561,7 @@ async function main() {
       const policyControls = await page.js(`[...document.querySelectorAll("main button, main a.button")].map((one) => one.textContent.trim())`);
       assert(!policyControls.some((label) => label.startsWith("Change the policy")), `the viewer sees: ${policyControls.join(", ")}`);
       await page.click("Changes", "nav a");
-      await page.waitFor("the changes page", `location.hash === "#/changes" && document.body.innerText.includes("Enforce the deny rule")`);
+      await page.waitFor("the changes page", `document.querySelector("main tbody a")?.textContent.includes("Enforce the deny rule")`);
       const listControls = await page.js(`[...document.querySelectorAll("main button, main a.button")].map((one) => one.textContent.trim())`);
       assert(listControls.length === 0, `the viewer sees: ${listControls.join(", ")}`);
       await page.click("Enforce the deny rule", "main tbody a");
@@ -535,7 +575,7 @@ async function main() {
       await signOut(page);
       await signIn(page, "approver", passwords.approver);
       await page.click("Changes", "nav a");
-      await page.waitFor("the changes page", `location.hash === "#/changes" && document.body.innerText.includes("Enforce the deny rule")`);
+      await page.waitFor("the changes page", `document.querySelector("main tbody a")?.textContent.includes("Enforce the deny rule")`);
       await page.click("Enforce the deny rule", "main tbody a");
       await page.waitFor("the approve button", `[...document.querySelectorAll("button")].some((one) => one.textContent.trim().startsWith("Approve and activate version 2"))`);
       await page.click("Approve and activate version 2", "button");

@@ -54,6 +54,12 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
+          # Other nodes still send connections for a moment after the pod has to
+          # stop. The proxy waits for that before it closes its listener.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]
           startupProbe:
             tcpSocket:
               port: https

@@ -53,7 +53,8 @@ small sample application, and the web UI. Everything listens on loopback only.
 - **Web UI:** `https://localhost/`. The `logs accounts` command shows the
   accounts and their random passwords. The certificate is self-signed, so the
   browser warns. If port 443 is in use, start with `ARKGATE_ADMIN_PORT=9443`
-  in front of `docker compose` and open that port.
+  in front of `docker compose` and open that port. If port 18080 is in use,
+  set `ARKGATE_PORT=18088` and pass `-port 18088` to `testkit/test.py`.
 - **Test cases:** the last command sends harmless requests and requests that
   look like attacks, and compares the answers. The steps are below.
 
