@@ -1,5 +1,5 @@
 // One function per page. Each returns the nodes of the page.
-import { action, api, can, el, every, go, me, problem, say, waiting } from "/app.js";
+import { DRAFT_KEY, action, api, can, clearDraft, el, every, go, me, problem, say, waiting } from "/app.js";
 
 const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const clock = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
@@ -284,8 +284,25 @@ function eventFacts(e) {
 
 // Policy: what runs now, older versions, and the editor.
 
-// Kept outside the page, so that a look at another page does not lose it.
+// Kept outside the page and in sessionStorage, so reload or another page does not lose it.
 let draft = null;
+function saveDraft() {
+  try {
+    if (draft?.changed) sessionStorage.setItem(DRAFT_KEY, JSON.stringify({ ...draft, author: me() }));
+    else clearDraft();
+  } catch {
+    // Ignore storage errors when sessionStorage is unavailable or full.
+  }
+}
+function loadDraft() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(DRAFT_KEY) ?? "null");
+    if (saved?.changed && saved.author === me()) return saved;
+  } catch {
+    clearDraft();
+  }
+  return null;
+}
 window.addEventListener("beforeunload", (event) => {
   if (draft?.changed) event.preventDefault();
 });
@@ -339,6 +356,7 @@ async function version(number) {
         type: "button",
         onclick: () => {
           draft = { base: active.sequence, from: active.text, text: shown.text, summary: `Return to version ${shown.sequence}`, changed: true };
+          saveDraft();
           go("policy/edit");
         },
       },
@@ -355,10 +373,10 @@ async function version(number) {
 async function editor() {
   if (!can("editor")) return [head("Change the policy"), empty("Your account cannot propose changes.", "An administrator of the host can give it the editor role.")];
   const { version: active } = await api("GET", "policy");
-  if (!draft?.changed) draft = { base: active.sequence, from: active.text, text: active.text, summary: "", changed: false };
+  if (!draft?.changed) draft = loadDraft() ?? { base: active.sequence, from: active.text, text: active.text, summary: "", changed: false };
   const gutter = el("pre", { "aria-hidden": "true" });
   const area = el("textarea", { id: "policy-text", spellcheck: "false", autocomplete: "off", autocapitalize: "off", wrap: "off", "aria-label": "Policy text", value: draft.text });
-  const summary = el("input", { id: "summary", maxlength: 200, placeholder: "Put the login limit in shadow mode", value: draft.summary, oninput: () => (draft.summary = summary.value) });
+  const summary = el("input", { id: "summary", maxlength: 200, placeholder: "Put the login limit in shadow mode", value: draft.summary, oninput: () => ((draft.summary = summary.value), saveDraft()) });
   const result = el("div", { "aria-live": "polite" });
   const changes = el("div");
   const count = () => {
@@ -374,6 +392,7 @@ async function editor() {
   area.addEventListener("input", () => {
     draft.text = area.value;
     draft.changed = draft.text !== draft.from;
+    saveDraft();
     count();
     clearTimeout(timer);
     timer = setTimeout(compare, 300);
@@ -414,10 +433,11 @@ async function editor() {
     }
     const { proposal } = await api("POST", "proposals", { base: draft.base, summary: draft.summary.trim(), text: draft.text });
     draft = null;
+    clearDraft();
     say("The change is waiting for approval.");
     go(`changes/${proposal.id}`);
   }), { kind: "main" });
-  const discard = el("button", { type: "button", onclick: () => ((draft = null), go("policy")) }, "Discard draft");
+  const discard = el("button", { type: "button", onclick: () => ((draft = null), clearDraft(), go("policy")) }, "Discard draft");
   const stale = draft.base !== active.sequence;
   compare();
   requestAnimationFrame(count);
@@ -429,7 +449,7 @@ async function editor() {
           "div",
           { class: "error" },
           el("p", {}, `Version ${active.sequence} became active after you started. Your draft can continue on top of it. The comparison below then shows what it would change.`),
-          el("button", { type: "button", class: "plain", onclick: () => (Object.assign(draft, { base: active.sequence, from: active.text, changed: true }), go("policy/edit")) }, `Continue on version ${active.sequence}`),
+          el("button", { type: "button", class: "plain", onclick: () => (Object.assign(draft, { base: active.sequence, from: active.text, changed: true }), saveDraft(), go("policy/edit")) }, `Continue on version ${active.sequence}`),
         )
       : null,
     el("div", { class: "editor" }, gutter, area),

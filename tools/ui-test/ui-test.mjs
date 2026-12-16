@@ -501,6 +501,12 @@ async function main() {
       assert(next !== text, "the policy text has no shadow rule to change");
       await page.fill("#policy-text", next);
       await page.fill("#summary", "Enforce the deny rule");
+      const savedDraft = await page.js(`sessionStorage.getItem("arkgate:draft")`);
+      assert(savedDraft && savedDraft.includes("Enforce the deny rule"), "the draft was not saved to sessionStorage");
+      await page.send("Page.reload", {});
+      await page.waitFor("the restored editor", `document.getElementById("summary")?.value === "Enforce the deny rule"`);
+      const restoredText = await page.js(`document.getElementById("policy-text").value`);
+      assert(restoredText === next, "the policy draft text was not restored after reload");
       await page.click("Check", "button");
       await page.waitFor("the check", `document.body.innerText.includes("The policy compiles and 1 test passed.")`);
       await page.click("Propose change", "button");
@@ -514,7 +520,14 @@ async function main() {
     });
 
     await step("a viewer sees no action buttons", async () => {
+      await page.click("Policy", "nav a");
+      await page.waitFor("the policy page", `document.body.innerText.includes("Version 1 is active")`);
+      await page.click("Change the policy", "a");
+      await page.waitFor("the editor", `!!document.getElementById("policy-text")`);
+      await page.fill("#policy-text", `${await page.js(`document.getElementById("policy-text").value`)}\n// unsaved draft\n`);
+      assert(await page.js(`!!sessionStorage.getItem("arkgate:draft")`), "the draft was not saved before sign out");
       await signOut(page);
+      assert((await page.js(`sessionStorage.getItem("arkgate:draft")`)) === null, "the draft was not cleared on sign out");
       await signIn(page, "viewer", passwords.viewer);
       await page.click("Policy", "nav a");
       await page.waitFor("the policy page", `document.body.innerText.includes("Version 1 is active")`);

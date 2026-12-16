@@ -30,6 +30,14 @@ let visit = 0;
 
 export const can = (role) => session?.roles.includes(role) ?? false;
 export const me = () => session?.name;
+export const DRAFT_KEY = "arkgate:draft";
+export function clearDraft() {
+  try {
+    sessionStorage.removeItem(DRAFT_KEY);
+  } catch {
+    // Ignore storage errors when sessionStorage is unavailable.
+  }
+}
 
 export async function api(method, path, body, background = false) {
   const headers = {};
@@ -53,6 +61,7 @@ export async function api(method, path, body, background = false) {
   const error = new ApiError(response.status, answer);
   if (response.status === 401 && path !== "session") {
     session = null;
+    clearDraft();
     signIn("Your session has ended. Sign in to continue.");
   }
   throw error;
@@ -190,6 +199,7 @@ function shell() {
         action("Sign out", async () => {
           await api("DELETE", "session");
           session = null;
+          clearDraft();
           signIn();
         }),
       ),
@@ -243,5 +253,6 @@ try {
   shell();
   route();
 } catch (error) {
+  if (error.status === 401) clearDraft();
   signIn(error.status === 401 ? undefined : error.message);
 }
