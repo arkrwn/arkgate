@@ -27,7 +27,7 @@ The proxy speaks plain HTTP here.
 The service `accounts` creates `editor`, `approver` and `viewer` with random
 passwords on the first start and prints them. Nobody can approve their own
 change, so you need two of them to change the policy. The
-[testkit](../../testkit/README.md#change-the-policy-in-the-web-ui) has the steps.
+[README](../../README.md#change-the-policy-and-test-it) has the steps.
 
 `dev/policy.kdl` becomes part of the image and is published as version 1 on
 the first start. Later changes go through the web UI. To start again from the

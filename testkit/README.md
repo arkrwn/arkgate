@@ -21,36 +21,7 @@ use them only against an Arkgate that you run yourself.
 | `case-json-body.json` | Limits on a JSON body |
 | `case-rate-limit.json` | Slowing down repeated sign-ins |
 | `case-strict-http.json` | Requests that two servers could read differently |
-| `case-my-change.json` | A rule that you add yourself, see below |
-
-## Change the policy in the web UI
-
-1. Open `https://localhost/`. The certificate is self-signed, so the browser
-   warns. `docker compose --profile dev logs admin` shows its fingerprint.
-2. `docker compose --profile dev logs accounts` shows the accounts. Sign in
-   as `editor`.
-3. Choose Policy, then Change the policy. Add this rule inside
-   `route "local"`, above `rule "deny"`:
-
-   ```kdl
-   rule "mine" {
-       when { path exact="/blocked-by-me" }
-       action "block" status=403 reason="MY_RULE"
-   }
-   ```
-
-4. Choose Check, write a summary, and choose Propose change. You cannot
-   approve it yourself.
-5. Sign out, sign in as `approver`, open the change under Changes and approve
-   it. Overview shows when the proxy runs version 2.
-6. Run the case:
-
-   ```sh
-   python3 testkit/test.py -case testkit/cases/case-my-change.json
-   ```
-
-The page Events shows each decision with its reason. To go back, open version
-1 under Policy and choose Propose this version again.
+| `case-my-change.json` | A rule that you add yourself in the web UI, see the [README](../README.md#change-the-policy-and-test-it) |
 
 ## Write a case
 

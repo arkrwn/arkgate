@@ -1,6 +1,6 @@
 {
   "about": "A rule that you add in the web UI",
-  "first": "Add the rule of testkit/README.md in the web UI and let the second account approve it.",
+  "first": "Add the rule of the README in the web UI and let the second account approve it.",
   "steps": [
     {
       "name": "your new rule blocks the path",

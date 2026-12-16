@@ -55,9 +55,7 @@ small sample application, and the web UI. Everything listens on loopback only.
   browser warns. If port 443 is in use, start with `ARKGATE_ADMIN_PORT=9443`
   in front of `docker compose` and open that port.
 - **Test cases:** the last command sends harmless requests and requests that
-  look like attacks, and compares the answers. The [testkit](testkit/README.md)
-  explains the cases, how to change the policy in the web UI and test it, and
-  how to write your own cases.
+  look like attacks, and compares the answers. The steps are below.
 
 | Listener | Loopback port | Routing | What happens to `GET /deny` |
 | --- | --- | --- | --- |
@@ -68,6 +66,70 @@ small sample application, and the web UI. Everything listens on loopback only.
 Stop it with `docker compose --profile dev down` in `deploy/compose`. Add `-v`
 to remove the accounts and policies too. See the
 [Compose guide](deploy/compose/README.md) for more.
+
+### Test it
+
+The script needs Python only. Run every case, or one of them:
+
+```sh
+python3 testkit/test.py -target 127.0.0.1 -port 18080
+python3 testkit/test.py -target 127.0.0.1 -port 18080 -case testkit/cases/case-sqli.json
+```
+
+`-target` is the address of Arkgate and `-port` the port of its listener. Each
+line shows what was sent and the status that came back. A wrong answer is
+marked `FAIL` with the expected one next to it:
+
+```text
+case-sqli.json: SQL injection, blocked by the OWASP rules
+  ok    always true condition  [403]
+  ok    union select  [403]
+  ok    always true condition in a form  [403]
+  ok    always true condition in JSON  [403]
+
+4 passed, 0 failed, target 127.0.0.1:18080
+```
+
+| Case | What it checks |
+| --- | --- |
+| `case-basics.json` | Allow, block, shadow, local answer and honeypot |
+| `case-harmless.json` | Text that looks suspicious and must pass |
+| `case-xss.json`, `case-sqli.json`, `case-other-attacks.json` | The OWASP rules, in the address, in forms and in JSON |
+| `case-json-body.json` | Limits on a JSON body |
+| `case-rate-limit.json` | Slowing down repeated sign-ins. Wait a minute before you run it again |
+| `case-strict-http.json` | Requests that two servers could read differently |
+| `case-my-change.json` | The rule of the next section |
+
+The page Events of the web UI shows the decision and the reason for each
+request. The [testkit guide](testkit/README.md) explains how to write your own
+cases. Send them only to an Arkgate that you run yourself.
+
+### Change the policy and test it
+
+1. Run the case for the new rule. It fails, because the rule is not there yet:
+
+   ```sh
+   python3 testkit/test.py -case testkit/cases/case-my-change.json
+   ```
+
+2. Open `https://localhost/` and sign in as `editor`.
+3. Choose Policy, then Change the policy. Add this rule inside
+   `route "local"`, above `rule "deny"`:
+
+   ```kdl
+   rule "mine" {
+       when { path exact="/blocked-by-me" }
+       action "block" status=403 reason="MY_RULE"
+   }
+   ```
+
+4. Choose Check, write a summary, and choose Propose change. You cannot
+   approve it yourself.
+5. Sign out, sign in as `approver`, open the change under Changes and approve
+   it. Overview shows when the proxy runs version 2.
+6. Run the case again. It passes now.
+
+To go back, open version 1 under Policy and choose Propose this version again.
 
 ### Inspect a policy without starting a server
 
