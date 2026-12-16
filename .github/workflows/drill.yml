@@ -2,6 +2,8 @@ name: Synthetic drills
 on:
   pull_request:
     paths:
+      - 'Cargo.lock'
+      - 'crates/**'
       - 'scripts/drill.py'
       - 'tools/bench/**'
       - 'tools/coraza-diff/proxy/**'
@@ -28,6 +30,8 @@ jobs:
       - name: Get Redis without starting a system service
         working-directory: ${{ runner.temp }}
         run: |
+          # An unused source of the runner must not decide about this job.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
           sudo apt-get update -qq
           sudo apt-get install -y redis-tools
           apt-get download redis-server

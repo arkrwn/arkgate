@@ -23,7 +23,7 @@ names the report entry or explains the missing coverage.
 | --- | --- |
 | Invalid policy | snapshots checks CLI rejection and reload failures for invalid input and a failed embedded test. The active deny rule survives. A read-only state directory prevents publication. |
 | Damaged snapshot | snapshots keeps traffic on a spare during restart. With invalid source, corrupting the newest generation selects the previous rule and reports recovery. Losing both generations stops boot. |
-| Engine panic | No safe process hook injects a panic into one evaluation. This row remains unverified. |
+| Engine panic | Not drilled, because nothing in the binary can cause a panic on purpose. Every evaluation runs inside `catch_unwind` and reports ENGINE_ERROR. The unit test `a_panic_is_reported_and_the_worker_survives` covers the inspection threads. |
 | Inspection deadline | inspection holds partial JSON bodies. The fail-closed route reports INSPECT_TIMEOUT. Excess work gets 503 and INSPECT_OVERLOAD under [ADR 0019](adr/0019-admission-limit.md). Admission recovers. |
 | Oversize or malformed body | inspection expects 413 and BODY_OVERSIZE or 400 and BODY_UNPARSEABLE as configured. |
 | Store unavailable | limits stops Redis and checks both store gauges, local admission then 429, reconnection and retained debt. A fresh denial propagates to the second replica. |
