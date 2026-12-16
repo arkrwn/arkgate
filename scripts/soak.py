@@ -51,7 +51,7 @@ class Proxy(bench.Started):
             f'listener bind="127.0.0.1:{self.port}" mode="waf" fixed="app"\n'
             f'upstream name="app" address="127.0.0.1:{app.port}"\n')
         self.log = open(bench.WORK / "soak-errors.txt", "w")
-        # Hours of audit records would fill the disk.
+        # The audit records of a run would fill the disk.
         self.process = subprocess.Popen(
             [bench.BIN / "release" / "arkgate", "serve", "--role", "all", "arkgate.kdl"],
             cwd=self.home, stdout=subprocess.DEVNULL, stderr=self.log)
