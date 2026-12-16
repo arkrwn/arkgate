@@ -54,8 +54,9 @@ The evaluator also remembers values that turned out to be harmless. When
 every screened condition on a selector ran over a message without a
 possible match, the values of that selector are stored, and later
 messages skip them. A value is stored as it is, never as a digest, at
-most 256 bytes long, and each selector keeps at most about 4 MiB before
-it starts again. The memory belongs to one policy generation. Selectors
+most 256 bytes long. One program keeps at most about 64 MiB of them,
+shared evenly between its selectors and never more than 4 MiB for one,
+and a selector that reaches its share starts again. The memory belongs to one policy generation. Selectors
 that a later condition of a chain reads are never treated this way,
 because such a condition does not run for every message.
 

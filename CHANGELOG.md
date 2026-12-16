@@ -10,6 +10,7 @@ No release yet.
 
 ### Fixed
 
+- The memory of remembered clean values was bounded per selector only, and small values were counted too cheaply. One program now keeps at most about 64 MiB, and learning never waits for a lock
 - Inspections in progress are limited per worker thread. A request past the limit is refused with `INSPECT_OVERLOAD` before its body is read. Overload behaviour as a whole is still open work
 - An expression on `REQUEST_BODY` did not see a body that an earlier rule had forced open
 - A listener ran on one worker thread whatever the machine had. It now uses one thread per available CPU, or the `threads` setting of the process file
