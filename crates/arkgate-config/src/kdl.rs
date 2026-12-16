@@ -12,8 +12,34 @@ use ::kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 use crate::error::ConfigError;
 use crate::model::*;
 
+/// Children blocks behind `/-` that one document can have. The parser reads
+/// such a block twice, so its time doubles with each one inside another.
+const MAX_HIDDEN_BLOCKS: usize = 4;
+
+/// Where the first `/-{` past the limit starts. Strings and a comment between
+/// the two count as well, so this can count too many but never too few.
+fn hidden_block_past_limit(input: &str) -> Option<usize> {
+    let skipped = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '\u{feff}');
+    input
+        .match_indices("/-")
+        .filter(|(at, _)| {
+            let next = input[at + 2..].trim_start_matches(skipped);
+            ["{", "//", "/*"]
+                .iter()
+                .any(|start| next.starts_with(start))
+        })
+        .nth(MAX_HIDDEN_BLOCKS)
+        .map(|(at, _)| at)
+}
+
 /// Parses a KDL document into a policy, with line and column on errors.
 pub fn from_str(input: &str) -> Result<Policy, ConfigError> {
+    if let Some(at) = hidden_block_past_limit(input) {
+        let message = format!(
+            "more than {MAX_HIDDEN_BLOCKS} children blocks behind /-. Put /- in front of the node, or use a comment"
+        );
+        return Err(make_error(input, Some(at), message));
+    }
     let document = KdlDocument::parse_v2(input).map_err(|error| {
         let (message, offset) = match error.diagnostics.first() {
             Some(diagnostic) => {
@@ -1631,6 +1657,30 @@ mod tests {
         let policy = full_policy();
         let text = to_string(&policy).unwrap();
         assert_eq!(from_str(&text), Ok(policy), "{text}");
+    }
+
+    #[test]
+    fn hidden_blocks_cannot_take_the_parser_hostage() {
+        for gap in ["", " ", "\n", "/* a /* b */ */", "// {\n", "\\\n\t"] {
+            let hidden = |count: usize| format!("a /-{gap}{{").repeat(count) + &"}".repeat(count);
+            let start = std::time::Instant::now();
+            let (message, line, _) = error_of(&hidden(60));
+            assert!(message.contains("behind /-"), "{gap:?}: {message}");
+            assert!(line.is_some());
+            assert!(!error_of(&hidden(4)).0.contains("behind /-"), "{gap:?}");
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        }
+        for long in ["/-/*", "/-//-", "/- ", "a /-b "] {
+            let start = std::time::Instant::now();
+            let _ = hidden_block_past_limit(&long.repeat(100_000));
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(1),
+                "{long}"
+            );
+        }
+        // Hidden nodes have no limit.
+        let nodes = "schema-version 1\n".to_owned() + &"/-route \"a\" { b; }\n".repeat(50);
+        assert!(from_str(&nodes).is_ok());
     }
 
     #[test]
