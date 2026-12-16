@@ -65,13 +65,18 @@ impl Audit {
             .name("audit".into())
             .spawn(move || {
                 for event in rx {
-                    depth.fetch_sub(1, Ordering::Relaxed);
                     if write_line(&mut out, &event, &metrics).is_err() {
                         metrics.dropped(event.decision)
                     }
+                    depth.fetch_sub(1, Ordering::Release);
                 }
             })?;
         Ok(audit)
+    }
+
+    /// Whether every record so far has been written.
+    pub fn written(&self) -> bool {
+        self.depth.load(Ordering::Acquire) == 0
     }
 
     pub fn submit(&self, event: AuditRecord) {
