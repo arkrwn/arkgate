@@ -12,32 +12,33 @@ use ::kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 use crate::error::ConfigError;
 use crate::model::*;
 
-/// Children blocks behind `/-` that one document can have. The parser reads
-/// such a block twice, so its time doubles with each one inside another.
-const MAX_HIDDEN_BLOCKS: usize = 4;
+/// The parser can read what is behind `/-` twice, so a block there doubles the
+/// time for everything in it, and blocks inside each other multiply. This
+/// limits the size of a document times that factor.
+const MAX_PARSER_WORK: usize = 4 << 20;
 
-/// Where the first `/-{` past the limit starts. Strings and a comment between
-/// the two count as well, so this can count too many but never too few.
+/// Where the first `/-` with a block starts that makes the document too slow to
+/// parse. It knows neither strings nor nesting, because a damaged document can
+/// mislead about both. So it can count too many but never too few.
 fn hidden_block_past_limit(input: &str) -> Option<usize> {
-    let skipped = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '\u{feff}');
-    input
-        .match_indices("/-")
-        .filter(|(at, _)| {
-            let next = input[at + 2..].trim_start_matches(skipped);
-            ["{", "//", "/*"]
-                .iter()
-                .any(|start| next.starts_with(start))
-        })
-        .nth(MAX_HIDDEN_BLOCKS)
-        .map(|(at, _)| at)
+    let (mut work, mut at) = (input.len(), 0);
+    while let Some(hidden) = input[at..].find("/-").map(|found| at + found) {
+        let block = hidden + 2 + input[hidden + 2..].find('{')?;
+        // A hidden node with a hidden block is read twice for each of them.
+        let both = input[hidden + 2..block].contains("/-");
+        work = work.saturating_mul(if both { 4 } else { 2 });
+        at = block;
+        if work > MAX_PARSER_WORK {
+            return Some(hidden);
+        }
+    }
+    None
 }
 
 /// Parses a KDL document into a policy, with line and column on errors.
 pub fn from_str(input: &str) -> Result<Policy, ConfigError> {
     if let Some(at) = hidden_block_past_limit(input) {
-        let message = format!(
-            "more than {MAX_HIDDEN_BLOCKS} children blocks behind /-. Put /- in front of the node, or use a comment"
-        );
+        let message = "too many blocks behind /- for a document of this size. Use // or /* */ for some of them".to_string();
         return Err(make_error(input, Some(at), message));
     }
     let document = KdlDocument::parse_v2(input).map_err(|error| {
@@ -1661,26 +1662,34 @@ mod tests {
 
     #[test]
     fn hidden_blocks_cannot_take_the_parser_hostage() {
-        for gap in ["", " ", "\n", "/* a /* b */ */", "// {\n", "\\\n\t"] {
-            let hidden = |count: usize| format!("a /-{gap}{{").repeat(count) + &"}".repeat(count);
-            let start = std::time::Instant::now();
-            let (message, line, _) = error_of(&hidden(60));
-            assert!(message.contains("behind /-"), "{gap:?}: {message}");
+        let start = std::time::Instant::now();
+        for unit in [
+            "a /-{",
+            "a /-\n{",
+            "a /-/* { */{",
+            "/-a {",
+            "/-a {b\n",
+            "/-a /-{",
+            "a {;/-a {",
+            "/-a \"}\" {",
+            "\"\"\"\n/-a {\n",
+        ] {
+            let (message, line, _) = error_of(&unit.repeat(60));
+            assert!(message.contains("behind /-"), "{unit:?}: {message}");
             assert!(line.is_some());
-            assert!(!error_of(&hidden(4)).0.contains("behind /-"), "{gap:?}");
-            assert!(start.elapsed() < std::time::Duration::from_secs(5));
         }
-        for long in ["/-/*", "/-//-", "/- ", "a /-b "] {
-            let start = std::time::Instant::now();
+        for long in ["/-", "/-{", "/-/*", "/-//-", "a /-b "] {
             let _ = hidden_block_past_limit(&long.repeat(100_000));
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(1),
-                "{long}"
-            );
         }
-        // Hidden nodes have no limit.
-        let nodes = "schema-version 1\n".to_owned() + &"/-route \"a\" { b; }\n".repeat(50);
-        assert!(from_str(&nodes).is_ok());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        // A few hidden blocks in a policy of common size, and any number of
+        // hidden nodes and values without a block.
+        let rule = "/-route \"a\" { b; }\n";
+        let nodes = "schema-version 1\n".to_owned()
+            + &"// padding\n".repeat(900)
+            + &rule.repeat(8)
+            + &"/-cidr-list \"a\" \"10.0.0.0/8\"\n".repeat(100);
+        assert!(from_str(&nodes).is_ok(), "{:?}", from_str(&nodes));
     }
 
     #[test]
