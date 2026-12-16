@@ -27,8 +27,14 @@ count.
 
 ## Consequences
 
-Under overload the excess is refused in well under the time an
-inspection takes, and the requests that are admitted keep a bounded
-latency. The limit is fixed per worker thread and does not adapt to
-measured latency. A client that sees 503 with this reason should back
-off and retry.
+The number of inspections in progress is bounded, and the excess is
+refused without inspection work. The limit is fixed per worker thread
+and does not adapt to measured latency. A client that sees 503 with
+this reason should back off and retry.
+
+This does not yet make the proxy behave well under overload. In the
+benchmark run with this limit, at four times the rate that held, the
+proxy refused 4116 requests where it refused 7 before, but a refusal
+took seconds and most requests still got no answer in two seconds. The
+time is lost before a request reaches the limit. Finding where is open
+work, tracked in the issue that the build plan names.
