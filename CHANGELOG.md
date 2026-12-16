@@ -29,6 +29,7 @@ No release yet.
 
 ### Added
 
+- A proxy on another host can fetch policy snapshots from the admin role over HTTPS with `managed url=...`
 - `deploy/compose/admin.yaml` adds the admin role and its web UI to the Compose `prod` profile
 - The metrics listener can use a private address, and the admin role can write a copy of its public key with `public-key`
 - Admin role with an admin API and a web UI over TLS: overview, events, policy editor, changes that need a second person, versions and an audit log. `arkgate account` manages its local accounts

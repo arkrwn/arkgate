@@ -289,3 +289,97 @@ fn a_supplied_certificate_is_used_and_a_broken_one_stops_the_start() {
     let broken = arkgate(&serve, dir).output().unwrap();
     assert_eq!(broken.status.code(), Some(1));
 }
+
+#[test]
+fn a_proxy_without_the_store_fetches_snapshots_over_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    fs::create_dir(dir.join("files")).unwrap();
+    fs::write(dir.join("files/policy.kdl"), POLICY).unwrap();
+    let token = "synthetic-snapshot-token-0123456789";
+    fs::write(dir.join("token"), token).unwrap();
+    fs::write(dir.join("wrong"), token.replace('0', "x")).unwrap();
+    let (app, addr) = (upstream(), free());
+    let serve = ["serve", "--role", "admin", "admin.kdl"];
+    let admin = Admin {
+        addr,
+        cert: dir.join("admin/tls/self-signed.crt"),
+    };
+    let (nobody, empty) = (Person::default(), json!({}));
+    let up = || admin.send(&nobody, "GET", "/", &empty).is_some();
+    let snapshot = || admin.send(&nobody, "GET", "/snapshot", &empty).unwrap().0;
+
+    // The endpoint is off unless there is a token.
+    admin_file(dir, addr, "");
+    let off = start(&serve, dir);
+    eventually(up);
+    assert!(snapshot().starts_with("HTTP/1.1 404"));
+    drop(off);
+    admin_file(dir, addr, "snapshot-token \"token\"\n");
+    assert!(account(dir, "ada", "editor", PASSWORD));
+    assert!(account(dir, "ben", "approver", PASSWORD));
+    let running = start(&serve, dir);
+    eventually(up);
+    assert!(snapshot().starts_with("HTTP/1.1 401"));
+
+    let (listen, metrics) = (free(), free());
+    let proxy = |name: &str, ca: &str, token: &str| {
+        let text = format!(
+            "managed url=\"https://localhost:{}\" key=\"admin/signing.pub\" ca=\"{ca}\" token=\"{token}\"\nstate \"{name}\"\nmetrics \"{metrics}\"\nthreads 1\nlistener bind=\"{listen}\" mode=\"waf\" fixed=\"app\"\nupstream name=\"app\" address=\"{app}\"\n",
+            addr.port()
+        );
+        let file = format!("{name}.kdl");
+        fs::write(dir.join(&file), text).unwrap();
+        file
+    };
+    // Without trust in both directions there is no first policy.
+    let foreign = Command::new("openssl")
+        .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj"])
+        .args([
+            "/CN=localhost",
+            "-keyout",
+            "foreign.key",
+            "-out",
+            "foreign.crt",
+        ])
+        .current_dir(dir)
+        .stderr(Stdio::null())
+        .status();
+    assert!(foreign.unwrap().success());
+    for (name, ca, token, reason) in [
+        ("untrusted", "foreign.crt", "token", "no trusted connection"),
+        ("refused", "admin/tls/self-signed.crt", "wrong", "refused"),
+    ] {
+        let failed = arkgate(&["serve", &proxy(name, ca, token)], dir).output();
+        let failed = failed.unwrap();
+        assert_eq!(failed.status.code(), Some(1));
+        let log = String::from_utf8_lossy(&failed.stderr).into_owned();
+        assert!(log.contains(reason) && !log.contains("synthetic"), "{log}");
+    }
+
+    let file = proxy("state", "admin/tls/self-signed.crt", "token");
+    let answers = |status: &str| plain(listen, "/deny").contains(status);
+    let change = |base: u64, text: &str| {
+        let (ada, ben) = (admin.sign_in("ada"), admin.sign_in("ben"));
+        let change = json!({"base": base, "summary": "Change the rule", "text": text});
+        assert_eq!(admin.api(&ada, "POST", "proposals", &change).0, 201);
+        let path = format!("proposals/{base}/approve");
+        assert_eq!(admin.api(&ben, "POST", &path, &empty).0, 200);
+    };
+    let first = start(&["serve", &file], dir);
+    eventually(|| answers(" 200 "));
+    change(1, &POLICY.replace("mode=\"shadow\"", "mode=\"enforce\""));
+    eventually(|| answers(" 403 "));
+
+    // The policy outlives the admin role, also across a restart.
+    drop(running);
+    eventually(|| plain(metrics, "/metrics").contains("result=\"unreachable\""));
+    assert!(answers(" 403 "));
+    drop(first);
+    let _second = start(&["serve", &file], dir);
+    eventually(|| answers(" 403 "));
+    let _running = start(&serve, dir);
+    eventually(up);
+    change(2, POLICY);
+    eventually(|| answers(" 200 "));
+}

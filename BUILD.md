@@ -99,7 +99,7 @@ GitHub Actions runs `cargo test --workspace --locked`, including the listener an
 1. Confirm the Coraza deployment assumptions A1 and A2 with the owner. This M0 item remains open.
 2. Find by measurement why throughput collapses under overload and fix it, [issue 146](https://github.com/arkrwn/arkgate/issues/146).
 3. Start M5 with synthetic drills: shadow mode in front of a local Coraza, failure tests under load against the failure matrix, and a rollback drill.
-4. Finish M5a: the admin role in Helm, which needs a decision on how snapshots travel between nodes, then OIDC.
+4. Finish M5a: the admin role in Helm, on top of fetching snapshots over HTTPS ([ADR 0024](docs/adr/0024-snapshots-over-https.md)), then OIDC. The dashboard still needs a way to find replicas whose addresses change.
 5. Keep unknown country behavior explicit until geo data is available. A negated country condition currently matches unknown countries. Review enforce rules before using them with traffic.
 
 ### Remaining gaps

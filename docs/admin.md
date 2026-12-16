@@ -48,6 +48,7 @@ Paths are relative to the file. JSON and TOML work as well. Start it with
 | --- | --- |
 | `bind` | A loopback or private address |
 | `public-key "trust/signing.pub"` | A copy of the public key for proxies that cannot read `state`. Not allowed inside `store` |
+| `snapshot-token "token"` | File with a token of 32 to 256 visible characters. Lets proxies on other hosts fetch snapshots |
 | `any-address #true` | Allows `0.0.0.0` or `[::]`, for a container whose port is published on a private address |
 | `name "waf.example.com"` | An extra name or address in the self-signed certificate. Can be repeated |
 | `tls cert="..." key="..."` | Your own certificate chain and key in PEM form |
@@ -66,6 +67,24 @@ managed store="store" key="admin/signing.pub"
 
 Keep `state` private to the admin role. It holds the signing key. Give the
 proxies a copy of `signing.pub` and read access to `store`.
+
+### Proxies on other hosts
+
+A proxy that cannot read `store` fetches the snapshots over HTTPS:
+
+```kdl
+managed url="https://admin.example:443" key="signing.pub" ca="ca.crt" token="token"
+```
+
+`ca` is the authority of the certificate of the admin role, or that
+certificate itself if it is self-signed. No other authority is trusted, and
+the name in `url` has to be in the certificate. Create the token with
+`openssl rand -hex 32` and give the same file to both roles. It lets its
+holder read the policy, so treat it as a secret. A new token needs no
+restart.
+
+The proxy asks every 2 seconds and keeps its policy when there is no
+answer. The reasons are in [ADR 0024](adr/0024-snapshots-over-https.md).
 
 The metrics listener of a proxy on another host or in another container
 needs a private address. It has no authentication and its events hold

@@ -8,6 +8,7 @@
 //! policy. See `docs/adr/0021-managed-policy-distribution.md`.
 
 pub mod file;
+pub mod remote;
 
 use arkgate_engine::CompiledPolicy;
 use arkgate_policy::hash::policy_hash;

@@ -22,6 +22,10 @@ pub struct Config {
     /// `state`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<PathBuf>,
+    /// File with the token that proxies on other hosts fetch snapshots
+    /// with. Without it they cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_token: Option<PathBuf>,
     /// Directory of the files that a policy refers to, such as a CRS report.
     pub files: PathBuf,
     /// Policy that is published when the store is empty.
@@ -123,6 +127,7 @@ impl Config {
             .into_iter()
             .chain(&mut config.initial)
             .chain(&mut config.public_key)
+            .chain(&mut config.snapshot_token)
             .chain(tls)
         {
             *path = base.join(&*path);
@@ -174,6 +179,7 @@ store "store"
 files "policy"
 initial "policy/policy.kdl"
 public-key "trust/signing.pub"
+snapshot-token "token"
 bind "127.0.0.1:443"
 name "waf.example.com"
 tls cert="tls.crt" key="tls.key"
