@@ -29,6 +29,26 @@ A walk through:
 4. The overview shows both proxies on version 2, and the events show the
    requests as blocked
 
+## Browser test
+
+`tools/ui-test/ui-test.mjs` drives these pages in headless Chrome, without
+packages from npm. It starts a throwaway admin role, two proxies and an
+upstream on loopback, with free ports and random passwords. It then gets a
+wrong password refused, proposes a change, checks that its author cannot
+approve it, approves it as a second account and waits until both proxies run
+the new version.
+
+```bash
+cargo build -p arkgate-cli
+node tools/ui-test/ui-test.mjs
+```
+
+It needs Node 22 or later and a Chrome. Set `CHROME_BIN` if Chrome is not in a
+usual place, or `ARKGATE_BIN` for another binary. A failure keeps a screenshot
+and the console messages under `target/ui-test` and prints the log of every
+process that it started. `.github/workflows/ui.yml` runs it for changes of the
+admin crate.
+
 ## Process file
 
 ```kdl
