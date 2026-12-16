@@ -42,10 +42,13 @@ pub struct Audit {
     metrics: Metrics,
 }
 
-fn write_line(out: &mut impl Write, event: &AuditRecord) -> io::Result<()> {
-    let mut line = serde_json::to_vec(event)?;
-    line.push(b'\n');
-    out.write_all(&line)?;
+fn write_line(out: &mut impl Write, event: &AuditRecord, metrics: &Metrics) -> io::Result<()> {
+    let mut line = serde_json::to_string(event)?;
+    line.push('\n');
+    if event.decision != "allow" {
+        metrics.remember(&line);
+    }
+    out.write_all(line.as_bytes())?;
     out.flush()
 }
 
@@ -63,7 +66,7 @@ impl Audit {
             .spawn(move || {
                 for event in rx {
                     depth.fetch_sub(1, Ordering::Relaxed);
-                    if write_line(&mut out, &event).is_err() {
+                    if write_line(&mut out, &event, &metrics).is_err() {
                         metrics.dropped(event.decision)
                     }
                 }
@@ -100,7 +103,7 @@ mod tests {
         event.matched.push("rule\nname".into());
         event.engine_us = 10;
         let mut out = Vec::new();
-        write_line(&mut out, &event).unwrap();
+        write_line(&mut out, &event, &metrics).unwrap();
         assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 1);
         let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
         for key in ["headers", "body", "cookie", "authorization", "url", "query"] {

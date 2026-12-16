@@ -6,7 +6,7 @@ use crate::{
     enforce,
     metrics::Metrics,
     request::Inspection,
-    snapshot::{Live, Result as Startup},
+    snapshot::{Live, Result as Startup, Source},
 };
 use openssl::ssl::SslVerifyMode;
 use pingora::{
@@ -404,8 +404,13 @@ pub fn serve(config: Config) -> Startup<()> {
     let cfg = Arc::new(config);
     let check = cfg.clone();
     let geo = std::sync::Mutex::new(crate::geo::Geo::default());
+    let source = match (&cfg.policy, &cfg.managed) {
+        (Some(file), None) => Source::File(file.clone()),
+        (None, Some(m)) => Source::Managed(arkgate_state::Reader::open(&m.store, &m.key)?),
+        _ => return Err("exactly one policy source is required".into()),
+    };
     let live = Arc::new(Live::boot(
-        &cfg.policy,
+        source,
         &cfg.state,
         Arc::new(move |p| {
             check.check_policy(p)?;

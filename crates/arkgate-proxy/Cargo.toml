@@ -12,6 +12,7 @@ publish.workspace = true
 arkgate-config.workspace = true
 arkgate-engine.workspace = true
 arkgate-policy.workspace = true
+arkgate-state.workspace = true
 pingora.workspace = true
 serde.workspace = true
 serde_json.workspace = true

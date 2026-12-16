@@ -204,9 +204,13 @@ fn status(resp: &str) -> u16 {
         .unwrap()
 }
 fn scrape(addr: SocketAddr) -> String {
+    local(addr, "/metrics")
+}
+
+fn local(addr: SocketAddr, path: &str) -> String {
     send(
         addr,
-        "GET /metrics HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+        &format!("GET {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
     )
 }
 
@@ -333,6 +337,12 @@ upstream name="trap" address="{}" honeypot=#true
             .iter()
             .any(|raw| raw.contains("rotated"))
     );
+    let events = local(metrics, "/events");
+    let events = events.split_once("\r\n\r\n").unwrap().1;
+    let events: Vec<serde_json::Value> = serde_json::from_str(events).unwrap();
+    assert!(events.iter().any(|e| e["decision"] == "block"));
+    assert!(events.iter().all(|e| e["decision"] != "allow"));
+    assert!(events.iter().all(|e| !e.to_string().contains(MARK)));
     let replacement = POLICY.replace("/deny\" }", "/updated\" }");
     thread::scope(|scope| {
         for _ in 0..4 {

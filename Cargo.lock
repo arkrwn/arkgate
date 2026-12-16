@@ -171,6 +171,7 @@ dependencies = [
  "arkgate-config",
  "arkgate-engine",
  "arkgate-policy",
+ "arkgate-state",
  "async-trait",
  "bytes",
  "http",
@@ -189,6 +190,19 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "arkgate-state"
+version = "0.0.0"
+dependencies = [
+ "arkgate-config",
+ "arkgate-engine",
+ "arkgate-policy",
+ "openssl",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

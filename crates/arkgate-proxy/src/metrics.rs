@@ -3,9 +3,18 @@ use pingora::{apps::http_app::ServeHttp, protocols::http::ServerSession};
 use prometheus::{
     Encoder, Histogram, HistogramOpts, IntCounterVec, IntGaugeVec, Opts, Registry, TextEncoder,
 };
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+
+/// Recent events kept for the admin role.
+const EVENTS: usize = 500;
 
 #[derive(Clone)]
 pub struct Metrics {
+    /// Audit lines of the latest requests that were not simply allowed.
+    events: Arc<Mutex<VecDeque<String>>>,
     registry: Registry,
     age: prometheus::IntGauge,
     store_up: prometheus::IntGauge,
@@ -63,6 +72,7 @@ impl Metrics {
             prometheus::IntGauge::new("arkgate_geo_age_seconds", "Age of oldest active MMDB")?;
         registry.register(Box::new(age.clone()))?;
         Ok(Self {
+            events: Arc::default(),
             age,
             store_up,
             evicted,
@@ -74,6 +84,24 @@ impl Metrics {
             engine,
             total,
         })
+    }
+    /// Keeps an audit line for `/events`. It holds no more than the log does.
+    pub fn remember(&self, line: &str) {
+        if let Ok(mut events) = self.events.lock() {
+            if events.len() == EVENTS {
+                events.pop_front();
+            }
+            events.push_back(line.trim_end().to_owned());
+        }
+    }
+    /// The remembered lines as a JSON array, oldest first.
+    fn recent(&self) -> Vec<u8> {
+        let events = match self.events.lock() {
+            Ok(events) => events.clone(),
+            Err(_) => return b"[]".to_vec(),
+        };
+        let lines: Vec<&str> = events.iter().map(String::as_str).collect();
+        format!("[{}]", lines.join(",")).into_bytes()
     }
     pub fn geo_age(&self, seconds: u64) {
         self.age.set(seconds as i64);
@@ -126,14 +154,18 @@ impl ServeHttp for Metrics {
     async fn response(&self, session: &mut ServerSession) -> http::Response<Vec<u8>> {
         session.set_keepalive(None);
         let req = session.req_header();
-        let (status, bytes) = if req.method == "GET" && req.uri.path() == "/metrics" {
-            self.render().map_or((500, vec![]), |body| (200, body))
-        } else {
-            (404, vec![])
+        let (status, kind, bytes) = match (req.method.as_str(), req.uri.path()) {
+            ("GET", "/metrics") => {
+                let kind = "text/plain; version=0.0.4";
+                self.render()
+                    .map_or((500, kind, vec![]), |body| (200, kind, body))
+            }
+            ("GET", "/events") => (200, "application/json", self.recent()),
+            _ => (404, "text/plain", vec![]),
         };
         http::Response::builder()
             .status(status)
-            .header("content-type", "text/plain; version=0.0.4")
+            .header("content-type", kind)
             .header("content-length", bytes.len())
             .body(bytes)
             .expect("static response headers")

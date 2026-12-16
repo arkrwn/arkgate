@@ -17,6 +17,7 @@ pingora = { version = "=0.9.1", features = ["proxy", "openssl"] }
 arkgate-config = { path = "crates/arkgate-config" }
 arkgate-engine = { path = "crates/arkgate-engine" }
 arkgate-policy = { path = "crates/arkgate-policy" }
+arkgate-state = { path = "crates/arkgate-state" }
 
 aho-corasick = "1.1"
 clap = { version = "4.6", features = ["derive"] }

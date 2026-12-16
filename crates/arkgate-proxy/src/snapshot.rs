@@ -1,9 +1,13 @@
-//! File-mode snapshots. The local signing key protects the on-disk cache.
-//! This is not the managed admin trust chain.
+//! The active policy of a proxy and its on-disk cache.
+//!
+//! The policy comes from a file that this process compiles, or from the
+//! signed snapshots of an admin role. The local signing key only protects
+//! the cache. It is not part of the trust chain of managed snapshots.
 use arc_swap::ArcSwap;
 use arkgate_config::{Format, Policy, formats};
 use arkgate_engine::{CompiledPolicy, Engine};
 use arkgate_policy::{compile, hash, selftest};
+use arkgate_state::Reader;
 use openssl::{
     pkey::{PKey, Private},
     sign::{Signer, Verifier},
@@ -169,7 +173,13 @@ impl SnapshotStore for Directory {
     }
 }
 
-/// The policy text and the state of every file it refers to.
+/// Where the policy of this proxy comes from.
+pub enum Source {
+    File(PathBuf),
+    Managed(Reader),
+}
+
+/// The policy text and the state of every file that was read.
 #[derive(Default, PartialEq)]
 struct Fingerprint {
     text: String,
@@ -177,28 +187,46 @@ struct Fingerprint {
 }
 
 impl Fingerprint {
-    fn new(text: String, source: &Policy, base: &Path) -> Result<Self> {
-        let schemas = source.routes.iter().filter_map(|r| r.body.as_ref());
-        let files = schemas
-            .filter_map(|b| b.schema.as_ref())
-            .chain(&source.crs)
-            .map(|name| {
-                let path = base.join(name);
+    fn new(text: String, files: impl Iterator<Item = PathBuf>) -> Result<Self> {
+        let files = files
+            .map(|path| {
                 let m = fs::metadata(&path)?;
                 Ok((path, m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
             })
             .collect::<Result<_>>()?;
         Ok(Self { text, files })
     }
+
+    /// Nothing that was read for the active snapshot has changed since.
+    fn matches(&self, verified: &Self, active: Option<&Snapshot>, check: &Check) -> Result<bool> {
+        match active {
+            Some(active) if self == verified => {
+                let geo = check(active.engine.policy())?;
+                Ok(geo.bind(active.policy_hash.clone()) == active.hash)
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
-/// Compiles the policy file. Returns nothing when the result is the active
-/// snapshot. `verified` is the input that last passed every step. The reload
-/// loop asks every second, so an unchanged input must cost next to nothing:
-/// with the CRS imported, compiling it takes a good part of a core.
+/// Reads the source. Returns nothing when the result is the active snapshot.
+/// `verified` is the input that last passed every step. The reload loop asks
+/// every second, so an unchanged input must cost next to nothing: with the
+/// CRS imported, compiling it takes a good part of a core.
 fn candidate(
+    source: &Source,
+    active: Option<&Snapshot>,
+    verified: &mut Fingerprint,
+    check: &Check,
+) -> Result<Option<Snapshot>> {
+    match source {
+        Source::File(file) => compiled(file, active, verified, check),
+        Source::Managed(reader) => published(reader, active, verified, check),
+    }
+}
+
+fn compiled(
     file: &Path,
-    sequence: u64,
     active: Option<&Snapshot>,
     verified: &mut Fingerprint,
     check: &Check,
@@ -211,11 +239,8 @@ fn candidate(
     let base = file.parent().ok_or("missing policy directory")?;
     let text = fs::read_to_string(file)?;
     let source = formats::parse(format, &text)?;
-    let seen = Fingerprint::new(text, &source, base)?;
-    if let Some(active) = active
-        && *verified == seen
-        && check(active.engine.policy())?.bind(active.policy_hash.clone()) == active.hash
-    {
+    let seen = Fingerprint::new(text, references(&source).map(|name| base.join(name)))?;
+    if seen.matches(verified, active, check)? {
         return Ok(None);
     }
     let compiled = compile::compile(&source, base)?;
@@ -224,7 +249,42 @@ fn candidate(
     let next = if active.is_some_and(|s| s.hash == inputs.hash) {
         None
     } else {
-        Some(inputs.build(sequence)?)
+        Some(inputs.build(active.map_or(1, |s| s.sequence + 1))?)
+    };
+    *verified = seen;
+    Ok(next)
+}
+
+/// The files that a policy refers to, relative to its own directory.
+fn references(source: &Policy) -> impl Iterator<Item = &String> {
+    let bodies = source.routes.iter().filter_map(|r| r.body.as_ref());
+    bodies.filter_map(|b| b.schema.as_ref()).chain(&source.crs)
+}
+
+/// A snapshot of the admin role. It was compiled and tested there.
+fn published(
+    reader: &Reader,
+    active: Option<&Snapshot>,
+    verified: &mut Fingerprint,
+    check: &Check,
+) -> Result<Option<Snapshot>> {
+    let file = std::iter::once(reader.path().to_path_buf());
+    let seen = Fingerprint::new(String::new(), file)?;
+    if seen.matches(verified, active, check)? {
+        return Ok(None);
+    }
+    let release = reader.read()?;
+    // An old snapshot still carries a valid signature. Putting it back must
+    // not undo a later decision. A rollback is a new publication.
+    if active.is_some_and(|s| s.sequence > release.sequence) {
+        return Err("the published snapshot is older than the active one".into());
+    }
+    let inputs = Inputs::new(release.policy, check)?;
+    let same = |s: &Snapshot| s.hash == inputs.hash && s.sequence == release.sequence;
+    let next = if active.is_some_and(same) {
+        None
+    } else {
+        Some(inputs.build(release.sequence)?)
     };
     *verified = seen;
     Ok(next)
@@ -239,17 +299,20 @@ struct Writer {
 pub struct Live {
     active: ArcSwap<Snapshot>,
     writer: Mutex<Writer>,
-    source: PathBuf,
+    source: Source,
     check: Check,
     pub recovered: bool,
 }
 impl Live {
-    pub fn boot(source: &Path, state: &Path, check: Check) -> Result<Self> {
-        let store = Directory::open(state)?;
+    pub fn boot(source: Source, state: &Path, check: Check) -> Result<Self> {
+        // Each source counts its own sequence numbers.
+        let store = match &source {
+            Source::File(_) => Directory::open(state)?,
+            Source::Managed(_) => Directory::open(&state.join("managed"))?,
+        };
         let old = store.load(&check);
-        let sequence = old.as_ref().map_or(1, |s| s.sequence + 1);
         let mut verified = Fingerprint::default();
-        let next = candidate(source, sequence, old.as_ref(), &mut verified, &check);
+        let next = candidate(&source, old.as_ref(), &mut verified, &check);
         let (active, recovered) = match next {
             Ok(Some(next)) => {
                 store.save(&next)?;
@@ -261,7 +324,7 @@ impl Live {
         Ok(Self {
             active: ArcSwap::from_pointee(active),
             writer: Mutex::new(Writer { store, verified }),
-            source: source.into(),
+            source,
             check,
             recovered,
         })
@@ -275,8 +338,7 @@ impl Live {
         let mut writer = self.writer.lock().map_err(|_| "snapshot writer failed")?;
         let Writer { store, verified } = &mut *writer;
         let old = self.get();
-        let sequence = old.sequence + 1;
-        let next = candidate(&self.source, sequence, Some(&old), verified, &self.check)?;
+        let next = candidate(&self.source, Some(&old), verified, &self.check)?;
         let Some(next) = next else {
             return Ok(false);
         };
@@ -296,7 +358,13 @@ mod tests {
     fn recover_only_signed_and_intact_snapshots() {
         let d = tempfile::tempdir().unwrap();
         let file = d.path().join("policy.kdl");
-        let boot = || Live::boot(&file, d.path(), Arc::new(|_| Ok(Default::default())));
+        let boot = || {
+            Live::boot(
+                Source::File(file.clone()),
+                d.path(),
+                Arc::new(|_| Ok(Default::default())),
+            )
+        };
         assert!(boot().is_err());
         fs::write(&file, FIRST).unwrap();
         let initial = boot().unwrap().get().version.clone();
@@ -319,7 +387,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let file = d.path().join("policy.kdl");
         fs::write(&file, FIRST).unwrap();
-        let live = Live::boot(&file, d.path(), Arc::new(|_| Ok(Default::default()))).unwrap();
+        let live = Live::boot(
+            Source::File(file.clone()),
+            d.path(),
+            Arc::new(|_| Ok(Default::default())),
+        )
+        .unwrap();
         let first = live.get();
         fs::write(&file,"schema-version 1\ntest \"reject\" {\nrequest method=\"GET\" path=\"/\"\nexpect \"block\"\n}\n").unwrap();
         // The compiled form did not change, and the failing test still counts.
@@ -357,7 +430,12 @@ mod tests {
             "schema-version 1\nroute \"app\" {\nmatch path=\"/a\"\nupstream \"app\"\non-engine-error \"fail-closed\"\nbody content-type=\"application/json\" {\nmax-bytes 1024\nmax-inspect-time \"5ms\"\non-oversize \"block\" status=413\non-unparseable \"block\" status=400\nschema \"body.json\"\n}\n}\n",
         )
         .unwrap();
-        let live = Live::boot(&file, d.path(), Arc::new(|_| Ok(Default::default()))).unwrap();
+        let live = Live::boot(
+            Source::File(file.clone()),
+            d.path(),
+            Arc::new(|_| Ok(Default::default())),
+        )
+        .unwrap();
         let first = live.get();
         assert!(!live.reload().unwrap());
         fs::write(&schema, r#"{"type":"object","required":["a"]}"#).unwrap();
@@ -365,5 +443,53 @@ mod tests {
         assert_ne!(live.get().version, first.version);
         fs::remove_file(&schema).unwrap();
         assert!(live.reload().is_err());
+    }
+
+    #[test]
+    fn a_managed_proxy_follows_the_store_and_refuses_what_is_old_or_unsigned() {
+        use arkgate_state::{ACTIVE, Publisher};
+        let d = tempfile::tempdir().unwrap();
+        let at = |name: &str| d.path().join(name);
+        let publisher =
+            Publisher::open(&at("store"), &at("signing.pem"), &at("signing.pub")).unwrap();
+        let compiled = |text: &str| {
+            let source = formats::parse(Format::Kdl, text).unwrap();
+            compile::compile(&source, d.path()).unwrap()
+        };
+        let boot = || {
+            let reader = Reader::open(&at("store"), &at("signing.pub")).unwrap();
+            Live::boot(
+                Source::Managed(reader),
+                &at("state"),
+                Arc::new(|_| Ok(Default::default())),
+            )
+        };
+        assert!(boot().is_err());
+        publisher.publish(1, &compiled(FIRST)).unwrap();
+        let first = fs::read(at("store").join(ACTIVE)).unwrap();
+        let live = boot().unwrap();
+        assert!(live.get().version.starts_with("1-"));
+        assert!(!live.reload().unwrap());
+        publisher.publish(2, &compiled(SECOND)).unwrap();
+        assert!(live.reload().unwrap());
+        assert!(live.get().version.starts_with("2-"));
+        // The same content published again still moves the version.
+        publisher.publish(3, &compiled(SECOND)).unwrap();
+        assert!(live.reload().unwrap());
+        let third = live.get().version.clone();
+        assert!(third.starts_with("3-"));
+        // An old snapshot with a valid signature, then a broken one.
+        for bytes in [first, b"broken".to_vec()] {
+            fs::write(at("store").join(ACTIVE), bytes).unwrap();
+            assert!(live.reload().is_err());
+            assert_eq!(live.get().version, third);
+            let restarted = boot().unwrap();
+            assert!(restarted.recovered);
+            assert_eq!(restarted.get().version, third);
+        }
+        // The store is gone and the proxy starts from its own cache.
+        fs::remove_dir_all(at("store")).unwrap();
+        assert!(live.reload().is_err());
+        assert_eq!(boot().unwrap().get().version, third);
     }
 }

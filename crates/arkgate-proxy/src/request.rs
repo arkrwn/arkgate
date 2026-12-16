@@ -382,7 +382,12 @@ route "api" {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("policy.kdl");
         std::fs::write(&path, POLICY).unwrap();
-        let live = Live::boot(&path, d.path(), Arc::new(|_| Ok(Default::default()))).unwrap();
+        let live = Live::boot(
+            crate::snapshot::Source::File(path.clone()),
+            d.path(),
+            Arc::new(|_| Ok(Default::default())),
+        )
+        .unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
