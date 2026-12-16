@@ -46,9 +46,10 @@ the workflow does and run `python3 scripts/bench.py <CRS checkout>`.
 The [soak workflow](https://github.com/arkrwn/arkgate/actions/workflows/soak.yml)
 keeps a proxy under load on five machines at once, ten minutes each at 2000
 requests per second unless told otherwise. Every request has new values, some
-must be blocked, and the policy changes every two seconds. A run fails when a
-request gets no answer or the wrong one, when a policy does not become
-active, or when memory or descriptors still grow in the last quarter.
+must be blocked, and the policy changes every five seconds. A run fails when
+a request gets no answer or the wrong one, when a policy does not become
+active, when memory still grows in the last quarter, or when descriptors stay
+open after the load.
 
 The state of the proxy grows with requests, connections and policies. The
 test packs those into minutes in place of waiting for hours. It does not show

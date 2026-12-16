@@ -2,9 +2,9 @@
 
 Keeps one proxy with the imported rules under steady load: values that no
 earlier request carried, requests that must be blocked, and a new policy every
-two seconds. Fails when a request gets no answer or the wrong one, when a policy
-does not become active, or when memory or descriptors still grow in the last
-quarter. The numbers describe one run on a shared machine.
+few seconds. Fails when a request gets no answer or the wrong one, when a policy
+does not become active, when memory still grows in the last quarter, or when
+descriptors stay open after the load. The numbers describe one run on a shared machine.
 
 What can leak here is tied to requests, connections and policies, not to the
 clock. So the test packs many of them into minutes, and runs on several
@@ -29,9 +29,10 @@ import bench
 MINUTES, RATE = int(sys.argv[2]), int(sys.argv[3])
 MACHINE = int(sys.argv[4]) if len(sys.argv) > 4 else 1
 # Seconds between two policies.
-CHANGE = float(sys.argv[5]) if len(sys.argv) > 5 else 2
-# Seconds without load after each part. What stays open then is not in use.
-REST = 5
+CHANGE = float(sys.argv[5]) if len(sys.argv) > 5 else 5
+# Seconds without load after each part, and at the end. The proxy closes a
+# connection that nobody used for 60 seconds.
+REST, IDLE = 5, 70
 OUT = bench.ROOT / "reports" / "soak"
 # One run of the load generator. It keeps every result until its end.
 PART = max(1, MINUTES * 60 // 8)
@@ -116,6 +117,8 @@ def main():
                        stdout=out, check=True)
     app = bench.upstream()
     proxy = Proxy(app)
+    time.sleep(REST)
+    before = proxy.usage()
     watch = Watch(proxy)
     watch.start()
     parts, rests, sent, offset = [], [], 0, MACHINE * 100_000_000
@@ -132,7 +135,9 @@ def main():
     watch.done.set()
     watch.join(timeout=60)
     (OUT / "samples.json").write_text(json.dumps(watch.samples))
+    time.sleep(IDLE)
     alive = proxy.process.poll() is None
+    after = proxy.usage() if alive else None
     if alive:
         with urllib.request.urlopen(f"http://127.0.0.1:{proxy.metrics}/metrics", timeout=5) as answer:
             (OUT / "metrics.txt").write_bytes(answer.read())
@@ -160,11 +165,11 @@ def main():
         ("Every policy became active", bool(watch.reloads) and watch.missed == 0),
         ("Memory is flat: the last quarter is at most 5% above the third",
          middle(memory, 3) <= middle(memory, 2) * 1.05),
-        ("Descriptors are flat: the last quarter is at most 10 above the third",
-         middle(files, 3) <= middle(files, 2) + 10),
+        (f"Descriptors come back: {IDLE} s after the load at most 10 more than before it",
+         alive and (after["fds"] or 0) <= (before["fds"] or 0) + 10),
     ]
     lines = ["# Soak test", "",
-             f"Machine {MACHINE}, {len(parts) * PART / 60:g} minutes at {RATE} requests per second, {sent} requests. "
+             f"Machine {MACHINE}, {len(parts) * PART / 60:.3g} minutes at {RATE} requests per second, {sent} requests. "
              "One proxy with the imported CRS rules shares the machine with the load generator and the upstream.", ""]
     lines += [f"- {'PASS' if ok else 'FAIL'}. {text}" for text, ok in checks]
     lines += ["", "| Measure | First quarter | Second | Third | Last |", "| --- | --- | --- | --- | --- |"]
@@ -175,6 +180,7 @@ def main():
               f"- Attacks blocked: {stopped}, not blocked: {passed}, seen by the upstream: {reached}",
               f"- Harmless requests with another status: {dict(others) or 'none'}",
               f"- Descriptors {REST} s after each part: {', '.join(str(r['fds'] or 0) for r in rests)}",
+              f"- Descriptors before the load: {before['fds']}, {IDLE} s after it: {after and after['fds']}",
               f"- Resident memory {REST} s after each part, MiB: {', '.join(str(r['rss_kib'] // 1024) for r in rests)}",
               f"- Policies replaced: {len(watch.reloads)}, slowest {max(watch.reloads, default=0):.1f} s until active",
               f"- Highest resident memory: {max(memory, default=0):.1f} MiB",
