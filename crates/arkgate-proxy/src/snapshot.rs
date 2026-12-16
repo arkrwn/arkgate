@@ -1,7 +1,7 @@
 //! File-mode snapshots. The local signing key protects the on-disk cache.
 //! This is not the managed admin trust chain.
 use arc_swap::ArcSwap;
-use arkgate_config::{Format, formats};
+use arkgate_config::{Format, Policy, formats};
 use arkgate_engine::{CompiledPolicy, Engine};
 use arkgate_policy::{compile, hash, selftest};
 use openssl::{
@@ -13,7 +13,7 @@ use std::{
     error::Error,
     fs::{self, File, OpenOptions},
     io::Write,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -34,18 +34,45 @@ pub struct Snapshot {
     pub engine: Engine,
     pub version: String,
     sequence: u64,
+    /// Hash of the policy alone, and the same bound to the databases.
+    policy_hash: String,
     hash: String,
 }
 impl Snapshot {
     fn new(policy: CompiledPolicy, sequence: u64, check: &Check) -> Result<Self> {
+        Inputs::new(policy, check)?.build(sequence)
+    }
+}
+
+/// A checked policy and its databases, before the costly engine is built.
+struct Inputs {
+    policy: CompiledPolicy,
+    geo: crate::geo::Geo,
+    policy_hash: String,
+    hash: String,
+}
+
+impl Inputs {
+    fn new(policy: CompiledPolicy, check: &Check) -> Result<Self> {
         let geo = check(&policy)?;
-        let hash = geo.bind(hash::policy_hash(&policy)?);
+        let policy_hash = hash::policy_hash(&policy)?;
+        let hash = geo.bind(policy_hash.clone());
         Ok(Self {
+            policy,
             geo,
-            version: format!("{sequence}-{hash}"),
-            sequence,
+            policy_hash,
             hash,
-            engine: Engine::new(policy)?,
+        })
+    }
+
+    fn build(self, sequence: u64) -> Result<Snapshot> {
+        Ok(Snapshot {
+            geo: self.geo,
+            version: format!("{sequence}-{}", self.hash),
+            sequence,
+            policy_hash: self.policy_hash,
+            hash: self.hash,
+            engine: Engine::new(self.policy)?,
         })
     }
 }
@@ -142,21 +169,76 @@ impl SnapshotStore for Directory {
     }
 }
 
-fn candidate(file: &Path, sequence: u64, check: &Check) -> Result<Snapshot> {
+/// The policy text and the state of every file it refers to.
+#[derive(Default, PartialEq)]
+struct Fingerprint {
+    text: String,
+    files: Vec<(PathBuf, u64, i64, i64, u64)>,
+}
+
+impl Fingerprint {
+    fn new(text: String, source: &Policy, base: &Path) -> Result<Self> {
+        let schemas = source.routes.iter().filter_map(|r| r.body.as_ref());
+        let files = schemas
+            .filter_map(|b| b.schema.as_ref())
+            .chain(&source.crs)
+            .map(|name| {
+                let path = base.join(name);
+                let m = fs::metadata(&path)?;
+                Ok((path, m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { text, files })
+    }
+}
+
+/// Compiles the policy file. Returns nothing when the result is the active
+/// snapshot. `verified` is the input that last passed every step. The reload
+/// loop asks every second, so an unchanged input must cost next to nothing:
+/// with the CRS imported, compiling it takes a good part of a core.
+fn candidate(
+    file: &Path,
+    sequence: u64,
+    active: Option<&Snapshot>,
+    verified: &mut Fingerprint,
+    check: &Check,
+) -> Result<Option<Snapshot>> {
     let format = Format::from_extension(
         file.extension()
             .and_then(|v| v.to_str())
             .ok_or("missing extension")?,
     )?;
-    let source = formats::parse(format, &fs::read_to_string(file)?)?;
-    let compiled = compile::compile(&source, file.parent().ok_or("missing policy directory")?)?;
+    let base = file.parent().ok_or("missing policy directory")?;
+    let text = fs::read_to_string(file)?;
+    let source = formats::parse(format, &text)?;
+    let seen = Fingerprint::new(text, &source, base)?;
+    if let Some(active) = active
+        && *verified == seen
+        && check(active.engine.policy())?.bind(active.policy_hash.clone()) == active.hash
+    {
+        return Ok(None);
+    }
+    let compiled = compile::compile(&source, base)?;
     selftest::run(&compiled, &source.tests, now())?;
-    Snapshot::new(compiled, sequence, check)
+    let inputs = Inputs::new(compiled, check)?;
+    let next = if active.is_some_and(|s| s.hash == inputs.hash) {
+        None
+    } else {
+        Some(inputs.build(sequence)?)
+    };
+    *verified = seen;
+    Ok(next)
+}
+
+/// The cache of this replica and the input that was last verified.
+struct Writer {
+    store: Directory,
+    verified: Fingerprint,
 }
 
 pub struct Live {
     active: ArcSwap<Snapshot>,
-    writer: Mutex<Directory>,
+    writer: Mutex<Writer>,
     source: PathBuf,
     check: Check,
     pub recovered: bool,
@@ -166,19 +248,19 @@ impl Live {
         let store = Directory::open(state)?;
         let old = store.load(&check);
         let sequence = old.as_ref().map_or(1, |s| s.sequence + 1);
-        let (active, recovered) = match candidate(source, sequence, &check) {
-            Ok(next) => match old {
-                Some(current) if current.hash == next.hash => (current, false),
-                _ => {
-                    store.save(&next)?;
-                    (next, false)
-                }
-            },
+        let mut verified = Fingerprint::default();
+        let next = candidate(source, sequence, old.as_ref(), &mut verified, &check);
+        let (active, recovered) = match next {
+            Ok(Some(next)) => {
+                store.save(&next)?;
+                (next, false)
+            }
+            Ok(None) => (old.ok_or("missing active policy")?, false),
             Err(e) => (old.ok_or(e)?, true),
         };
         Ok(Self {
             active: ArcSwap::from_pointee(active),
-            writer: Mutex::new(store),
+            writer: Mutex::new(Writer { store, verified }),
             source: source.into(),
             check,
             recovered,
@@ -190,12 +272,14 @@ impl Live {
     }
 
     pub fn reload(&self) -> Result<bool> {
-        let store = self.writer.lock().map_err(|_| "snapshot writer failed")?;
+        let mut writer = self.writer.lock().map_err(|_| "snapshot writer failed")?;
+        let Writer { store, verified } = &mut *writer;
         let old = self.get();
-        let next = candidate(&self.source, old.sequence + 1, &self.check)?;
-        if old.hash == next.hash {
+        let sequence = old.sequence + 1;
+        let next = candidate(&self.source, sequence, Some(&old), verified, &self.check)?;
+        let Some(next) = next else {
             return Ok(false);
-        }
+        };
         store.save(&next)?;
         self.active.store(Arc::new(next));
         Ok(true)
@@ -238,6 +322,7 @@ mod tests {
         let live = Live::boot(&file, d.path(), Arc::new(|_| Ok(Default::default()))).unwrap();
         let first = live.get();
         fs::write(&file,"schema-version 1\ntest \"reject\" {\nrequest method=\"GET\" path=\"/\"\nexpect \"block\"\n}\n").unwrap();
+        // The compiled form did not change, and the failing test still counts.
         assert!(live.reload().is_err());
         assert!(Arc::ptr_eq(&first, &live.get()));
         std::thread::scope(|s| {
@@ -259,5 +344,26 @@ mod tests {
         });
         assert!(first.engine.policy().routes.is_empty());
         assert_eq!(live.get().engine.policy().routes.len(), 1);
+    }
+
+    #[test]
+    fn a_change_in_a_referenced_file_is_noticed() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("policy.kdl");
+        let schema = d.path().join("body.json");
+        fs::write(&schema, r#"{"type":"object"}"#).unwrap();
+        fs::write(
+            &file,
+            "schema-version 1\nroute \"app\" {\nmatch path=\"/a\"\nupstream \"app\"\non-engine-error \"fail-closed\"\nbody content-type=\"application/json\" {\nmax-bytes 1024\nmax-inspect-time \"5ms\"\non-oversize \"block\" status=413\non-unparseable \"block\" status=400\nschema \"body.json\"\n}\n}\n",
+        )
+        .unwrap();
+        let live = Live::boot(&file, d.path(), Arc::new(|_| Ok(Default::default()))).unwrap();
+        let first = live.get();
+        assert!(!live.reload().unwrap());
+        fs::write(&schema, r#"{"type":"object","required":["a"]}"#).unwrap();
+        assert!(live.reload().unwrap());
+        assert_ne!(live.get().version, first.version);
+        fs::remove_file(&schema).unwrap();
+        assert!(live.reload().is_err());
     }
 }
