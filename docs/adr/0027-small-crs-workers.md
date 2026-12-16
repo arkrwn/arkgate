@@ -1,6 +1,6 @@
 # 0027. Small requests on CRS routes use separate workers
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-16
 
 ## Context

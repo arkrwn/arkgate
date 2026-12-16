@@ -249,9 +249,9 @@ limits. Importing a CRS file does not activate it.
   proxy replay buffer is 64 KiB. A diversion with a body falls back to a block.
 - **Overload.** Past a limit on requests in inspection the proxy refuses new
   ones with 503 and `INSPECT_OVERLOAD` on a route that fails closed. A short
-  stall of the machine can be enough for that. Far above the rate it holds, it
-  answers late or not at all, see [issue 146](https://github.com/arkrwn/arkgate/issues/146).
-  Size it for half the held rate and limit connections in front of it.
+  stall of the machine can be enough for that. A fail-open route forwards them
+  without inspection instead. Size it for half the held rate and limit
+  connections in front of it, because open connections have no limit of their own.
 - **WebSocket.** The handshake is inspected, the messages after it are not.
   Other protocol upgrades are not forwarded. A route that inspects responses
   forwards no upgrade.
@@ -350,7 +350,7 @@ No production traffic has run through any of it yet.
 | Strict HTTP validation | Refuses requests that two servers could read differently | Yes | Yes | | |
 | Mutual TLS and trusted ingress | Client certificates, and the client address only from peers you trust | Yes | Yes | | |
 | WebSocket | Inspects the handshake. Messages after it pass without inspection | Yes | Unit tests | | |
-| Overload protection | Limits inspections in progress and refuses the rest with 503. Refusals under heavy overload are still slow, see [#146](https://github.com/arkrwn/arkgate/issues/146) | Partly | Yes | | |
+| Overload protection | Limits inspections in progress and refuses the rest with 503 | Yes | Yes | | |
 | **Detection** | | | | | |
 | Own rules | Conditions on address, method, host, path, query, headers and JSON fields | Yes | Yes | | |
 | Actions | Block, own answer, or diversion to a honeypot | Yes | Yes | | |
