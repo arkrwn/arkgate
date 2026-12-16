@@ -442,7 +442,7 @@ fn oidc_uses_a_browser_bound_code_and_a_separate_identity() {
         dir,
         addr,
         &format!(
-            r#"oidc issuer="{issuer}" authorize="{issuer}/authorize" token="{issuer}/token" jwks="{issuer}/keys" client-id="test" secret="secret" ca="admin/tls/self-signed.crt" redirect="https://localhost:{}/oidc/callback" claim="permissions" editor="waf-editors" approver="waf-approvers"
+            r#"oidc issuer="{issuer}" authorize="{issuer}/authorize" token="{issuer}/token" jwks="{issuer}/keys" client-id="test" secret="secret" ca="admin/tls/self-signed.crt" redirect="https://localhost:{}/oidc/callback" claim="permissions" scope="openid email groups" editor="waf-editors" approver="waf-approvers"
 "#,
             addr.port()
         ),
@@ -487,6 +487,7 @@ fn oidc_uses_a_browser_bound_code_and_a_separate_identity() {
     ] {
         let (head, _) = admin.send(&nobody, "GET", "/oidc/start", &empty).unwrap();
         let location = header(&head, "location");
+        assert!(location.contains("&scope=openid%20email%20groups&"));
         assert!(location.starts_with(&format!("{issuer}/authorize?")));
         assert!(location.contains(&format!(
             "redirect_uri=https%3A%2F%2Flocalhost%3A{}%2Foidc%2Fcallback",

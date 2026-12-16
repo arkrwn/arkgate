@@ -40,9 +40,31 @@ pub struct Settings {
     pub ca: PathBuf,
     pub redirect: String,
     pub claim: String,
+    #[serde(default = "default_scope", deserialize_with = "read_scope")]
+    pub scope: String,
     pub viewer: Option<String>,
     pub editor: Option<String>,
     pub approver: Option<String>,
+}
+
+fn default_scope() -> String {
+    "openid".into()
+}
+
+fn read_scope<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<String, D::Error> {
+    let scope = String::deserialize(input)?;
+    let valid = |word: &str| {
+        !word.is_empty()
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+    };
+    if !scope.split(' ').any(|word| word == "openid") || !scope.split(' ').all(valid) {
+        return Err(serde::de::Error::custom(
+            "OIDC scope requires openid and space-separated values",
+        ));
+    }
+    Ok(scope)
 }
 
 pub struct Flow {
@@ -168,8 +190,9 @@ impl Provider {
         let challenge = url64(&sha256(verifier.as_bytes()));
         let c = &self.cfg;
         let url = format!(
-            "{}?response_type=code&scope=openid&client_id={}&redirect_uri={}&state={state}&nonce={nonce}&code_challenge={challenge}&code_challenge_method=S256",
+            "{}?response_type=code&scope={}&client_id={}&redirect_uri={}&state={state}&nonce={nonce}&code_challenge={challenge}&code_challenge_method=S256",
             c.authorize,
+            encode(&c.scope),
             encode(&c.client_id),
             encode(&c.redirect)
         );

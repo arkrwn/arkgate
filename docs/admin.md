@@ -145,7 +145,7 @@ HTTPS callback below. Add one node to the admin process file and restart.
 JSON and TOML use an object named `oidc` with the same fields.
 
 ```kdl
-oidc issuer="https://id.example.com" authorize="https://id.example.com/authorize" token="https://id.example.com/token" jwks="https://id.example.com/keys" client-id="arkgate" secret="private/client-secret" ca="trust/provider.pem" redirect="https://admin.example.com/oidc/callback" claim="groups" viewer="waf-viewers" editor="waf-editors" approver="waf-approvers"
+oidc issuer="https://id.example.com" authorize="https://id.example.com/authorize" token="https://id.example.com/token" jwks="https://id.example.com/keys" client-id="arkgate" secret="private/client-secret" ca="trust/provider.pem" redirect="https://admin.example.com/oidc/callback" scope="openid email groups" claim="groups" viewer="waf-viewers" editor="waf-editors" approver="waf-approvers"
 ```
 
 Use the configured admin hostname to start sign-in. Keep the secret file
@@ -158,7 +158,9 @@ a single audience. Token and key responses may use Content-Length,
 chunked encoding or a clean TLS close. Each response has a five-second
 read deadline and a 256 KiB limit including headers and framing.
 
-Configure the provider to include the signed claim with the `openid` scope.
+The optional `scope` setting defaults to `openid`. Use a space-separated
+list containing `openid`. Add only the scopes your provider requires to
+include the role claim and optional contact information in the ID token.
 The claim can be one string or a list. In this example, `["staff", "waf-editors"]`
 grants editor access. Each omitted mapping defaults to its role name.
 Unknown values are ignored. Sign-in requires at least one match. Everyone
