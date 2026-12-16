@@ -20,6 +20,10 @@ python3 ../../testkit/test.py
 | `http://127.0.0.1:18081` | Mode `waf+gateway`, application selected by route |
 | `http://127.0.0.1:18082` | Mode `gateway`, routing without WAF rules |
 
+All ports listen on loopback. To test from another machine in a network you
+trust, set `ARKGATE_BIND` and `ARKGATE_ADMIN_BIND` to an address of this host.
+The proxy speaks plain HTTP here.
+
 The service `accounts` creates `editor`, `approver` and `viewer` with random
 passwords on the first start and prints them. Nobody can approve their own
 change, so you need two of them to change the policy. The
@@ -68,9 +72,10 @@ ARKGATE_TLS=/path/to/tls docker compose -f prod.yaml --profile prod up -d --buil
 | `ARKGATE_CONFIG` | `./prod` | Directory with `arkgate.kdl` and `policy.kdl` |
 | `ARKGATE_BIND`, `ARKGATE_PORT` | `0.0.0.0`, `8443` | Host address and port |
 | `ARKGATE_MEMORY` | `1g` | Memory limit of the container |
-
-A listener uses one worker thread per CPU that the container can see. Add `threads <n>` to the process file to set the number yourself.
 | `ARKGATE_IMAGE` | `arkgate:local` | Image name to build or pull |
+
+A listener uses one worker thread per CPU that the container can see. Add
+`threads <n>` to the process file to set the number yourself.
 
 Audit records go to the container log as JSON lines. Metrics listen on
 loopback inside the container only, unless the admin role is added. The `snapshots` volume holds the last

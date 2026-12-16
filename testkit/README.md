@@ -41,8 +41,8 @@ use them only against an Arkgate that you run yourself.
 
 4. Choose Check, write a summary, and choose Propose change. You cannot
    approve it yourself.
-5. Sign in as `approver`, open the change and approve it. The overview shows
-   when the proxy runs version 2.
+5. Sign out, sign in as `approver`, open the change under Changes and approve
+   it. Overview shows when the proxy runs version 2.
 6. Run the case:
 
    ```sh
@@ -50,7 +50,7 @@ use them only against an Arkgate that you run yourself.
    ```
 
 The page Events shows each decision with its reason. To go back, open version
-1 in the policy history and propose its text again.
+1 under Policy and choose Propose this version again.
 
 ## Write a case
 
