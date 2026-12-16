@@ -186,6 +186,11 @@ impl Api {
         })
     }
 
+    /// The number of the active version.
+    pub fn active_sequence(&self) -> u64 {
+        self.policies.active_sequence()
+    }
+
     pub fn has_accounts(&self) -> Result<bool> {
         Ok(!self.accounts.list()?.is_empty())
     }
@@ -710,6 +715,43 @@ mod tests {
         // An empty store next to known versions is a loss, not a first start.
         fs::remove_dir_all(admin.dir.path().join("store")).unwrap();
         assert!(Api::open(&config, Fleet::new(&[])).is_err());
+    }
+
+    #[test]
+    fn an_older_store_is_refused_and_no_version_is_lost() {
+        let admin = admin();
+        let (ada, ben) = (admin.sign_in("ada"), admin.sign_in("ben"));
+        let active = admin.dir.path().join("store/active.json");
+        let first = fs::read(&active).unwrap();
+        admin.propose(&ada, 1, &FIRST.replace("fail-closed", "fail-open"));
+        admin.send(&ben, "POST", "proposals/1/approve", json!({}));
+        let second = fs::read(&active).unwrap();
+        let config = config(admin.dir.path());
+        let open = || Api::open(&config, Fleet::new(&[]));
+        let record = admin.dir.path().join("admin/versions/00000002.json");
+        fs::write(&active, first).unwrap();
+        let error = open().err().unwrap().to_string();
+        assert!(error.contains("version 2 was published"), "{error}");
+        assert!(record.exists());
+        // With the right snapshot back it starts. A state directory from
+        // before the number was kept gets it at the first start.
+        fs::write(&active, second).unwrap();
+        let published = admin.dir.path().join("admin/published");
+        fs::remove_file(&published).unwrap();
+        assert_eq!(open().unwrap().active_sequence(), 2);
+        assert_eq!(fs::read_to_string(published).unwrap(), "2");
+    }
+
+    #[test]
+    fn a_summary_cannot_change_the_direction_of_its_text() {
+        let admin = admin();
+        let ada = admin.sign_in("ada");
+        let text = FIRST.replace("fail-closed", "fail-open");
+        for summary in ["open \u{202e}esolc", "\u{2066}a", "a\nb"] {
+            let body = json!({"base": 1, "summary": summary, "text": text});
+            let reply = admin.send(&ada, "POST", "proposals", body);
+            assert_eq!(reply.status, 409, "{summary:?}");
+        }
     }
 
     #[test]

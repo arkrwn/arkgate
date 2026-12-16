@@ -7,7 +7,7 @@ use crate::{
     fleet::Fleet,
     tls,
 };
-use arkgate_state::remote;
+use arkgate_state::{Reader, remote};
 use pingora::{
     apps::http_app::ServeHttp,
     listeners::tls::TlsSettings,
@@ -15,9 +15,7 @@ use pingora::{
     server::{Server, configuration::ServerConf},
     services::listening::Service,
 };
-use std::{
-    fs::File, io::Read, os::unix::fs::MetadataExt, path::PathBuf, sync::Arc, time::Duration,
-};
+use std::{fs, os::unix::fs::MetadataExt, path::PathBuf, sync::Arc, time::Duration};
 
 /// A policy of the largest size, with every character escaped in JSON.
 const MAX_BODY: usize = 2 * crate::policies::MAX_TEXT + 4096;
@@ -68,7 +66,8 @@ struct App {
 
 /// What proxies on other hosts may read.
 struct Snapshots {
-    file: PathBuf,
+    reader: Reader,
+    api: Arc<Api>,
     token: PathBuf,
 }
 
@@ -102,10 +101,10 @@ impl Snapshots {
     }
 
     /// The tag of the active snapshot, and its bytes unless the tag is known.
-    /// Publishing replaces the file, so one open file never changes.
+    /// A proxy without a cache has nothing to compare a snapshot with, so one
+    /// that is older than the last published version is not handed out.
     fn read(&self, known: &str) -> Result<(http::HeaderValue, Option<Vec<u8>>)> {
-        let mut file = File::open(&self.file)?;
-        let meta = file.metadata()?;
+        let meta = fs::metadata(self.reader.path())?;
         let changed = (meta.mtime(), meta.mtime_nsec());
         let tag = format!(
             "\"{:x}-{:x}-{:x}-{:x}\"",
@@ -114,11 +113,18 @@ impl Snapshots {
             changed.1,
             meta.len()
         );
-        let mut bytes = None;
-        if tag != known {
-            file.read_to_end(bytes.insert(Vec::new()))?;
+        if tag == known {
+            return Ok((tag.parse()?, None));
         }
-        Ok((tag.parse()?, bytes))
+        // A publication after the question above only means that the proxy
+        // asks once more than needed.
+        let active = self.api.active_sequence();
+        let bytes = arkgate_state::load(self.reader.path())?;
+        let found = self.reader.verify(&bytes)?.sequence;
+        if found < active {
+            return Err(format!("the store holds version {found}, but {active} is active").into());
+        }
+        Ok((tag.parse()?, Some(bytes)))
     }
 }
 
@@ -287,19 +293,20 @@ pub fn serve(config: Config) -> Result<()> {
     let lock = std::fs::File::create(config.state.join("lock"))?;
     lock.try_lock()
         .map_err(|_| "another admin process uses this state directory")?;
+    let certificate = tls::certificate(&config)?;
+    let fleet = Fleet::new(&config.proxies);
+    let api = Arc::new(Api::open(&config, fleet.clone())?);
     let snapshots = match &config.snapshot_token {
         Some(token) => {
             remote::token(token)?;
             Some(Arc::new(Snapshots {
-                file: config.store.join(arkgate_state::ACTIVE),
+                reader: Reader::open(&config.store, &config.state.join("signing.pub"))?,
+                api: api.clone(),
                 token: token.clone(),
             }))
         }
         None => None,
     };
-    let certificate = tls::certificate(&config)?;
-    let fleet = Fleet::new(&config.proxies);
-    let api = Api::open(&config, fleet.clone())?;
     let settings = TlsSettings::intermediate(
         certificate.cert.to_str().ok_or("invalid TLS path")?,
         certificate.key.to_str().ok_or("invalid TLS path")?,
@@ -328,10 +335,7 @@ pub fn serve(config: Config) -> Result<()> {
     };
     let mut server = Server::new_with_opt_and_conf(None, conf);
     server.bootstrap();
-    let app = App {
-        api: Arc::new(api),
-        snapshots,
-    };
+    let app = App { api, snapshots };
     let mut service = Service::new("admin".into(), app);
     service.add_tls_with_settings(&config.bind.to_string(), None, settings);
     server.add_service(service);
