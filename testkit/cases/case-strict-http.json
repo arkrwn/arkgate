@@ -1,0 +1,86 @@
+{
+  "about": "Requests that two servers could read differently are refused",
+  "steps": [
+    {
+      "name": "two lengths",
+      "raw": [
+        "POST / HTTP/1.1",
+        "Host: example.com",
+        "Content-Length: 1",
+        "Content-Length: 2",
+        "",
+        "ab"
+      ],
+      "expect": {
+        "status": 400
+      }
+    },
+    {
+      "name": "length and chunked",
+      "raw": [
+        "POST / HTTP/1.1",
+        "Host: example.com",
+        "Content-Length: 4",
+        "Transfer-Encoding: chunked",
+        "",
+        "0\r\n\r\n"
+      ],
+      "expect": {
+        "status": 400
+      }
+    },
+    {
+      "name": "a full address as the target",
+      "raw": [
+        "GET http://example.com/ HTTP/1.1",
+        "Host: example.com",
+        "Connection: close",
+        "",
+        ""
+      ],
+      "expect": {
+        "status": 400
+      }
+    },
+    {
+      "name": "two Host headers",
+      "raw": [
+        "GET / HTTP/1.1",
+        "Host: example.com",
+        "Host: other.example.com",
+        "Connection: close",
+        "",
+        ""
+      ],
+      "expect": {
+        "status": 400
+      }
+    },
+    {
+      "name": "a field that the next hop would drop",
+      "raw": [
+        "GET / HTTP/1.1",
+        "Host: example.com",
+        "Connection: close, X-Arkgate-Client-IP",
+        "",
+        ""
+      ],
+      "expect": {
+        "status": 400
+      }
+    },
+    {
+      "name": "broken percent encoding",
+      "raw": [
+        "GET /%zz HTTP/1.1",
+        "Host: example.com",
+        "Connection: close",
+        "",
+        ""
+      ],
+      "expect": {
+        "status": 400
+      }
+    }
+  ]
+}

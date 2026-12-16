@@ -1,0 +1,48 @@
+{
+  "about": "Cross-site scripting, blocked by the OWASP rules",
+  "steps": [
+    {
+      "name": "script tag in the query",
+      "request": {
+        "path": "/search?q=%3Cscript%3Ealert%281%29%3C%2Fscript%3E"
+      },
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "event handler in the query",
+      "request": {
+        "path": "/search?q=%3Cimg%20src%3Dx%20onerror%3Dalert%281%29%3E"
+      },
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "script tag in a form",
+      "request": {
+        "path": "/search",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        "body": "q=%3Cscript%3Ealert%281%29%3C%2Fscript%3E"
+      },
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "script tag in JSON",
+      "request": {
+        "path": "/search",
+        "json": {
+          "comment": "<script>alert(1)</script>"
+        }
+      },
+      "expect": {
+        "status": 403
+      }
+    }
+  ]
+}

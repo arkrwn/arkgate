@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/deploy.yml'
       - 'deploy/**'
+      - 'testkit/**'
       - 'crates/arkgate-admin/**'
       - 'crates/arkgate-state/**'
       - 'crates/arkgate-proxy/src/config.rs'
@@ -43,6 +44,17 @@ jobs:
           ARKGATE_TLS=/tmp docker compose -f prod.yaml --profile prod config --quiet
           ! docker compose -f prod.yaml --profile prod config --quiet
           ARKGATE_TLS=/tmp docker compose -f prod.yaml -f admin.yaml --profile prod config --quiet
+
+  first-steps:
+    name: First steps of the README
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Start the dev profile, run the test cases and change the policy
+        run: python3 deploy/compose/dev-smoke.py
 
   admin:
     name: Admin role in Compose

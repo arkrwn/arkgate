@@ -1,0 +1,48 @@
+{
+  "about": "SQL injection, blocked by the OWASP rules",
+  "steps": [
+    {
+      "name": "always true condition",
+      "request": {
+        "path": "/search?q=1%27%20OR%20%271%27%3D%271"
+      },
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "union select",
+      "request": {
+        "path": "/search?q=1%20UNION%20SELECT%20username%2C%20password%20FROM%20users--"
+      },
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "always true condition in a form",
+      "request": {
+        "path": "/search",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        "body": "q=1%27%20OR%20%271%27%3D%271"
+      },
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "always true condition in JSON",
+      "request": {
+        "path": "/search",
+        "json": {
+          "id": "1' OR '1'='1"
+        }
+      },
+      "expect": {
+        "status": 403
+      }
+    }
+  ]
+}

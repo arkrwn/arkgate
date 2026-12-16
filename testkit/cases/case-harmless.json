@@ -1,0 +1,70 @@
+{
+  "about": "Text that only looks suspicious and must pass",
+  "steps": [
+    {
+      "name": "a name with an apostrophe",
+      "request": {
+        "path": "/search?q=O%27Brien"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "SQL words in a sentence",
+      "request": {
+        "path": "/search?q=select%20a%20gift%20from%20the%20union%20catalogue"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "a comparison",
+      "request": {
+        "path": "/search?q=price%20%3C%20100%20and%20size%20%3E%205"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "other languages",
+      "request": {
+        "path": "/search?q=selamat%20pagi%2C%20gr%C3%B6%C3%9Fe%2C%20%E4%BD%A0%E5%A5%BD"
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "a normal comment",
+      "request": {
+        "path": "/search",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        "body": "q=Thanks%2C%20that%27s%20great%21%20See%20you%20at%205%20o%27clock."
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "a normal JSON body",
+      "request": {
+        "path": "/search",
+        "json": {
+          "title": "Union of scripts",
+          "tags": [
+            "drop",
+            "table"
+          ]
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

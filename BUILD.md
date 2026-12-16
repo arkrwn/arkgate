@@ -56,7 +56,7 @@ The [admin role and its web UI](docs/admin.md) can be tried on one machine with 
 On a GitHub Actions runner, use the [dev profile](deploy/compose/README.md) with synthetic traffic and isolated mock services.
 For a native build, install Rust stable (1.95 or newer), CMake, a C/C++ toolchain, pkg-config and OpenSSL development files.
 Run `cargo build --locked -p arkgate-cli`, then `target/debug/arkgate serve <process-file>`.
-The [example process file](deploy/compose/config/arkgate.kdl) uses container addresses.
+The [example process file](deploy/compose/dev/arkgate.kdl) uses container addresses.
 For a native job, replace them with loopback addresses and use a private writable state directory.
 
 The process file selects listeners, upstreams, metrics, policy and state paths.
@@ -74,7 +74,7 @@ Each request holds its snapshot until completion. Two signed generations are kep
 | Block before upstream selection | [Peer authorization test](crates/arkgate-proxy/src/enforce.rs) and [loopback ID comparison](crates/arkgate-cli/tests/proxy.rs) |
 | Three modes, redaction and replay | [Binary integration test](crates/arkgate-cli/tests/proxy.rs) with two recording mocks and planted markers |
 | Reload under traffic and recovery | [Four workers making 400 requests and two restart cases](https://github.com/arkrwn/arkgate/pull/51) plus [signed snapshot tests](crates/arkgate-proxy/src/snapshot.rs) |
-| Local deployment | [Compose smoke test](deploy/compose/smoke.py) and [local results](https://github.com/arkrwn/arkgate/pull/52) |
+| Local deployment | [Compose smoke test](deploy/compose/dev-smoke.py) and [local results](https://github.com/arkrwn/arkgate/pull/52) |
 | Burst under one second, rotating untrusted headers and no forwarding on denial | [Listener assertions](crates/arkgate-cli/tests/proxy.rs) |
 | Local fallback after stopping Redis | [Two replicas on loopback](crates/arkgate-proxy/tests/store.rs) |
 | Body size, parse errors, depth, keys and inspection time | [Body tests](crates/arkgate-engine/src/body.rs), [inspection deadline](crates/arkgate-proxy/src/request.rs) and the workspace run above |

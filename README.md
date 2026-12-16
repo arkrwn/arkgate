@@ -33,6 +33,42 @@ a rule in shadow mode, inspect its matches in the audit log, then enforce it.
 
 ## Quickstart
 
+### Try it with Docker Compose
+
+You need Docker with Compose, Git and Python 3.9 or later. The first build
+compiles Arkgate and takes some minutes.
+
+```sh
+git clone https://github.com/arkrwn/arkgate.git
+cd arkgate/deploy/compose
+docker compose --profile dev up -d --build
+docker compose --profile dev logs accounts
+cd ../..
+python3 testkit/test.py -target 127.0.0.1 -port 18080
+```
+
+This starts a proxy with the rules of the OWASP Core Rule Set in front of a
+small sample application, and the web UI. Everything listens on loopback only.
+
+- **Web UI:** `https://localhost/`. The second to last command shows the
+  accounts and their random passwords. The certificate is self-signed, so the
+  browser warns. If port 443 is in use, start with `ARKGATE_ADMIN_PORT=9443`
+  in front of `docker compose` and open that port.
+- **Test cases:** the last command sends harmless requests and requests that
+  look like attacks, and compares the answers. The [testkit](testkit/README.md)
+  explains the cases, how to change the policy in the web UI and test it, and
+  how to write your own cases.
+
+| Listener | Loopback port | Routing | What happens to `GET /deny` |
+| --- | --- | --- | --- |
+| `waf` | 18080 | Fixed application upstream | Local 403 |
+| `waf+gateway` | 18081 | Route selects the upstream | Local 403 |
+| `gateway` | 18082 | Route selects the upstream, WAF rules off | Reaches the sample application |
+
+Stop it with `docker compose --profile dev down` in `deploy/compose`. Add `-v`
+to remove the accounts and policies too. See the
+[Compose guide](deploy/compose/README.md) for more.
+
 ### Inspect a policy without starting a server
 
 Use Rust stable 1.95 or newer, a C/C++ toolchain, CMake, pkg-config and OpenSSL
@@ -40,8 +76,6 @@ development files. The [container build](deploy/compose/Dockerfile) lists the
 Debian packages.
 
 ```sh
-git clone https://github.com/arkrwn/arkgate.git
-cd arkgate
 cargo build --release --locked -p arkgate-cli
 ./target/release/arkgate check examples/search.kdl
 ./target/release/arkgate explain examples/search.kdl
@@ -52,34 +86,9 @@ and compiled policy as JSON. Compare the [KDL](examples/search.kdl),
 [JSON](examples/search.json) and [TOML](examples/search.toml) versions of
 the search policy. Equivalent inputs produce the same hash.
 
-### Explore the proxy fixture
-
-The [Compose dev profile](deploy/compose/README.md) starts one proxy with
-three listeners, a mock application, an isolated decoy and a store. Only
-loopback ports are published. The fixture has no external backend.
-
-```sh
-cd deploy/compose
-docker compose --profile dev up -d --build
-docker compose --profile dev logs proxy
-docker compose --profile dev down
-```
-
-| Listener | Loopback port | Routing | What happens to `GET /deny` |
-| --- | --- | --- | --- |
-| `waf` | 18080 | Fixed application upstream | Local 403 |
-| `waf+gateway` | 18081 | Route selects the upstream | Local 403 |
-| `gateway` | 18082 | Route selects the upstream, WAF rules off | Reaches the mock application |
-
-Strict HTTP checks and client identity resolution apply to all three modes.
-On the two WAF listeners, `/watch` records a shadow match and continues,
-`/reply` returns a local 429 with body `slow`, and a bodyless `GET /trap`
-goes to the decoy. See the [fixture policy](deploy/compose/config/policy.kdl)
-and [upstream recording tests](crates/arkgate-cli/tests/proxy.rs).
-
 ## Write a policy
 
-A policy defines request handling. A separate [process file](deploy/compose/config/arkgate.kdl)
+A policy defines request handling. A separate [process file](deploy/compose/dev/arkgate.kdl)
 defines listener addresses, upstreams, metrics and state. This smaller version
 of the fixture includes an assertion that must pass before activation.
 

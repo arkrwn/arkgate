@@ -1,5 +1,19 @@
 name: arkgate-dev
 
+x-arkgate: &arkgate
+  profiles: [dev]
+  image: arkgate-dev:local
+  build:
+    context: ../..
+    dockerfile: deploy/compose/Dockerfile
+    target: dev
+    args:
+      PROFILE: release
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
 x-mock: &mock
   profiles: [dev]
   image: python:3.13-alpine
@@ -10,29 +24,69 @@ x-mock: &mock
     - ./mock.py:/mock.py:ro
 
 services:
-  proxy:
-    profiles: [dev]
-    image: arkgate-dev:local
-    build:
-      context: ../..
-      dockerfile: deploy/compose/Dockerfile
-    depends_on: [app, honeypot, store]
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
+  # Creates an editor, an approver and a viewer with random passwords on the
+  # first start. `docker compose --profile dev logs accounts` shows them.
+  accounts:
+    <<: *arkgate
+    entrypoint: ["sh", "/config/accounts.sh"]
+    network_mode: none
+    volumes:
+      - ./dev:/config:ro
+      - admin-state:/state
+  admin:
+    <<: *arkgate
+    entrypoint: ["arkgate"]
+    command: ["serve", "--role", "admin", "/config/admin.kdl"]
+    depends_on:
+      accounts:
+        condition: service_completed_successfully
     ports:
-      - "127.0.0.1:18080:8080"
+      - "127.0.0.1:${ARKGATE_ADMIN_PORT:-443}:8443"
+    volumes:
+      - ./dev:/config:ro
+      - admin-state:/state
+      - policies:/store
+      - trust:/trust
+    networks:
+      front:
+        ipv4_address: 172.28.190.3
+      control:
+        ipv4_address: 172.28.194.3
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8443'"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+  proxy:
+    <<: *arkgate
+    entrypoint: ["arkgate"]
+    command: ["serve", "/config/arkgate.kdl"]
+    depends_on:
+      admin:
+        condition: service_healthy
+      app:
+        condition: service_started
+      honeypot:
+        condition: service_started
+      store:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${ARKGATE_PORT:-18080}:8080"
       - "127.0.0.1:18081:8081"
       - "127.0.0.1:18082:8082"
     volumes:
-      - ./config:/config:ro
+      - ./dev:/config:ro
       - snapshots:/state
+      - policies:/store:ro
+      - trust:/trust:ro
     networks:
       front:
         ipv4_address: 172.28.190.2
         gw_priority: 1
       backend: {}
       decoy: {}
+      control:
+        ipv4_address: 172.28.194.2
   app:
     <<: *mock
     command: ["python", "-B", "/mock.py", "app"]
@@ -52,7 +106,10 @@ services:
     networks: [backend]
 
 volumes:
+  admin-state:
+  policies:
   snapshots:
+  trust:
 
 networks:
   front:
@@ -66,3 +123,7 @@ networks:
     internal: true
     ipam:
       config: [{subnet: 172.28.192.0/24}]
+  control:
+    internal: true
+    ipam:
+      config: [{subnet: 172.28.194.0/24}]

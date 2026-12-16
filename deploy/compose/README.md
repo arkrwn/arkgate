@@ -1,41 +1,46 @@
-# Local proxy pilot
+# Docker Compose
 
-Use synthetic traffic only. Start from the repository root with Docker Compose and Python 3.
-The first build downloads images and dependencies. The smoke test connects only to loopback.
+## Dev profile
+
+Starts everything that is needed to try Arkgate on one machine. Use synthetic
+traffic only. The first build downloads images, dependencies and the
+[OWASP Core Rule Set](https://github.com/coreruleset/coreruleset).
 
 ```sh
 cd deploy/compose
-docker compose --profile dev config --quiet
 docker compose --profile dev up -d --build
-python3 smoke.py
-docker compose --profile dev logs proxy
+docker compose --profile dev logs accounts
+python3 ../../testkit/test.py
 ```
 
-| Loopback port | Mode | Expected result |
-| --- | --- | --- |
-| 18080 | waf | Fixed application upstream |
-| 18081 | waf+gateway | Application selected by route |
-| 18082 | gateway | Routing without WAF rules |
+| Address | What it is |
+| --- | --- |
+| `https://localhost/` | Web UI of the admin role. `ARKGATE_ADMIN_PORT` changes the port |
+| `http://127.0.0.1:18080` | Mode `waf`, fixed application upstream. `ARKGATE_PORT` changes the port |
+| `http://127.0.0.1:18081` | Mode `waf+gateway`, application selected by route |
+| `http://127.0.0.1:18082` | Mode `gateway`, routing without WAF rules |
 
-On the first two ports, GET /deny returns 403, /reply returns 429 with the body slow,
-/watch reaches the application and /trap goes to the isolated honeypot.
-On port 18082, /deny reaches the application. Both mocks return only their own name.
-The fixture starts a Redis-compatible store. Its sample policy has no rate limits and the process file does not enable synchronization.
-The all role runs the file compiler and proxy in one process. No admin API is exposed.
+The service `accounts` creates `editor`, `approver` and `viewer` with random
+passwords on the first start and prints them. Nobody can approve their own
+change, so you need two of them to change the policy. The
+[testkit](../../testkit/README.md#change-the-policy-in-the-web-ui) has the steps.
 
-The configuration directory is mounted read-only. Edit config/policy.kdl on the host
-to try reload. The proxy checks every second and runs embedded tests before activation.
-Keep the embedded test for /deny valid. On a failed reload, check the active version
-in JSON audit output. Metrics listen only on 127.0.0.1:9090 inside the container.
-The snapshots volume contains the local cache and its private signing key. Keep it private.
+`dev/policy.kdl` becomes part of the image and is published as version 1 on
+the first start. Later changes go through the web UI. To start again from the
+file, run `down -v` and `up --build`.
 
-This profile uses private subnets 172.28.190.0/24 through 172.28.192.0/24.
-If they overlap other Docker networks, adjust both compose.yaml and config/arkgate.kdl.
-Stop the profile while retaining its last known good policy with the following command.
+Both mocks answer with their own name. The store is there for shared rate
+limits, which the process file does not turn on. This profile uses the subnets
+172.28.190.0/24 to 172.28.192.0/24 and 172.28.194.0/24. If they overlap other
+Docker networks, adjust `compose.yaml` and the process files in `dev`.
 
 ```sh
 docker compose --profile dev down
 ```
+
+This keeps the accounts, the policies and the signing key in volumes. `down -v`
+removes them. `dev-smoke.py` runs these steps under another project name and
+removes everything again.
 
 ## Prod profile
 

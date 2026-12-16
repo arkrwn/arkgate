@@ -1,0 +1,11 @@
+state "/state"
+store "/store"
+public-key "/trust/signing.pub"
+// Part of the image, together with the imported OWASP rules.
+files "/policy"
+// Published as version 1 on the first start. Later changes go through the UI.
+initial "/policy/policy.kdl"
+// Every address inside the container. The host publishes the port on loopback.
+bind "0.0.0.0:8443"
+any-address #true
+proxy name="proxy" metrics="172.28.194.2:9090"

@@ -1,6 +1,8 @@
-policy "policy.kdl"
+// The policy that is approved in the web UI.
+managed store="/store" key="/trust/signing.pub"
 state "/state"
-metrics "127.0.0.1:9090"
+// Read by the admin role over the control network, which nothing else joins.
+metrics "172.28.194.2:9090"
 listener bind="172.28.190.2:8080" mode="waf" fixed="app"
 listener bind="172.28.190.2:8081" mode="waf+gateway"
 listener bind="172.28.190.2:8082" mode="gateway"
