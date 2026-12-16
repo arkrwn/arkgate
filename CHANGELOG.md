@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Refusals under overload waited behind the inspection of other requests on the same thread. Small requests on routes with CRS now have their own inspection threads, see [ADR 0027](docs/adr/0027-small-crs-workers.md)
 - A rolling update of the Helm chart lost single requests, because a pod closed its listener before the cluster had stopped sending connections to it. The chart now needs a `terminationGracePeriodSeconds` of at least 30
 - Reloading the page lost the policy draft in the web UI. The draft now stays in the tab until it is proposed, discarded, or its author signs out. The next person in the same tab no longer sees it
 - A short policy text with many children blocks behind `/-` inside each other kept the parser busy without end, also in the policy check of the admin role. One document can now have four such blocks. Found by fuzzing

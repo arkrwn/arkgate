@@ -186,9 +186,8 @@ impl Adapter for Inspection {
             return Ok(Decision::allow(id));
         }
         let fail = route.map_or(FailPolicy::FailClosed, |r| r.on_engine_error);
-        // Past the admission limit a request is answered before its body is
-        // read, so that overload costs as little as possible.
-        let _ticket = match crate::pool::admission().map(|gate| gate.enter()) {
+        // Bound concurrent body reads even when inspection has its own queue.
+        let ticket = match crate::pool::admission().map(|gate| gate.enter()) {
             Some(None) => {
                 if fail != FailPolicy::FailOpen {
                     discard_body(s).await;
@@ -318,13 +317,17 @@ impl Adapter for Inspection {
                 asn,
             },
         };
-        // A large body is inspected on a worker thread, within what is left
-        // of the route's inspection time. A small one costs less than the
-        // hand over and stays here.
+        // Even a bodyless request can run the imported rules over new
+        // query and header values. Keep that work off the I/O thread.
         let large = matches!(view.body, BodyView::Bytes { data, .. } if data.len() >= LARGE_BODY);
+        let crs = route.is_some_and(|r| r.crs.is_some());
         let start = Instant::now();
-        let (result, elapsed) = match crate::pool::shared().filter(|_| large) {
+        let (result, elapsed) = match crate::pool::select(large, crs) {
             Some(pool) => {
+                if !large {
+                    // The small CRS queue takes over admission after buffering.
+                    drop(ticket);
+                }
                 let budget =
                     deadline.map_or(WORKER_BUDGET, |total| total.saturating_sub(began.elapsed()));
                 let owned = Owned::from(&view);
