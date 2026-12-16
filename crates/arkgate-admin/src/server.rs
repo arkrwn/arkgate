@@ -182,6 +182,55 @@ impl ServeHttp for App {
                 .await
                 .unwrap_or_else(|_| respond(500, "text/plain", None, Vec::new()));
         }
+        if self.api.oidc.is_some() && head.method == "GET" {
+            if path == "/" {
+                let (_, kind, text) = PAGES[0];
+                return respond(
+                    200,
+                    kind,
+                    None,
+                    text.replace("<body>", "<body data-oidc>").into_bytes(),
+                );
+            }
+            if matches!(path.as_str(), "/oidc/start" | "/oidc/callback") {
+                let api = self.api.clone();
+                let query = head.uri.query().unwrap_or_default().to_owned();
+                let cookies = head
+                    .headers
+                    .get("cookie")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                let peer = session
+                    .client_addr()
+                    .and_then(|a| a.as_inet())
+                    .map(|a| a.ip().to_canonical());
+                let work = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let (location, cookie) = if path == "/oidc/start" {
+                        api.oidc
+                            .as_ref()
+                            .ok_or("disabled")?
+                            .begin(peer.ok_or("missing peer")?)?
+                    } else {
+                        (
+                            "/".into(),
+                            api.oidc_return(&query, &cookies, peer.ok_or("missing peer")?)?,
+                        )
+                    };
+                    let mut response = respond(303, "text/plain", Some(cookie), Vec::new());
+                    response.headers_mut().insert("location", location.parse()?);
+                    Ok(response)
+                });
+                return work.await.ok().and_then(Result::ok).unwrap_or_else(|| {
+                    respond(
+                        401,
+                        "text/plain",
+                        None,
+                        b"Sign-in failed. Return to the admin page and try again.".to_vec(),
+                    )
+                });
+            }
+        }
         if !path.starts_with("/api/") {
             let page = PAGES.iter().find(|(name, _, _)| *name == path);
             return match (head.method.as_str(), page) {

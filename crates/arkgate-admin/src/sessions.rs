@@ -1,7 +1,11 @@
 //! Browser sessions and the limit on sign-in attempts. Both live in memory,
 //! so a restart signs everybody out.
 
-use crate::{Result, accounts::Account, random_hex};
+use crate::{
+    Result,
+    accounts::{Account, Role},
+    random_hex,
+};
 use openssl::{memcmp, sha::sha256};
 use std::{collections::HashMap, net::IpAddr, sync::Mutex};
 
@@ -14,6 +18,7 @@ const MAX_SESSIONS: usize = 1000;
 struct Session {
     name: String,
     credential: String,
+    roles: Option<Vec<Role>>,
     csrf: String,
     created: u64,
     seen: u64,
@@ -21,7 +26,8 @@ struct Session {
 
 impl Session {
     fn alive(&self, now: u64) -> bool {
-        now < self.seen + IDLE && now < self.created + LIFETIME
+        now < self.seen + IDLE
+            && now < self.created + if self.roles.is_some() { IDLE } else { LIFETIME }
     }
 }
 
@@ -39,11 +45,22 @@ pub struct Started {
 pub struct Current {
     pub name: String,
     pub credential: String,
+    pub roles: Option<Vec<Role>>,
     pub csrf: String,
 }
 
 impl Sessions {
     pub fn start(&self, account: &Account, now: u64) -> Result<Started> {
+        self.create(&account.name, &account.credential, None, now)
+    }
+
+    pub(crate) fn create(
+        &self,
+        name: &str,
+        credential: &str,
+        roles: Option<Vec<Role>>,
+        now: u64,
+    ) -> Result<Started> {
         let (token, csrf) = (random_hex(32)?, random_hex(32)?);
         let mut entries = self.entries.lock().map_err(|_| "session table failed")?;
         entries.retain(|_, s| s.alive(now));
@@ -53,8 +70,9 @@ impl Sessions {
         entries.insert(
             sha256(token.as_bytes()),
             Session {
-                name: account.name.clone(),
-                credential: account.credential.clone(),
+                name: name.into(),
+                roles,
+                credential: credential.into(),
                 csrf: csrf.clone(),
                 created: now,
                 seen: now,
@@ -77,6 +95,7 @@ impl Sessions {
         Some(Current {
             name: session.name.clone(),
             credential: session.credential.clone(),
+            roles: session.roles.clone(),
             csrf: session.csrf.clone(),
         })
     }
@@ -183,6 +202,16 @@ mod tests {
         let second = sessions.start(&account, 1000).unwrap();
         sessions.end(&second.token);
         assert!(sessions.find(&second.token, 1001, true).is_none());
+    }
+
+    #[test]
+    fn oidc_activity_cannot_extend_the_role_grant() {
+        let sessions = Sessions::default();
+        let s = sessions
+            .create("oidc:test", "", Some(vec![Role::Editor]), 10)
+            .unwrap();
+        assert!(sessions.find(&s.token, 10 + IDLE - 1, true).is_some());
+        assert!(sessions.find(&s.token, 10 + IDLE, true).is_none());
     }
 
     #[test]
