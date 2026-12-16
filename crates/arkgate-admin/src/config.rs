@@ -59,7 +59,26 @@ pub struct Tls {
 pub struct Proxy {
     pub name: String,
     /// The metrics listener of the proxy.
-    pub metrics: SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<SocketAddr>,
+    /// In place of `metrics`, a name and port to look up. Each address
+    /// behind the name is a replica.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub find: Option<String>,
+}
+
+impl Proxy {
+    fn is_valid(&self) -> bool {
+        let place = match (&self.metrics, &self.find) {
+            (Some(addr), None) => private(addr.ip()) && addr.port() != 0,
+            (None, Some(service)) => service.rsplit_once(':').is_some_and(|(host, port)| {
+                let part = |c: char| c.is_ascii_alphanumeric() || ".-_".contains(c);
+                !host.is_empty() && host.chars().all(part) && port.parse().is_ok_and(|p: u16| p > 0)
+            }),
+            _ => false,
+        };
+        place && !self.name.trim().is_empty()
+    }
 }
 
 fn kdl_config(text: &str) -> Result<Config> {
@@ -158,11 +177,7 @@ impl Config {
         }
         let mut names = HashSet::new();
         for proxy in &config.proxies {
-            if proxy.name.trim().is_empty()
-                || !names.insert(&proxy.name)
-                || !private(proxy.metrics.ip())
-                || proxy.metrics.port() == 0
-            {
+            if !proxy.is_valid() || !names.insert(&proxy.name) {
                 return Err("invalid or repeated proxy".into());
             }
         }
@@ -185,6 +200,7 @@ name "waf.example.com"
 tls cert="tls.crt" key="tls.key"
 proxy name="a" metrics="127.0.0.1:9090"
 proxy name="b" metrics="127.0.0.1:9091"
+proxy name="pod" find="arkgate-metrics.waf.svc:9090"
 "#;
 
     #[test]
@@ -214,6 +230,11 @@ proxy name="b" metrics="127.0.0.1:9091"
             KDL.replace("store \"store\"", "store \"admin\""),
             KDL.replace("name=\"b\"", "name=\"a\""),
             KDL.replace("127.0.0.1:9091", "192.0.2.1:9091"),
+            KDL.replace("find=", "metrics=\"127.0.0.1:1\" find="),
+            KDL.replace("waf.svc:9090", "waf.svc"),
+            KDL.replace("waf.svc:9090", "waf.svc:0"),
+            KDL.replace("arkgate-metrics", "http://arkgate"),
+            KDL.to_owned() + "proxy name=\"c\"\n",
             KDL.replace(" key=\"tls.key\"", ""),
             KDL.to_owned() + "surprise \"x\"\n",
             KDL.to_owned() + "bind \"127.0.0.1:444\"\n",

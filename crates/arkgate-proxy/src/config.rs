@@ -26,6 +26,10 @@ pub struct Config {
     /// Metrics and recent events, without authentication. A loopback address,
     /// or a private one for an admin role on another host or container.
     pub metrics: SocketAddr,
+    /// Accept an unspecified metrics address. Meant for a pod, whose address
+    /// is not known in advance and whose port a network policy protects.
+    #[serde(default)]
+    pub any_metrics_address: bool,
     pub store: Option<SocketAddr>,
     pub replicas: Option<u32>,
     /// Worker threads of each listener. The default is one per available CPU.
@@ -138,7 +142,9 @@ fn kdl_config(text: &str) -> Result<Config> {
                     return Err("repeated replicas or threads".into());
                 }
             }
-            "store" | "metrics" | "state" | "policy" if fields.len() == 1 => {
+            "store" | "metrics" | "any_metrics_address" | "state" | "policy"
+                if fields.len() == 1 =>
+            {
                 let value = fields.remove("").ok_or("expected positional argument")?;
                 if object.insert(name.to_owned(), value).is_some() {
                     return Err("repeated setting".into());
@@ -212,7 +218,8 @@ impl Config {
         }
         if cfg.listeners.is_empty()
             || cfg.upstreams.is_empty()
-            || !private(cfg.metrics.ip())
+            || !(private(cfg.metrics.ip())
+                || (cfg.any_metrics_address && cfg.metrics.ip().is_unspecified()))
             || cfg.metrics.port() == 0
             || cfg.state.as_os_str().is_empty()
             || cfg
@@ -374,6 +381,8 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
 
     #[test]
     fn invalid_settings_are_rejected() {
+        let pod = KDL.replace("127.0.0.1:9000", "0.0.0.0:9000") + "any_metrics_address #true\n";
+        assert!(Config::parse(Format::Kdl, &pod).is_ok());
         let valid = remote("https://admin:443", "ca=\"c\" token=\"t\"");
         assert!(Config::parse(Format::Kdl, &valid).is_ok());
         let inside = KDL.replace("127.0.0.1:9000", "172.28.193.2:9000");
@@ -387,6 +396,7 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
             KDL.replace("fixed=", "fixed=\"app\" fixed="),
             KDL.replace("127.0.0.1:9000", "0.0.0.0:9000"),
             KDL.replace("127.0.0.1:9000", "192.0.2.1:9000"),
+            KDL.replace("127.0.0.1:9000", "192.0.2.1:9000") + "any_metrics_address #true\n",
             KDL.replace("policy \"policy.kdl\"\n", ""),
             format!("{KDL}managed store=\"store\" key=\"signing.pub\"\n"),
             KDL.replace("policy \"policy.kdl\"", "managed store=\"store\""),
