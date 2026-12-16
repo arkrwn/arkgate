@@ -38,7 +38,7 @@ Arkgate contains no code of these projects.
 | [kdl](https://github.com/kdl-org/kdl-rs) | Apache-2.0 | Policies and process files in KDL |
 | [lru](https://github.com/jeromefroe/lru-rs) | MIT | Bounded rate limit counters |
 | [maxminddb](https://github.com/oschwald/maxminddb-rust) | ISC | Country lookup |
-| [openssl](https://github.com/rust-openssl/rust-openssl) | Apache-2.0 | TLS, signatures and password hashes through the [OpenSSL](https://github.com/openssl/openssl) of the system |
+| [openssl](https://github.com/rust-openssl/rust-openssl) | Apache-2.0 | TLS, signatures and password hashes through [OpenSSL](https://github.com/openssl/openssl), which is built into the binary under Apache-2.0 |
 | [prometheus](https://github.com/tikv/rust-prometheus) | Apache-2.0 | Metrics |
 | [redis](https://github.com/redis-rs/redis-rs) | BSD-3-Clause | Rate limits shared between proxies |
 | [regex and regex-automata](https://github.com/rust-lang/regex) | MIT or Apache-2.0 | Regular expressions in linear time |

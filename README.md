@@ -134,8 +134,9 @@ To go back, open version 1 under Policy and choose Propose this version again.
 ### Install a release
 
 The [releases](https://github.com/arkrwn/arkgate/releases) have a binary for
-Linux on `amd64` and `arm64`. It needs glibc 2.35 and OpenSSL 3, which Debian
-12, Ubuntu 22.04 and later versions have.
+Linux on `amd64` and `arm64`. It needs glibc 2.34 or later, which
+Debian 12, Ubuntu 22.04, Rocky Linux 9, Amazon Linux 2023 and Fedora have.
+Alpine has musl in place of glibc, so use the image there.
 
 ```sh
 VERSION=0.1.0-rc.1
