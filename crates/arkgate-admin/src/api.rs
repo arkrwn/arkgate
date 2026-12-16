@@ -1,0 +1,689 @@
+//! The admin API. This module knows nothing about sockets: it maps one
+//! request to one reply, on a thread that may block.
+
+use crate::{
+    Result,
+    accounts::{Account, Accounts, Role},
+    config::Config,
+    fleet::Fleet,
+    journal::Journal,
+    now,
+    policies::{Actor, Policies, Refusal},
+    sessions::{Attempts, Sessions, same},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    net::IpAddr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+pub const COOKIE: &str = "__Host-arkgate";
+
+/// Password checks at one time. Each one takes 64 MiB and a fifth of a second.
+const MAX_SIGN_INS: usize = 4;
+
+/// The parts of an HTTP request that the API looks at.
+#[derive(Clone, Debug, Default)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub peer: Option<IpAddr>,
+    pub host: String,
+    pub origin: Option<String>,
+    pub content_type: String,
+    pub cookie: String,
+    pub csrf: String,
+    /// The page refreshes itself and nobody touched it.
+    pub background: bool,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub struct Reply {
+    pub status: u16,
+    pub body: Value,
+    pub cookie: Option<String>,
+}
+
+impl Reply {
+    fn new(status: u16, body: Value) -> Self {
+        Self {
+            status,
+            body,
+            cookie: None,
+        }
+    }
+    pub fn error(status: u16, message: &str) -> Self {
+        Self::new(status, json!({ "error": message }))
+    }
+}
+
+impl From<Refusal> for Reply {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Invalid(problems) => Self::new(
+                422,
+                json!({ "error": "The policy is not valid.", "problems": problems }),
+            ),
+            Refusal::Conflict(message) => Self::error(409, message),
+            Refusal::Forbidden(message) => Self::error(403, message),
+            Refusal::Missing => Self::error(404, "Not found."),
+            Refusal::Failed(error) => {
+                eprintln!("admin: {error}");
+                Self::error(
+                    500,
+                    "The request failed. The log of the admin role says why.",
+                )
+            }
+        }
+    }
+}
+
+type Answer = std::result::Result<Reply, Reply>;
+
+fn failed(error: impl std::fmt::Display) -> Reply {
+    Refusal::Failed(error.to_string().into()).into()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignIn {
+    name: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Check {
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Propose {
+    base: u64,
+    summary: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Decision {
+    #[serde(default)]
+    note: String,
+}
+
+pub struct Api {
+    accounts: Accounts,
+    sessions: Sessions,
+    attempts: Attempts,
+    journal: Journal,
+    policies: Policies,
+    fleet: Fleet,
+    sign_ins: AtomicUsize,
+}
+
+/// The signed-in person behind a request.
+struct Caller<'a> {
+    account: Account,
+    peer: IpAddr,
+    token: &'a str,
+    csrf: String,
+}
+
+impl Caller<'_> {
+    fn needs(&self, role: Role, message: &str) -> std::result::Result<(), Reply> {
+        if self.account.has(role) {
+            Ok(())
+        } else {
+            Err(Reply::error(403, message))
+        }
+    }
+    fn actor(&self) -> Actor<'_> {
+        Actor {
+            name: &self.account.name,
+            peer: self.peer,
+        }
+    }
+}
+
+fn body<T: DeserializeOwned>(request: &Request) -> std::result::Result<T, Reply> {
+    if request.content_type.split(';').next().map(str::trim) != Some("application/json") {
+        return Err(Reply::error(415, "Send application/json."));
+    }
+    // The parser's message may quote the input, which may be a password.
+    serde_json::from_slice(&request.body)
+        .map_err(|_| Reply::error(400, "The request body has an unexpected form."))
+}
+
+fn token(cookies: &str) -> Option<&str> {
+    let mut pairs = cookies.split(';').filter_map(|c| c.trim().split_once('='));
+    pairs.find(|(name, _)| *name == COOKIE).map(|(_, v)| v)
+}
+
+impl Api {
+    pub fn open(config: &Config, fleet: Fleet) -> Result<Self> {
+        std::fs::create_dir_all(&config.state)?;
+        let journal = Journal::open(&config.state)?;
+        Ok(Self {
+            accounts: Accounts::open(&config.state),
+            sessions: Sessions::default(),
+            attempts: Attempts::default(),
+            policies: Policies::open(config, &journal)?,
+            journal,
+            fleet,
+            sign_ins: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn has_accounts(&self) -> Result<bool> {
+        Ok(!self.accounts.list()?.is_empty())
+    }
+
+    pub fn handle(&self, request: &Request) -> Reply {
+        self.route(request).unwrap_or_else(|refused| refused)
+    }
+
+    fn route(&self, request: &Request) -> Answer {
+        let Some(peer) = request.peer else {
+            return Err(Reply::error(400, "The client address is not known."));
+        };
+        let writes = request.method != "GET";
+        // A page of another site cannot make a browser send this header
+        // with our name in it.
+        if writes && request.origin.as_deref() != Some(&format!("https://{}", request.host)) {
+            return Err(Reply::error(403, "The request came from another site."));
+        }
+        let path = request.path.as_str();
+        if (request.method.as_str(), path) == ("POST", "/api/v1/session") {
+            return self.sign_in(request, peer);
+        }
+        // Everything below needs a session, also a path that does not exist.
+        let caller = self.caller(request, peer)?;
+        if writes && !same(&request.csrf, &caller.csrf) {
+            return Err(Reply::error(403, "The request token is missing or old."));
+        }
+        let rest = path.strip_prefix("/api/v1/").unwrap_or("");
+        let parts: Vec<&str> = rest.split('/').collect();
+        match (request.method.as_str(), parts.as_slice()) {
+            ("GET", ["session"]) => {
+                Ok(Reply::new(200, self.session(&caller.account, &caller.csrf)))
+            }
+            ("DELETE", ["session"]) => {
+                self.sessions.end(caller.token);
+                let name = &caller.account.name;
+                let logged = self.journal.write(name, Some(peer), "sign-out", "", "");
+                logged.map_err(failed)?;
+                let mut reply = Reply::new(200, json!({}));
+                reply.cookie = Some(cookie("", 0));
+                Ok(reply)
+            }
+            ("GET", ["overview"]) => {
+                let mut view = serde_json::to_value(self.fleet.overview(now())).map_err(failed)?;
+                let active = self.policies.versions(1);
+                view["active"] = json!(active.first());
+                let waiting = self.policies.proposals(0);
+                view["waiting"] = json!(waiting);
+                Ok(Reply::new(200, view))
+            }
+            ("GET", ["events"]) => Ok(Reply::new(200, json!({ "events": self.fleet.events() }))),
+            ("GET", ["policy"]) => {
+                let version = self.policies.active()?;
+                let model = self.policies.check(&version.text).map(|c| c.policy).ok();
+                Ok(Reply::new(
+                    200,
+                    json!({ "version": version, "model": model }),
+                ))
+            }
+            ("POST", ["policy", "check"]) => {
+                caller.needs(Role::Editor, "Only an editor can check a policy.")?;
+                let checked = self.policies.check(&body::<Check>(request)?.text)?;
+                Ok(Reply::new(
+                    200,
+                    json!({ "hash": checked.hash, "model": checked.policy }),
+                ))
+            }
+            ("GET", ["versions"]) => Ok(Reply::new(
+                200,
+                json!({ "versions": self.policies.versions(200) }),
+            )),
+            ("GET", ["versions", number]) => {
+                let version = self.policies.version(id(number)?)?;
+                Ok(Reply::new(200, json!({ "version": version })))
+            }
+            ("GET", ["proposals"]) => Ok(Reply::new(
+                200,
+                json!({ "proposals": self.policies.proposals(100) }),
+            )),
+            ("POST", ["proposals"]) => {
+                caller.needs(Role::Editor, "Only an editor can propose a change.")?;
+                let Propose {
+                    base,
+                    summary,
+                    text,
+                } = body(request)?;
+                let actor = caller.actor();
+                let proposal =
+                    self.policies
+                        .propose(actor, base, &summary, &text, &self.journal)?;
+                Ok(Reply::new(201, json!({ "proposal": proposal })))
+            }
+            ("GET", ["proposals", number]) => {
+                let proposal = self.policies.proposal(id(number)?)?;
+                let base = self.policies.version(proposal.base)?;
+                Ok(Reply::new(
+                    200,
+                    json!({ "proposal": proposal, "base": base }),
+                ))
+            }
+            ("POST", ["proposals", number, "approve"]) => {
+                caller.needs(Role::Approver, "Only an approver can approve a change.")?;
+                let note = body::<Decision>(request)?.note;
+                let actor = caller.actor();
+                let sequence = self
+                    .policies
+                    .approve(actor, id(number)?, &note, &self.journal)?;
+                Ok(Reply::new(200, json!({ "sequence": sequence })))
+            }
+            ("POST", ["proposals", number, "reject"]) => {
+                caller.needs(Role::Approver, "Only an approver can reject a change.")?;
+                let note = body::<Decision>(request)?.note;
+                self.policies
+                    .reject(caller.actor(), id(number)?, &note, &self.journal)?;
+                Ok(Reply::new(200, json!({})))
+            }
+            ("POST", ["proposals", number, "withdraw"]) => {
+                self.policies
+                    .withdraw(caller.actor(), id(number)?, &self.journal)?;
+                Ok(Reply::new(200, json!({})))
+            }
+            ("GET", ["audit"]) => {
+                let entries = self.journal.latest(200).map_err(failed)?;
+                Ok(Reply::new(200, json!({ "entries": entries })))
+            }
+            _ => Err(Reply::error(404, "Not found.")),
+        }
+    }
+
+    fn session(&self, account: &Account, csrf: &str) -> Value {
+        json!({ "name": account.name, "roles": account.roles, "csrf": csrf })
+    }
+
+    fn caller<'a>(
+        &self,
+        request: &'a Request,
+        peer: IpAddr,
+    ) -> std::result::Result<Caller<'a>, Reply> {
+        let refused = || Reply::error(401, "Sign in first.");
+        let token = token(&request.cookie).ok_or_else(refused)?;
+        let session = self.sessions.find(token, now(), !request.background);
+        let session = session.ok_or_else(refused)?;
+        // Read every time, so that a removed account or a changed role or
+        // password counts from the next request on.
+        let account = self.accounts.find(&session.name).map_err(failed)?;
+        let account = account.filter(|a| a.credential == session.credential);
+        Ok(Caller {
+            account: account.ok_or_else(refused)?,
+            peer,
+            token,
+            csrf: session.csrf,
+        })
+    }
+
+    fn sign_in(&self, request: &Request, peer: IpAddr) -> Answer {
+        let SignIn { name, password } = body(request)?;
+        if name.len() > 64 {
+            return Err(Reply::error(401, "The name or the password is wrong."));
+        }
+        let wait = self.attempts.wait(&name, peer, now());
+        if wait > 0 {
+            return Err(Reply::error(
+                429,
+                &format!("Too many attempts. Try again in {wait} seconds."),
+            ));
+        }
+        let busy = self.sign_ins.fetch_add(1, Ordering::Relaxed) >= MAX_SIGN_INS;
+        let account = if busy {
+            None
+        } else {
+            Some(self.accounts.verify(&name, &password))
+        };
+        self.sign_ins.fetch_sub(1, Ordering::Relaxed);
+        let Some(account) = account else {
+            return Err(Reply::error(503, "Busy. Try again in a moment."));
+        };
+        let Some(account) = account.map_err(failed)? else {
+            self.attempts.failed(&name, peer, now());
+            // People type passwords into the name field. Only a name that
+            // exists goes into the log.
+            let known = self.accounts.find(&name).map_err(failed)?.is_some();
+            let who = if known { name.as_str() } else { "unknown" };
+            let logged = self
+                .journal
+                .write(who, Some(peer), "sign-in-failed", "", "");
+            logged.map_err(failed)?;
+            return Err(Reply::error(401, "The name or the password is wrong."));
+        };
+        self.attempts.succeeded(&name, peer);
+        let logged = self.journal.write(&name, Some(peer), "sign-in", "", "");
+        logged.map_err(failed)?;
+        let started = self.sessions.start(&account, now()).map_err(failed)?;
+        let mut reply = Reply::new(200, self.session(&account, &started.csrf));
+        reply.cookie = Some(cookie(&started.token, 12 * 60 * 60));
+        Ok(reply)
+    }
+}
+
+fn cookie(token: &str, seconds: u32) -> String {
+    format!("{COOKIE}={token}; Path=/; Max-Age={seconds}; Secure; HttpOnly; SameSite=Strict")
+}
+
+fn id(text: &str) -> std::result::Result<u64, Reply> {
+    text.parse().map_err(|_| Reply::error(404, "Not found."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkgate_config::Format;
+    use arkgate_state::Reader;
+    use std::{fs, path::Path};
+
+    const PASSWORD: &str = "synthetic-password-1";
+    const FIRST: &str = "schema-version 1\nroute \"app\" {\n    match path-prefix=\"/\"\n    upstream \"app\"\n    on-engine-error \"fail-closed\"\n}\n";
+
+    struct Admin {
+        dir: tempfile::TempDir,
+        api: Api,
+    }
+
+    struct Person {
+        cookie: String,
+        csrf: String,
+    }
+
+    fn config(dir: &Path) -> Config {
+        let text = "state \"admin\"\nstore \"store\"\nfiles \"files\"\ninitial \"policy.kdl\"\nbind \"127.0.0.1:443\"\n";
+        fs::write(dir.join("admin.kdl"), text).unwrap();
+        Config::load(&dir.join("admin.kdl")).unwrap()
+    }
+
+    fn admin() -> Admin {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("policy.kdl"), FIRST).unwrap();
+        fs::create_dir(dir.path().join("files")).unwrap();
+        let api = Api::open(&config(dir.path()), Fleet::new(&[])).unwrap();
+        let set = |name, roles: &[Role]| api.accounts.set(name, roles, PASSWORD).unwrap();
+        set("ada", &[Role::Editor, Role::Approver]);
+        set("ben", &[Role::Approver]);
+        set("cleo", &[Role::Viewer]);
+        Admin { dir, api }
+    }
+
+    fn request(method: &str, path: &str, body: Value) -> Request {
+        Request {
+            method: method.into(),
+            path: format!("/api/v1/{path}"),
+            peer: Some("127.0.0.1".parse().unwrap()),
+            host: "localhost".into(),
+            origin: Some("https://localhost".into()),
+            content_type: "application/json".into(),
+            body: serde_json::to_vec(&body).unwrap(),
+            ..Request::default()
+        }
+    }
+
+    impl Admin {
+        fn sign_in(&self, name: &str) -> Person {
+            let body = json!({"name": name, "password": PASSWORD});
+            let reply = self.api.handle(&request("POST", "session", body));
+            assert_eq!(reply.status, 200);
+            let cookie = reply.cookie.unwrap();
+            for flag in ["Secure", "HttpOnly", "SameSite=Strict", "Path=/"] {
+                assert!(cookie.contains(flag));
+            }
+            Person {
+                cookie: cookie.split(';').next().unwrap().into(),
+                csrf: reply.body["csrf"].as_str().unwrap().into(),
+            }
+        }
+        fn send(&self, who: &Person, method: &str, path: &str, body: Value) -> Reply {
+            let mut request = request(method, path, body);
+            request.cookie = who.cookie.clone();
+            request.csrf = who.csrf.clone();
+            self.api.handle(&request)
+        }
+        fn propose(&self, who: &Person, base: u64, text: &str) -> Reply {
+            let body = json!({"base": base, "summary": "Change", "text": text});
+            self.send(who, "POST", "proposals", body)
+        }
+        fn published(&self) -> arkgate_state::Release {
+            let at = |name: &str| self.dir.path().join(name);
+            let reader = Reader::open(&at("store"), &at("admin/signing.pub")).unwrap();
+            reader.read().unwrap()
+        }
+    }
+
+    const ENDPOINTS: [(&str, &str); 15] = [
+        ("GET", "session"),
+        ("DELETE", "session"),
+        ("GET", "overview"),
+        ("GET", "events"),
+        ("GET", "policy"),
+        ("POST", "policy/check"),
+        ("GET", "versions"),
+        ("GET", "versions/1"),
+        ("GET", "proposals"),
+        ("POST", "proposals"),
+        ("GET", "proposals/1"),
+        ("POST", "proposals/1/approve"),
+        ("POST", "proposals/1/reject"),
+        ("POST", "proposals/1/withdraw"),
+        ("GET", "audit"),
+    ];
+
+    #[test]
+    fn every_endpoint_needs_a_session_and_every_write_its_token() {
+        let admin = admin();
+        let ada = admin.sign_in("ada");
+        for (method, path) in ENDPOINTS.into_iter().chain([("GET", "no-such-thing")]) {
+            let mut plain = request(method, path, json!({}));
+            assert_eq!(admin.api.handle(&plain).status, 401, "{method} {path}");
+            plain.cookie = format!("{COOKIE}={}", "0".repeat(64));
+            assert_eq!(admin.api.handle(&plain).status, 401, "{method} {path}");
+            if method != "GET" {
+                plain.cookie = ada.cookie.clone();
+                assert_eq!(admin.api.handle(&plain).status, 403, "{method} {path}");
+                plain.csrf = ada.csrf.clone();
+                for origin in [None, Some("https://example.com"), Some("http://localhost")] {
+                    plain.origin = origin.map(str::to_owned);
+                    assert_eq!(admin.api.handle(&plain).status, 403, "{method} {path}");
+                }
+            }
+        }
+        // None of these attempts ended the session.
+        assert_eq!(admin.send(&ada, "GET", "session", json!({})).status, 200);
+        assert_eq!(admin.send(&ada, "DELETE", "session", json!({})).status, 200);
+        assert_eq!(admin.send(&ada, "GET", "session", json!({})).status, 401);
+    }
+
+    #[test]
+    fn a_change_needs_a_second_person_and_then_reaches_the_store() {
+        let admin = admin();
+        let (ada, ben) = (admin.sign_in("ada"), admin.sign_in("ben"));
+        assert_eq!(admin.published().sequence, 1);
+        let next = FIRST.replace("fail-closed", "fail-open");
+        let reply = admin.propose(&ada, 1, &next);
+        assert_eq!(reply.status, 201, "{}", reply.body);
+        assert_eq!(reply.body["proposal"]["id"], 1);
+        // Ada is an approver too, and still cannot approve her own change.
+        let approve = |who| admin.send(who, "POST", "proposals/1/approve", json!({"note": "ok"}));
+        assert_eq!(approve(&ada).status, 403);
+        assert_eq!(admin.published().sequence, 1);
+        let reply = approve(&ben);
+        assert_eq!((reply.status, &reply.body["sequence"]), (200, &json!(2)));
+        let published = admin.published();
+        assert_eq!(published.sequence, 2);
+        assert_eq!(approve(&ben).status, 409);
+        let active = admin.send(&ada, "GET", "policy", json!({})).body;
+        assert_eq!(active["version"]["text"], next);
+        assert_eq!(active["version"]["approver"], "ben");
+        assert_eq!(active["version"]["hash"], published.hash);
+        assert_eq!(active["model"]["routes"][0]["id"], "app");
+        let audit = admin.send(&ada, "GET", "audit", json!({})).body;
+        let actions: Vec<_> = audit["entries"].as_array().unwrap().iter().collect();
+        let actions: Vec<_> = actions
+            .iter()
+            .map(|e| e["action"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            actions,
+            ["approve", "propose", "sign-in", "sign-in", "publish"]
+        );
+    }
+
+    #[test]
+    fn roles_limit_what_a_person_can_do() {
+        let admin = admin();
+        let [ada, ben, cleo] = ["ada", "ben", "cleo"].map(|name| admin.sign_in(name));
+        let next = FIRST.replace("fail-closed", "fail-open");
+        for who in [&ben, &cleo] {
+            assert_eq!(admin.propose(who, 1, &next).status, 403);
+            let check = admin.send(who, "POST", "policy/check", json!({"text": next}));
+            assert_eq!(check.status, 403);
+        }
+        assert_eq!(admin.propose(&ada, 1, &next).status, 201);
+        for action in ["approve", "reject", "withdraw"] {
+            let path = format!("proposals/1/{action}");
+            assert_eq!(admin.send(&cleo, "POST", &path, json!({})).status, 403);
+        }
+        for path in [
+            "overview",
+            "events",
+            "policy",
+            "versions",
+            "proposals",
+            "audit",
+        ] {
+            assert_eq!(admin.send(&cleo, "GET", path, json!({})).status, 200);
+        }
+        // A role that is taken away counts for a session that is open.
+        let accounts = &admin.api.accounts;
+        accounts.set("ben", &[], "another-password-2").unwrap();
+        let reply = admin.send(&ben, "POST", "proposals/1/approve", json!({}));
+        assert_eq!(reply.status, 401);
+        accounts.remove("cleo").unwrap();
+        assert_eq!(admin.send(&cleo, "GET", "policy", json!({})).status, 401);
+    }
+
+    #[test]
+    fn old_invalid_and_unchanged_proposals_are_refused() {
+        let admin = admin();
+        let (ada, ben) = (admin.sign_in("ada"), admin.sign_in("ben"));
+        let reply = admin.propose(&ada, 1, "schema-version 1\nroute {\n");
+        assert_eq!(reply.status, 422);
+        assert!(reply.body["problems"][0]["line"].is_u64(), "{}", reply.body);
+        let failing = format!(
+            "{FIRST}test \"t\" {{\n    request method=\"GET\" path=\"/\"\n    expect \"block\"\n}}\n"
+        );
+        assert_eq!(admin.propose(&ada, 1, &failing).status, 422);
+        let outside = FIRST.replace("upstream", "crs \"../admin/signing.pem\"\n    upstream");
+        assert_eq!(admin.propose(&ada, 1, &outside).status, 422);
+        assert_eq!(admin.propose(&ada, 1, FIRST).status, 409);
+        let open = FIRST.replace("fail-closed", "fail-open");
+        let moved = FIRST.replace("path-prefix=\"/\"", "path-prefix=\"/a\"");
+        assert_eq!(admin.propose(&ada, 1, &open).status, 201);
+        assert_eq!(admin.propose(&ada, 1, &moved).status, 201);
+        let act = |id: u64, action: &str| {
+            admin.send(&ben, "POST", &format!("proposals/{id}/{action}"), json!({}))
+        };
+        assert_eq!(act(1, "approve").status, 200);
+        // The second one would undo the first without anybody noticing.
+        assert_eq!(act(2, "approve").status, 409);
+        assert_eq!(act(2, "withdraw").status, 403);
+        assert_eq!(act(2, "reject").status, 200);
+        assert_eq!(act(2, "approve").status, 409);
+        assert_eq!(act(3, "approve").status, 404);
+        assert_eq!(admin.propose(&ada, 1, &moved).status, 409);
+        assert_eq!(admin.published().sequence, 2);
+    }
+
+    #[test]
+    fn a_referenced_file_that_changes_after_the_proposal_stops_it() {
+        let admin = admin();
+        let (ada, ben) = (admin.sign_in("ada"), admin.sign_in("ben"));
+        let schema = admin.dir.path().join("files/body.json");
+        fs::write(&schema, r#"{"type":"object"}"#).unwrap();
+        let next = FIRST.replace(
+            "    on-engine-error",
+            "    body content-type=\"application/json\" {\n        max-bytes 1024\n        max-inspect-time \"5ms\"\n        on-oversize \"block\" status=413\n        on-unparseable \"block\" status=400\n        schema \"body.json\"\n    }\n    on-engine-error",
+        );
+        let reply = admin.propose(&ada, 1, &next);
+        assert_eq!(reply.status, 201, "{}", reply.body);
+        fs::write(&schema, r#"{"type":"array"}"#).unwrap();
+        let reply = admin.send(&ben, "POST", "proposals/1/approve", json!({}));
+        assert_eq!(reply.status, 409);
+        assert_eq!(admin.published().sequence, 1);
+    }
+
+    #[test]
+    fn a_restart_keeps_versions_and_finishes_an_interrupted_approval() {
+        let admin = admin();
+        let (ada, ben) = (admin.sign_in("ada"), admin.sign_in("ben"));
+        let next = FIRST.replace("fail-closed", "fail-open");
+        admin.propose(&ada, 1, &next);
+        let file = admin.dir.path().join("admin/proposals/00000001.json");
+        let pending = fs::read(&file).unwrap();
+        admin.send(&ben, "POST", "proposals/1/approve", json!({}));
+        // As after a crash between the publication and the bookkeeping.
+        fs::write(&file, pending).unwrap();
+        let versions = admin.dir.path().join("admin/versions");
+        let text = fs::read_to_string(versions.join("00000002.json")).unwrap();
+        let lost = text.replace("\"sequence\":2", "\"sequence\":3");
+        fs::write(versions.join("00000003.json"), lost).unwrap();
+        let config = config(admin.dir.path());
+        let again = Api::open(&config, Fleet::new(&[])).unwrap();
+        assert_eq!(again.policies.active_sequence(), 2);
+        assert!(!versions.join("00000003.json").exists());
+        let proposal = again.policies.proposal(1).unwrap();
+        assert_eq!(proposal.decided_by.as_deref(), Some("ben"));
+        assert_eq!(proposal.state, crate::policies::State::Approved);
+        // An empty store next to known versions is a loss, not a first start.
+        fs::remove_dir_all(admin.dir.path().join("store")).unwrap();
+        assert!(Api::open(&config, Fleet::new(&[])).is_err());
+    }
+
+    #[test]
+    fn wrong_passwords_are_logged_without_the_input_and_slowed_down() {
+        let admin = admin();
+        let attempt = |name: &str, password: &str| {
+            let body = json!({"name": name, "password": password});
+            admin.api.handle(&request("POST", "session", body)).status
+        };
+        assert_eq!(attempt("SYNTHETIC_SECRET", "x"), 401);
+        for _ in 0..5 {
+            assert_eq!(attempt("ada", "SYNTHETIC_SECRET"), 401);
+        }
+        assert_eq!(attempt("ada", PASSWORD), 429);
+        assert_eq!(attempt("ben", PASSWORD), 200);
+        let log = fs::read_to_string(admin.dir.path().join("admin/audit.jsonl")).unwrap();
+        assert!(log.contains("sign-in-failed") && !log.contains("SYNTHETIC_SECRET"));
+    }
+
+    #[test]
+    fn the_first_policy_may_be_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = arkgate_config::formats::parse(Format::Kdl, FIRST).unwrap();
+        fs::write(
+            dir.path().join("policy.json"),
+            serde_json::to_vec(&policy).unwrap(),
+        )
+        .unwrap();
+        let mut config = config(dir.path());
+        assert!(Api::open(&config, Fleet::new(&[])).is_err());
+        config.initial = Some(dir.path().join("policy.json"));
+        let api = Api::open(&config, Fleet::new(&[])).unwrap();
+        assert!(api.policies.active().unwrap().text.contains("route"));
+    }
+}

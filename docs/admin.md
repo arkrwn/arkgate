@@ -1,0 +1,115 @@
+# Admin role and web UI
+
+The admin role serves the web UI and the admin API over TLS. It checks
+proposed policies, has a second person approve them, and publishes signed
+snapshots that the proxies follow. Proxies keep running when it is stopped.
+The reasons behind the design are in
+[ADR 0021](adr/0021-managed-policy-distribution.md) and
+[ADR 0022](adr/0022-admin-role.md).
+
+## Try it
+
+```bash
+cargo build --release -p arkgate-cli
+scripts/admin-demo.sh
+```
+
+The script starts the admin role on `https://localhost:9443/`, two proxies
+and a small upstream, all on loopback, and sends synthetic requests. It
+prints the path of a file with random passwords for the accounts `editor`,
+`approver` and `viewer`. Set `ARKGATE_DEMO_PORT` for another port. To start
+over, stop it and delete the directory that it names.
+
+A walk through:
+
+1. Sign in as `editor`, open Policy and choose "Change the policy"
+2. Change the rule `old-client` from `shadow` to `enforce` and propose it
+3. Sign in as `approver`, for example in a private window, open the change
+   and approve it
+4. The overview shows both proxies on version 2, and the events show the
+   requests as blocked
+
+## Process file
+
+```kdl
+state "admin"                 // accounts, versions, keys, audit log
+store "store"                 // signed snapshots, readable by the proxies
+files "policy"                // files that a policy refers to
+initial "policy/policy.kdl"   // published as version 1 when the store is empty
+bind "127.0.0.1:443"
+proxy name="proxy-a" metrics="127.0.0.1:9090"
+proxy name="proxy-b" metrics="127.0.0.1:9091"
+```
+
+Paths are relative to the file. JSON and TOML work as well. Start it with
+`arkgate serve --role admin admin.kdl`.
+
+| Setting | Meaning |
+| --- | --- |
+| `bind` | A loopback or private address |
+| `any-address #true` | Allows `0.0.0.0` or `[::]`, for a container whose port is published on a private address |
+| `name "waf.example.com"` | An extra name or address in the self-signed certificate. Can be repeated |
+| `tls cert="..." key="..."` | Your own certificate chain and key in PEM form |
+| `proxy` | A proxy whose status the dashboard shows. Only its metrics listener is read |
+
+Ports below 1024 need a privilege on most systems. On Linux give the
+process `CAP_NET_BIND_SERVICE`. macOS does not let a normal user bind
+`127.0.0.1:443`, so use another port there for tests.
+
+A proxy follows the admin role with this line in its process file, in place
+of `policy`:
+
+```kdl
+managed store="store" key="admin/signing.pub"
+```
+
+Keep `state` private to the admin role. It holds the signing key. Give the
+proxies a copy of `signing.pub` and read access to `store`.
+
+## Certificate
+
+Without `tls` the first start creates a self-signed certificate in
+`state/tls` that is valid for 397 days. A start within 30 days of its end
+creates a new one. The process prints the SHA-256 fingerprint, so that you
+can compare it with what the browser shows. With `tls` only the supplied
+files are used, and the start fails if the key does not belong to the
+certificate. A new certificate needs a restart.
+
+## Accounts
+
+Accounts are managed on the host. The password is one line on standard
+input with at least 12 characters.
+
+```bash
+arkgate account admin.kdl set ada --role editor < password-file
+arkgate account admin.kdl set ben --role approver < password-file
+arkgate account admin.kdl list
+arkgate account admin.kdl remove ada
+```
+
+`set` on an existing name replaces its password and roles and ends its
+sessions.
+
+| Role | Can do |
+| --- | --- |
+| `viewer` | Read everything in the UI |
+| `editor` | Also check a policy and propose a change |
+| `approver` | Also approve or reject a change of somebody else |
+
+A session ends after 30 minutes without use and after 12 hours in any case.
+After five wrong passwords for a name from one address there is a pause
+that grows up to 15 minutes.
+
+## Audit log
+
+Sign-ins, proposals and decisions are lines in `state/audit.jsonl`. An
+action that cannot be logged does not happen. The file is never rotated by
+the process.
+
+## Not there yet
+
+- OIDC sign-in
+- The admin role in Compose and in the Helm chart
+- More than one admin process for the same state
+- Proxy metrics listen on loopback only, so the dashboard sees proxies on
+  the same host or in the same network namespace

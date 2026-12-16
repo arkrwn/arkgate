@@ -8,7 +8,8 @@ fn binary() -> Command {
 fn serve_requires_a_process_file_and_known_role() {
     for args in [
         vec!["serve"],
-        vec!["serve", "--role", "admin", "unused.kdl"],
+        vec!["serve", "--role", "admin", "missing.kdl"],
+        vec!["serve", "--role", "other", "unused.kdl"],
     ] {
         assert_eq!(binary().args(args).output().unwrap().status.code(), Some(2));
     }

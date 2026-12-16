@@ -1,0 +1,200 @@
+//! The TLS listener in front of the API and the web UI.
+
+use crate::{
+    Result,
+    api::{Api, Reply, Request},
+    config::Config,
+    fleet::Fleet,
+    tls,
+};
+use pingora::{
+    apps::http_app::ServeHttp,
+    listeners::tls::TlsSettings,
+    protocols::http::ServerSession,
+    server::{Server, configuration::ServerConf},
+    services::listening::Service,
+};
+use std::{sync::Arc, time::Duration};
+
+/// A policy of the largest size, with every character escaped in JSON.
+const MAX_BODY: usize = 2 * crate::policies::MAX_TEXT + 4096;
+const READ_TIME: Duration = Duration::from_secs(15);
+
+/// The files of the web UI are part of the binary.
+const PAGES: [(&str, &str, &str); 5] = [
+    (
+        "/",
+        "text/html; charset=utf-8",
+        include_str!("../ui/index.html"),
+    ),
+    (
+        "/app.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/app.js"),
+    ),
+    (
+        "/views.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/views.js"),
+    ),
+    (
+        "/style.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/style.css"),
+    ),
+    ("/mark.svg", "image/svg+xml", include_str!("../ui/mark.svg")),
+];
+
+const HEADERS: [(&str, &str); 7] = [
+    (
+        "content-security-policy",
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    ),
+    ("x-content-type-options", "nosniff"),
+    ("x-frame-options", "DENY"),
+    ("referrer-policy", "no-referrer"),
+    ("cross-origin-opener-policy", "same-origin"),
+    ("cross-origin-resource-policy", "same-origin"),
+    ("cache-control", "no-store"),
+];
+
+struct App(Arc<Api>);
+
+fn respond(
+    status: u16,
+    kind: &str,
+    cookie: Option<String>,
+    body: Vec<u8>,
+) -> http::Response<Vec<u8>> {
+    let mut response = http::Response::builder()
+        .status(status)
+        .header("content-type", kind)
+        .header("content-length", body.len());
+    for (name, value) in HEADERS {
+        response = response.header(name, value);
+    }
+    if let Some(cookie) = cookie {
+        response = response.header("set-cookie", cookie);
+    }
+    response.body(body).expect("valid response headers")
+}
+
+fn send(reply: Reply) -> http::Response<Vec<u8>> {
+    let body = reply.body.to_string().into_bytes();
+    respond(reply.status, "application/json", reply.cookie, body)
+}
+
+async fn read_body(session: &mut ServerSession) -> std::result::Result<Vec<u8>, Reply> {
+    let mut body = Vec::new();
+    let read = async {
+        while let Ok(Some(chunk)) = session.read_request_body().await {
+            if body.len() + chunk.len() > MAX_BODY {
+                return Err(Reply::error(413, "The request is too large."));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(READ_TIME, read).await {
+        Ok(result) => result.map(|()| body),
+        Err(_) => Err(Reply::error(408, "The request took too long to arrive.")),
+    }
+}
+
+#[async_trait::async_trait]
+impl ServeHttp for App {
+    async fn response(&self, session: &mut ServerSession) -> http::Response<Vec<u8>> {
+        let head = session.req_header();
+        let path = head.uri.path().to_owned();
+        if !path.starts_with("/api/") {
+            let page = PAGES.iter().find(|(name, _, _)| *name == path);
+            return match (head.method.as_str(), page) {
+                ("GET", Some((_, kind, text))) => respond(200, kind, None, text.as_bytes().into()),
+                _ => respond(404, "text/plain", None, b"Not found.\n".into()),
+            };
+        }
+        let text = |name: &str| {
+            let value = head.headers.get(name).and_then(|v| v.to_str().ok());
+            value.unwrap_or("").to_owned()
+        };
+        let mut request = Request {
+            method: head.method.as_str().into(),
+            path,
+            peer: None,
+            host: text("host"),
+            origin: head.headers.contains_key("origin").then(|| text("origin")),
+            content_type: text("content-type"),
+            cookie: text("cookie"),
+            csrf: text("x-arkgate-token"),
+            background: head.headers.contains_key("x-arkgate-background"),
+            body: Vec::new(),
+        };
+        let peer = session.client_addr().and_then(|a| a.as_inet());
+        request.peer = peer.map(|a| a.ip().to_canonical());
+        request.body = match read_body(session).await {
+            Ok(body) => body,
+            Err(reply) => {
+                session.set_keepalive(None);
+                return send(reply);
+            }
+        };
+        let api = self.0.clone();
+        // Passwords and policies take time on the CPU and files on the disk.
+        let work = tokio::task::spawn_blocking(move || api.handle(&request));
+        send(work.await.unwrap_or_else(|_| {
+            Reply::error(
+                500,
+                "The request failed. The log of the admin role says why.",
+            )
+        }))
+    }
+}
+
+pub fn serve(config: Config) -> Result<()> {
+    // The server would retry a busy address without a word.
+    drop(
+        std::net::TcpListener::bind(config.bind)
+            .map_err(|error| format!("cannot listen on {}: {error}", config.bind))?,
+    );
+    // Two processes with the same state would overwrite each other's versions.
+    // The lock ends with the process, also after a crash.
+    std::fs::create_dir_all(&config.state)?;
+    let lock = std::fs::File::create(config.state.join("lock"))?;
+    lock.try_lock()
+        .map_err(|_| "another admin process uses this state directory")?;
+    let certificate = tls::certificate(&config)?;
+    let fleet = Fleet::new(&config.proxies);
+    let api = Api::open(&config, fleet.clone())?;
+    let settings = TlsSettings::intermediate(
+        certificate.cert.to_str().ok_or("invalid TLS path")?,
+        certificate.key.to_str().ok_or("invalid TLS path")?,
+    )?;
+    settings.check_private_key()?;
+    fleet.watch(config.proxies.clone())?;
+    let kind = if certificate.self_signed {
+        "self-signed"
+    } else {
+        "supplied"
+    };
+    eprintln!("admin: https://{}/", config.bind);
+    eprintln!(
+        "admin: {kind} certificate, SHA-256 {}",
+        certificate.fingerprint
+    );
+    if !api.has_accounts()? {
+        eprintln!("admin: no accounts yet, create them with `arkgate account set`");
+    }
+    let conf = ServerConf {
+        threads: 2,
+        // No request here runs for long, so a stop need not wait for one.
+        grace_period_seconds: Some(0),
+        graceful_shutdown_timeout_seconds: Some(5),
+        ..Default::default()
+    };
+    let mut server = Server::new_with_opt_and_conf(None, conf);
+    server.bootstrap();
+    let mut service = Service::new("admin".into(), App(Arc::new(api)));
+    service.add_tls_with_settings(&config.bind.to_string(), None, settings);
+    server.add_service(service);
+    server.run_forever()
+}

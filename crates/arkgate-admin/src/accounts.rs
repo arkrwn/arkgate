@@ -1,0 +1,220 @@
+//! Local accounts. They are managed on the host with `arkgate account`, so
+//! the network has no way to create one or to change a role.
+
+use crate::{Result, hex, now, random_hex, unhex};
+use arkgate_state::file;
+use openssl::{memcmp, pkcs5::scrypt};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+pub const MIN_PASSWORD: usize = 12;
+const MAX_PASSWORD: usize = 256;
+
+/// Every account can read. The roles add to that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer,
+    /// Proposes changes.
+    Editor,
+    /// Approves or rejects the changes of somebody else.
+    Approver,
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Viewer => "viewer",
+            Self::Editor => "editor",
+            Self::Approver => "approver",
+        })
+    }
+}
+
+impl std::str::FromStr for Role {
+    type Err = String;
+    fn from_str(text: &str) -> std::result::Result<Self, String> {
+        match text {
+            "viewer" => Ok(Self::Viewer),
+            "editor" => Ok(Self::Editor),
+            "approver" => Ok(Self::Approver),
+            _ => Err("use viewer, editor or approver".into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hashed {
+    n: u64,
+    r: u64,
+    p: u64,
+    salt: String,
+    hash: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Account {
+    pub name: String,
+    pub roles: Vec<Role>,
+    /// Changes with the password, and ends the sessions of the old one.
+    pub credential: String,
+    pub changed: u64,
+    password: Hashed,
+}
+
+impl Account {
+    pub fn has(&self, role: Role) -> bool {
+        role == Role::Viewer || self.roles.contains(&role)
+    }
+}
+
+fn derive(password: &str, salt: &[u8], (n, r, p): (u64, u64, u64)) -> Result<[u8; 32]> {
+    let mut key = [0; 32];
+    scrypt(password.as_bytes(), salt, n, r, p, 256 << 20, &mut key)?;
+    Ok(key)
+}
+
+/// 64 MiB per attempt, one of the settings that OWASP lists for scrypt.
+const COST: (u64, u64, u64) = (1 << 16, 8, 2);
+
+pub struct Accounts {
+    path: PathBuf,
+}
+
+impl Accounts {
+    pub fn open(state: &Path) -> Self {
+        Self {
+            path: state.join("accounts.json"),
+        }
+    }
+
+    pub fn list(&self) -> Result<Vec<Account>> {
+        match fs::read(&self.path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn find(&self, name: &str) -> Result<Option<Account>> {
+        Ok(self.list()?.into_iter().find(|a| a.name == name))
+    }
+
+    /// Creates an account, or replaces the password and roles of one.
+    pub fn set(&self, name: &str, roles: &[Role], password: &str) -> Result<()> {
+        let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || ".-_".contains(c);
+        if name.is_empty() || name.len() > 64 || !name.chars().all(allowed) {
+            return Err("a name uses a-z, 0-9, dot, dash and underscore, at most 64".into());
+        }
+        if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&password.len()) {
+            return Err(format!("a password has {MIN_PASSWORD} to {MAX_PASSWORD} bytes").into());
+        }
+        let salt = random_hex(16)?;
+        let hash = derive(password, &unhex(&salt).ok_or("invalid salt")?, COST)?;
+        let mut accounts = self.list()?;
+        accounts.retain(|a| a.name != name);
+        accounts.push(Account {
+            name: name.into(),
+            roles: roles.to_vec(),
+            credential: random_hex(16)?,
+            changed: now(),
+            password: Hashed {
+                n: COST.0,
+                r: COST.1,
+                p: COST.2,
+                salt,
+                hash: hex(&hash),
+            },
+        });
+        accounts.sort_by(|a, b| a.name.cmp(&b.name));
+        self.save(&accounts)
+    }
+
+    pub fn remove(&self, name: &str) -> Result<bool> {
+        let mut accounts = self.list()?;
+        let before = accounts.len();
+        accounts.retain(|a| a.name != name);
+        self.save(&accounts)?;
+        Ok(accounts.len() < before)
+    }
+
+    fn save(&self, accounts: &[Account]) -> Result<()> {
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(file::replace(
+            &self.path,
+            &serde_json::to_vec_pretty(accounts)?,
+            0o600,
+        )?)
+    }
+
+    /// Returns the account when the password is right. An unknown name costs
+    /// the same work as a known one.
+    pub fn verify(&self, name: &str, password: &str) -> Result<Option<Account>> {
+        let account = self.find(name)?;
+        let password = if password.len() > MAX_PASSWORD {
+            ""
+        } else {
+            password
+        };
+        let Some(account) = account else {
+            derive(password, &[0; 16], COST)?;
+            return Ok(None);
+        };
+        let stored = &account.password;
+        let salt = unhex(&stored.salt).ok_or("invalid account file")?;
+        let expected = unhex(&stored.hash).ok_or("invalid account file")?;
+        let found = derive(password, &salt, (stored.n, stored.r, stored.p))?;
+        let right = expected.len() == found.len() && memcmp::eq(&expected, &found);
+        Ok(right.then_some(account))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwords_are_hashed_and_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::open(&dir.path().join("admin"));
+        assert!(accounts.list().unwrap().is_empty());
+        let password = "synthetic-password-1";
+        accounts.set("ada", &[Role::Editor], password).unwrap();
+        accounts.set("ben", &[Role::Approver], password).unwrap();
+        let text = fs::read_to_string(dir.path().join("admin/accounts.json")).unwrap();
+        assert!(!text.contains(password));
+        let list = accounts.list().unwrap();
+        assert_ne!(list[0].password.hash, list[1].password.hash);
+        let ada = accounts.verify("ada", password).unwrap().unwrap();
+        assert!(ada.has(Role::Viewer) && ada.has(Role::Editor) && !ada.has(Role::Approver));
+        assert!(accounts.verify("ada", "wrong").unwrap().is_none());
+        assert!(accounts.verify("eve", password).unwrap().is_none());
+        assert!(accounts.remove("ada").unwrap());
+        assert!(!accounts.remove("ada").unwrap());
+        assert!(accounts.verify("ada", password).unwrap().is_none());
+    }
+
+    #[test]
+    fn weak_passwords_and_odd_names_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::open(dir.path());
+        let password = "synthetic-password-1";
+        for (name, password) in [
+            ("", password),
+            ("Ada", password),
+            ("a b", password),
+            ("<b>", password),
+            ("ada", "short"),
+        ] {
+            assert!(accounts.set(name, &[], password).is_err());
+        }
+    }
+}
