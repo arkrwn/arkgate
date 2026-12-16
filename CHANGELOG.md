@@ -10,6 +10,7 @@ No release yet.
 
 ### Fixed
 
+- A `Connection` header that names another field of the request, or one that Arkgate adds, is refused. The next hop would drop that field, such as the client address. On routes that inspect responses, fields that concern one connection are no longer forwarded
 - The proxy pods of the Helm chart did not start, because the entry point of the image was not replaced
 - A proxy rebuilt an unchanged policy every second. With the CRS imported an idle process used about a quarter of a core for it
 - The memory of remembered clean values was bounded per selector only, and small values were counted too cheaply. One program now keeps at most about 64 MiB, and learning never waits for a lock
