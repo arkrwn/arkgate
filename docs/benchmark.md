@@ -59,6 +59,6 @@ It is started by hand. A change of [soak.py](../scripts/soak.py) runs it on
 one machine for a few minutes. On a system without `/proc` the descriptors
 are not counted.
 
-The [report](../reports/soak.md) has the runs before the first release. Five of
+The [report](soak.md) has the runs before the first release. Five of
 six machines passed at 1000 requests per second, and one refused 6 of 600000
 requests.
