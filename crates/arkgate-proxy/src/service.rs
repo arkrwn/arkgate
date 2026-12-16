@@ -19,7 +19,10 @@ use pingora::{
 };
 use std::{
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -52,7 +55,29 @@ struct Proxy {
 }
 
 /// Counts the requests that are not finished. Each one holds a clone.
-type Open = Arc<()>;
+/// The requests that are open now, counted for a clean stop.
+#[derive(Clone, Default)]
+struct Open(Arc<AtomicUsize>);
+
+/// One open request. Dropping it ends the request.
+struct Request(Open);
+
+impl Open {
+    fn enter(&self) -> Request {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Request(self.clone())
+    }
+
+    fn none(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 0
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// How long a proxy that has to stop waits for open requests. Together with the
 /// five seconds before it in the Helm chart, this is less than the 30 seconds
@@ -60,10 +85,8 @@ type Open = Arc<()>;
 const DRAIN: u64 = 20;
 
 /// Ends the process as soon as no request is open after the signal to stop.
-/// The framework alone always waits for the whole time. The listeners hold clones
-/// of `open` too, so only those above their number are requests.
+/// The framework alone always waits for the whole time.
 fn leave_when_done(server: &Server, open: Open, audit: Audit) -> std::io::Result<()> {
-    let idle = Arc::strong_count(&open);
     let mut phase = server.watch_execution_phase();
     std::thread::Builder::new()
         .name("drain".into())
@@ -76,7 +99,7 @@ fn leave_when_done(server: &Server, open: Open, audit: Audit) -> std::io::Result
             let mut quiet = 0;
             while quiet < 5 {
                 std::thread::sleep(Duration::from_millis(100));
-                let done = Arc::strong_count(&open) <= idle && audit.written();
+                let done = open.none() && audit.written();
                 quiet = if done { quiet + 1 } else { 0 };
             }
             std::process::exit(0)
@@ -90,7 +113,7 @@ struct Context {
     audit: Option<AuditRecord>,
     authorized: Option<SocketAddr>,
     response: Option<Held>,
-    _open: Open,
+    _open: Request,
 }
 
 /// A response that is held back until the response rules have seen it.
@@ -243,7 +266,7 @@ impl ProxyHttp for Proxy {
             audit: None,
             authorized: None,
             response: None,
-            _open: self.open.clone(),
+            _open: self.open.enter(),
         }
     }
 
