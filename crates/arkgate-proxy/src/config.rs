@@ -16,7 +16,12 @@ pub struct Config {
     pub geo: Option<crate::geo::Files>,
     #[serde(default)]
     pub jwt: Vec<crate::auth::Issuer>,
-    pub policy: PathBuf,
+    /// The policy file, when files are the source of truth.
+    #[serde(default)]
+    pub policy: Option<PathBuf>,
+    /// The snapshots of an admin role, when that is the source of truth.
+    #[serde(default)]
+    pub managed: Option<Managed>,
     pub state: PathBuf,
     pub metrics: SocketAddr,
     pub store: Option<SocketAddr>,
@@ -26,6 +31,16 @@ pub struct Config {
     pub threads: Option<u32>,
     pub listeners: Vec<Listener>,
     pub upstreams: Vec<Upstream>,
+}
+
+/// Where a proxy finds the snapshots that an admin role publishes.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Managed {
+    /// Directory that the admin role publishes into.
+    pub store: PathBuf,
+    /// The public key that snapshots are verified with.
+    pub key: PathBuf,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -81,8 +96,8 @@ fn kdl_config(text: &str) -> Result<Config> {
             }
         }
         match name {
-            "geo" if !object.contains_key("geo") => {
-                object.insert("geo".into(), Value::Object(fields));
+            "geo" | "managed" if !object.contains_key(name) => {
+                object.insert(name.into(), Value::Object(fields));
             }
             "jwt" => jwt.push(Value::Object(fields)),
             "listener" => listeners.push(Value::Object(fields)),
@@ -138,7 +153,11 @@ impl Config {
         for i in &mut config.jwt {
             i.jwks = base.join(&i.jwks);
         }
-        config.policy = base.join(config.policy);
+        config.policy = config.policy.map(|p| base.join(p));
+        if let Some(m) = &mut config.managed {
+            m.store = base.join(&m.store);
+            m.key = base.join(&m.key);
+        }
         config.state = base.join(config.state);
         for l in &mut config.listeners {
             for path in [&mut l.cert, &mut l.key, &mut l.ca].into_iter().flatten() {
@@ -165,11 +184,24 @@ impl Config {
             || !cfg.metrics.ip().is_loopback()
             || cfg.metrics.port() == 0
             || cfg.state.as_os_str().is_empty()
-            || cfg.policy.as_os_str().is_empty()
+            || cfg
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.as_os_str().is_empty())
         {
             return Err(
                 "missing listeners, upstreams, file settings or local metrics address".into(),
             );
+        }
+        if cfg.policy.is_some() == cfg.managed.is_some() {
+            return Err("exactly one of policy and managed is required".into());
+        }
+        if cfg
+            .managed
+            .as_ref()
+            .is_some_and(|m| m.store.as_os_str().is_empty() || m.key.as_os_str().is_empty())
+        {
+            return Err("managed requires a store and a key".into());
         }
         let mut routes = HashSet::new();
         for i in &cfg.jwt {
@@ -294,6 +326,21 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
         );
     }
     #[test]
+    fn a_managed_source_replaces_the_policy_file() {
+        let text = KDL.replace(
+            "policy \"policy.kdl\"",
+            "managed store=\"store\" key=\"signing.pub\"",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("arkgate.kdl");
+        std::fs::write(&file, &text).unwrap();
+        let cfg = Config::load(&file).unwrap();
+        assert!(cfg.policy.is_none());
+        let managed = cfg.managed.unwrap();
+        assert_eq!(managed.store, dir.path().join("store"));
+        assert_eq!(managed.key, dir.path().join("signing.pub"));
+    }
+    #[test]
     fn invalid_settings_are_rejected() {
         for text in [
             KDL.replace("127.0.0.1:8080", "0.0.0.0:8080"),
@@ -303,6 +350,10 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
             KDL.replace("192.0.2.1:80", "127.0.0.1:8080"),
             KDL.replace("fixed=", "fixed=\"app\" fixed="),
             KDL.replace("127.0.0.1:9000", "0.0.0.0:9000"),
+            KDL.replace("policy \"policy.kdl\"\n", ""),
+            format!("{KDL}managed store=\"store\" key=\"signing.pub\"\n"),
+            KDL.replace("policy \"policy.kdl\"", "managed store=\"store\""),
+            KDL.replace("policy \"policy.kdl\"", "managed store=\"store\" key=\"\""),
         ] {
             assert!(Config::parse(Format::Kdl, &text).is_err(), "{text}");
         }

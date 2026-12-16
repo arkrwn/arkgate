@@ -29,6 +29,8 @@ No release yet.
 
 ### Added
 
+- A proxy can take its policy from signed snapshots with `managed store="..." key="..."` in the process file, in place of a policy file
+- The metrics listener answers `/events` with the latest audit lines that were not a plain allow
 - A policy wide CRS setting that covers every route, with a per route override and `crs "off"`. A route can now combine a body policy with CRS
 - Bounded benchmark workflow with an open loop load generator, a Coraza reverse proxy as reference and a published report
 - Helm chart for the proxy role with a values schema, and a Compose `prod` profile, both validated in CI
