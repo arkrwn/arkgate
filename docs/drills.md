@@ -1,0 +1,68 @@
+# Synthetic failure and rollback drills
+
+The [drill workflow](https://github.com/arkrwn/arkgate/actions/workflows/drill.yml)
+runs [drill.py](../scripts/drill.py) on one runner. Open a run for the
+summary and the `drills` artifact. The job fails on a failed expectation.
+The report contains counts and timings. Logs, state and temporary accounts
+stay in the temporary directory for each case and are removed on exit.
+
+Build the binaries as in the [workflow](../.github/workflows/drill.yml).
+Run `python3 scripts/drill.py target/debug/arkgate` as an unprivileged user
+with Redis on PATH. The report is in `reports/drills.md`. Each case uses
+loopback and a client that waits 25 ms between replies and new requests.
+The harness polls for state transitions. Status 0 means no complete reply.
+The counts describe this run only. They do not establish capacity or
+production parity.
+
+## Failure matrix
+
+These cases follow [section 15 of the design](../DESIGN.md). Each row
+names the report entry or explains the missing coverage.
+
+| Failure | Expected observation and reason |
+| --- | --- |
+| Invalid policy | snapshots checks CLI rejection and reload failures for invalid input and a failed embedded test. The active deny rule survives. A read-only state directory prevents publication. |
+| Damaged snapshot | snapshots keeps traffic on a spare during restart. With invalid source, corrupting the newest generation selects the previous rule and reports recovery. Losing both generations stops boot. |
+| Engine panic | No safe process hook injects a panic into one evaluation. This row remains unverified. |
+| Inspection deadline | inspection holds partial JSON bodies. The fail-closed route reports INSPECT_TIMEOUT. Excess work gets 503 and INSPECT_OVERLOAD under [ADR 0019](adr/0019-admission-limit.md). Admission recovers. |
+| Oversize or malformed body | inspection expects 413 and BODY_OVERSIZE or 400 and BODY_UNPARSEABLE as configured. |
+| Store unavailable | limits stops Redis and checks both store gauges, local admission then 429, reconnection and retained debt. A fresh denial propagates to the second replica. |
+| Missing or expired geo file | geo replaces a one-node synthetic country database. Both failed reloads keep the country rule and the age of the active database. |
+| Slow or absent AI provider | No provider is attached to the request path. There is no process to interrupt or provider metric to assert. |
+| Unhealthy KrakenD | upstream checks 502 or 503 with the only peer stopped or silent, and recovery after restart. Local blocks continue during the silent peer request. A single address per upstream cannot exercise healthy peer selection or health check metrics. |
+| Dead honeypot | inspection stops the decoy after a successful divert. The request now gets 403 and DIVERT_FALLBACK_BLOCK. |
+| Slow audit sink | audit leaves the output pipe unread. Allow records drop first. The reserve accepts a block. Further blocks fill it and increment the block drop metric. |
+| Counter pressure | limits supplies 4200 distinct documentation addresses through a trusted loopback ingress. Evictions must appear above the 4096 counter budget. The unit test `bounded_shards_evict_the_least_recent_key` checks eviction order. |
+| Replica loss | admin probes the preferred replica before each request and switches to the survivor on failure. limits also checks a global denial after killing its originating replica. The ingress is synthetic. |
+| Total outage | shadow switches the client directly to Coraza after the first missed reply and verifies its rule still blocks. |
+
+The keys case uses an unknown key ID and a fresh empty JWKS. It expects
+401 while cached, 503 with JWKS_STALE after expiry, continued refusal on
+an expired replacement, and 401 on refresh. The unit test
+`signed_tokens_and_rotation` covers valid signatures.
+
+The admin case kills the publisher, checks both proxies still enforce and
+replaces the publication with an unsigned higher sequence. Both must report
+a failed reload. Existing process tests `real_listeners_and_file_lifecycle`,
+`a_change_in_the_admin_role_reaches_two_proxies_that_outlive_it` and
+`a_proxy_without_the_store_fetches_snapshots_over_tls` also cover file
+recovery, admin loss and remote distribution respectively.
+
+## Shadow and rollback
+
+Arkgate forwards to the local Coraza proxy with its T2 header rule and
+one synthetic rule in place of the CRS corpus. Ten repetitions of four
+cases compare the shadow reason with the actual Coraza status. Plain
+requests pass both. The deny path with the T2 header matches both.
+The deny path alone matches only Arkgate. Only Coraza denies the legacy
+path. Any other difference fails the drill.
+
+The outage timer runs from killing Arkgate to the first successful direct
+reply observed by the harness. The policy timer starts before fetching
+version one from the admin API. An editor proposes that text against
+version two and another account approves it. Both replicas must restore
+the old rule and drop the newer one. The survivor timer covers the kill
+and five successful replies. Each measurement counts completed background
+attempts during the interval. A missing reply or a non-200 counts as lost.
+Detection and polling time are included. No production DNS, load balancer
+or human approval delay is simulated.

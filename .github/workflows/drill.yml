@@ -1,0 +1,52 @@
+name: Synthetic drills
+on:
+  pull_request:
+    paths:
+      - 'scripts/drill.py'
+      - 'tools/bench/**'
+      - 'tools/coraza-diff/proxy/**'
+      - '.github/workflows/drill.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: drills-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  drills:
+    runs-on: ubuntu-latest
+    timeout-minutes: 29
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Get Redis without starting a system service
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y redis-tools
+          apt-get download redis-server
+          dpkg-deb -x redis-server_*.deb redis
+          cp -an /usr/bin/redis-* redis/usr/bin/
+          echo "$PWD/redis/usr/bin" >> "$GITHUB_PATH"
+      - name: Build the proxy and loopback tools
+        run: |
+          cargo build --locked -p arkgate-cli --bin arkgate
+          (cd tools/bench && go build -o ../../target/bench .)
+          (cd tools/coraza-diff && go build -o ../../target/coraza-proxy ./proxy)
+      - name: Run the drills
+        run: timeout 8m python3 scripts/drill.py target/debug/arkgate
+      - name: Publish the report
+        if: always()
+        run: cat reports/drills.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: drills
+          path: reports/drills.md
+          if-no-files-found: error
