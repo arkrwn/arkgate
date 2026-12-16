@@ -10,8 +10,9 @@ What can leak here is tied to requests, connections and policies, not to the
 clock. So the test packs many of them into minutes, and runs on several
 machines at once with different values.
 
-Usage: soak.py <directory of the pinned CRS rule set> <minutes> <requests per second> [number of the machine]
+Usage: soak.py <directory of the pinned CRS rule set> <minutes> <requests per second> [number of the machine] [seconds between policies]
 """
+import collections
 import json
 import resource
 import shutil
@@ -28,7 +29,9 @@ import bench
 MINUTES, RATE = int(sys.argv[2]), int(sys.argv[3])
 MACHINE = int(sys.argv[4]) if len(sys.argv) > 4 else 1
 # Seconds between two policies.
-CHANGE = 2
+CHANGE = float(sys.argv[5]) if len(sys.argv) > 5 else 2
+# Seconds without load after each part. What stays open then is not in use.
+REST = 5
 OUT = bench.ROOT / "reports" / "soak"
 # One run of the load generator. It keeps every result until its end.
 PART = max(1, MINUTES * 60 // 8)
@@ -115,19 +118,24 @@ def main():
     proxy = Proxy(app)
     watch = Watch(proxy)
     watch.start()
-    parts, sent, offset = [], 0, MACHINE * 100_000_000
+    parts, rests, sent, offset = [], [], 0, MACHINE * 100_000_000
     while len(parts) < 8:
         result = bench.load([proxy], RATE, PART, True, novel=True, first=offset + sent)
         sent += result["sent"]
         result.pop("series")
         parts.append(result)
         (OUT / "parts.json").write_text(json.dumps(parts, indent=1))
+        time.sleep(REST)
+        rests.append(proxy.usage() or {"rss_kib": 0, "fds": 0})
         if proxy.process.poll() is not None:
             break
     watch.done.set()
     watch.join(timeout=60)
     (OUT / "samples.json").write_text(json.dumps(watch.samples))
     alive = proxy.process.poll() is None
+    if alive:
+        with urllib.request.urlopen(f"http://127.0.0.1:{proxy.metrics}/metrics", timeout=5) as answer:
+            (OUT / "metrics.txt").write_bytes(answer.read())
     reached = sum(n for kind, n in bench.seen(app).items() if kind.startswith("attack-"))
     proxy.stop()
     app.stop()
@@ -135,8 +143,11 @@ def main():
     unanswered = sum(p["no_answer"] for p in parts)
     stopped = sum(bench.blocked(p)[0] for p in parts)
     passed = sum(bench.blocked(p)[1] for p in parts)
-    wrong = sum(count for p in parts for kind, answers in p["kinds"].items() if not kind.startswith("attack-")
-                for status, count in answers.items() if status not in ("200", "0"))
+    others = collections.Counter()
+    for part in parts:
+        for kind, answers in part["kinds"].items():
+            if not kind.startswith("attack-"):
+                others.update({status: n for status, n in answers.items() if status not in ("200", "0")})
     memory = [s["rss_kib"] / 1024 for s in watch.samples]
     files = [s["fds"] or 0 for s in watch.samples]
     middle = lambda values, number: statistics.median(quarter(values, number) or [0])
@@ -144,7 +155,7 @@ def main():
     checks = [
         ("The process survived", alive),
         ("Every request got an answer", unanswered == 0),
-        ("Every harmless request got 200", wrong == 0),
+        ("Every harmless request got 200", not others),
         ("Every attack got 403 and none reached the upstream", stopped > 0 and passed == 0 and reached == 0),
         ("Every policy became active", bool(watch.reloads) and watch.missed == 0),
         ("Memory is flat: the last quarter is at most 5% above the third",
@@ -162,6 +173,9 @@ def main():
         lines.append(f"| {name} | " + " | ".join(f"{middle(values, n):.1f}" for n in range(4)) + " |")
     lines += ["", f"- Without an answer: {unanswered}. Never sent by the load generator: {sum(p['not_sent'] for p in parts)}",
               f"- Attacks blocked: {stopped}, not blocked: {passed}, seen by the upstream: {reached}",
+              f"- Harmless requests with another status: {dict(others) or 'none'}",
+              f"- Descriptors {REST} s after each part: {', '.join(str(r['fds'] or 0) for r in rests)}",
+              f"- Resident memory {REST} s after each part, MiB: {', '.join(str(r['rss_kib'] // 1024) for r in rests)}",
               f"- Policies replaced: {len(watch.reloads)}, slowest {max(watch.reloads, default=0):.1f} s until active",
               f"- Highest resident memory: {max(memory, default=0):.1f} MiB",
               f"- Slowest part: p99 {max(p99):.1f} ms, slowest answer {max(p['max_ms'] for p in parts):.0f} ms", ""]
