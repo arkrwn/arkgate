@@ -396,7 +396,7 @@ async function editor() {
   const result = el("div", { "aria-live": "polite" });
   const changes = el("div");
   const count = () => {
-    const lines = draft.text.split("\n").length;
+    const lines = area.value.split("\n").length;
     if (gutter.dataset.lines !== String(lines)) {
       gutter.dataset.lines = lines;
       gutter.textContent = `${Array.from({ length: lines }, (_, at) => at + 1).join("\n")}\n\n\n`;
