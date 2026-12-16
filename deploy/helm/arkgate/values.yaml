@@ -16,6 +16,11 @@ listener:
   # Name of the upstream below that a waf listener forwards to.
   fixedUpstream: app
 
+# Worker threads of the listener. About one CPU each under full load. Without
+# a number the proxy starts one for each CPU of the node, or of the CPU limit if
+# there is one, and needs more memory on a large node. 0 means no number.
+threads: 2
+
 # Name of an existing secret of type kubernetes.io/tls that also holds `ca.crt`,
 # the authority that signs client certificates of the ingress in front.
 tls:
@@ -87,10 +92,13 @@ service:
   type: ClusterIP
   port: 443
 
+# See docs/sizing.md for what was measured. With the CRS rules a proxy needs
+# more than 256Mi, because two policies are in memory while one replaces the
+# other.
 resources:
   requests:
     cpu: 500m
-    memory: 256Mi
+    memory: 512Mi
   limits:
     memory: 1Gi
 

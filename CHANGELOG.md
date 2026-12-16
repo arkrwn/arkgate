@@ -30,6 +30,7 @@ No release yet.
 
 ### Changed
 
+- The Helm chart starts the proxy with 2 worker threads and requests 512 MiB of memory. `threads: 0` brings back one thread per CPU
 - The CRS evaluator remembers values that no rule matched, per selector, and skips them in later messages. The set holds the values themselves and is bounded
 - Large request bodies are inspected on bounded worker threads. A request is answered at its inspection time limit, and a full queue is refused at once with `INSPECT_OVERLOAD`
 - The importer records for each expression which bytes a matching value must contain, and the evaluator skips rules, and the XSS tokenizer, when no value holds such a byte
@@ -38,6 +39,7 @@ No release yet.
 
 ### Added
 
+- A sizing guide for Kubernetes, VMs and Docker Compose, with the script that measured it
 - `testkit/test.py` sends the requests of case files to a running Arkgate and compares the answers
 - The Compose `dev` profile starts the web UI with accounts and a policy with the OWASP Core Rule Set
 - The Helm chart can run the admin role with `admin.enabled`, and opens the metrics port behind a network policy

@@ -148,6 +148,20 @@ and compiled policy as JSON. Compare the [KDL](examples/search.kdl),
 [JSON](examples/search.json) and [TOML](examples/search.toml) versions of
 the search policy. Equivalent inputs produce the same hash.
 
+## What it needs
+
+For one proxy with the OWASP Core Rule Set, as a starting point:
+
+| Where | Minimum | Recommended |
+| --- | --- | --- |
+| Kubernetes, each proxy pod | 500m CPU, 512Mi | 1 CPU and 512Mi requested, limit 1Gi, 2 or more replicas |
+| VM, proxy and web UI | 2 vCPU, 2 GB RAM | 2 vCPU, 4 GB RAM |
+| Docker Compose, `dev` profile | 2 vCPU, 4 GB RAM, 10 GB of free disk | 4 vCPU, 8 GB RAM, 20 GB of free disk |
+
+In a synthetic test one proxy with 0.5 CPU held 500 requests per second, and
+one with 2 CPUs held 1500 to 3000. The [sizing guide](docs/sizing.md) has every
+measurement, the admin role and the limits of these numbers.
+
 ## Write a policy
 
 A policy defines request handling. A separate [process file](deploy/compose/dev/arkgate.kdl)
@@ -207,6 +221,11 @@ limits. Importing a CRS file does not activate it.
 - **Bodies.** JSON and URL-encoded form inspection support explicit limits.
   Set route behavior for oversized and unparseable bodies. The current
   proxy replay buffer is 64 KiB. A diversion with a body falls back to a block.
+- **Overload.** Past a limit on requests in inspection the proxy refuses new
+  ones with 503 and `INSPECT_OVERLOAD` on a route that fails closed. A short
+  stall of the machine can be enough for that. Far above the rate it holds, it
+  answers late or not at all, see [issue 146](https://github.com/arkrwn/arkgate/issues/146).
+  Size it for half the held rate and limit connections in front of it.
 - **WebSocket.** The handshake is inspected, the messages after it are not.
   Other protocol upgrades are not forwarded. A route that inspects responses
   forwards no upgrade.
