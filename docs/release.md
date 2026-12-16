@@ -36,9 +36,10 @@ the one it has.
 | `SHA256SUMS` | Checksums of the files above |
 | `ghcr.io/arkrwn/arkgate:<version>` | The same binaries in an image for both architectures |
 
-The binaries need glibc 2.35 or later and OpenSSL 3 from the system, so
-security fixes of OpenSSL arrive with the updates of the system. Debian 12
-and Ubuntu 22.04 have both. The image has to be updated for that, see below.
+The binaries need glibc 2.34 or later. OpenSSL is built into them, because
+Pingora asks for that, and `arkgate-<version>-linux-<arch>.cdx.json` names its
+version as `openssl-src`. An update of the system does not change it, so a
+security fix of OpenSSL needs a new release of Arkgate.
 
 ## Verify
 
@@ -69,6 +70,6 @@ A run of the workflow without a tag does the same without any upload.
 
 `cargo deny check` refuses known vulnerabilities, yanked versions, sources
 other than crates.io, and licences outside the list in `deny.toml`. It runs
-for each change of a dependency and once a week. An exception needs a
+for each change of a dependency and once a day. An exception needs a
 written reason. A vulnerability in a dependency or in the base image is a
 reason for a patch release.
