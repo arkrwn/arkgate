@@ -129,6 +129,7 @@ func load(args []string) {
 	novel := flags.Bool("novel", false, "give every request values that were not sent before")
 	timeout := flags.Duration("timeout", 2*time.Second, "per request timeout")
 	limit := flags.Int64("max-in-flight", 1000, "requests in flight above which new ones are not sent")
+	conns := flags.Int("connections", 0, "connections per target at most, 0 for no limit")
 	flags.Parse(args)
 	hosts := strings.Split(*targets, ",")
 	mix := shapes(*attacks)
@@ -138,11 +139,14 @@ func load(args []string) {
 			wheel = append(wheel, i)
 		}
 	}
-	transport := &http.Transport{MaxIdleConnsPerHost: 4096, MaxConnsPerHost: 0, DisableCompression: true}
+	transport := &http.Transport{MaxIdleConnsPerHost: 4096, MaxConnsPerHost: *conns, DisableCompression: true}
 	client := &http.Client{Transport: transport, Timeout: *timeout}
 	total := *rate * *seconds
 	samples := make([]sample, total)
 	var inFlight, peak, shed int64
+	// Why requests got no answer, so that a failure of this process or of
+	// the network stack is not read as a failure of the target.
+	var failures sync.Map
 	var wg sync.WaitGroup
 	start := time.Now()
 	interval := time.Second / time.Duration(*rate)
@@ -196,6 +200,9 @@ func load(args []string) {
 				io.Copy(io.Discard, resp.Body)
 				resp.Body.Close()
 				status = resp.StatusCode
+			} else {
+				count, _ := failures.LoadOrStore(reason(err), new(int64))
+				atomic.AddInt64(count.(*int64), 1)
 			}
 			samples[i] = sample{s.kind, time.Since(due), status, int(time.Since(start).Seconds())}
 		}(i, s)
@@ -203,6 +210,11 @@ func load(args []string) {
 	wg.Wait()
 	elapsed := time.Since(start).Seconds()
 
+	failed := map[string]int64{}
+	failures.Range(func(key, value any) bool {
+		failed[key.(string)] = atomic.LoadInt64(value.(*int64))
+		return true
+	})
 	statuses := map[string]int{}
 	kinds := map[string]map[string]int{}
 	var ok []time.Duration
@@ -244,7 +256,7 @@ func load(args []string) {
 		"answered": len(ok), "no_answer": total - len(ok),
 		"achieved_rps": float64(len(ok)) / elapsed, "peak_in_flight": peak, "not_sent": shed,
 		"p50_ms": percentile(ok, 0.50), "p95_ms": percentile(ok, 0.95), "p99_ms": percentile(ok, 0.99),
-		"max_ms": percentile(ok, 1), "statuses": statuses, "answers": answers, "kinds": kinds, "series": series,
+		"max_ms": percentile(ok, 1), "failures": failed, "statuses": statuses, "answers": answers, "kinds": kinds, "series": series,
 	})
 }
 
@@ -284,4 +296,19 @@ func main() {
 	default:
 		fail(fmt.Errorf("unknown command %q", os.Args[1]))
 	}
+}
+
+// reason names why a request got no answer.
+func reason(err error) string {
+	text := err.Error()
+	for _, known := range []string{
+		"can't assign requested address", "cannot assign requested address",
+		"connection refused", "connection reset", "broken pipe", "too many open files",
+		"Client.Timeout exceeded while awaiting headers", "Client.Timeout", "EOF",
+	} {
+		if strings.Contains(text, known) {
+			return known
+		}
+	}
+	return "other"
 }

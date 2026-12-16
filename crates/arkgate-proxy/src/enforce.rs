@@ -75,6 +75,17 @@ pub async fn apply(
         }
     };
     a.status = status;
+    // A refusal for overload keeps the connection when the request was read
+    // to its end. Closing it would make every refused client connect again,
+    // which is the most expensive thing it can do to a proxy that is busy.
+    if a.reasons.iter().any(|r| r == "INSPECT_OVERLOAD") && s.is_body_done() {
+        let mut resp = pingora::http::ResponseHeader::build(status, Some(2))?;
+        resp.insert_header("content-length", body.len().to_string())?;
+        resp.insert_header("retry-after", "1")?;
+        s.write_response_header(Box::new(resp), false).await?;
+        s.write_response_body(Some(body.into()), true).await?;
+        return Ok(None);
+    }
     if let Some(seconds) = retry_after {
         let mut resp = pingora::protocols::http::ServerSession::generate_error(status);
         resp.set_content_length(body.len())?;
