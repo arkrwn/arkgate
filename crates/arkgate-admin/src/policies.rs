@@ -118,6 +118,8 @@ pub struct Policies {
     files: PathBuf,
     proposals: PathBuf,
     versions: PathBuf,
+    /// Number of the last version that reached the store.
+    published: PathBuf,
     inner: Mutex<Inner>,
 }
 
@@ -139,13 +141,27 @@ fn read_all<T: DeserializeOwned>(dir: &Path) -> Result<Vec<T>> {
         .collect()
 }
 
+fn last_published(path: &Path) -> Result<Option<u64>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text.trim().parse()?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn write<T: Serialize>(dir: &Path, number: u64, value: &T) -> Result<()> {
     let path = numbered(dir, number);
     Ok(file::replace(&path, &serde_json::to_vec(value)?, 0o600)?)
 }
 
+/// Control characters, and those that change the direction of the text around
+/// them. With these a summary could read differently from what it says.
+fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 fn one_line(text: &str, limit: usize) -> bool {
-    !text.trim().is_empty() && text.chars().count() <= limit && !text.contains(char::is_control)
+    !text.trim().is_empty() && text.chars().count() <= limit && !text.contains(hidden)
 }
 
 impl Policies {
@@ -169,6 +185,18 @@ impl Policies {
         let mut proposals: Vec<Proposal> = read_all(&dir("proposals"))?;
         let mut versions: Vec<Version> = read_all(&dir("versions"))?;
         let active = publisher.active()?.map(|release| release.sequence);
+        // The store is not trusted to say what was published. With an older
+        // snapshot back in it, a version would disappear and its number would
+        // be given to another policy.
+        let published = last_published(&dir("published"))?;
+        if let (Some(active), Some(published)) = (active, published)
+            && active < published
+        {
+            return Err(format!(
+                "the store holds version {active}, but version {published} was published, restore the store"
+            )
+            .into());
+        }
         // A version is written before it is published. One that is newer
         // than the active snapshot never got that far.
         for lost in versions.extract_if(.., |v| active.is_none_or(|a| v.sequence > a)) {
@@ -197,12 +225,19 @@ impl Policies {
             files: config.files.clone(),
             proposals: dir("proposals"),
             versions: dir("versions"),
+            published: dir("published"),
             inner: Mutex::new(Inner {
                 publisher,
                 proposals,
                 versions,
             }),
         };
+        // A stop between the two steps of a publication leaves the number behind.
+        if let Some(active) = active
+            && published != Some(active)
+        {
+            policies.mark(active)?;
+        }
         if active.is_none() {
             let initial = config.initial.as_ref();
             policies.first(initial.ok_or("the store is empty, set `initial`")?, journal)?;
@@ -255,9 +290,19 @@ impl Policies {
             fs::remove_file(numbered(&self.versions, version.sequence))?;
             return Err(error);
         }
+        let sequence = version.sequence;
         version.text.clear();
         inner.versions.push(version);
+        // The version is active already. The next start repeats this step.
+        if let Err(error) = self.mark(sequence) {
+            eprintln!("admin: cannot record version {sequence} as published: {error}");
+        }
         Ok(())
+    }
+
+    fn mark(&self, sequence: u64) -> Result<()> {
+        let text = sequence.to_string();
+        Ok(file::replace(&self.published, text.as_bytes(), 0o600)?)
     }
 
     /// Parses, compiles and tests a policy the way a proxy in file mode does.
@@ -298,7 +343,7 @@ impl Policies {
         self.version(sequence)
     }
 
-    /// Number and hash of the active version.
+    /// Number of the active version.
     pub fn active_sequence(&self) -> u64 {
         let inner = self.inner.lock();
         inner.map_or(0, |i| i.versions.last().map_or(0, |v| v.sequence))

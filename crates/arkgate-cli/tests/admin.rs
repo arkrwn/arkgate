@@ -388,8 +388,36 @@ fn a_proxy_without_the_store_fetches_snapshots_over_tls() {
     eventually(|| answers(" 403 "));
     let _running = start(&serve, dir);
     eventually(up);
+    let active = dir.join("store/active.json");
+    let older = fs::read(&active).unwrap();
     change(2, POLICY);
     eventually(|| answers(" 200 "));
+
+    // An older snapshot in the store, or no snapshot at all, is not served.
+    let with_token = || {
+        let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
+        tls.set_ca_file(dir.join("admin/tls/self-signed.crt"))
+            .unwrap();
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut stream = tls.build().connect("localhost", stream).unwrap();
+        let request = format!(
+            "GET /snapshot HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut bytes = Vec::new();
+        let _ = stream.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes[..12]).into_owned()
+    };
+    assert_eq!(with_token(), "HTTP/1.1 200");
+    let newest = fs::read(&active).unwrap();
+    fs::write(&active, older).unwrap();
+    assert_eq!(with_token(), "HTTP/1.1 500");
+    fs::remove_file(&active).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", &active).unwrap();
+    assert_eq!(with_token(), "HTTP/1.1 500");
+    fs::remove_file(&active).unwrap();
+    fs::write(&active, newest).unwrap();
+    assert_eq!(with_token(), "HTTP/1.1 200");
 }
 
 #[test]

@@ -280,6 +280,13 @@ fn published(
         return Err("the published snapshot is older than the active one".into());
     }
     let inputs = Inputs::new(release.policy, check)?;
+    // One number names one policy. A second policy with the same number means
+    // that the admin role lost a version.
+    let other =
+        |s: &Snapshot| s.sequence == release.sequence && s.policy_hash != inputs.policy_hash;
+    if active.is_some_and(other) {
+        return Err("another policy was published with the number of the active one".into());
+    }
     let same = |s: &Snapshot| s.hash == inputs.hash && s.sequence == release.sequence;
     let next = if active.is_some_and(same) {
         None
@@ -487,6 +494,11 @@ mod tests {
             assert!(restarted.recovered);
             assert_eq!(restarted.get().version, third);
         }
+        // Another policy with the number of the active one.
+        fs::remove_file(at("store").join(ACTIVE)).unwrap();
+        publisher.publish(3, &compiled(FIRST)).unwrap();
+        assert!(live.reload().is_err());
+        assert_eq!(live.get().version, third);
         // The store is gone and the proxy starts from its own cache.
         fs::remove_dir_all(at("store")).unwrap();
         assert!(live.reload().is_err());

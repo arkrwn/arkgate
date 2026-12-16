@@ -28,6 +28,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0023](0023-admin-in-compose.md) | Admin role in Compose, and metrics on a private address | Accepted |
 | [0024](0024-snapshots-over-https.md) | Proxies fetch snapshots over HTTPS | Accepted |
 | [0025](0025-oidc-sign-in.md) | OpenID Connect sign-in for the admin role | Accepted |
+| [0026](0026-rollback-of-the-store.md) | An older store is noticed, not repaired | Accepted |
 | [0017](0017-crs-gate-closed.md) | The CRS regression gate is closed for the documented subset | Accepted |
 
 ## Template

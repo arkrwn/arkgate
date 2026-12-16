@@ -12,6 +12,9 @@ No release yet.
 
 - The Compose files build their image once. With the image store of new Docker installations the first start failed, because several services stored the same name at the same time
 - A connection to the upstream that nobody uses is closed after 60 seconds. It stayed open without a limit, and a firewall or load balancer that had dropped it made the next request fail
+- An older snapshot that somebody puts back into the store is noticed. The admin role refuses to start with it, in place of removing the newer version, and does not hand it to proxies. A proxy refuses another policy with the number of the one it runs
+- The admin role reads a snapshot up to 64 MiB and only from a regular file
+- The summary of a change cannot contain characters that change the direction of its text
 - A `Connection` header that names another field of the request, or one that Arkgate adds, is refused. The next hop would drop that field, such as the client address. On routes that inspect responses, fields that concern one connection are no longer forwarded
 - The proxy pods of the Helm chart did not start, because the entry point of the image was not replaced
 - A proxy rebuilt an unchanged policy every second. With the CRS imported an idle process used about a quarter of a core for it

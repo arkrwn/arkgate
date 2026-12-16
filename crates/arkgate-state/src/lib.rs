@@ -55,6 +55,23 @@ fn message(sequence: u64, hash: &str) -> Vec<u8> {
     format!("arkgate managed policy v1\n{sequence}\n{hash}\n").into_bytes()
 }
 
+/// Reads a published snapshot. Others may be able to write to the store, so
+/// the size is limited and anything but a regular file is refused.
+pub fn load(path: &Path) -> Result<Vec<u8>> {
+    // Asked before opening, because opening a pipe waits for a writer.
+    if !fs::metadata(path)?.is_file() {
+        return Err("the snapshot is not a regular file".into());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("snapshot is too large".into());
+    }
+    Ok(bytes)
+}
+
 /// The reading side, used by proxies.
 pub struct Reader {
     path: PathBuf,
@@ -79,14 +96,12 @@ impl Reader {
     }
 
     pub fn read(&self) -> Result<Release> {
-        let mut bytes = Vec::new();
-        fs::File::open(&self.path)?
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err("snapshot is too large".into());
-        }
-        let signed: Signed = serde_json::from_slice(&bytes)?;
+        self.verify(&load(&self.path)?)
+    }
+
+    /// Checks the signature and the hash of a snapshot that was read.
+    pub fn verify(&self, bytes: &[u8]) -> Result<Release> {
+        let signed: Signed = serde_json::from_slice(bytes)?;
         let mut verifier = Verifier::new_without_digest(&self.key)?;
         let message = message(signed.sequence, &signed.hash);
         if !verifier
@@ -167,6 +182,19 @@ impl Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_regular_file_of_limited_size_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_BYTES).unwrap();
+        assert!(load(&path).is_ok());
+        file.set_len(MAX_BYTES + 1).unwrap();
+        assert!(load(&path).is_err());
+        assert!(load(dir.path()).is_err());
+        assert!(load(Path::new("/dev/zero")).is_err());
+    }
 
     struct Store {
         dir: tempfile::TempDir,
