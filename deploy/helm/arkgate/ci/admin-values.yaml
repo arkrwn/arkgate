@@ -1,0 +1,13 @@
+admin:
+  enabled: true
+  tlsSecretName: arkgate-admin-tls
+  tokenSecretName: arkgate-token
+  publicKey: |
+    -----BEGIN PUBLIC KEY-----
+    synthetic
+    -----END PUBLIC KEY-----
+metrics:
+  allowFrom:
+    - namespaceSelector:
+        matchLabels:
+          name: monitoring

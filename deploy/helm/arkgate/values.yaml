@@ -28,7 +28,8 @@ upstreams:
     address: ""
     honeypot: false
 
-# The policy file, in KDL. See docs/config-kdl.md.
+# The policy file, in KDL. See docs/config-kdl.md. With the admin role this is
+# only version 1. Later versions come from the web UI.
 policy: |
   schema-version 1
   route "all" {
@@ -47,6 +48,40 @@ policyFilesFrom: ""
 # Address of a Redis compatible store on a private address, as host IP and
 # port, for shared rate limits. Leave empty for local limits only.
 store: ""
+
+# The admin role with the web UI. See the README for the two steps of the
+# first installation.
+admin:
+  enabled: false
+  # The content of signing.pub. The admin role creates it on its first start.
+  publicKey: ""
+  # A secret of type kubernetes.io/tls that also holds `ca.crt`. The
+  # certificate must be valid for <release>-arkgate-admin.<namespace>.svc.
+  tlsSecretName: ""
+  # A secret with the key `token`, 32 to 256 visible characters. Who has it
+  # can read the policy.
+  tokenSecretName: ""
+  # Holds the signing key, accounts, versions and the admin audit log.
+  storage:
+    size: 1Gi
+    className: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 1Gi
+  # Who may open the web UI besides `kubectl port-forward`, as the `from` list
+  # of a network policy.
+  allowFrom: []
+
+# The metrics port has no authentication and shows client addresses. The admin
+# role can always read it. `expose` opens it without the admin role, and
+# `allowFrom` names others, as the `from` list of a network policy. The cluster
+# must enforce network policies.
+metrics:
+  expose: false
+  allowFrom: []
 
 service:
   type: ClusterIP

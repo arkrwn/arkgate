@@ -99,6 +99,11 @@ network policy.
 `deploy/compose/admin.yaml` adds the admin role to the `prod` profile. See
 the [Compose guide](../deploy/compose/README.md#admin-role).
 
+## Kubernetes
+
+The Helm chart adds the admin role with `admin.enabled`. See the
+[chart guide](../deploy/helm/arkgate/README.md#admin-role).
+
 ## Certificate
 
 Without `tls` the first start creates a self-signed certificate in
@@ -142,6 +147,5 @@ the process.
 ## Not there yet
 
 - OIDC sign-in
-- The admin role in the Helm chart
 - More than one admin process for the same state
 - Events of a replica that is gone leave the page. The log has them

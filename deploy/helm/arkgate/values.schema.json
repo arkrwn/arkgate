@@ -4,7 +4,7 @@
   "additionalProperties": false,
   "required": ["replicaCount", "image", "listener", "tls", "upstreams", "policy"],
   "properties": {
-    "replicaCount": {"type": "integer", "minimum": 1},
+    "replicaCount": {"type": "integer", "minimum": 0},
     "image": {
       "type": "object",
       "additionalProperties": false,
@@ -50,6 +50,86 @@
     "policyFiles": {"type": "object", "additionalProperties": {"type": "string"}},
     "policyFilesFrom": {"type": "string"},
     "store": {"type": "string", "pattern": "^$|^[0-9a-fA-F:.\\[\\]]+:[0-9]{1,5}$"},
+    "admin": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "publicKey": {
+          "type": "string",
+          "pattern": "^$|^-----BEGIN PUBLIC KEY-----"
+        },
+        "tlsSecretName": {
+          "type": "string"
+        },
+        "tokenSecretName": {
+          "type": "string"
+        },
+        "storage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "size": {
+              "type": "string",
+              "minLength": 1
+            },
+            "className": {
+              "type": "string"
+            }
+          }
+        },
+        "resources": {
+          "type": "object"
+        },
+        "allowFrom": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "enabled": {
+            "const": true
+          }
+        },
+        "required": [
+          "enabled"
+        ]
+      },
+      "then": {
+        "required": [
+          "tlsSecretName",
+          "tokenSecretName"
+        ],
+        "properties": {
+          "tlsSecretName": {
+            "minLength": 1
+          },
+          "tokenSecretName": {
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "expose": {
+          "type": "boolean"
+        },
+        "allowFrom": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
     "service": {
       "type": "object",
       "additionalProperties": false,

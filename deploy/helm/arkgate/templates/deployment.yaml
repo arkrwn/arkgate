@@ -16,6 +16,9 @@ spec:
       labels: {{- include "arkgate.labels" . | nindent 8 }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.admin.enabled }}
+        checksum/key: {{ .Values.admin.publicKey | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -36,10 +39,16 @@ spec:
         - name: proxy
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The entry point of the image starts another role.
+          command: ["arkgate"]
           args: ["serve", "--role", "proxy", "/config/arkgate.kdl"]
           ports:
             - name: https
               containerPort: {{ .Values.listener.port }}
+            {{- if include "arkgate.metricsOpen" . }}
+            - name: metrics
+              containerPort: 9090
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -64,9 +73,15 @@ spec:
             - name: config
               mountPath: /config
               readOnly: true
+            {{- if .Values.admin.enabled }}
+            - name: trust
+              mountPath: /trust
+              readOnly: true
+            {{- else }}
             - name: policy
               mountPath: /policy
               readOnly: true
+            {{- end }}
             - name: tls
               mountPath: /tls
               readOnly: true
@@ -79,15 +94,29 @@ spec:
             items:
               - key: arkgate.kdl
                 path: arkgate.kdl
-        - name: policy
+        {{- if .Values.admin.enabled }}
+        - name: trust
           projected:
             sources:
               - configMap:
-                  name: {{ include "arkgate.name" . }}
-              {{- if .Values.policyFilesFrom }}
-              - configMap:
-                  name: {{ .Values.policyFilesFrom }}
-              {{- end }}
+                  name: {{ include "arkgate.name" . }}-admin
+                  items:
+                    - key: signing.pub
+                      path: signing.pub
+              - secret:
+                  name: {{ .Values.admin.tlsSecretName }}
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - secret:
+                  name: {{ .Values.admin.tokenSecretName }}
+                  items:
+                    - key: token
+                      path: token
+        {{- else }}
+        - name: policy
+          {{- include "arkgate.policyFiles" . | nindent 10 }}
+        {{- end }}
         - name: tls
           secret:
             secretName: {{ .Values.tls.secretName }}

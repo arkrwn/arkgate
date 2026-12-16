@@ -5,9 +5,20 @@ metadata:
   labels: {{- include "arkgate.labels" . | nindent 4 }}
 data:
   arkgate.kdl: |
+    {{- if .Values.admin.enabled }}
+    managed url="https://{{ include "arkgate.name" . }}-admin.{{ .Release.Namespace }}.svc:443" key="/trust/signing.pub" ca="/trust/ca.crt" token="/trust/token"
+    {{- else }}
     policy "/policy/policy.kdl"
+    {{- end }}
     state "/state"
+    {{- if include "arkgate.metricsOpen" . }}
+    // The address of a pod is not known here. The network policy of this
+    // chart limits who reaches the port.
+    metrics "0.0.0.0:9090"
+    any_metrics_address #true
+    {{- else }}
     metrics "127.0.0.1:9090"
+    {{- end }}
     {{- if .Values.store }}
     store {{ .Values.store | quote }}
     replicas {{ .Values.replicaCount }}

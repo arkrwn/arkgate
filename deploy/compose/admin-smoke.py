@@ -3,17 +3,18 @@
 Uses throwaway certificates and accounts and removes everything at the end.
 Connects to loopback only. The upstream does not exist and is not contacted.
 """
-import http.client
-import json
 import os
 import pathlib
 import secrets
-import ssl
 import subprocess
+import sys
 import tempfile
 import time
 
-HERE = pathlib.Path(__file__).parent
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from admin_api import Admin, eventually  # noqa: E402
+
 PORT = int(os.environ.get("ARKGATE_ADMIN_PORT", "9444"))
 COMPOSE = ["docker", "compose", "-p", "arkgate-smoke", "-f", "prod.yaml", "-f", "admin.yaml", "--profile", "prod"]
 
@@ -46,44 +47,23 @@ def main():
 
 def check(compose, tls):
     compose("cp", "admin:/state/tls/self-signed.crt", str(tls / "admin.crt"))
-    context = ssl.create_default_context(cafile=tls / "admin.crt")
+    admin = Admin(PORT, tls / "admin.crt")
 
-    def call(who, method, path, body=None):
-        connection = http.client.HTTPSConnection("localhost", PORT, context=context, timeout=20)
-        headers = {"Origin": f"https://localhost:{PORT}", "Content-Type": "application/json", **who}
-        connection.request(method, f"/api/v1/{path}", json.dumps(body or {}), headers)
-        answer = connection.getresponse()
-        return answer, json.loads(answer.read())
-
-    def sign_in(name, role):
+    def account(name, role):
         password = secrets.token_hex(16)
         compose("exec", "-T", "admin", "arkgate", "account", "/config/admin.kdl", "set", name, "--role", role,
                 input=password + "\n")
-        answer, body = call({}, "POST", "session", {"name": name, "password": password})
-        assert answer.status == 200, body
-        return {"Cookie": answer.getheader("Set-Cookie").split(";")[0], "X-Arkgate-Token": body["csrf"]}
+        return admin.sign_in(name, password)
 
-    def replica(who):
-        return call(who, "GET", "overview")[1]["replicas"][0]
-
-    def eventually(ready):
-        for _ in range(60):
-            if ready():
-                return
-            time.sleep(0.5)
-        raise AssertionError("expected state was not reached")
-
-    assert call({}, "GET", "policy")[0].status == 401
-    editor, approver = sign_in("smoke-editor", "editor"), sign_in("smoke-approver", "approver")
-    eventually(lambda: replica(editor)["sequence"] == 1)
-    text = call(editor, "GET", "policy")[1]["version"]["text"]
+    admin.expect(401, {}, "GET", "policy")
+    editor, approver = account("smoke-editor", "editor"), account("smoke-approver", "approver")
+    eventually(lambda: admin.replicas(editor)[0]["sequence"] == 1)
+    text = admin.expect(200, editor, "GET", "policy")[1]["version"]["text"]
     change = {"base": 1, "summary": "Smoke test", "text": text + "\n// smoke test\n"}
-    answer, body = call(editor, "POST", "proposals", change)
-    assert answer.status == 201, body
-    assert call(editor, "POST", "proposals/1/approve")[0].status == 403
-    answer, body = call(approver, "POST", "proposals/1/approve")
-    assert answer.status == 200, body
-    eventually(lambda: replica(editor)["sequence"] == 2)
+    admin.expect(201, editor, "POST", "proposals", change)
+    admin.expect(403, editor, "POST", "proposals/1/approve")
+    admin.expect(200, approver, "POST", "proposals/1/approve")
+    eventually(lambda: admin.replicas(editor)[0]["sequence"] == 2)
     # The proxy sees the snapshots and the public key, and cannot write them.
     visible = compose("exec", "-T", "proxy", "sh", "-c",
                       "ls -R /state /store /trust; touch /store/x /trust/x 2>&1 || true",
