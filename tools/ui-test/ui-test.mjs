@@ -500,8 +500,12 @@ async function main() {
       const text = await page.js(`document.getElementById("policy-text").value`);
       const next = text.replace('mode="shadow"', 'mode="enforce"');
       assert(next !== text, "the policy text has no shadow rule to change");
-      await page.fill("#policy-text", next);
+      // Without a change there is no draft to save, and the editor stays usable.
       await page.fill("#summary", "Enforce the deny rule");
+      await page.fill("#policy-text", next);
+      await page.fill("#policy-text", text);
+      assert((await page.js(`sessionStorage.getItem("arkgate:draft")`)) === null, "a draft without a change was saved");
+      await page.fill("#policy-text", next);
       const savedDraft = await page.js(`sessionStorage.getItem("arkgate:draft")`);
       assert(savedDraft && savedDraft.includes("Enforce the deny rule"), "the draft was not saved to sessionStorage");
       // Without a real click Chrome refuses the question before leaving the page.
