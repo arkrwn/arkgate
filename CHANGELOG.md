@@ -34,6 +34,7 @@ No release yet.
 - Optional OpenID Connect sign-in for the admin UI with PKCE and roles from a signed claim
 - The dashboard can find replicas by a service name with `proxy name="..." find="name:port"`, and a proxy can serve metrics on every address with `any_metrics_address #true`
 - A proxy on another host can fetch policy snapshots from the admin role over HTTPS with `managed url=...`
+- A browser test of the admin web UI in headless Chrome, run in CI for changes of the admin crate
 - `deploy/compose/admin.yaml` adds the admin role and its web UI to the Compose `prod` profile
 - The metrics listener can use a private address, and the admin role can write a copy of its public key with `public-key`
 - Admin role with an admin API and a web UI over TLS: overview, events, policy editor, changes that need a second person, versions and an audit log. `arkgate account` manages its local accounts
