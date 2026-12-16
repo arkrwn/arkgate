@@ -96,7 +96,7 @@ case-sqli.json: SQL injection, blocked by the OWASP rules
 | `case-harmless.json` | Text that looks suspicious and must pass |
 | `case-xss.json`, `case-sqli.json`, `case-other-attacks.json` | The OWASP rules, in the address, in forms and in JSON |
 | `case-json-body.json` | Limits on a JSON body |
-| `case-rate-limit.json` | Slowing down repeated sign-ins. Wait a minute before you run it again |
+| `case-rate-limit.json` | Slowing down repeated sign-ins |
 | `case-strict-http.json` | Requests that two servers could read differently |
 | `case-my-change.json` | The rule of the next section |
 
