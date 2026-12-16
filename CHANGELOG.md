@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.2] - 2026-12-17
+
+The second release candidate. It is for tests, not for production.
+
 ### Fixed
 
 - Refusals under overload waited behind the inspection of other requests on the same thread. Small requests on routes with CRS now have their own inspection threads, see [ADR 0027](docs/adr/0027-small-crs-workers.md)
