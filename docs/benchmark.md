@@ -40,3 +40,15 @@ and [`tools/coraza-diff/proxy`](../tools/coraza-diff/proxy/main.go).
 
 To repeat it, start the workflow by hand, or build the three binaries as
 the workflow does and run `python3 scripts/bench.py <CRS checkout>`.
+
+## Soak test
+
+The [soak workflow](https://github.com/arkrwn/arkgate/actions/workflows/soak.yml)
+keeps one proxy under load for hours, 4 hours at 2000 requests per second
+unless told otherwise. Every request has new values, some must be blocked, and
+the policy changes every minute. The run fails when a request gets no answer
+or the wrong one, when a policy does not become active, or when memory or
+descriptors still grow in the last quarter.
+
+It is started by hand. A change of [soak.py](../scripts/soak.py) runs it for a
+few minutes. On a system without `/proc` the descriptors are not counted.

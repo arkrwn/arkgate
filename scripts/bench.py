@@ -138,14 +138,14 @@ def coraza(tier, app):
                     "--upstream", f"127.0.0.1:{app.port}", "--rules", str(RULES)], port)
 
 
-def load(targets, rate, seconds, attacks, watch=None, novel=False, in_flight=None, connections=None, queue=True):
+def load(targets, rate, seconds, attacks, watch=None, novel=False, in_flight=None, connections=None, queue=True, first=0):
     """Run the load generator. Sample `watch` once a second while it runs."""
     args = [BIN / "bench", "load", "--targets", ",".join(f"127.0.0.1:{t.port}" for t in targets),
             "--rate", str(rate), "--seconds", str(seconds)]
     if attacks:
         args.append("--attacks")
     if novel:
-        args.append("--novel")
+        args += ["--novel", "--first", str(first)]
     if in_flight:
         args += ["--max-in-flight", str(in_flight)]
     if connections:
@@ -361,4 +361,5 @@ def main():
         sys.exit(f"blocked requests reached the upstream: {leaked}")
 
 
-main()
+if __name__ == "__main__":
+    main()

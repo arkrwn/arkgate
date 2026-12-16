@@ -1,0 +1,54 @@
+name: Soak test
+# Hours under steady load are started by hand. A change of the test itself runs
+# it for a few minutes.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/soak.yml'
+      - 'scripts/soak.py'
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Duration
+        default: '240'
+      rate:
+        description: Requests per second
+        default: '2000'
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    name: Soak test
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      MINUTES: ${{ inputs.minutes || '8' }}
+      RATE: ${{ inputs.rate || '2000' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: coreruleset/coreruleset
+          ref: b9818c3718bc75b99403aed6c4b23773004c5412
+          path: corpus
+          persist-credentials: false
+      - name: Build the binary and the load generator
+        run: |
+          cargo build --release --locked -p arkgate-cli --bins
+          (cd tools/bench && go build -o ../../target/bench .)
+      - name: Keep the proxy under load
+        run: |
+          ulimit -n 65536 || true
+          python3 scripts/soak.py corpus "$MINUTES" "$RATE"
+      - name: Publish the report
+        if: always()
+        run: cat reports/soak/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: soak
+          path: reports/soak/

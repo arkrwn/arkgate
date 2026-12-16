@@ -131,6 +131,7 @@ func load(args []string) {
 	seconds := flags.Int("seconds", 10, "duration")
 	attacks := flags.Bool("attacks", false, "include requests that a rule set should block")
 	novel := flags.Bool("novel", false, "give every request values that were not sent before")
+	first := flags.Int("first", 0, "requests sent by earlier runs, so that --novel does not repeat their values")
 	timeout := flags.Duration("timeout", 2*time.Second, "per request timeout")
 	limit := flags.Int64("max-in-flight", 1000, "requests in flight above which new ones are not sent")
 	conns := flags.Int("connections", 0, "connections per target at most, 0 for no limit")
@@ -186,7 +187,7 @@ func load(args []string) {
 			body := s.body
 			if *novel && !s.attack {
 				// A million apart, so the values of two requests never overlap.
-				seed := (i + 1) * 1000000
+				seed := (*first + i + 1) * 1000000
 				if s.size > 0 {
 					body = payload(s.size, seed)
 				} else {
