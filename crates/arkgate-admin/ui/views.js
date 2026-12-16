@@ -1,5 +1,5 @@
 // One function per page. Each returns the nodes of the page.
-import { DRAFT_KEY, action, api, can, clearDraft, el, every, go, me, problem, say, waiting } from "/app.js";
+import { DRAFT_KEY, action, api, can, clearDraft, el, every, forgetDraft, go, me, problem, say, waiting } from "/app.js";
 
 const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const clock = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
@@ -289,7 +289,7 @@ let draft = null;
 function saveDraft() {
   try {
     if (draft?.changed) sessionStorage.setItem(DRAFT_KEY, JSON.stringify({ ...draft, author: me() }));
-    else clearDraft();
+    else forgetDraft();
   } catch {
     // Ignore storage errors when sessionStorage is unavailable or full.
   }
@@ -365,7 +365,12 @@ async function version(number) {
       "button",
       {
         type: "button",
-        onclick: () => {
+        onclick: ({ currentTarget: button }) => {
+          if (currentDraft()?.changed && !button.dataset.sure) {
+            button.dataset.sure = "yes";
+            button.textContent = "Replace your unfinished draft with this version";
+            return;
+          }
           draft = { author: me(), base: active.sequence, from: active.text, text: shown.text, summary: `Return to version ${shown.sequence}`, changed: true };
           saveDraft();
           go("policy/edit");
@@ -442,13 +447,17 @@ async function editor() {
       summary.focus();
       return;
     }
-    const { proposal } = await api("POST", "proposals", { base: draft.base, summary: draft.summary.trim(), text: draft.text });
-    draft = null;
+    const { base, summary: title, text } = draft;
+    const { proposal } = await api("POST", "proposals", { base, summary: title.trim(), text });
+    if (draft && (draft.text !== text || draft.summary !== title)) {
+      result.replaceChildren(el("p", { class: "hint" }, "The change is waiting for approval. What you typed after that is still here as a draft."));
+      return;
+    }
     clearDraft();
     say("The change is waiting for approval.");
     go(`changes/${proposal.id}`);
   }), { kind: "main" });
-  const discard = el("button", { type: "button", onclick: () => ((draft = null), clearDraft(), go("policy")) }, "Discard draft");
+  const discard = el("button", { type: "button", onclick: () => (clearDraft(), go("policy")) }, "Discard draft");
   const stale = draft.base !== active.sequence;
   compare();
   requestAnimationFrame(count);

@@ -33,6 +33,10 @@ export const me = () => session?.name;
 export const DRAFT_KEY = "arkgate:draft";
 export function clearDraft() {
   views.resetDraft?.();
+  forgetDraft();
+}
+// Removes the saved copy and leaves an open editor as it is.
+export function forgetDraft() {
   try {
     sessionStorage.removeItem(DRAFT_KEY);
   } catch {
