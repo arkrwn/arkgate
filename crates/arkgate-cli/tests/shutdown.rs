@@ -61,8 +61,8 @@ fn ask(addr: SocketAddr, path: &str) -> TcpStream {
 fn open_requests_end_and_then_the_process_does() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path();
-    let free = [(); 2].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
-    let [proxy, metrics] = free.each_ref().map(|s| s.local_addr().unwrap());
+    let free = [(); 3].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let [proxy, other, metrics] = free.each_ref().map(|s| s.local_addr().unwrap());
     drop(free);
     fs::write(base.join("policy.kdl"), POLICY).unwrap();
     fs::write(
@@ -70,6 +70,7 @@ fn open_requests_end_and_then_the_process_does() {
         format!(
             "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\n\
              listener bind=\"{proxy}\" mode=\"waf\" fixed=\"app\"\n\
+             listener bind=\"{other}\" mode=\"waf\" fixed=\"app\"\n\
              upstream name=\"app\" address=\"{}\"\n",
             upstream()
         ),
@@ -89,7 +90,8 @@ fn open_requests_end_and_then_the_process_does() {
         thread::sleep(Duration::from_millis(30));
     }
 
-    // One client keeps its connection open after the answer, one waits.
+    // The second listener has nothing to do and ends first, which must not
+    // look like the end of a request. One client keeps its connection open after the answer, one waits.
     let mut idle = ask(proxy, "/fast");
     let mut raw = [0; 1024];
     let n = idle.read(&mut raw).unwrap();
