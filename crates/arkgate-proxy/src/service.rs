@@ -14,7 +14,7 @@ use pingora::{
     listeners::tls::TlsSettings,
     prelude::*,
     proxy::{FailToProxy, ProxyWarnLogContext, http_proxy_service_with_name},
-    server::Server,
+    server::{ExecutionPhase, Server},
     services::listening::Service,
 };
 use std::{
@@ -22,6 +22,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::sync::broadcast::error::RecvError;
 
 /// A connection that nobody uses is closed after this time. Firewalls and load
 /// balancers on the way drop idle connections without a word, often after a few
@@ -47,6 +48,40 @@ struct Proxy {
     /// Upstream connections for responses that are fetched whole before
     /// anything is sent to the client.
     connector: Arc<pingora::connectors::http::Connector>,
+    open: Open,
+}
+
+/// Counts the requests that are not finished. Each one holds a clone.
+type Open = Arc<()>;
+
+/// How long a proxy that has to stop waits for open requests. Together with the
+/// five seconds before it in the Helm chart, this is less than the 30 seconds
+/// after which Kubernetes kills a container.
+const DRAIN: u64 = 20;
+
+/// Ends the process as soon as no request is open after the signal to stop.
+/// The framework alone always waits for the whole time. The listeners hold clones
+/// of `open` too, so only those above their number are requests.
+fn leave_when_done(server: &Server, open: Open, audit: Audit) -> std::io::Result<()> {
+    let idle = Arc::strong_count(&open);
+    let mut phase = server.watch_execution_phase();
+    std::thread::Builder::new()
+        .name("drain".into())
+        .spawn(move || {
+            while !matches!(
+                phase.blocking_recv(),
+                Ok(ExecutionPhase::GracefulTerminate) | Err(RecvError::Closed)
+            ) {}
+            // A connection that was accepted just now has no request yet.
+            let mut quiet = 0;
+            while quiet < 5 {
+                std::thread::sleep(Duration::from_millis(100));
+                let done = Arc::strong_count(&open) <= idle && audit.written();
+                quiet = if done { quiet + 1 } else { 0 };
+            }
+            std::process::exit(0)
+        })?;
+    Ok(())
 }
 
 struct Context {
@@ -55,6 +90,7 @@ struct Context {
     audit: Option<AuditRecord>,
     authorized: Option<SocketAddr>,
     response: Option<Held>,
+    _open: Open,
 }
 
 /// A response that is held back until the response rules have seen it.
@@ -207,6 +243,7 @@ impl ProxyHttp for Proxy {
             audit: None,
             authorized: None,
             response: None,
+            _open: self.open.clone(),
         }
     }
 
@@ -544,6 +581,8 @@ pub fn serve(config: Config) -> Startup<()> {
             Some(threads) => threads as usize,
             None => std::thread::available_parallelism().map_or(1, usize::from),
         },
+        grace_period_seconds: Some(DRAIN),
+        graceful_shutdown_timeout_seconds: Some(1),
         ..Default::default()
     };
     crate::pool::start(conf.threads);
@@ -552,6 +591,7 @@ pub fn serve(config: Config) -> Startup<()> {
     let mut exporter = Service::new("metrics".into(), metrics.clone());
     exporter.add_tcp(&cfg.metrics.to_string());
     server.add_service(exporter);
+    let open = Open::default();
     for l in &cfg.listeners {
         let proxy = Proxy {
             config: cfg.clone(),
@@ -562,6 +602,7 @@ pub fn serve(config: Config) -> Startup<()> {
             keys: keys.clone(),
             governor: governor.clone(),
             connector: connector.clone(),
+            open: open.clone(),
         };
         let bind = l.bind.to_string();
         let mut service = http_proxy_service_with_name(&server.configuration, proxy, &bind);
@@ -578,6 +619,7 @@ pub fn serve(config: Config) -> Startup<()> {
         }
         server.add_service(service);
     }
+    leave_when_done(&server, open, audit)?;
     if let Some(remote) = remote {
         follow(remote, reached, live.clone(), metrics.clone())?;
     }
