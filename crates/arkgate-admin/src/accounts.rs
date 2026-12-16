@@ -68,9 +68,15 @@ pub struct Account {
     password: Hashed,
 }
 
+impl Role {
+    pub fn granted_by(self, roles: &[Role]) -> bool {
+        self == Role::Viewer || roles.contains(&self)
+    }
+}
+
 impl Account {
     pub fn has(&self, role: Role) -> bool {
-        role == Role::Viewer || self.roles.contains(&role)
+        role.granted_by(&self.roles)
     }
 }
 

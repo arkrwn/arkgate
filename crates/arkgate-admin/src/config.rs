@@ -41,6 +41,8 @@ pub struct Config {
     pub names: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<Tls>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<crate::oidc::Settings>,
     /// The proxies whose status the dashboard shows.
     #[serde(default)]
     pub proxies: Vec<Proxy>,
@@ -104,7 +106,7 @@ fn kdl_config(text: &str) -> Result<Config> {
         }
         match name {
             "proxy" => proxies.push(Value::Object(fields)),
-            "tls" if !object.contains_key(name) => {
+            "tls" | "oidc" if !object.contains_key(name) => {
                 object.insert(name.into(), Value::Object(fields));
             }
             _ if fields.len() == 1 => {
@@ -147,6 +149,12 @@ impl Config {
             .chain(&mut config.initial)
             .chain(&mut config.public_key)
             .chain(&mut config.snapshot_token)
+            .chain(
+                config
+                    .oidc
+                    .iter_mut()
+                    .flat_map(|c| [&mut c.ca, &mut c.secret]),
+            )
             .chain(tls)
         {
             *path = base.join(&*path);
@@ -219,6 +227,30 @@ proxy name="pod" find="arkgate-metrics.waf.svc:9090"
             loaded.initial.unwrap(),
             dir.path().join("policy/policy.kdl")
         );
+    }
+
+    #[test]
+    fn oidc_scope_defaults_to_openid_and_requires_the_exact_word() {
+        let node = r#"oidc issuer="https://id.example" authorize="https://id.example/start" token="https://id.example/token" jwks="https://id.example/keys" client-id="app" secret="secret" ca="ca" redirect="https://admin.example/oidc/callback" claim="groups""#;
+        let parse = |extra: &str| Config::parse(Format::Kdl, &format!("{KDL}{node}{extra}\n"));
+        assert_eq!(parse("").unwrap().oidc.unwrap().scope, "openid");
+        assert_eq!(
+            parse(" scope=\"email openid groups\"")
+                .unwrap()
+                .oidc
+                .unwrap()
+                .scope,
+            "email openid groups"
+        );
+        for invalid in [
+            "",
+            "email groups",
+            "openid-other",
+            "OPENID",
+            "openid  email",
+        ] {
+            assert!(parse(&format!(" scope=\"{invalid}\"")).is_err());
+        }
     }
 
     #[test]
