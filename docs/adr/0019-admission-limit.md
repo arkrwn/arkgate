@@ -37,4 +37,4 @@ benchmark run with this limit, at four times the rate that held, the
 proxy refused 4116 requests where it refused 7 before, but a refusal
 took seconds and most requests still got no answer in two seconds. The
 time is lost before a request reaches the limit. Finding where is open
-work, tracked in the issue that the build plan names.
+work, tracked in issue 146.
