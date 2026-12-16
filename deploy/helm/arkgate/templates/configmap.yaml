@@ -11,6 +11,9 @@ data:
     policy "/policy/policy.kdl"
     {{- end }}
     state "/state"
+    {{- if .Values.threads }}
+    threads {{ .Values.threads }}
+    {{- end }}
     {{- if include "arkgate.metricsOpen" . }}
     // The address of a pod is not known here. The network policy of this
     // chart limits who reaches the port.
