@@ -92,8 +92,9 @@ fn eventually(mut ok: impl FnMut() -> bool) {
     }
 }
 
-/// Records the `X-Case` value of every request that reaches the upstream.
-fn upstream(seen: Arc<Mutex<Vec<String>>>) -> SocketAddr {
+/// Records the `X-Case` value and the lower case header of every request that
+/// reaches the upstream.
+fn upstream(seen: Arc<Mutex<Vec<String>>>, headers: Arc<Mutex<String>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
@@ -104,11 +105,13 @@ fn upstream(seen: Arc<Mutex<Vec<String>>>) -> SocketAddr {
             let (mut head, mut length) = (String::new(), 0usize);
             let mut first = String::new();
             let _ = reader.read_line(&mut first);
+            let mut fields = String::new();
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                     break;
                 }
+                fields.push_str(&line.to_lowercase());
                 if let Some((name, value)) = line.split_once(':') {
                     if name.eq_ignore_ascii_case("content-length") {
                         length = value.trim().parse().unwrap();
@@ -120,6 +123,7 @@ fn upstream(seen: Arc<Mutex<Vec<String>>>) -> SocketAddr {
             }
             let mut body = vec![0; length];
             let _ = reader.read_exact(&mut body);
+            *headers.lock().unwrap() = fields;
             if !head.is_empty() {
                 seen.lock().unwrap().push(head);
             }
@@ -192,7 +196,8 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
     fs::write(root.join("policy.kdl"), POLICY).unwrap();
 
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let app = upstream(seen.clone());
+    let headers = Arc::new(Mutex::new(String::new()));
+    let app = upstream(seen.clone(), headers.clone());
     let sockets = [(); 2].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
     let [waf, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
     fs::write(
@@ -333,6 +338,41 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
     assert!(reply("open-leak", "/open/leak").contains(LEAK));
 
     // The audit log carries the score and the rules, and no request content.
+    // On both ways to the upstream a client cannot remove the client address,
+    // and fields that concern one connection stay there.
+    for path in ["/item", "/held"] {
+        let ask = |fields: &str| {
+            headers.lock().unwrap().clear();
+            let mut socket = TcpStream::connect(waf).unwrap();
+            socket.set_read_timeout(Some(LIMIT)).unwrap();
+            write!(
+                socket,
+                "GET {path} HTTP/1.1\r\nHost: example.com\r\n{fields}\r\n\r\n"
+            )
+            .unwrap();
+            let mut reply = String::new();
+            let _ = socket.read_to_string(&mut reply);
+            let forwarded = headers.lock().unwrap().clone();
+            (reply.lines().next().unwrap().to_owned(), forwarded)
+        };
+        for named in ["X-Arkgate-Client-IP", "X-Private\r\nX-Private: 1"] {
+            let (line, forwarded) = ask(&format!("Connection: close, {named}"));
+            assert!(line.contains(" 400 "), "{path} {named}: {line}");
+            assert_eq!(forwarded, "", "{path} {named}");
+        }
+        let (line, forwarded) = ask(
+            "Connection: close, Upgrade, HTTP2-Settings, TE\r\nUpgrade: h2c\r\n\
+             HTTP2-Settings: AA\r\nTE: trailers\r\nKeep-Alive: 5\r\nProxy-Authorization: x",
+        );
+        assert!(line.contains(" 200 "), "{path}: {line}");
+        let mut names: Vec<_> = forwarded
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, _)| name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["host", "x-arkgate-client-ip"], "{path}");
+    }
     drop(process);
     let log = fs::read_to_string(root.join("out")).unwrap();
     let events: Vec<serde_json::Value> = log

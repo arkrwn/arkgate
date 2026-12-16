@@ -136,6 +136,9 @@ limits. Importing a CRS file does not activate it.
 - **Bodies.** JSON and URL-encoded form inspection support explicit limits.
   Set route behavior for oversized and unparseable bodies. The current
   proxy replay buffer is 64 KiB. A diversion with a body falls back to a block.
+- **WebSocket.** The handshake is inspected, the messages after it are not.
+  Other protocol upgrades are not forwarded. A route that inspects responses
+  forwards no upgrade.
 - **Rate limits.** Local GCRA enforcement supports bursts and a retry delay.
   Optional Redis coordination is asynchronous and can admit excess requests.
   Read the [store failure semantics](docs/config-kdl.md#global-limit-synchronization).
