@@ -4,10 +4,12 @@
 //! 2 when the file cannot be read or its format is not supported.
 //! Results go to standard output and problems go to standard error.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use arkgate_admin::accounts::{Accounts, Role};
 use arkgate_config::model::Policy;
 use arkgate_config::{ConfigError, Format, formats};
 use arkgate_engine::CompiledPolicy;
@@ -34,12 +36,20 @@ enum Command {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
-    /// Run listeners from a process file, reloading the referenced policy.
+    /// Run a role from its process file.
     Serve {
         file: PathBuf,
-        /// Use all for local development with the file compiler. No admin API is started.
-        #[arg(long,default_value="proxy",value_parser=["proxy","all"])]
+        /// proxy runs the listeners, admin runs the admin API and web UI.
+        /// Use all for local development with the file compiler.
+        #[arg(long,default_value="proxy",value_parser=["proxy","admin","all"])]
         role: String,
+    },
+    /// Manage the accounts of the admin role, on its host.
+    Account {
+        /// The process file of the admin role.
+        file: PathBuf,
+        #[command(subcommand)]
+        action: AccountAction,
     },
     /// Validate and compile a policy file.
     Check { file: PathBuf },
@@ -47,6 +57,22 @@ enum Command {
     Test { file: PathBuf },
     /// Print the compiled form of a policy file as JSON, with its hash.
     Explain { file: PathBuf },
+}
+
+#[derive(Debug, Subcommand)]
+enum AccountAction {
+    /// Create an account, or replace its password and roles. The password is
+    /// one line on standard input.
+    Set {
+        name: String,
+        /// viewer, editor or approver. Every account can read.
+        #[arg(long = "role", required = true)]
+        roles: Vec<Role>,
+    },
+    /// Remove an account and end its sessions.
+    Remove { name: String },
+    /// Print the names and roles.
+    List,
 }
 
 /// A failure that has already been reported on standard error.
@@ -60,6 +86,7 @@ fn main() -> ExitCode {
             files,
         } => import_crs(files, *xml_attributes),
         Command::Serve { file, role } => serve(file, role),
+        Command::Account { file, action } => account(file, action),
         Command::Check { file } => check(file),
         Command::Test { file } => test(file),
         Command::Explain { file } => explain(file),
@@ -94,7 +121,56 @@ fn import_crs(paths: &[PathBuf], xml_attributes: bool) -> Result<(), Failed> {
     serde_json::to_writer(std::io::stdout().lock(), &report).map_err(|_| Failed(EXIT_USAGE))
 }
 
+fn admin_config(file: &Path) -> Result<arkgate_admin::config::Config, Failed> {
+    arkgate_admin::config::Config::load(file).map_err(|error| {
+        eprintln!("error: {}: {error}", file.display());
+        Failed(EXIT_USAGE)
+    })
+}
+
+fn account(file: &Path, action: &AccountAction) -> Result<(), Failed> {
+    let accounts = Accounts::open(&admin_config(file)?.state);
+    let failed = |error: Box<dyn std::error::Error + Send + Sync>| {
+        eprintln!("error: {error}");
+        Failed(EXIT_INVALID)
+    };
+    match action {
+        AccountAction::Set { name, roles } => {
+            if std::io::stdin().is_terminal() {
+                eprintln!("error: pass the password on standard input, it would be visible here");
+                return Err(Failed(EXIT_USAGE));
+            }
+            let mut password = String::new();
+            std::io::stdin()
+                .read_line(&mut password)
+                .map_err(|error| failed(error.into()))?;
+            let password = password.trim_end_matches(['\r', '\n']);
+            accounts.set(name, roles, password).map_err(failed)?;
+            println!("ok: {name}");
+        }
+        AccountAction::Remove { name } => {
+            if !accounts.remove(name).map_err(failed)? {
+                return Err(failed(format!("there is no account {name}").into()));
+            }
+            println!("ok: {name} removed");
+        }
+        AccountAction::List => {
+            for account in accounts.list().map_err(failed)? {
+                let roles: Vec<_> = account.roles.iter().map(ToString::to_string).collect();
+                println!("{}\t{}", account.name, roles.join(","));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn serve(file: &Path, role: &str) -> Result<(), Failed> {
+    if role == "admin" {
+        return arkgate_admin::server::serve(admin_config(file)?).map_err(|error| {
+            eprintln!("error: admin startup failed: {error}");
+            Failed(EXIT_INVALID)
+        });
+    }
     // Parser errors may contain fragments of the input. Keep them out of logs.
     let config = arkgate_proxy::config::Config::load(file).map_err(|_| {
         eprintln!("error: cannot load process configuration");

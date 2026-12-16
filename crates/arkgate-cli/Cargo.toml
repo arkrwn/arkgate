@@ -13,6 +13,7 @@ name = "arkgate"
 path = "src/main.rs"
 
 [dependencies]
+arkgate-admin.workspace = true
 arkgate-config.workspace = true
 arkgate-engine.workspace = true
 arkgate-policy.workspace = true
@@ -21,6 +22,7 @@ clap.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+openssl = "0.10"
 tempfile = "3"
 
 [lints]

@@ -1,0 +1,210 @@
+//! Settings of the admin process, read once at start.
+
+use crate::Result;
+use arkgate_config::Format;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{
+    collections::HashSet,
+    fs,
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Config {
+    /// Accounts, versions, proposals, keys and the admin audit log.
+    pub state: PathBuf,
+    /// Directory that proxies read snapshots from.
+    pub store: PathBuf,
+    /// Directory of the files that a policy refers to, such as a CRS report.
+    pub files: PathBuf,
+    /// Policy that is published when the store is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial: Option<PathBuf>,
+    pub bind: SocketAddr,
+    /// Accept an unspecified bind address. Meant for a container whose port
+    /// is published on a private address.
+    #[serde(default)]
+    pub any_address: bool,
+    /// Extra names for the self-signed certificate.
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<Tls>,
+    /// The proxies whose status the dashboard shows.
+    #[serde(default)]
+    pub proxies: Vec<Proxy>,
+}
+
+/// A certificate supplied by the operator.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Tls {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Proxy {
+    pub name: String,
+    /// The metrics listener of the proxy.
+    pub metrics: SocketAddr,
+}
+
+fn kdl_config(text: &str) -> Result<Config> {
+    let mut object = Map::new();
+    let mut names = Vec::new();
+    let mut proxies = Vec::new();
+    for node in kdl::KdlDocument::parse_v2(text)?.nodes() {
+        if node.ty().is_some() || node.children().is_some() {
+            return Err("unexpected node type or children".into());
+        }
+        let name = node.name().value();
+        let mut fields = Map::new();
+        for entry in node.entries() {
+            let value = match entry.value() {
+                kdl::KdlValue::String(text) => Value::String(text.clone()),
+                kdl::KdlValue::Bool(flag) => Value::Bool(*flag),
+                _ => return Err("expected a string or a boolean".into()),
+            };
+            let key = entry.name().map_or("", |v| v.value());
+            if entry.ty().is_some() || fields.insert(key.into(), value).is_some() {
+                return Err("unexpected annotation or repeated value".into());
+            }
+        }
+        match name {
+            "proxy" => proxies.push(Value::Object(fields)),
+            "tls" if !object.contains_key(name) => {
+                object.insert(name.into(), Value::Object(fields));
+            }
+            _ if fields.len() == 1 => {
+                let value = fields.remove("").ok_or("expected a positional value")?;
+                if name == "name" {
+                    names.push(value);
+                } else if object.insert(name.into(), value).is_some() {
+                    return Err("repeated setting".into());
+                }
+            }
+            _ => return Err("invalid admin configuration".into()),
+        }
+    }
+    object.insert("names".into(), Value::Array(names));
+    object.insert("proxies".into(), Value::Array(proxies));
+    Ok(serde_json::from_value(Value::Object(object))?)
+}
+
+fn private(ip: IpAddr) -> bool {
+    ip.is_loopback()
+        || match ip {
+            IpAddr::V4(v) => v.is_private(),
+            IpAddr::V6(v) => v.is_unique_local(),
+        }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let extension = path.extension().and_then(|v| v.to_str());
+        let format = Format::from_extension(extension.ok_or("missing extension")?)?;
+        let mut config = Self::parse(format, &fs::read_to_string(path)?)?;
+        let base = path.parent().ok_or("missing base directory")?;
+        let paths = [&mut config.state, &mut config.store, &mut config.files];
+        let tls = config
+            .tls
+            .iter_mut()
+            .flat_map(|t| [&mut t.cert, &mut t.key]);
+        for path in paths.into_iter().chain(&mut config.initial).chain(tls) {
+            *path = base.join(&*path);
+        }
+        Ok(config)
+    }
+
+    pub fn parse(format: Format, text: &str) -> Result<Self> {
+        let config: Self = match format {
+            Format::Kdl => kdl_config(text)?,
+            Format::Json => serde_json::from_str(text)?,
+            Format::Toml => toml::from_str(text)?,
+        };
+        let empty = |path: &PathBuf| path.as_os_str().is_empty();
+        if [&config.state, &config.store, &config.files]
+            .into_iter()
+            .any(empty)
+        {
+            return Err("state, store and files must name directories".into());
+        }
+        if config.state == config.store {
+            return Err("state holds private keys and cannot be the store".into());
+        }
+        let ip = config.bind.ip();
+        if config.bind.port() == 0 || !(private(ip) || (config.any_address && ip.is_unspecified()))
+        {
+            return Err("the admin listener needs a loopback or private address".into());
+        }
+        let mut names = HashSet::new();
+        for proxy in &config.proxies {
+            if proxy.name.trim().is_empty()
+                || !names.insert(&proxy.name)
+                || !private(proxy.metrics.ip())
+                || proxy.metrics.port() == 0
+            {
+                return Err("invalid or repeated proxy".into());
+            }
+        }
+        Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KDL: &str = r#"state "admin"
+store "store"
+files "policy"
+initial "policy/policy.kdl"
+bind "127.0.0.1:443"
+name "waf.example.com"
+tls cert="tls.crt" key="tls.key"
+proxy name="a" metrics="127.0.0.1:9090"
+proxy name="b" metrics="127.0.0.1:9091"
+"#;
+
+    #[test]
+    fn formats_agree_and_paths_are_relative_to_the_file() {
+        let config = Config::parse(Format::Kdl, KDL).unwrap();
+        let json = serde_json::to_string(&config).unwrap();
+        let toml = toml::to_string(&config).unwrap();
+        assert_eq!(config, Config::parse(Format::Json, &json).unwrap());
+        assert_eq!(config, Config::parse(Format::Toml, &toml).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("admin.kdl"), KDL).unwrap();
+        let loaded = Config::load(&dir.path().join("admin.kdl")).unwrap();
+        assert_eq!(loaded.state, dir.path().join("admin"));
+        assert_eq!(loaded.tls.unwrap().key, dir.path().join("tls.key"));
+        assert_eq!(
+            loaded.initial.unwrap(),
+            dir.path().join("policy/policy.kdl")
+        );
+    }
+
+    #[test]
+    fn public_addresses_and_mistakes_are_rejected() {
+        for text in [
+            KDL.replace("127.0.0.1:443", "0.0.0.0:443"),
+            KDL.replace("127.0.0.1:443", "192.0.2.1:443"),
+            KDL.replace("127.0.0.1:443", "192.0.2.1:443") + "any-address #true\n",
+            KDL.replace("store \"store\"", "store \"admin\""),
+            KDL.replace("name=\"b\"", "name=\"a\""),
+            KDL.replace("127.0.0.1:9091", "192.0.2.1:9091"),
+            KDL.replace(" key=\"tls.key\"", ""),
+            KDL.to_owned() + "surprise \"x\"\n",
+            KDL.to_owned() + "bind \"127.0.0.1:444\"\n",
+        ] {
+            assert!(Config::parse(Format::Kdl, &text).is_err(), "{text}");
+        }
+        let container = KDL.replace("127.0.0.1:443", "0.0.0.0:443") + "any-address #true\n";
+        assert!(Config::parse(Format::Kdl, &container).is_ok());
+    }
+}

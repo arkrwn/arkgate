@@ -29,6 +29,7 @@ No release yet.
 
 ### Added
 
+- Admin role with an admin API and a web UI over TLS: overview, events, policy editor, changes that need a second person, versions and an audit log. `arkgate account` manages its local accounts
 - A proxy can take its policy from signed snapshots with `managed store="..." key="..."` in the process file, in place of a policy file
 - The metrics listener answers `/events` with the latest audit lines that were not a plain allow
 - A policy wide CRS setting that covers every route, with a per route override and `crs "off"`. A route can now combine a body policy with CRS

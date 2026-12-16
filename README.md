@@ -26,8 +26,9 @@ a rule in shadow mode, inspect its matches in the audit log, then enforce it.
 
 > [!IMPORTANT]
 > **Pre-release.** The proxy and policy CLI are available from source. M3 is
-> complete and M4 is in progress. The admin API, browser UI and production
-> cutover are still pending. Use isolated fixtures with synthetic data.
+> complete and M4 is in progress. The [admin role with its web UI](docs/admin.md)
+> can be tried on one machine. A browser pilot and a production cutover are
+> still pending. Use isolated fixtures with synthetic data.
 > See the [build plan](BUILD.md) for acceptance criteria and open work.
 
 ## Quickstart
