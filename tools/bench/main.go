@@ -109,9 +109,11 @@ type sample struct {
 	latency time.Duration
 	// When the request had been written to a connection, counted from the
 	// scheduled time. Zero when it never was: it waited in this process.
-	sent   time.Duration
-	status int
-	second int
+	sent      time.Duration
+	status    int
+	second    int
+	reused    bool
+	firstByte time.Duration
 }
 
 func percentile(sorted []time.Duration, p float64) float64 {
@@ -168,7 +170,7 @@ func load(args []string) {
 		// waiting here would age the request before the target can see it.
 		full := !*queue && *conns > 0 && atomic.LoadInt64(&inFlight) >= int64(*conns*len(hosts))
 		if full || atomic.LoadInt64(&inFlight) >= *limit {
-			samples[i] = sample{s.kind, 0, 0, 0, int(time.Since(start).Seconds())}
+			samples[i] = sample{s.kind, 0, 0, 0, int(time.Since(start).Seconds()), false, 0}
 			atomic.AddInt64(&shed, 1)
 			continue
 		}
@@ -205,12 +207,16 @@ func load(args []string) {
 				req.Header.Set("Content-Type", "application/json")
 			}
 			// Written by a goroutine of the transport, which can outlive the call.
-			var sent atomic.Int64
-			trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
-				if info.Err == nil {
-					sent.Store(int64(time.Since(due)))
-				}
-			}}
+			var sent, firstByte atomic.Int64
+			var reused atomic.Bool
+			trace := &httptrace.ClientTrace{
+				GotConn:              func(info httptrace.GotConnInfo) { reused.Store(info.Reused) },
+				GotFirstResponseByte: func() { firstByte.Store(int64(time.Since(due))) },
+				WroteRequest: func(info httptrace.WroteRequestInfo) {
+					if info.Err == nil {
+						sent.Store(int64(time.Since(due)))
+					}
+				}}
 			req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 			status := 0
 			if resp, err := client.Do(req); err == nil {
@@ -221,7 +227,7 @@ func load(args []string) {
 				count, _ := failures.LoadOrStore(reason(err), new(int64))
 				atomic.AddInt64(count.(*int64), 1)
 			}
-			samples[i] = sample{s.kind, time.Since(due), time.Duration(sent.Load()), status, int(time.Since(start).Seconds())}
+			samples[i] = sample{s.kind, time.Since(due), time.Duration(sent.Load()), status, int(time.Since(start).Seconds()), reused.Load(), time.Duration(firstByte.Load())}
 		}(i, s)
 	}
 	wg.Wait()
@@ -261,6 +267,13 @@ func load(args []string) {
 			}
 		}
 	}
+	var reuse []time.Duration
+	for _, x := range samples {
+		if x.status == 503 && x.reused && x.sent > 0 && x.firstByte > x.sent {
+			reuse = append(reuse, x.firstByte-x.sent)
+		}
+	}
+	sort.Slice(reuse, func(i, j int) bool { return reuse[i] < reuse[j] })
 	answers := map[string]map[string]any{}
 	for status, list := range byStatus {
 		for _, values := range [][]time.Duration{list, beforeWrite[status], afterWrite[status]} {
@@ -297,6 +310,7 @@ func load(args []string) {
 		series = append(series, map[string]any{"second": second, "done": len(list), "p99_ms": percentile(list, 0.99)})
 	}
 	json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"reused_503_count": len(reuse), "reused_503_after_write_to_first_byte_p99_ms": percentile(reuse, .99),
 		"rate": *rate, "seconds": *seconds, "sent": total, "elapsed_s": elapsed,
 		"answered": len(ok), "no_answer": total - len(ok),
 		"achieved_rps": float64(len(ok)) / elapsed, "peak_in_flight": peak, "not_sent": shed,

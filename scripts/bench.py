@@ -203,30 +203,21 @@ def isolated_overload():
     def pin(group):
         return ["taskset", "-c", ",".join(map(str, group))]
 
-    def measure(name, rate, seconds):
-        app = upstream(prefix=pin(clients))
-        try:
-            target = arkgate("t1", app, prefix=pin(proxy))
-            try:
-                result = load([target], rate, seconds, False, target, True, 20000,
-                              1000, False, prefix=pin(clients))
-            finally:
-                target.stop()
-        finally:
-            app.stop()
+    def measure(name, target, log, rate, seconds, first):
+        result = load([target], rate, seconds, False, target, True, 20000,
+                      1000, False, first=first, prefix=pin(clients))
         # The audit clock starts at new_ctx. Report how many records
         # survived overload separately from the client's 503 count.
         durations = []
-        with open(target.log.name) as log:
-            for line in log:
-                if "INSPECT_OVERLOAD" not in line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if event.get("status") == 503 and "INSPECT_OVERLOAD" in event["reasons"]:
-                    durations.append(event["total_us"])
+        for line in log:
+            if "INSPECT_OVERLOAD" not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("status") == 503 and "INSPECT_OVERLOAD" in event["reasons"]:
+                durations.append(event["total_us"])
         durations.sort()
         result["proxy_cpus"] = proxy
         result["client_cpus"] = clients
@@ -238,16 +229,35 @@ def isolated_overload():
             assert answer["after_write_p99_ms"] <= answer["p99_ms"]
         return save("isolated-" + name, result)
 
+    def series(steps):
+        app = upstream(prefix=pin(clients))
+        try:
+            target = arkgate("t1", app, prefix=pin(proxy))
+            try:
+                first = 0
+                with open(target.log.name) as log:
+                    for name, rate, seconds in steps:
+                        row = measure(name, target, log, rate, seconds, first)
+                        first += row["sent"]
+                return row
+            finally:
+                target.stop()
+        finally:
+            app.stop()
+
     held = 0
     for rate in LADDER:
-        row = measure(f"ladder-{rate}", rate, 6)
+        row = series([(f"ladder-{rate}", rate, 6)])
         if row["statuses"].get("200", 0) != row["sent"] or row["p99_ms"] > P99_LIMIT_MS:
             break
         held = rate
     if held:
         for trial in range(1, 4):
-            measure(f"normal-{trial}", held, 10)
-            measure(f"overload-{trial}", held * 4, 10)
+            # Keep the proxy running as the rate rises. Record cold start
+            # separately so the overload step measures a busy listener.
+            series([(f"start-{trial}", min(held, 1000), 5),
+                    (f"normal-{trial}", held, 10),
+                    (f"overload-{trial}", held * 4, 10)])
 
 
 def main():

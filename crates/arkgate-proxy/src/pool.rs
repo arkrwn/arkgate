@@ -1,4 +1,4 @@
-//! Workers that run the engine for large requests, away from the I/O threads.
+//! Workers that run large and CRS inspections away from the I/O threads.
 //!
 //! A long inspection on an I/O thread delays every other request on that
 //! thread. Here it runs on a fixed set of worker threads behind a bounded
@@ -18,6 +18,10 @@ use tokio::sync::oneshot;
 
 /// Queued jobs per worker before new work is refused.
 const QUEUE_PER_WORKER: usize = 4;
+
+/// Small CRS jobs have already finished buffering. Leave room for short
+/// bursts without increasing the number of concurrent body reads.
+const SMALL_QUEUE_PER_WORKER: usize = 128;
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -156,16 +160,29 @@ pub fn admission() -> Option<&'static Admission> {
 }
 
 static SHARED: OnceLock<Option<Pool>> = OnceLock::new();
+static SMALL_CRS: OnceLock<Option<Pool>> = OnceLock::new();
 
-/// Starts the process wide pool once. Later calls change nothing.
+/// Keep small CRS requests out of the queue behind large bodies.
 pub fn start(workers: usize) {
     SHARED.get_or_init(|| Pool::new(workers, workers.max(1) * QUEUE_PER_WORKER).ok());
+    SMALL_CRS.get_or_init(|| Pool::new(workers, workers.max(1) * SMALL_QUEUE_PER_WORKER).ok());
     ADMISSION.get_or_init(|| Admission::new(workers.max(1) * INSPECTIONS_PER_WORKER));
 }
 
-/// The process wide pool, when it was started.
+/// The process wide pool for large requests.
 pub fn shared() -> Option<&'static Pool> {
-    SHARED.get().and_then(Option::as_ref)
+    SHARED.get()?.as_ref()
+}
+
+/// A missing pool falls back to inline inspection.
+pub(crate) fn select(large: bool, crs: bool) -> Option<&'static Pool> {
+    if large {
+        shared()
+    } else if crs {
+        SMALL_CRS.get()?.as_ref()
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -178,6 +195,20 @@ mod tests {
             .enable_time()
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn small_crs_inspections_have_their_own_workers() {
+        start(1);
+        assert!(select(false, false).is_none());
+        let large = select(true, false).unwrap();
+        assert!(std::ptr::eq(large, select(true, true).unwrap()));
+        let small = select(false, true).unwrap();
+        assert!(!std::ptr::eq(small, large));
+        let caller = std::thread::current().id();
+        let result =
+            runtime().block_on(small.run(Duration::from_secs(5), || std::thread::current().id()));
+        assert!(matches!(result, Outcome::Done(id, _) if id != caller));
     }
 
     #[test]
