@@ -10,6 +10,7 @@ No release yet.
 
 ### Fixed
 
+- The Compose files build their image once. With the image store of new Docker installations the first start failed, because several services stored the same name at the same time
 - A connection to the upstream that nobody uses is closed after 60 seconds. It stayed open without a limit, and a firewall or load balancer that had dropped it made the next request fail
 - A `Connection` header that names another field of the request, or one that Arkgate adds, is refused. The next hop would drop that field, such as the client address. On routes that inspect responses, fields that concern one connection are no longer forwarded
 - The proxy pods of the Helm chart did not start, because the entry point of the image was not replaced

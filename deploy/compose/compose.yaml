@@ -3,12 +3,6 @@ name: arkgate-dev
 x-arkgate: &arkgate
   profiles: [dev]
   image: arkgate-dev:local
-  build:
-    context: ../..
-    dockerfile: deploy/compose/Dockerfile
-    target: dev
-    args:
-      PROFILE: release
   user: "10001:10001"
   read_only: true
   cap_drop: [ALL]
@@ -28,6 +22,14 @@ services:
   # first start. `docker compose --profile dev logs accounts` shows them.
   accounts:
     <<: *arkgate
+    # Only this service builds the image, the others use it. Docker refuses to
+    # store one name that several services build at the same time.
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile
+      target: dev
+      args:
+        PROFILE: release
     entrypoint: ["sh", "/config/accounts.sh"]
     network_mode: none
     volumes:
