@@ -53,6 +53,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Use the image store of new Docker installations
+        run: |
+          echo '{"features": {"containerd-snapshotter": true}}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl restart docker
+          docker info --format '{{.DriverStatus}}' | grep -q containerd
       - name: Start the dev profile, run the test cases and change the policy
         run: python3 deploy/compose/dev-smoke.py
 
