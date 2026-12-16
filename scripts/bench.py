@@ -113,12 +113,12 @@ class Started:
         self.log.close()
 
 
-def upstream():
+def upstream(prefix=()):
     port = free_port()
-    return Started([BIN / "bench", "upstream", "--addr", f"127.0.0.1:{port}"], port)
+    return Started([*prefix, BIN / "bench", "upstream", "--addr", f"127.0.0.1:{port}"], port)
 
 
-def arkgate(tier, app):
+def arkgate(tier, app, prefix=()):
     port, metrics = free_port(), free_port()
     home = WORK / f"arkgate-{tier}-{port}"
     home.mkdir(parents=True)
@@ -128,7 +128,7 @@ def arkgate(tier, app):
         f'policy "policy.kdl"\nstate "state"\nmetrics "127.0.0.1:{metrics}"\n'
         f'listener bind="127.0.0.1:{port}" mode="waf" fixed="app"\n'
         f'upstream name="app" address="127.0.0.1:{app.port}"\n')
-    return Started([BIN / "release" / "arkgate", "serve", "--role", "all", "arkgate.kdl"],
+    return Started([*prefix, BIN / "release" / "arkgate", "serve", "--role", "all", "arkgate.kdl"],
                    port, cwd=home)
 
 
@@ -138,9 +138,9 @@ def coraza(tier, app):
                     "--upstream", f"127.0.0.1:{app.port}", "--rules", str(RULES)], port)
 
 
-def load(targets, rate, seconds, attacks, watch=None, novel=False, in_flight=None, connections=None, queue=True, first=0):
+def load(targets, rate, seconds, attacks, watch=None, novel=False, in_flight=None, connections=None, queue=True, first=0, prefix=()):
     """Run the load generator. Sample `watch` once a second while it runs."""
-    args = [BIN / "bench", "load", "--targets", ",".join(f"127.0.0.1:{t.port}" for t in targets),
+    args = [*prefix, BIN / "bench", "load", "--targets", ",".join(f"127.0.0.1:{t.port}" for t in targets),
             "--rate", str(rate), "--seconds", str(seconds)]
     if attacks:
         args.append("--attacks")
@@ -191,6 +191,75 @@ def blocked(result):
     return stopped, passed
 
 
+def isolated_overload():
+    """Compare client and audit times with separate CPUs on Linux."""
+    if not hasattr(os, "sched_getaffinity") or not shutil.which("taskset"):
+        return
+    cpus = sorted(os.sched_getaffinity(0))
+    if len(cpus) < 4:
+        return
+    proxy, clients = cpus[:-2], cpus[-2:]
+
+    def pin(group):
+        return ["taskset", "-c", ",".join(map(str, group))]
+
+    def measure(name, target, log, rate, seconds, first):
+        result = load([target], rate, seconds, False, target, True, 20000,
+                      1000, False, first=first, prefix=pin(clients))
+        # The audit clock starts at new_ctx. Report how many records
+        # survived overload separately from the client's 503 count.
+        durations = []
+        for line in log:
+            if "INSPECT_OVERLOAD" not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("status") == 503 and "INSPECT_OVERLOAD" in event["reasons"]:
+                durations.append(event["total_us"])
+        durations.sort()
+        result["proxy_cpus"] = proxy
+        result["client_cpus"] = clients
+        result["overload_audit_count"] = len(durations)
+        if durations:
+            result["overload_audit_p99_ms"] = durations[int((len(durations) - 1) * .99)] / 1000
+        for answer in result["answers"].values():
+            assert answer["timed"] == answer["count"]
+            assert answer["after_write_p99_ms"] <= answer["p99_ms"]
+        return save("isolated-" + name, result)
+
+    def series(steps):
+        app = upstream(prefix=pin(clients))
+        try:
+            target = arkgate("t1", app, prefix=pin(proxy))
+            try:
+                first = 0
+                with open(target.log.name) as log:
+                    for name, rate, seconds in steps:
+                        row = measure(name, target, log, rate, seconds, first)
+                        first += row["sent"]
+                return row
+            finally:
+                target.stop()
+        finally:
+            app.stop()
+
+    held = 0
+    for rate in LADDER:
+        row = series([(f"ladder-{rate}", rate, 6)])
+        if row["statuses"].get("200", 0) != row["sent"] or row["p99_ms"] > P99_LIMIT_MS:
+            break
+        held = rate
+    if held:
+        for trial in range(1, 4):
+            # Keep the proxy running as the rate rises. Record cold start
+            # separately so the overload step measures a busy listener.
+            series([(f"start-{trial}", min(held, 1000), 5),
+                    (f"normal-{trial}", held, 10),
+                    (f"overload-{trial}", held * 4, 10)])
+
+
 def main():
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 65536) if hard > 0 else 65536, hard))
@@ -204,6 +273,8 @@ def main():
                        stdout=out, check=True)
     imported = len(json.loads((WORK / "import.json").read_text())["program"]["rules"])
 
+    if not QUICK:
+        isolated_overload()
     rows, forwarding, capacity = [], [], []
     makers = [("direct", None, lambda tier, app: app, False)]
     for tier in ("t0", "t1", "t2"):
