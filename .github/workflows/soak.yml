@@ -1,6 +1,6 @@
 name: Soak test
-# Hours under steady load are started by hand. A change of the test itself runs
-# it for a few minutes.
+# Several machines at once, ten minutes each, started by hand. A change of the
+# test itself runs it on one machine for a few minutes.
 on:
   pull_request:
     paths:
@@ -10,7 +10,7 @@ on:
     inputs:
       minutes:
         description: Duration
-        default: '240'
+        default: '10'
       rate:
         description: Requests per second
         default: '2000'
@@ -20,11 +20,15 @@ permissions:
 
 jobs:
   soak:
-    name: Soak test
+    name: Soak test ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[1, 2, 3, 4, 5]' || '[1]') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 45
     env:
-      MINUTES: ${{ inputs.minutes || '8' }}
+      MINUTES: ${{ inputs.minutes || '4' }}
       RATE: ${{ inputs.rate || '2000' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,12 +47,12 @@ jobs:
       - name: Keep the proxy under load
         run: |
           ulimit -n 65536 || true
-          python3 scripts/soak.py corpus "$MINUTES" "$RATE"
+          python3 scripts/soak.py corpus "$MINUTES" "$RATE" "${{ matrix.machine }}"
       - name: Publish the report
         if: always()
         run: cat reports/soak/report.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: soak
+          name: soak-${{ matrix.machine }}
           path: reports/soak/

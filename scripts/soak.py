@@ -2,11 +2,15 @@
 
 Keeps one proxy with the imported rules under steady load: values that no
 earlier request carried, requests that must be blocked, and a new policy every
-minute. Fails when a request gets no answer or the wrong one, when a policy
+two seconds. Fails when a request gets no answer or the wrong one, when a policy
 does not become active, or when memory or descriptors still grow in the last
 quarter. The numbers describe one run on a shared machine.
 
-Usage: soak.py <directory of the pinned CRS rule set> <minutes> <requests per second>
+What can leak here is tied to requests, connections and policies, not to the
+clock. So the test packs many of them into minutes, and runs on several
+machines at once with different values.
+
+Usage: soak.py <directory of the pinned CRS rule set> <minutes> <requests per second> [number of the machine]
 """
 import json
 import resource
@@ -22,9 +26,12 @@ import urllib.request
 import bench
 
 MINUTES, RATE = int(sys.argv[2]), int(sys.argv[3])
+MACHINE = int(sys.argv[4]) if len(sys.argv) > 4 else 1
+# Seconds between two policies.
+CHANGE = 2
 OUT = bench.ROOT / "reports" / "soak"
 # One run of the load generator. It keeps every result until its end.
-PART = min(300, MINUTES * 60 // 4)
+PART = max(1, MINUTES * 60 // 8)
 MARK = '''rule "marker" {{
     when {{ path exact="/soak-{0}" }}
     action "block" status=403 reason="SOAK"
@@ -75,11 +82,9 @@ class Watch(threading.Thread):
 
     def run(self):
         started, number = time.monotonic(), 0
-        while not self.done.wait(5):
+        while not self.done.wait(CHANGE):
             if usage := self.proxy.usage():
                 self.samples.append(dict(usage, at=round(time.monotonic() - started)))
-            if time.monotonic() - started < (number + 1) * 60:
-                continue
             number += 1
             self.proxy.write(number)
             begun = time.monotonic()
@@ -110,9 +115,9 @@ def main():
     proxy = Proxy(app)
     watch = Watch(proxy)
     watch.start()
-    parts, sent = [], 0
-    while len(parts) < MINUTES * 60 // PART:
-        result = bench.load([proxy], RATE, PART, True, novel=True, first=sent)
+    parts, sent, offset = [], 0, MACHINE * 100_000_000
+    while len(parts) < 8:
+        result = bench.load([proxy], RATE, PART, True, novel=True, first=offset + sent)
         sent += result["sent"]
         result.pop("series")
         parts.append(result)
@@ -148,7 +153,7 @@ def main():
          middle(files, 3) <= middle(files, 2) + 10),
     ]
     lines = ["# Soak test", "",
-             f"{len(parts) * PART / 60:g} minutes at {RATE} requests per second, {sent} requests. "
+             f"Machine {MACHINE}, {len(parts) * PART / 60:g} minutes at {RATE} requests per second, {sent} requests. "
              "One proxy with the imported CRS rules shares the machine with the load generator and the upstream.", ""]
     lines += [f"- {'PASS' if ok else 'FAIL'}. {text}" for text, ok in checks]
     lines += ["", "| Measure | First quarter | Second | Third | Last |", "| --- | --- | --- | --- | --- |"]
