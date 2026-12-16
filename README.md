@@ -25,10 +25,10 @@ a rule in shadow mode, inspect its matches in the audit log, then enforce it.
 **A blocked request receives a local response before the proxy selects an upstream.**
 
 > [!IMPORTANT]
-> **Pre-release.** The proxy and policy CLI are available from source. M3 is
-> complete and M4 is in progress. The [admin role with its web UI](docs/admin.md)
-> can be tried on one machine. A browser pilot and a production cutover are
-> still pending. Use isolated fixtures with synthetic data.
+> **Pre-release.** Version 0.1.0 is being tested as a release candidate. The
+> policy format, the process files and the admin API can still change. Try it
+> with synthetic data before you put it in front of anything that matters. A
+> production cutover has not been done yet.
 > See the [build plan](BUILD.md) for acceptance criteria and open work.
 
 ## Quickstart
@@ -130,6 +130,31 @@ cases. Send them only to an Arkgate that you run yourself.
 6. Run the case again. It passes now.
 
 To go back, open version 1 under Policy and choose Propose this version again.
+
+### Install a release
+
+The [releases](https://github.com/arkrwn/arkgate/releases) have a binary for
+Linux on `amd64` and `arm64`. It needs glibc 2.35 and OpenSSL 3, which Debian
+12, Ubuntu 22.04 and later versions have.
+
+```sh
+VERSION=0.1.0-rc.1
+ARCH=amd64
+NAME=arkgate-$VERSION-linux-$ARCH
+URL=https://github.com/arkrwn/arkgate/releases/download/v$VERSION
+curl -fLO "$URL/$NAME.tar.gz"
+curl -fLO "$URL/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf "$NAME.tar.gz"
+cd "$NAME"
+./arkgate --version
+./arkgate check examples/search.kdl
+```
+
+The image is `ghcr.io/arkrwn/arkgate` with the version as tag. The
+[release guide](docs/release.md#verify) shows how to verify where both come
+from. The [Compose guide](deploy/compose/README.md) and the
+[Helm chart](deploy/helm/arkgate/README.md) show how to run it.
 
 ### Inspect a policy without starting a server
 

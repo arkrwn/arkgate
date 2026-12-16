@@ -6,7 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-No release yet.
+## [0.1.0-rc.1] - 2026-12-16
+
+The first release candidate. It is for tests, not for production.
 
 ### Fixed
 
