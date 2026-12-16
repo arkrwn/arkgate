@@ -18,6 +18,9 @@ For one proxy with the OWASP Core Rule Set:
 | Docker Compose, `dev` profile | 2 vCPU, 4 GB RAM, 10 GB of free disk | 4 vCPU, 8 GB RAM, 20 GB of free disk |
 | Docker Compose, `prod` profile with a finished image | As for a VM | As for a VM |
 
+The sizes for Compose `dev` were tried as they are. Those for Kubernetes and for
+a VM follow from the limits measured below, with room for the system.
+
 Two replicas are for availability, not for speed. Plan so that one of them can
 carry the load alone.
 
@@ -32,7 +35,7 @@ carry the load alone.
 - **Admin role.** An idle one needs about 80 MiB. Each sign-in with a password
   takes 64 MiB for a moment, at most four at one time
 - **Compose `dev`.** Most of it is for the build, which took 1.6 GB of memory
-  and 5 GB of disk. Running, all five containers together used about 250 MiB
+  and 5 GB of disk. Running, all five containers together used about 220 MiB when idle
 
 ## What one proxy held
 
