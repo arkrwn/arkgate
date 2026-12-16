@@ -32,6 +32,7 @@ export const can = (role) => session?.roles.includes(role) ?? false;
 export const me = () => session?.name;
 export const DRAFT_KEY = "arkgate:draft";
 export function clearDraft() {
+  views.resetDraft?.();
   try {
     sessionStorage.removeItem(DRAFT_KEY);
   } catch {

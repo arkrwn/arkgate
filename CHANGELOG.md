@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Unsent policy drafts in the admin UI now survive page reloads in `sessionStorage` and are cleared in both memory and storage on sign-out, session expiry, and user change
 - The documents said that the binaries use the OpenSSL of the system. It is built into them, so a fix of OpenSSL needs a new release of Arkgate. Advisories are now checked every day, and the images no longer install a second OpenSSL that nothing used
 - The binaries run with glibc 2.34, not only from 2.35
 

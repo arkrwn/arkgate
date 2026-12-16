@@ -303,15 +303,26 @@ function loadDraft() {
   }
   return null;
 }
+export function resetDraft() {
+  draft = null;
+}
+function currentDraft() {
+  if (!draft) draft = loadDraft();
+  if (draft && draft.author !== me()) {
+    draft = null;
+    clearDraft();
+  }
+  return draft;
+}
 window.addEventListener("beforeunload", (event) => {
-  if (draft?.changed) event.preventDefault();
+  if (currentDraft()?.changed) event.preventDefault();
 });
 
 export async function policy(parts) {
   if (parts[0] === "edit") return editor();
   if (parts[0] === "version") return version(Number(parts[1]));
   const [{ version: active, model }, { versions }] = await Promise.all([api("GET", "policy"), api("GET", "versions")]);
-  const edit = can("editor") && el("a", { class: "button main", href: "#/policy/edit" }, draft?.changed ? "Continue your draft" : "Change the policy");
+  const edit = can("editor") && el("a", { class: "button main", href: "#/policy/edit" }, currentDraft()?.changed ? "Continue your draft" : "Change the policy");
   const rows = versions.map((v) => row(String(v.sequence), el("a", { href: `#/policy/version/${v.sequence}` }, v.summary), v.author, v.approver ?? "Not needed", when(v.published)));
   return [
     head(`Version ${active.sequence} is active`, [`"${active.summary}", by ${active.author}${active.approver ? `, approved by ${active.approver}` : ""}, `, when(active.published), "."], ...(edit ? [edit] : [])),
@@ -355,7 +366,7 @@ async function version(number) {
       {
         type: "button",
         onclick: () => {
-          draft = { base: active.sequence, from: active.text, text: shown.text, summary: `Return to version ${shown.sequence}`, changed: true };
+          draft = { author: me(), base: active.sequence, from: active.text, text: shown.text, summary: `Return to version ${shown.sequence}`, changed: true };
           saveDraft();
           go("policy/edit");
         },
@@ -373,7 +384,7 @@ async function version(number) {
 async function editor() {
   if (!can("editor")) return [head("Change the policy"), empty("Your account cannot propose changes.", "An administrator of the host can give it the editor role.")];
   const { version: active } = await api("GET", "policy");
-  if (!draft?.changed) draft = loadDraft() ?? { base: active.sequence, from: active.text, text: active.text, summary: "", changed: false };
+  if (!currentDraft()?.changed) draft = { author: me(), base: active.sequence, from: active.text, text: active.text, summary: "", changed: false };
   const gutter = el("pre", { "aria-hidden": "true" });
   const area = el("textarea", { id: "policy-text", spellcheck: "false", autocomplete: "off", autocapitalize: "off", wrap: "off", "aria-label": "Policy text", value: draft.text });
   const summary = el("input", { id: "summary", maxlength: 200, placeholder: "Put the login limit in shadow mode", value: draft.summary, oninput: () => ((draft.summary = summary.value), saveDraft()) });
@@ -470,7 +481,7 @@ export async function changes(parts) {
   waiting(proposals.filter((p) => p.state === "pending").length);
   const rows = proposals.map((p) => row(state(...STATES[p.state]), el("a", { href: `#/changes/${p.id}` }, p.summary), p.author, when(p.created), p.decided_by ?? ""));
   return [
-    head("Changes", "A change becomes active when somebody other than its author approves it.", ...(can("editor") ? [el("a", { class: "button", href: "#/policy/edit" }, draft?.changed ? "Continue your draft" : "Change the policy")] : [])),
+    head("Changes", "A change becomes active when somebody other than its author approves it.", ...(can("editor") ? [el("a", { class: "button", href: "#/policy/edit" }, currentDraft()?.changed ? "Continue your draft" : "Change the policy")] : [])),
     rows.length ? table(["State", "Change", "Author", "Proposed", "Decided by"], rows, "Changes") : empty("No change was proposed yet.", "An editor proposes one from the Policy page. It then waits here for an approver."),
   ];
 }

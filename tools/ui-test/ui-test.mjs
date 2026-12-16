@@ -409,7 +409,7 @@ async function main() {
   const dir = mkdtempSync(join(tmpdir(), "arkgate-ui-"));
   mkdirSync(join(dir, "files"));
   const passwords = Object.fromEntries(
-    ["editor", "approver", "viewer"].map((name) => [name, randomBytes(16).toString("hex")]),
+    ["editor", "editor2", "approver", "viewer"].map((name) => [name, randomBytes(16).toString("hex")]),
   );
 
   let upstream = null;
@@ -448,6 +448,7 @@ async function main() {
 
     for (const [name, role] of [
       ["editor", "editor"],
+      ["editor2", "editor"],
       ["approver", "approver"],
       ["viewer", "viewer"],
     ]) {
@@ -507,6 +508,10 @@ async function main() {
       await page.waitFor("the restored editor", `document.getElementById("summary")?.value === "Enforce the deny rule"`);
       const restoredText = await page.js(`document.getElementById("policy-text").value`);
       assert(restoredText === next, "the policy draft text was not restored after reload");
+      await page.click("Policy", "nav a");
+      await page.waitFor("Continue your draft on Policy", `document.body.innerText.includes("Continue your draft")`);
+      await page.click("Continue your draft", "a");
+      await page.waitFor("the editor", `document.getElementById("summary")?.value === "Enforce the deny rule"`);
       await page.click("Check", "button");
       await page.waitFor("the check", `document.body.innerText.includes("The policy compiles and 1 test passed.")`);
       await page.click("Propose change", "button");
@@ -519,7 +524,7 @@ async function main() {
       assert(!buttons.some((label) => label.startsWith("Approve")), `an approve button is shown: ${buttons.join(", ")}`);
     });
 
-    await step("a viewer sees no action buttons", async () => {
+    await step("a second editor does not see the previous editor's draft", async () => {
       await page.click("Policy", "nav a");
       await page.waitFor("the policy page", `document.body.innerText.includes("Version 1 is active")`);
       await page.click("Change the policy", "a");
@@ -528,6 +533,18 @@ async function main() {
       assert(await page.js(`!!sessionStorage.getItem("arkgate:draft")`), "the draft was not saved before sign out");
       await signOut(page);
       assert((await page.js(`sessionStorage.getItem("arkgate:draft")`)) === null, "the draft was not cleared on sign out");
+      await signIn(page, "editor2", passwords.editor2);
+      await page.click("Policy", "nav a");
+      await page.waitFor("the policy page", `document.body.innerText.includes("Version 1 is active")`);
+      assert(!(await page.js(`document.body.innerText.includes("Continue your draft")`)), "the second editor sees Continue your draft");
+      await page.click("Change the policy", "a");
+      await page.waitFor("the clean editor", `!!document.getElementById("policy-text")`);
+      const text2 = await page.js(`document.getElementById("policy-text").value`);
+      assert(!text2.includes("// unsaved draft"), "the second editor sees the previous editor's draft");
+    });
+
+    await step("a viewer sees no action buttons", async () => {
+      await signOut(page);
       await signIn(page, "viewer", passwords.viewer);
       await page.click("Policy", "nav a");
       await page.waitFor("the policy page", `document.body.innerText.includes("Version 1 is active")`);
