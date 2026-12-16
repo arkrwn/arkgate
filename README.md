@@ -136,6 +136,9 @@ limits. Importing a CRS file does not activate it.
 - **Bodies.** JSON and URL-encoded form inspection support explicit limits.
   Set route behavior for oversized and unparseable bodies. The current
   proxy replay buffer is 64 KiB. A diversion with a body falls back to a block.
+- **WebSocket.** The handshake is inspected, the messages after it are not.
+  Other protocol upgrades are not forwarded. A route that inspects responses
+  forwards no upgrade.
 - **Rate limits.** Local GCRA enforcement supports bursts and a retry delay.
   Optional Redis coordination is asynchronous and can admit excess requests.
   Read the [store failure semantics](docs/config-kdl.md#global-limit-synchronization).
@@ -202,6 +205,13 @@ and [maintainers](MAINTAINERS.md). Automated contributors should follow
 
 **Report vulnerabilities privately** using the [security policy](SECURITY.md).
 Keep credentials, customer data and live traffic out of fixtures and issues.
+
+## Attribution
+
+Arkgate is built on [Pingora](https://github.com/cloudflare/pingora) and
+ports the detection of [libinjection](https://github.com/libinjection/libinjection).
+It contains no code of Coraza or KrakenD.
+[ATTRIBUTION.md](ATTRIBUTION.md) thanks all projects and names their licenses.
 
 <p align="center">
   <a href="docs/assets/arkgate-mark.jpeg"><img src="docs/assets/arkgate-mark.jpeg" width="40" alt="Arkgate gate icon"></a><br>

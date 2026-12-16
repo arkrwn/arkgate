@@ -207,6 +207,10 @@ Owner requirement for the web UI, recorded on 2026-12-15: the dashboard is serve
 
 Scope: aggregation, transformation, cache, header and path rewrite, CORS.
 
+All of it is written for Arkgate, without code of another gateway. Each feature
+starts as [experimental](docs/release.md#experimental-features) and does not
+hold up a release.
+
 - [ ] Each feature has an end to end test
 - [ ] A blocked request never touches the cache and never triggers a fan-out
 - [ ] Cache poisoning and cache deception tests pass with local fixtures

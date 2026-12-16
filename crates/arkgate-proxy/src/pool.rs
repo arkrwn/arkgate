@@ -253,11 +253,18 @@ mod tests {
             assert!(third.1 < Duration::from_millis(500));
             release.send(()).unwrap();
             assert!(matches!(first.await.unwrap(), Outcome::Done((), _)));
-            // The abandoned job is taken from the queue and skipped.
-            assert!(matches!(
-                pool.run(Duration::from_secs(5), || ()).await,
-                Outcome::Done((), _)
-            ));
+            // The abandoned job is taken from the queue and skipped. The worker
+            // answers the first caller before it takes the next job, so the
+            // queue can still be full for a moment.
+            let start = Instant::now();
+            let last = loop {
+                let outcome = pool.run(Duration::from_secs(5), || ()).await;
+                if outcome != Outcome::Overload || start.elapsed() > Duration::from_secs(5) {
+                    break outcome;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            assert!(matches!(last, Outcome::Done((), _)));
             assert!(!ran.load(Ordering::Relaxed));
         });
     }

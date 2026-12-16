@@ -50,7 +50,44 @@ fn framing(raw: &[u8]) -> Option<()> {
     None
 }
 
+/// Fields that concern one connection only and are never passed on.
+pub const HOP_BY_HOP: [&str; 10] = [
+    "connection",
+    "http2-settings",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// A field named by `Connection` is dropped by the next hop. A client must not
+/// use that to remove what the engine has seen or what Arkgate adds.
+fn connection(req: &RequestHeader) -> Option<()> {
+    for value in req.headers.get_all("connection") {
+        for token in value.as_bytes().split(|b| *b == b',') {
+            let token = token.trim_ascii();
+            if token.is_empty() {
+                continue;
+            }
+            let name = HeaderName::from_bytes(token).ok()?;
+            let added = name == "host"
+                || name.as_str().starts_with("x-arkgate-")
+                || name.as_str().starts_with("x-forwarded-");
+            let passed_on = req.headers.contains_key(&name) && !HOP_BY_HOP.contains(&name.as_str());
+            if added || passed_on {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
 pub fn validate(req: &RequestHeader, raw: &[u8]) -> Option<Target> {
+    connection(req)?;
     if req.version != Version::HTTP_2 {
         framing(raw)?;
         if req.uri.authority().is_some() || req.uri.scheme().is_some() {
@@ -117,6 +154,28 @@ mod tests {
         ] {
             let raw = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
             assert_eq!(framing(raw.as_bytes()).is_some(), accepted, "{target}");
+        }
+    }
+    #[test]
+    fn a_client_cannot_make_the_next_hop_drop_a_field() {
+        let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        for (value, accepted) in [
+            ("close", true),
+            ("Keep-Alive, TE, Upgrade", true),
+            ("x-absent", true),
+            ("close, X-Arkgate-Client-IP", false),
+            ("X-Forwarded-For", false),
+            ("Host", false),
+            ("close,x-present", false),
+            ("\"x-present\"", false),
+        ] {
+            let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+            req.insert_header("host", "example.com").unwrap();
+            req.insert_header("te", "trailers").unwrap();
+            req.insert_header("x-present", "1").unwrap();
+            req.insert_header("connection", "close").unwrap();
+            req.append_header("connection", value).unwrap();
+            assert_eq!(validate(&req, raw).is_some(), accepted, "{value}");
         }
     }
     #[test]
