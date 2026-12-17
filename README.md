@@ -295,6 +295,8 @@ limits. Importing a CRS file does not activate it.
   stall of the machine can be enough for that. A fail-open route forwards them
   without inspection instead. Size it for half the held rate and limit
   connections in front of it, because open connections have no limit of their own.
+- **HTTP/2.** Listeners speak HTTP/1.1 only. Browsers fall back to it, gRPC
+  clients do not work. See [#217](https://github.com/arkrwn/arkgate/issues/217).
 - **WebSocket.** The handshake is inspected, the messages after it are not.
   Other protocol upgrades are not forwarded. A route that inspects responses
   forwards no upgrade.
@@ -421,6 +423,7 @@ No production traffic has run through any of it yet.
 | Binaries and image | Linux on amd64 and arm64 with build provenance. The first one is the release candidate | Partly | Yes | | |
 | **Planned** | | | | | |
 | CORS, header and path rewrite | First of the [gateway features](https://github.com/arkrwn/arkgate/issues/175) | | | | Yes |
+| HTTP/2 to clients | Needed for gRPC, see [#217](https://github.com/arkrwn/arkgate/issues/217) | | | | Yes |
 | Body transformation | Changes fields of requests and responses by declaration | | | | Yes |
 | Aggregation | One answer from several backends | | | | Yes |
 | Response cache | Never reached by a blocked request | | | | Yes |

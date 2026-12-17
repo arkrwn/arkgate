@@ -560,8 +560,10 @@ Kontrak yang tidak boleh dilanggar:
 | Circuit breaker per upstream dan pengeluaran peer yang sering gagal | MVP | MVP |
 | Timeout per upstream, connection pool bersama antar thread | MVP | MVP |
 | TLS termination, mTLS downstream, TLS ke upstream | MVP | MVP |
-| HTTP/1.1 dan HTTP/2 | MVP | MVP |
-| gRPC dan WebSocket | Passthrough, inspeksi hanya pada header dan handshake | Sama |
+| HTTP/1.1 | MVP | MVP |
+| HTTP/2 dari klien | Setelah 0.1.0, lihat #217 | Setelah 0.1.0, lihat #217 |
+| WebSocket | Passthrough, inspeksi hanya pada handshake | Sama |
+| gRPC | Menunggu HTTP/2 | Menunggu HTTP/2 |
 | Graceful upgrade tanpa putus koneksi | MVP | MVP |
 | Verifikasi JWT | MVP | MVP |
 | Inspeksi respons | MVP, opt-in per route | MVP, opt-in per route |
