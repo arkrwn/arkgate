@@ -190,7 +190,10 @@ def handshakes(proxy):
         for client in clients:
             client.settimeout(0.01)
             try:
-                count += client.recv(1) != b""
+                # The answer to a cut connection may still be in the buffer. It
+                # counts as closed only after the end of the stream.
+                while client.recv(4096) != b"":
+                    pass
             except TimeoutError:
                 count += 1
             except OSError:
