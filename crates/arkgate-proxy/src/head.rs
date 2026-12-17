@@ -108,6 +108,9 @@ struct Timed {
     clock: Arc<Clock>,
     timer: Option<Pin<Box<Sleep>>>,
     answered: bool,
+    /// Something was written to the client, so the head was parsed and the
+    /// deadline must not cut an upgraded or streaming connection.
+    wrote: bool,
 }
 
 impl fmt::Debug for Timed {
@@ -124,6 +127,7 @@ impl AsyncRead for Timed {
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
         if !this.clock.finished()
+            && !this.wrote
             && let Some(timer) = this.timer.as_mut()
             && timer.as_mut().poll(cx).is_ready()
         {
@@ -167,7 +171,14 @@ impl AsyncWrite for Timed {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.as_mut().get_mut().inner).poll_write(cx, buf)
+        let this = self.as_mut().get_mut();
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(count)) = &result
+            && *count > 0
+        {
+            this.wrote = true;
+        }
+        result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -302,12 +313,14 @@ impl<A: ServerApp + Send + Sync + 'static> ServerApp for HeadLimit<A> {
             clock: Arc::new(Clock::new(self.head)),
             timer: None,
             answered: false,
+            wrote: false,
         };
         loop {
             let clock = Arc::new(Clock::new(self.head));
             timed.clock = clock.clone();
             timed.timer = None;
             timed.answered = false;
+            timed.wrote = false;
             let served = CLOCK
                 .scope(clock, self.inner.process_new(Box::new(timed), shutdown))
                 .await;

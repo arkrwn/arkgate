@@ -30,7 +30,9 @@ no unsafe.
   `process_new` drives those requests in a loop, with one clock per request
   and one connection slot held from the first request to the close.
 - The end of the head is signalled from `early_request_filter`, the earliest
-  request filter, through a task local clock.
+  request filter, through a task local clock. A connection on which the proxy
+  has already written something is never cut by the deadline, so an upgraded
+  connection and a streamed response stay open even if that marker is late.
 - `head-timeout` is per listener. The default is 10 seconds, the range 1 to
   60.
 - `max-connections` is per listener, and zero means no limit, which is the
