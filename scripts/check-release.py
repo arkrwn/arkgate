@@ -10,7 +10,6 @@ the version.
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -20,6 +19,9 @@ LINK = re.compile(r"\[([^\]]*)\]\(([^)\s]+)\)")
 
 
 def problems(tag: str | None) -> tuple[str, list[str]]:
+    # The machine that builds the binaries has a Python without this module.
+    import tomllib
+
     found = []
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     if not SEMVER.fullmatch(version):
