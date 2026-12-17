@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- The release archive has a process file and two policies in `quickstart`, and the README goes from the download to requests that pass and requests that are blocked, also with the OWASP Core Rule Set. Each build of the archives follows these steps
 ### Fixed
 
 - A proxy that refuses a changed policy file says so in its log, and it also names each new version that becomes active. Only the metric `arkgate_reload_total` showed it before
