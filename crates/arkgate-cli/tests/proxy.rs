@@ -191,7 +191,7 @@ fn request(addr: SocketAddr, id: &str, path: &str, body: &str) -> String {
     send(
         addr,
         &format!(
-            "POST {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nX-Case: {id}\r\nAuthorization: {MARK}\r\nCookie: {MARK}\r\nX-Forwarded-For: 192.0.2.1\r\nCF-Connecting-IP: 192.0.2.1\r\nX-Arkgate-Client-IP: 192.0.2.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nX-Case: {id}\r\nOrigin: https://app.example\r\nReferer: https://user:{MARK}@app.example/docs?q={MARK}#{MARK}\r\nX-App-Version: one\r\nX-App-Version: two\r\nAuthorization: {MARK}\r\nCookie: {MARK}\r\nX-Forwarded-For: 192.0.2.1\r\nCF-Connecting-IP: 192.0.2.1\r\nX-Arkgate-Client-IP: 192.0.2.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         ),
     )
@@ -230,6 +230,7 @@ fn real_listeners_and_file_lifecycle() {
             r#"policy "policy.kdl"
 state "state"
 metrics "{metrics}"
+log_header "X-App-Version"
 listener bind="{waf}" mode="waf" fixed="app"
 listener bind="{combined}" mode="waf+gateway"
 listener bind="{gateway}" mode="gateway"
@@ -356,6 +357,12 @@ upstream name="trap" address="{}" honeypot=#true
     assert_eq!(allowed["status"], 200);
     assert!(allowed["path"].as_str().unwrap().starts_with('/'));
     assert_eq!(allowed["host"], "example.com");
+    assert_eq!(allowed["origin"], "https://app.example");
+    assert_eq!(allowed["referer"], "https://app.example/docs");
+    assert_eq!(
+        allowed["headers"],
+        serde_json::json!({"x-app-version":"one, two"})
+    );
     assert!(events.iter().all(|e| !e.to_string().contains('?')));
     assert!(events.iter().all(|e| !e.to_string().contains(MARK)));
     let replacement = POLICY.replace("/deny\" }", "/updated\" }");

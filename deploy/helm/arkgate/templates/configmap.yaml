@@ -25,6 +25,9 @@ data:
     {{- if eq (toString .Values.logDetails) "false" }}
     log_details #false
     {{- end }}
+    {{- range .Values.logHeaders }}
+    log_header {{ . | quote }}
+    {{- end }}
     {{- if .Values.store }}
     store {{ .Values.store | quote }}
     replicas {{ .Values.replicaCount }}
