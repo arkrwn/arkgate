@@ -387,7 +387,7 @@ async function signIn(page, name, password) {
   await page.fill("#name", name);
   await page.fill("#password", password);
   await page.submit();
-  await page.waitFor(`the page of ${name}`, `!!document.querySelector("header nav")`);
+  await page.waitFor(`the page of ${name}`, `!!document.querySelector("aside nav")`);
 }
 
 async function signOut(page) {
@@ -489,7 +489,7 @@ async function main() {
     await step("the editor signs in", async () => {
       await page.fill("#password", passwords.editor);
       await page.submit();
-      await page.waitFor("the overview", `!!document.querySelector("header nav") && !!document.querySelector("main h1")`);
+      await page.waitFor("the overview", `!!document.querySelector("aside nav") && !!document.querySelector("main h1")`);
     });
 
     await step("the editor proposes a change", async () => {
@@ -594,9 +594,40 @@ async function main() {
       await page.click("Events", "nav a");
       await page.waitFor(
         "both proxies in the events",
-        `document.body.innerText.includes("DENY") && document.body.innerText.includes("proxy-a") && document.body.innerText.includes("proxy-b")`,
+        `document.body.innerText.includes("DENY") && ["proxy-a", "proxy-b"].every((name) => [...document.querySelectorAll("#proxy option")].some((one) => one.value === name))`,
         FLEET_WAIT,
       );
+    });
+
+    await step("an allowed request is there too, and the filters work", async () => {
+      await page.waitFor("an allowed request", `[...document.querySelectorAll("main .state")].some((one) => one.textContent === "Allowed")`, FLEET_WAIT);
+      const choose = (id, value) =>
+        page.js(`(() => { const one = document.getElementById(${JSON.stringify(id)}); one.value = ${JSON.stringify(value)}; one.dispatchEvent(new Event("change")); one.blur(); })()`);
+      const seen = () => page.js(`[...new Set([...document.querySelectorAll("main tbody .state")].map((one) => one.textContent))].join()`);
+      const press = (label) => page.js(`[...document.querySelectorAll("main .chip")].find((one) => one.textContent.startsWith(${JSON.stringify(label)})).click()`);
+      await press("Blocked");
+      assert((await seen()) === "Blocked", `with the filter for blocked requests the page shows: ${await seen()}`);
+      await page.js(`document.querySelector("main tbody .toggle").click()`);
+      const details = await page.js(`document.querySelector("main tr.more").innerText`);
+      for (const part of ["the application did not see the request", "/deny", "DENY"]) {
+        assert(details.includes(part), `the details do not say "${part}": ${details}`);
+      }
+      await press("All");
+      await choose("proxy", "proxy-a");
+      const proxies = await page.js(`document.querySelector("main tbody").innerText`);
+      assert(proxies.includes("/deny"), `no event of one proxy: ${proxies}`);
+      await choose("proxy", "");
+    });
+
+    await step("the analytics count and filter the requests", async () => {
+      await page.click("Analytics", "nav a");
+      await page.waitFor("the chart", `document.body.innerText.includes("Requests over time") && !!document.querySelector(".chart svg path.line")`, FLEET_WAIT);
+      await page.click("Last 24 hours", "main button");
+      await page.waitFor("the numbers of a day", `document.querySelector(".chart svg")?.getAttribute("aria-label").startsWith("Requests per 15 minutes")`);
+      await page.click("Attacks", "main button");
+      await page.waitFor("the bars", `!!document.querySelector(".chart svg .bars rect")`);
+      await page.js(`[...document.querySelectorAll(".ranked button")].find((one) => one.textContent.includes("DENY")).click()`);
+      await page.waitFor("the events with that reason", `document.querySelector("main h1")?.innerText === "Events" && document.getElementById("text").value === "DENY"`);
     });
 
     await step("no console error and no policy violation", async () => {

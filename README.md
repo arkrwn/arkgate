@@ -35,8 +35,10 @@ a rule in shadow mode, inspect its matches in the audit log, then enforce it.
 
 ### Try it with Docker Compose
 
-You need Docker with Compose, Git and Python 3.9 or later. The first build
-compiles Arkgate and takes some minutes.
+You need Docker with Compose, Git and Python 3.9 or later. Docker has to run
+before you start: `docker info` shows no error then. On a Mac, open Docker
+Desktop or run `colima start`. The first build compiles Arkgate and takes some
+minutes.
 
 ```sh
 git clone https://github.com/arkrwn/arkgate.git
@@ -47,6 +49,10 @@ cd ../..
 python3 testkit/test.py -target 127.0.0.1 -port 18080
 ```
 
+<a href="docs/assets/web-ui.png"><img src="docs/assets/web-ui.png" alt="The overview page of the web UI with synthetic requests: numbers of allowed and blocked requests, a chart of the last hour and the latest blocked requests"></a>
+
+The overview page of the web UI, here with synthetic numbers.
+
 This starts a proxy with the rules of the OWASP Core Rule Set in front of a
 small sample application, and the web UI. Everything listens on loopback only.
 
@@ -55,6 +61,8 @@ small sample application, and the web UI. Everything listens on loopback only.
   browser warns. If port 443 is in use, start with `ARKGATE_ADMIN_PORT=9443`
   in front of `docker compose` and open that port. If port 18080 is in use,
   set `ARKGATE_PORT=18088` and pass `-port 18088` to `testkit/test.py`.
+- **In the web UI:** Events shows each request of the test cases with the
+  reason why it was blocked or allowed. Analytics counts them.
 - **Test cases:** the last command sends harmless requests and requests that
   look like attacks, and compares the answers. The steps are below.
 
@@ -404,7 +412,7 @@ No production traffic has run through any of it yet.
 | KDL, JSON and TOML | One policy model, the same hash in every format, with tests inside the policy | Yes | Yes | | |
 | Reload and recovery | Replaces a policy without a restart and starts from the last good one when the new one is broken | Yes | Yes | | |
 | Signed snapshots | Proxies accept only signed policies, from a shared directory or over HTTPS | Yes | Yes | | |
-| Web UI and admin API | Overview, events, policy editor, versions and audit log, over TLS | Yes | Yes | | |
+| Web UI and admin API | Overview, analytics, events with filters, policy editor, versions and audit log, over TLS | Yes | Yes | | |
 | Roles and approval | Editor, approver and viewer. An enforcing change needs a second person | Yes | Yes | | |
 | OpenID Connect | Sign-in for the web UI with PKCE and roles from a claim | Yes | Yes | | |
 | Audit log and metrics | JSON records on stdout and Prometheus metrics | Yes | Yes | | |

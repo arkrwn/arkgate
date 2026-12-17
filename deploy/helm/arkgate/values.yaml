@@ -21,6 +21,10 @@ listener:
 # there is one, and needs more memory on a large node. 0 means no number.
 threads: 2
 
+# Write the host, the path without its query and the user agent of each request
+# to the audit log. Set it to false if paths hold secrets or personal data.
+logDetails: true
+
 # Name of an existing secret of type kubernetes.io/tls that also holds `ca.crt`,
 # the authority that signs client certificates of the ingress in front.
 tls:

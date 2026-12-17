@@ -29,6 +29,36 @@ A walk through:
 4. The overview shows both proxies on version 2, and the events show the
    requests as blocked
 
+## What the pages show
+
+- **Overview:** the state of each proxy, the requests of the last hour and the
+  latest ones that a rule acted on
+- **Analytics:** every request of the last hour or day by decision, route,
+  protection or reason, with filters. The view Attacks leaves out what was
+  allowed
+- **Events:** single requests, allowed and blocked, with search and filters. A
+  row opens and says what happened, which rules matched and what they look
+  for
+- **Policy:** the routes, and each rule with the requests that it acted on in
+  the last day
+
+Counts are complete from the moment the admin role started. Events and the
+lists of addresses, hosts and paths come from the latest 500 allowed and 500
+other requests of each proxy.
+
+An event has the method, host, path and user agent of a request. It never has
+the query, other headers or the body. If your application puts secrets or
+personal data into paths, add this line to the process file of the proxy. It
+then records none of host, path and user agent:
+
+```kdl
+log_details #false
+```
+
+The country and the network of a client appear when the proxy has the
+[databases](config-kdl.md) for them. The reasons are in
+[ADR 0030](adr/0030-request-details-in-the-audit-log.md).
+
 ## Browser test
 
 `tools/ui-test/ui-test.mjs` drives these pages in headless Chrome, without
@@ -109,7 +139,7 @@ answer. The reasons are in [ADR 0024](adr/0024-snapshots-over-https.md).
 
 The metrics listener of a proxy on another host or in another container
 needs a private address. It has no authentication and its events hold
-client addresses, so let only the admin role and your monitoring reach it.
+client addresses and paths, so let only the admin role and your monitoring reach it.
 A pod does not know its address in advance. There `metrics "0.0.0.0:9090"`
 works together with `any_metrics_address #true`. Protect that port with a
 network policy.

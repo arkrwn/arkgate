@@ -1,48 +1,26 @@
-// One function per page. Each returns the nodes of the page.
+// Overview, policy, changes and the audit log. Each returns the nodes of a page.
 import { DRAFT_KEY, action, api, can, clearDraft, el, every, forgetDraft, go, me, problem, say, waiting } from "/app.js";
+import { spark } from "/charts.js";
+import { empty, facts, head, mono, numbers, panel, plural, row, state, table, when } from "/parts.js";
+import { activity, eventTable, figures, openEvents } from "/traffic.js";
 
-const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-const clock = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
-const minute = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
-const numbers = new Intl.NumberFormat();
-const when = (seconds) => el("time", { class: "nowrap", datetime: new Date(seconds * 1000).toISOString() }, dateTime.format(seconds * 1000));
-const plural = (count, one, many = `${one}s`) => `${numbers.format(count)} ${count === 1 ? one : many}`;
-const state = (kind, text) => el("span", { class: `state ${kind}` }, text);
-const mono = (text) => el("span", { class: "mono" }, text);
-
-function table(columns, rows, caption) {
-  const heads = columns.map((name) => {
-    const number = name.startsWith("#");
-    return el("th", { scope: "col", class: number && "num" }, number ? name.slice(1) : name);
-  });
-  return el(
-    "div",
-    { class: "scroll", tabindex: 0, role: "region", "aria-label": caption },
-    el("table", {}, el("thead", {}, el("tr", {}, heads)), el("tbody", {}, rows)),
-  );
-}
-const row = (...cells) => el("tr", {}, cells.map((cell) => (cell?.tagName === "TD" ? cell : el("td", {}, cell))));
-const count = (value) => el("td", { class: "num" }, numbers.format(value));
-const empty = (title, text) => el("p", { class: "empty" }, el("strong", {}, title), text);
-
-function head(title, text, ...buttons) {
-  return el("div", { class: "head" }, el("div", {}, el("h1", {}, title), text && el("p", {}, text)), buttons.length ? el("div", { class: "row" }, buttons) : null);
-}
+export { events, statistics } from "/traffic.js";
 
 // Overview: is the fleet healthy, does a change wait, what gets blocked.
 
 export async function overview() {
   const view = el("div", { class: "view" });
-  const draw = (data) => {
+  const load = (background) => Promise.all([api("GET", "overview", undefined, background), api("GET", "statistics/hour", undefined, background), api("GET", "events", undefined, background)]);
+  const draw = ([data, hour, { events }]) => {
     waiting(data.waiting.length);
-    view.replaceChildren(...overviewParts(data));
+    view.replaceChildren(...overviewParts(data, hour, events));
   };
-  draw(await api("GET", "overview"));
+  draw(await load(false));
   every(async () => {
-    // Do not pull the page away from somebody who is reading the chart.
-    if (view.querySelector(".chart:hover, :focus-visible, details[open]")) return;
+    // Do not pull the page away from somebody who is reading it.
+    if (view.querySelector(".chart:hover, :focus-visible, details[open], tr.more")) return;
     try {
-      draw(await api("GET", "overview", undefined, true));
+      draw(await load(true));
     } catch (error) {
       if (error.status !== 401 && !view.querySelector(".error")) view.prepend(problem(error));
     }
@@ -67,219 +45,28 @@ function replicaState(replica, active) {
   return state("good", "Up to date");
 }
 
-function overviewParts(data) {
+function overviewParts(data, hour, list) {
   const active = data.active.sequence;
   const parts = [head(fleetSentence(data.replicas, active), [`Version ${active}, "${data.active.summary}", active since `, when(data.active.published), "."])];
   if (data.waiting.length) {
     const links = data.waiting.map((p) => el("a", { href: `#/changes/${p.id}` }, el("strong", {}, p.summary), el("span", { class: "soft" }, `by ${p.author}, `, when(p.created))));
-    parts.push(el("section", {}, el("h2", {}, `${plural(data.waiting.length, "change")} waiting for approval`), el("div", { class: "waiting" }, links)));
+    parts.push(panel(`${plural(data.waiting.length, "change")} waiting for approval`, {}, el("div", { class: "waiting" }, links)));
   }
-  const total = data.points.reduce((sum, p) => sum + p.total, 0);
-  const seen = data.replicas.some((r) => r.seen);
-  const speed = data.inspection_ms === null ? "" : ` 99% of inspections took at most ${numbers.format(data.inspection_ms)} ms.`;
+  parts.push(figures(hour, "overview"));
+  parts.push(panel("Requests in the last hour", { tools: el("a", { href: "#/statistics" }, "Open analytics") }, data.replicas.some((r) => r.seen) ? activity(hour, "decision") : empty("No proxy has answered yet.", "Check the proxy lines in the admin process file, and the metrics address of each proxy.")));
+  const acted = list.filter((e) => e.decision !== "allow");
   parts.push(
-    el(
-      "section",
-      {},
-      el("h2", {}, "How many requests were blocked in the last hour?"),
-      el("p", { class: "lead" }, seen ? `${plural(total, "request")} since this process started watching, at most one hour.${speed}` : "No proxy has answered yet, so there is nothing to draw."),
-      seen ? chart(data.points) : null,
-    ),
-  );
-  const reasons = data.reasons.slice(0, 10).map((r) => row(decision(r.decision), mono(r.reason), r.route, count(r.count)));
-  parts.push(
-    el(
-      "section",
-      {},
-      el("h2", {}, "Why were they blocked?"),
-      reasons.length
-        ? table(["Decision", "Reason", "Route", "#Requests"], reasons, "Reasons")
-        : empty("Nothing was blocked in this period.", "Requests that a rule blocks, or would block in shadow mode, appear here within a few seconds."),
+    panel(
+      "Latest requests that a rule acted on",
+      { tools: acted.length ? el("button", { type: "button", class: "plain", onclick: () => openEvents({}) }, "Show all events") : null },
+      acted.length ? eventTable(acted.slice(0, 6), new Set()) : empty("Nothing was blocked yet.", "Requests that a rule blocks, or would block in shadow mode, appear here within a few seconds."),
     ),
   );
   if (data.replicas.length) {
     const rows = data.replicas.map((r) => row(r.name, replicaState(r, active), r.sequence ? `Version ${r.sequence}` : "Unknown", r.seen ? when(r.seen) : "Never"));
-    parts.push(el("section", {}, el("h2", {}, "Proxies"), table(["Proxy", "State", "Policy", "Last answer"], rows, "Proxies")));
+    parts.push(panel("Proxies", {}, table(["Proxy", "State", "Policy", "Last answer"], rows, "Proxies")));
   }
   return parts;
-}
-
-function decision(name) {
-  const known = { block: ["bad", "Blocked"], shadow: ["shadow", "Would block"], allow: ["good", "Allowed"] };
-  return state(...(known[name] ?? ["", name]));
-}
-
-// Columns per minute: blocked at the bottom, shadow on top.
-
-const SVG = "http://www.w3.org/2000/svg";
-function shape(tag, attributes, text) {
-  const node = document.createElementNS(SVG, tag);
-  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
-function steps(top) {
-  const raw = Math.max(top, 4) / 4;
-  const power = 10 ** Math.floor(Math.log10(raw));
-  const step = Math.max(1, [1, 2, 5, 10].find((n) => n * power >= raw) * power);
-  return [0, 1, 2, 3, 4].map((n) => n * step).filter((value, at, all) => at === 0 || all[at - 1] < top);
-}
-
-function chart(points) {
-  const box = el("div", { class: "chart" });
-  const tip = el("div", { class: "tip", hidden: true });
-  const frame = el("div");
-  const byMinute = new Map(points.map((p) => [p.start, p]));
-  const last = Math.floor(Date.now() / 60000) * 60;
-  const slots = Array.from({ length: 60 }, (_, at) => last - (59 - at) * 60);
-  const high = Math.max(0, ...points.map((p) => p.blocked + p.shadow));
-  const sum = (key) => points.reduce((all, p) => all + p[key], 0);
-
-  const draw = (width) => {
-    const height = 220;
-    const ticks = steps(Math.max(high, 1));
-    const top = ticks.at(-1);
-    const left = 14 + numbers.format(top).length * 7;
-    const [floor, ceiling] = [height - 24, 8];
-    const y = (value) => floor - (value / top) * (floor - ceiling);
-    const slot = (width - left) / 60;
-    const bar = Math.min(24, Math.max(2, slot - 2));
-    const svg = shape("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `Per minute in the last hour: ${sum("blocked")} requests blocked, ${sum("shadow")} would have been blocked. The table below has every value.` });
-    for (const tick of ticks) {
-      svg.append(shape("line", { class: "grid", x1: left, x2: width, y1: y(tick), y2: y(tick) }));
-      svg.append(shape("text", { x: left - 8, y: y(tick) + 4, "text-anchor": "end" }, numbers.format(tick)));
-    }
-    const apart = width < 520 ? 20 : 10;
-    slots.forEach((start, at) => {
-      const x = left + at * slot;
-      if (at % apart === 0) svg.append(shape("text", { x, y: height - 5 }, minute.format(start * 1000)));
-      const point = byMinute.get(start);
-      const hit = shape("rect", { class: "hit", x, y: ceiling, width: slot, height: floor - ceiling });
-      hit.addEventListener("pointerenter", () => {
-        hit.classList.add("on");
-        const lines = point
-          ? [`${numbers.format(point.blocked)} blocked`, `${numbers.format(point.shadow)} would have been blocked`, `${numbers.format(point.total)} requests in total`]
-          : ["No data for this minute"];
-        tip.replaceChildren(el("strong", {}, minute.format(start * 1000)), lines.map((line) => el("div", {}, line)).reduce((all, line) => (all.append(line), all), document.createDocumentFragment()));
-        tip.hidden = false;
-        const center = x + slot / 2 + 16;
-        const room = width + 32 - tip.offsetWidth;
-        tip.style.left = `${Math.max(0, center > room ? center - tip.offsetWidth - slot : center + slot)}px`;
-      });
-      hit.addEventListener("pointerleave", () => {
-        hit.classList.remove("on");
-        tip.hidden = true;
-      });
-      svg.append(hit);
-      if (!point) return;
-      const inset = x + (slot - bar) / 2;
-      let base = floor;
-      for (const key of ["blocked", "shadow"]) {
-        if (!point[key]) continue;
-        const gap = base < floor ? 2 : 0;
-        const tall = Math.max(2, floor - y(point[key]) - gap);
-        svg.append(shape("rect", { class: key, x: inset, y: base - gap - tall, width: bar, height: tall, rx: Math.min(2, bar / 2), "pointer-events": "none" }));
-        base -= gap + tall;
-      }
-    });
-    frame.replaceChildren(svg);
-  };
-  let drawn = 0;
-  new ResizeObserver(() => {
-    const width = frame.clientWidth;
-    if (width && width !== drawn) draw((drawn = width));
-  }).observe(frame);
-
-  const rows = points.filter((p) => p.total).reverse().map((p) => row(minute.format(p.start * 1000), count(p.blocked), count(p.shadow), count(p.total)));
-  box.append(
-    el("div", { class: "legend" }, el("span", { class: "key" }, "Blocked"), el("span", { class: "key shadow" }, "Would have been blocked (shadow mode)")),
-    frame,
-    tip,
-    el("details", {}, el("summary", {}, "Show the numbers"), rows.length ? table(["Minute", "#Blocked", "#Shadow", "#All requests"], rows, "Requests per minute") : el("p", { class: "soft" }, "No requests in this period.")),
-  );
-  return box;
-}
-
-// Events.
-
-const filter = { text: "", decision: "" };
-
-export async function events() {
-  let list = (await api("GET", "events")).events;
-  const open = new Set();
-  const body = el("div");
-  const key = (e) => `${e.replica} ${e.timestamp} ${e.request_id}`;
-  const draw = () => {
-    const words = filter.text.toLowerCase().split(/\s+/).filter(Boolean);
-    const kept = list.filter((e) => {
-      const text = [e.route, e.client, e.replica, e.status, ...(e.reasons ?? []), ...(e.shadow_reasons ?? []), ...(e.matched ?? [])].join(" ").toLowerCase();
-      return (!filter.decision || e.decision === filter.decision) && words.every((word) => text.includes(word));
-    });
-    if (!list.length) {
-      body.replaceChildren(empty("No events yet.", "Every request that a proxy blocks, or would block in shadow mode, appears here. Each proxy keeps its latest 500."));
-      return;
-    }
-    if (!kept.length) {
-      body.replaceChildren(empty("No event matches the filter.", `${plural(list.length, "event")} without it.`));
-      return;
-    }
-    const rows = kept.slice(0, 200).flatMap((e) => {
-      const id = key(e);
-      const more = el("tr", { class: "more", hidden: !open.has(id) }, el("td", { colspan: 7 }, eventFacts(e)));
-      const button = el("button", { type: "button", class: "plain", "aria-expanded": String(open.has(id)) }, "Details");
-      button.addEventListener("click", () => {
-        more.hidden = !more.hidden;
-        button.setAttribute("aria-expanded", String(!more.hidden));
-        more.hidden ? open.delete(id) : open.add(id);
-      });
-      const reasons = e.decision === "block" ? e.reasons : e.shadow_reasons;
-      return [row(el("span", { class: "nowrap" }, clock.format(e.timestamp * 1000)), decision(e.decision), mono((reasons?.length ? reasons : e.reasons ?? []).join(", ")), e.route ?? "none", mono(e.client ?? "unknown"), e.replica, button), more];
-    });
-    body.replaceChildren(
-      el("p", { class: "soft" }, kept.length > 200 ? `The latest 200 of ${numbers.format(kept.length)} events.` : plural(kept.length, "event")),
-      table(["Time", "Decision", "Reason", "Route", "Client", "Proxy", ""], rows, "Events"),
-    );
-  };
-  const text = el("input", { id: "text", type: "search", value: filter.text, placeholder: "Route, reason, rule or address", oninput: () => ((filter.text = text.value), draw()) });
-  const select = el(
-    "select",
-    { id: "decision", onchange: () => ((filter.decision = select.value), draw()) },
-    [["", "All"], ["block", "Blocked"], ["shadow", "Would block"]].map(([value, label]) => el("option", { value, selected: filter.decision === value }, label)),
-  );
-  draw();
-  every(async () => {
-    if (body.contains(document.activeElement)) return;
-    try {
-      list = (await api("GET", "events", undefined, true)).events;
-      draw();
-    } catch {
-      // The list on the page stays. The next round tries again.
-    }
-  });
-  return [
-    head("Events", "Requests that were blocked, or would have been blocked by a rule in shadow mode. Events hold no request body, header value or query."),
-    el("div", { class: "filters" }, el("div", {}, el("label", { for: "text" }, "Search"), text), el("div", {}, el("label", { for: "decision" }, "Decision"), select)),
-    body,
-  ];
-}
-
-function facts(pairs) {
-  return el("dl", { class: "facts" }, pairs.filter(([, value]) => value !== undefined && value !== null && value !== "").flatMap(([name, value]) => [el("dt", {}, name), el("dd", {}, value)]));
-}
-
-function eventFacts(e) {
-  return facts([
-    ["Request", String(e.request_id)],
-    ["Status sent", e.status && String(e.status)],
-    ["Rules that matched", (e.matched ?? []).join(", ")],
-    ["Shadow reasons", (e.shadow_reasons ?? []).join(", ")],
-    ["CRS score", e.score ? String(e.score) : null],
-    ["Connected from", e.peer],
-    ["Ingress", e.ingress],
-    ["Policy", e.policy],
-    ["Time", `${numbers.format((e.engine_us ?? 0) / 1000)} ms of inspection, ${numbers.format((e.total_us ?? 0) / 1000)} ms in total`],
-  ]);
 }
 
 // Policy: what runs now, older versions, and the editor.
@@ -321,15 +108,56 @@ window.addEventListener("beforeunload", (event) => {
 export async function policy(parts) {
   if (parts[0] === "edit") return editor();
   if (parts[0] === "version") return version(Number(parts[1]));
-  const [{ version: active, model }, { versions }] = await Promise.all([api("GET", "policy"), api("GET", "versions")]);
+  const [{ version: active, model }, { versions }, day] = await Promise.all([api("GET", "policy"), api("GET", "versions"), api("GET", "statistics/day")]);
   const edit = can("editor") && el("a", { class: "button main", href: "#/policy/edit" }, currentDraft()?.changed ? "Continue your draft" : "Change the policy");
   const rows = versions.map((v) => row(String(v.sequence), el("a", { href: `#/policy/version/${v.sequence}` }, v.summary), v.author, v.approver ?? "Not needed", when(v.published)));
   return [
     head(`Version ${active.sequence} is active`, [`"${active.summary}", by ${active.author}${active.approver ? `, approved by ${active.approver}` : ""}, `, when(active.published), "."], ...(edit ? [edit] : [])),
-    model ? routes(model) : problem(new Error("The active policy no longer compiles here. Check the files that it refers to.")),
-    el("section", {}, el("h2", {}, "Policy text"), code(active.text)),
-    el("section", {}, el("h2", {}, "Versions"), el("p", { class: "lead" }, "Open a version to see what it changed, or to propose it again."), table(["Version", "Change", "Author", "Approved by", "Active since"], rows, "Versions")),
+    ...(model ? [routes(model), rules(model, day)] : []),
+    model ? null : problem(new Error("The active policy no longer compiles here. Check the files that it refers to.")),
+    panel("Policy text", {}, code(active.text)),
+    panel("Versions", { note: "Open a version to see what it changed, or to propose it again." }, table(["Version", "Change", "Author", "Approved by", "Active since"], rows, "Versions")),
+  ].filter(Boolean);
+}
+
+/** A condition in one line, for people. */
+function condition(c) {
+  const [[kind, value]] = Object.entries(c ?? {});
+  if (kind === "all") return value.map(condition).join(" and ");
+  if (kind === "any") return value.map(condition).join(" or ");
+  if (kind === "not") return `not (${condition(value)})`;
+  const plain = (v) => (Array.isArray(v) ? v.map(plain).join(", ") : v && typeof v === "object" ? Object.entries(v).map(([name, inner]) => `${name} ${plain(inner)}`).join(" ") : String(v));
+  return `${kind} ${plain(value)}`;
+}
+
+function rules(model, day) {
+  const length = (day.last - day.first) / day.step + 1;
+  const course = (reason, route) => {
+    const values = new Array(length).fill(0);
+    for (const step of day.steps) for (const g of step.groups) if (g.reason === reason && (!route || g.route === route)) values[(step.start - day.first) / day.step] += g.count;
+    return values;
+  };
+  const kinds = { block: ["bad", "Block"], respond: ["warn", "Answer"], divert: ["decoy", "Decoy"] };
+  const one = (rule, route, text) => {
+    const values = course(rule.action.reason, route);
+    const total = values.reduce((sum, value) => sum + value, 0);
+    return row(
+      el("span", { class: "named" }, el("strong", {}, rule.id), el("small", {}, route ?? "All routes")),
+      el("span", { class: "mono clamp" }, text),
+      rule.mode === "shadow" ? state("shadow", "Shadow") : state(...(kinds[rule.action.kind] ?? ["", rule.action.kind])),
+      mono(rule.action.reason),
+      el("span", { class: "course block" }, spark(values), el("button", { type: "button", class: "plain", "aria-label": `Events with the reason ${rule.action.reason}`, onclick: () => openEvents({ text: rule.action.reason }) }, numbers.format(total))),
+    );
+  };
+  const rows = [
+    ...(model.rules ?? []).map((rule) => one(rule, null, condition(rule.when))),
+    ...model.routes.flatMap((r) => [
+      ...(r["rate-limits"] ?? []).map((limit) => one(limit, r.id, `more than ${limit.limit} per ${limit.per}`)),
+      ...(r.rules ?? []).map((rule) => one(rule, r.id, condition(rule.when))),
+    ]),
   ];
+  if (!rows.length) return null;
+  return panel("Rules and rate limits", { note: "With the number of requests that each one acted on in the last 24 hours. Rules with the same reason share a number." }, table(["Rule", "Acts on", "Action", "Reason", "Last 24 hours"], rows, "Rules"));
 }
 
 function routes(model) {
@@ -345,11 +173,9 @@ function routes(model) {
   });
   const shared = model.rules?.length ?? 0;
   const exceptions = model.exceptions?.length ?? 0;
-  return el(
-    "section",
-    {},
-    el("h2", {}, "What protects each route?"),
-    el("p", { class: "lead" }, `${plural(shared, "rule")} for all routes, ${plural(exceptions, "exception")} and ${plural(model.tests?.length ?? 0, "test")}.`),
+  return panel(
+    "Routes",
+    { note: `${plural(shared, "rule")} for all routes, ${plural(exceptions, "exception")} and ${plural(model.tests?.length ?? 0, "test")}.` },
     table(["Route", "Matches", "Upstream", "CRS", "Own rules", "Rate limits", "If inspection fails"], rows, "Routes"),
   );
 }
@@ -381,8 +207,8 @@ async function version(number) {
   return [
     el("a", { href: "#/policy" }, "All versions"),
     head(`Version ${shown.sequence}: ${shown.summary}`, [`By ${shown.author}${shown.approver ? `, approved by ${shown.approver}` : ""}, `, when(shown.published), old ? "." : ". This version is active."], ...(again ? [again] : [])),
-    before ? el("section", {}, el("h2", {}, `Changes since version ${number - 1}`), difference(before.version.text, shown.text)) : null,
-    el("section", {}, el("h2", {}, "Full text"), code(shown.text)),
+    before ? panel(`Changes since version ${number - 1}`, {}, difference(before.version.text, shown.text)) : null,
+    panel("Full text", {}, code(shown.text)),
   ].filter(Boolean);
 }
 
@@ -476,7 +302,7 @@ async function editor() {
     el("div", {}, el("label", { for: "summary" }, "What does this change do?"), summary),
     result,
     el("div", { class: "row" }, propose, check, discard),
-    el("section", {}, el("h2", {}, `Compared with version ${draft.base}`), changes),
+    panel(`Compared with version ${draft.base}`, {}, changes),
   ].filter(Boolean);
 }
 
@@ -507,7 +333,7 @@ async function change(id) {
       ["Decided by", p.decided_by && el("span", {}, `${p.decided_by}, `, when(p.decided))],
       ["Note", p.note],
     ]),
-    el("section", {}, el("h2", {}, "What changes"), difference(base.text, p.text)),
+    panel("What changes", {}, difference(base.text, p.text)),
   ];
   if (p.state !== "pending") return parts;
   if (stale) parts.push(el("p", { class: "hint" }, `Version ${active.sequence} became active after this was written, so it cannot be approved. Its author has to propose it again.`));

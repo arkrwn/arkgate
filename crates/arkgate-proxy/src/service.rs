@@ -291,6 +291,7 @@ impl ProxyHttp for Proxy {
         let a = ctx
             .audit
             .insert(AuditRecord::start(mode, peer, snapshot.version.clone()));
+        a.describe(s.req_header(), self.config.log_details);
         // A listener with a client CA requires successful verification at handshake.
         let inspection =
             ctx.inspection

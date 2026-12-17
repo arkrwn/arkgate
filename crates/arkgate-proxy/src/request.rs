@@ -295,18 +295,15 @@ impl Adapter for Inspection {
             Err(_) if fail == FailPolicy::FailOpen => (None, None),
             Err(_) => return Ok(local(503, "GEO_LOOKUP_ERROR", id)),
         };
+        audit.country = country.map(str::to_owned);
+        audit.asn = asn;
         let view = RequestView {
             method: req.method.as_str(),
             host: &target.host,
             path: &target.path,
             raw_path: req.uri.path(),
             raw_query: req.uri.query(),
-            protocol: match req.version {
-                pingora::http::Version::HTTP_10 => "HTTP/1.0",
-                pingora::http::Version::HTTP_2 => "HTTP/2.0",
-                pingora::http::Version::HTTP_3 => "HTTP/3.0",
-                _ => "HTTP/1.1",
-            },
+            protocol: crate::protocol(req.version),
             headers: &headers,
             query: &target.query,
             body,
