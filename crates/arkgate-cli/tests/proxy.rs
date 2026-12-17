@@ -128,8 +128,13 @@ impl Mock {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 raw.push_str(std::str::from_utf8(&body).unwrap());
+                let extra = if raw.starts_with("GET /cors ") {
+                    "Vary: Accept-Encoding\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Old\r\n"
+                } else {
+                    ""
+                };
                 seen.lock().unwrap().push(raw);
-                write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\nSet-Cookie: {MARK}\r\n\r\nok").unwrap();
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n{extra}Set-Cookie: {MARK}\r\n\r\nok").unwrap();
             }
         }));
         mock
@@ -393,4 +398,141 @@ upstream name="trap" address="{}" honeypot=#true
             assert!(text.contains("SHADOW_LIMIT"));
         }
     }
+}
+
+#[test]
+fn cors_keeps_preflights_local_and_respects_enforcement() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app = Mock::start();
+    let sockets = [bind(), bind(), bind(), bind()];
+    let [waf, combined, gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(root.join("keys.json"), r#"{"keys":[]}"#).unwrap();
+    fs::write(root.join("arkgate.kdl"),format!(r#"policy "policy.kdl"
+state "state"
+metrics "{metrics}"
+listener bind="{waf}" mode="waf" fixed="app"
+listener bind="{combined}" mode="waf+gateway"
+listener bind="{gateway}" mode="gateway"
+upstream name="app" address="{}"
+jwt route="private" issuer="https://id.example" audience="api" jwks="keys.json" algorithm="RS256" max_age=600
+"#,app.addr)).unwrap();
+    let cors = r#"cors credentials=#true max-age=600 {
+        origins "https://app.example"
+        methods "GET"
+        headers "authorization"
+        expose "X-Id"
+    }"#;
+    fs::write(
+        root.join("policy.kdl"),
+        format!(
+            r#"schema-version 1
+rule "deny" {{
+    when {{ path exact="/deny" }}
+    action "block" status=403 reason="DENY"
+}}
+route "private" {{
+    match path="/private"
+    upstream "app"
+    on-engine-error "fail-closed"
+    {cors}
+}}
+route "budget" {{
+    match path="/budget"
+    upstream "app"
+    on-engine-error "fail-closed"
+    {cors}
+    rate-limit "one" {{
+        key "client-ip"
+        limit 1 per="1m"
+        scope "local"
+        on-store-error "local"
+        action "block" status=429 reason="ONE"
+    }}
+}}
+route "app" {{
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    {cors}
+}}
+"#
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    for addr in [waf, combined, gateway] {
+        eventually(|| TcpStream::connect(addr).is_ok());
+    }
+    let call = |addr, method: &str, path: &str, fields: &str| {
+        send(
+            addr,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n{fields}\r\n"
+            ),
+        )
+        .to_ascii_lowercase()
+    };
+    let origin = "Origin: https://app.example\r\n";
+    let pre = format!(
+        "{origin}Access-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: Authorization\r\n"
+    );
+    for addr in [combined, gateway] {
+        let allowed = call(addr, "OPTIONS", "/private", &pre);
+        assert_eq!(status(&allowed), 204, "{allowed}");
+        for field in [
+            "access-control-allow-origin: https://app.example",
+            "access-control-allow-credentials: true",
+            "access-control-allow-headers: authorization",
+            "access-control-max-age: 600",
+            "vary: origin",
+            "vary: access-control-request-method",
+            "vary: access-control-request-headers",
+        ] {
+            assert!(allowed.contains(field), "{allowed}");
+        }
+        let plain = call(addr, "OPTIONS", "/private", origin);
+        assert_eq!(status(&plain), 401);
+        assert!(!plain.contains("access-control-"));
+        for denied in [
+            pre.replace("app.example", "other.example"),
+            pre.replace("GET", "POST"),
+            pre.replace("Authorization", "X-Other"),
+            format!("{origin}{pre}"),
+        ] {
+            let answer = call(addr, "OPTIONS", "/private", &denied);
+            assert_eq!(status(&answer), 403);
+            assert!(!answer.contains("access-control-allow-origin"));
+            assert!(answer.contains("vary: origin"));
+        }
+    }
+    assert_eq!(status(&call(waf, "OPTIONS", "/private", &pre)), 401);
+    let blocked = call(combined, "OPTIONS", "/deny", &pre);
+    assert_eq!(status(&blocked), 403);
+    assert!(!blocked.contains("access-control-"));
+    assert!(!blocked.contains("vary: origin"));
+    assert_eq!(status(&call(combined, "OPTIONS", "/budget", &pre)), 204);
+    let limited = call(combined, "OPTIONS", "/budget", &pre);
+    assert_eq!(status(&limited), 429);
+    assert!(!limited.contains("access-control-"));
+    assert!(app.seen.lock().unwrap().is_empty());
+    for field in [origin, "", "Origin: https://other.example\r\n"] {
+        let actual = call(combined, "GET", "/cors", field);
+        assert_eq!(status(&actual), 200);
+        assert!(
+            actual.contains("vary: accept-encoding") && actual.contains("vary: origin"),
+            "{actual}"
+        );
+        assert!(!actual.contains("x-old"));
+        assert_eq!(
+            actual.matches("access-control-allow-origin:").count(),
+            usize::from(field == origin)
+        );
+        assert_eq!(
+            actual.contains("access-control-expose-headers: x-id"),
+            field == origin
+        );
+    }
+    assert_eq!(app.seen.lock().unwrap().len(), 3);
 }

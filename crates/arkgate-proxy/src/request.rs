@@ -172,7 +172,9 @@ impl Adapter for Inspection {
         let route = engine.route(req.method.as_str(), &target.host, &target.path);
         let id = route.map(|r| r.id.clone());
         audit.route = id.clone();
-        if let Some(r) = route {
+        let preflight =
+            crate::cors::preflight(req, self.mode, route.is_some_and(|r| r.cors.is_some()));
+        if !preflight && let Some(r) = route {
             match self.keys.verify(&r.id, &req.headers) {
                 Err(crate::auth::Failure::Invalid) => return Ok(local(401, "JWT_INVALID", id)),
                 Err(crate::auth::Failure::Stale) if r.on_engine_error != FailPolicy::FailOpen => {
@@ -182,7 +184,7 @@ impl Adapter for Inspection {
                 Ok(()) => {}
             }
         }
-        if self.mode == ListenerMode::Gateway {
+        if self.mode == ListenerMode::Gateway && !preflight {
             return Ok(Decision::allow(id));
         }
         let fail = route.map_or(FailPolicy::FailClosed, |r| r.on_engine_error);
@@ -317,6 +319,15 @@ impl Adapter for Inspection {
                 asn,
             },
         };
+        if self.mode == ListenerMode::Gateway {
+            let mut decision = Decision::allow(id);
+            if let (Some(governor), Some(route)) = (&self.governor, route)
+                && let Some(seconds) = governor.enforce(route, &view, &mut decision)
+            {
+                let _ = self.retry_after.set(seconds);
+            }
+            return Ok(decision);
+        }
         // Even a bodyless request can run the imported rules over new
         // query and header values. Keep that work off the I/O thread.
         let large = matches!(view.body, BodyView::Bytes { data, .. } if data.len() >= LARGE_BODY);
