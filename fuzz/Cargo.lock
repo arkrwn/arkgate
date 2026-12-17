@@ -120,7 +120,7 @@ checksum = "03918c3dbd7701a85c6b9887732e2921175f26c350b4563841d0958c21d57e6d"
 
 [[package]]
 name = "arkgate-admin"
-version = "0.0.0"
+version = "0.1.0-rc.2"
 dependencies = [
  "arkgate-config",
  "arkgate-engine",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "arkgate-config"
-version = "0.0.0"
+version = "0.1.0-rc.2"
 dependencies = [
  "kdl",
  "serde",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "arkgate-engine"
-version = "0.0.0"
+version = "0.1.0-rc.2"
 dependencies = [
  "aho-corasick",
  "ipnet",
@@ -171,13 +171,16 @@ dependencies = [
  "arkgate-engine",
  "arkgate-proxy",
  "arkgate-state",
+ "http",
  "libfuzzer-sys",
+ "openssl",
  "pingora-http",
+ "serde_json",
 ]
 
 [[package]]
 name = "arkgate-policy"
-version = "0.0.0"
+version = "0.1.0-rc.2"
 dependencies = [
  "arkgate-config",
  "arkgate-engine",
@@ -190,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "arkgate-proxy"
-version = "0.0.0"
+version = "0.1.0-rc.2"
 dependencies = [
  "arc-swap",
  "arkgate-config",
@@ -218,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "arkgate-state"
-version = "0.0.0"
+version = "0.1.0-rc.2"
 dependencies = [
  "arkgate-engine",
  "arkgate-policy",
