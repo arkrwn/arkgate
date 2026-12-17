@@ -8,9 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- The release archive has `quickstart/arkgate.kdl` and `quickstart/policy.kdl`, which start as they are, and the README goes from the download to one request that passes and one that is blocked
-- A release job follows those README steps from the built archive on a clean runner
-- `scripts/check-release.py --notes` rewrites the relative links of a changelog section to links to that tag, so that they work on the release page
+- The release archive has a process file and two policies in `quickstart`, and the README goes from the download to requests that pass and requests that are blocked, also with the OWASP Core Rule Set. Each build of the archives follows these steps
 
 ## [0.1.0-rc.2] - 2026-12-17
 

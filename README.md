@@ -153,37 +153,39 @@ cd "$NAME"
 ./arkgate check examples/search.kdl
 ```
 
-Then start it with the process file that is in the archive, next to a small
-application to protect. Both run in the foreground, so use two terminals, or
-end the lines with `&` as here:
+Then start it in front of a small application. Both run in the background here:
 
 ```sh
-python3 -m http.server 9000 &                 # stands in for your application
+python3 -m http.server 9000 --bind 127.0.0.1 &  # stands in for your application
 ./arkgate serve quickstart/arkgate.kdl &
 ```
 
-The listener is on `127.0.0.1:8080` and the application on `127.0.0.1:9000`.
-One request passes and one is blocked by `quickstart/policy.kdl`:
+The proxy listens on `127.0.0.1:8080`. [quickstart/policy.kdl](quickstart/policy.kdl)
+lets a request pass and blocks one path:
 
 ```sh
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/       # 200
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/admin   # 403
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/admin  # 403
 ```
 
-Stop both with `kill %1 %2`. The state of the proxy is in `quickstart/state`.
-
-The archive has no CRS rules, only the importer. Download CRS 4.25.2 from
-[coreruleset](https://github.com/coreruleset/coreruleset/releases/tag/v4.25.2),
-unpack it, then import it and add it to the policy:
+The archive has no CRS rules, because they are a project of their own. Download
+and import them, then use the policy that has them. The running proxy takes it
+over within seconds:
 
 ```sh
-mkdir -p quickstart/crs
-./arkgate import-crs coreruleset-4.25.2/rules/*.conf > quickstart/crs/report.json
+curl -fLO https://github.com/coreruleset/coreruleset/releases/download/v4.25.2/coreruleset-4.25.2-minimal.tar.gz
+echo "a2d4b2a5bb4f397f7e40d4e22d0346350706a5f17c1cfefc09e8b9740e00d87e  coreruleset-4.25.2-minimal.tar.gz" | sha256sum --check
+tar -xzf coreruleset-4.25.2-minimal.tar.gz
+./arkgate import-crs coreruleset-4.25.2/rules/*.conf > quickstart/crs.json
+cp quickstart/policy-crs.kdl quickstart/policy.kdl
+sleep 5
+curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8080/?q=hello'                       # 200
+curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8080/?q=%3Cscript%3Ealert(1)%3C/script%3E'  # 403
 ```
 
-Add `crs "crs/report.json"` at the top of `quickstart/policy.kdl` and `crs`
-inside the route. Inspect the report for skipped rules before you rely on it,
-as [docs/crs.md](https://github.com/arkrwn/arkgate/blob/main/docs/crs.md) says.
+[docs/crs.md](docs/crs.md) says what the importer covers and what it skips.
+Stop both processes with `kill %1 %2`. To protect your own application, change
+the address of `upstream` in [quickstart/arkgate.kdl](quickstart/arkgate.kdl).
 
 The image is `ghcr.io/arkrwn/arkgate` with the version as tag. The
 [release guide](docs/release.md#verify) shows how to verify where both come

@@ -13,6 +13,7 @@ on:
       - 'quickstart/**'
       - 'README.md'
       - 'scripts/check-release.py'
+      - 'scripts/first-run.py'
   workflow_dispatch:
 
 permissions:
@@ -85,6 +86,10 @@ jobs:
         run: |
           mkdir -p "dist/$NAME"
           cp target/release/arkgate LICENSE ATTRIBUTION.md README.md CHANGELOG.md "dist/$NAME/"
+          # The archive has no docs directory, so links go to the repository.
+          for file in README.md CHANGELOG.md; do
+            scripts/check-release.py --links "$file" "v${{ needs.check.outputs.version }}" > "dist/$NAME/$file"
+          done
           cp -r examples quickstart "dist/$NAME/"
           cargo about generate --locked --fail about.hbs -o "dist/$NAME/THIRD-PARTY.txt"
           # Code that was ported into the crates is unknown to cargo.
@@ -112,7 +117,12 @@ jobs:
     needs: [check, binary]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: amd64
@@ -122,20 +132,7 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           tar -xzf "dist/arkgate-$VERSION-linux-amd64.tar.gz" -C "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP/arkgate-$VERSION-linux-amd64"
-          python3 -m http.server 9000 > upstream.log 2>&1 &
-          upstream=$!
-          ./arkgate serve quickstart/arkgate.kdl > serve.log 2>&1 &
-          serving=$!
-          trap 'kill -9 $upstream $serving 2>/dev/null || true' EXIT
-          for _ in $(seq 100); do
-            curl -s -o /dev/null http://127.0.0.1:8080/ && break
-            sleep 0.2
-          done
-          status() { curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8080/$1"; }
-          test "$(status)" = 200
-          test "$(status admin)" = 403
-          cat serve.log
+          scripts/first-run.py "$RUNNER_TEMP/arkgate-$VERSION-linux-amd64"
 
   rehearse:
     name: Image without upload

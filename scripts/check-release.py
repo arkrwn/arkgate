@@ -81,6 +81,9 @@ def main() -> int:
     if sys.argv[1:2] == ["--notes"]:
         print(notes(sys.argv[2]))
         return 0
+    if sys.argv[1:2] == ["--links"]:
+        print(expand((ROOT / sys.argv[2]).read_text(), sys.argv[3]), end="")
+        return 0
     version, found = problems(sys.argv[1] if len(sys.argv) > 1 else None)
     for problem in found:
         print(problem, file=sys.stderr)
