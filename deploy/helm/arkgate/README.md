@@ -14,8 +14,8 @@ minimal one looks like this:
 
 ```yaml
 image:
-  repository: registry.example/arkgate
-  tag: test
+  repository: ghcr.io/arkrwn/arkgate
+  tag: 0.1.0-rc.2 # the release that you want
 tls:
   secretName: arkgate-tls
 upstreams:
