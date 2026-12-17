@@ -347,6 +347,7 @@ No production traffic has run through any of it yet.
 | --- | --- | --- | --- | --- | --- |
 | **Traffic** | | | | | |
 | Listener modes | `waf` in front of one upstream, `waf+gateway` and `gateway` that route by path, method or host | Yes | Yes | | |
+| [Route CORS](docs/config-kdl.md#experimental-cors) | Local preflight and browser response headers on gateway listeners, off by default | | Yes | Yes | |
 | Strict HTTP validation | Refuses requests that two servers could read differently | Yes | Yes | | |
 | Mutual TLS and trusted ingress | Client certificates, and the client address only from peers you trust | Yes | Yes | | |
 | WebSocket | Inspects the handshake. Messages after it pass without inspection | Yes | Unit tests | | |
@@ -377,7 +378,6 @@ No production traffic has run through any of it yet.
 | Helm chart | Proxy and admin role on Kubernetes | Yes | Yes | | |
 | Binaries and image | Linux on amd64 and arm64 with build provenance. The first one is the release candidate | Partly | Yes | | |
 | **Planned** | | | | | |
-| [Route CORS](docs/config-kdl.md#experimental-cors) | Local preflight and browser response headers on gateway listeners, off by default | | Yes | Yes | |
 | Header and path rewrite | Planned [gateway features](https://github.com/arkrwn/arkgate/issues/175) | | | | Yes |
 | Body transformation | Changes fields of requests and responses by declaration | | | | Yes |
 | Aggregation | One answer from several backends | | | | Yes |
