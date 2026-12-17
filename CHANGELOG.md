@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- [Experimental CORS](docs/config-kdl.md#experimental-cors) per gateway route, off by default
+
 ## [0.1.0-rc.2] - 2026-12-17
 
 The second release candidate. It is for tests, not for production.

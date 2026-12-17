@@ -332,14 +332,13 @@ It contains no code of Coraza or KrakenD.
 
 ## Features
 
-State of version 0.1.0-rc.2.
+State of the current branch, including unreleased features.
 
 - **Ready:** built, documented and meant for use
 - **Tested:** automated tests run it through a real process or container.
   "Unit tests" means that only its code is tested
 - **Experimental:** off by default and can still change or go away, see the
-  [rules](docs/release.md#experimental-features). Nothing in this version is
-  experimental. The gateway features will start there
+  [rules](docs/release.md#experimental-features)
 - **Upcoming:** planned, not built
 
 No production traffic has run through any of it yet.
@@ -378,7 +377,8 @@ No production traffic has run through any of it yet.
 | Helm chart | Proxy and admin role on Kubernetes | Yes | Yes | | |
 | Binaries and image | Linux on amd64 and arm64 with build provenance. The first one is the release candidate | Partly | Yes | | |
 | **Planned** | | | | | |
-| CORS, header and path rewrite | First of the [gateway features](https://github.com/arkrwn/arkgate/issues/175) | | | | Yes |
+| [Route CORS](docs/config-kdl.md#experimental-cors) | Local preflight and browser response headers on gateway listeners, off by default | | Yes | Yes | |
+| Header and path rewrite | Planned [gateway features](https://github.com/arkrwn/arkgate/issues/175) | | | | Yes |
 | Body transformation | Changes fields of requests and responses by declaration | | | | Yes |
 | Aggregation | One answer from several backends | | | | Yes |
 | Response cache | Never reached by a blocked request | | | | Yes |
