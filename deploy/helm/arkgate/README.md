@@ -9,6 +9,20 @@ helm lint --strict deploy/helm/arkgate -f deploy/helm/arkgate/ci/test-values.yam
 helm template arkgate deploy/helm/arkgate -f my-values.yaml
 ```
 
+`my-values.yaml` is yours to write. The chart cannot default these three, so a
+minimal one looks like this:
+
+```yaml
+image:
+  repository: ghcr.io/arkrwn/arkgate
+  tag: 0.1.0-rc.2 # the release that you want
+tls:
+  secretName: arkgate-tls
+upstreams:
+  - name: app
+    address: "192.0.2.10:8080"
+```
+
 ## What you must provide
 
 | Value | Meaning |
