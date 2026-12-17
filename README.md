@@ -153,6 +153,38 @@ cd "$NAME"
 ./arkgate check examples/search.kdl
 ```
 
+Then start it with the process file that is in the archive, next to a small
+application to protect. Both run in the foreground, so use two terminals, or
+end the lines with `&` as here:
+
+```sh
+python3 -m http.server 9000 &                 # stands in for your application
+./arkgate serve quickstart/arkgate.kdl &
+```
+
+The listener is on `127.0.0.1:8080` and the application on `127.0.0.1:9000`.
+One request passes and one is blocked by `quickstart/policy.kdl`:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/       # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/admin   # 403
+```
+
+Stop both with `kill %1 %2`. The state of the proxy is in `quickstart/state`.
+
+The archive has no CRS rules, only the importer. Download CRS 4.25.2 from
+[coreruleset](https://github.com/coreruleset/coreruleset/releases/tag/v4.25.2),
+unpack it, then import it and add it to the policy:
+
+```sh
+mkdir -p quickstart/crs
+./arkgate import-crs coreruleset-4.25.2/rules/*.conf > quickstart/crs/report.json
+```
+
+Add `crs "crs/report.json"` at the top of `quickstart/policy.kdl` and `crs`
+inside the route. Inspect the report for skipped rules before you rely on it,
+as [docs/crs.md](https://github.com/arkrwn/arkgate/blob/main/docs/crs.md) says.
+
 The image is `ghcr.io/arkrwn/arkgate` with the version as tag. The
 [release guide](docs/release.md#verify) shows how to verify where both come
 from. The [Compose guide](deploy/compose/README.md) and the

@@ -15,6 +15,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SEMVER = re.compile(r"\d+\.\d+\.\d+(-(alpha|beta|rc)\.\d+)?")
+GITHUB = "https://github.com/arkrwn/arkgate"
+LINK = re.compile(r"\[([^\]]*)\]\(([^)\s]+)\)")
 
 
 def problems(tag: str | None) -> tuple[str, list[str]]:
@@ -46,16 +48,38 @@ def problems(tag: str | None) -> tuple[str, list[str]]:
     return version, found
 
 
-def notes(version: str) -> str:
-    """The changelog section of a version."""
+def expand(text: str, tag: str) -> str:
+    """Rewrites the relative links of a section for the release page.
+
+    On a release page a link such as docs/admin.md points into the releases
+    directory and is broken. It becomes a link to the file at that tag.
+    """
+
+    def one(match: re.Match) -> str:
+        label, target = match[1], match[2]
+        if re.match(r"^[a-z][a-z0-9+.-]*:", target) or target.startswith("#"):
+            return match[0]
+        path, _, anchor = target.partition("#")
+        kind = "tree" if (ROOT / path).is_dir() else "blob"
+        link = f"{GITHUB}/{kind}/{tag}/{path}"
+        if anchor:
+            link += f"#{anchor}"
+        return f"[{label}]({link})"
+
+    return LINK.sub(one, text)
+
+
+def notes(tag: str) -> str:
+    """The changelog section of a version, with links to that tag."""
+    version = tag.removeprefix("v")
     text = (ROOT / "CHANGELOG.md").read_text()
     match = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.MULTILINE | re.DOTALL)
-    return match[1].strip() if match else ""
+    return expand(match[1].strip(), tag) if match else ""
 
 
 def main() -> int:
     if sys.argv[1:2] == ["--notes"]:
-        print(notes(sys.argv[2].removeprefix("v")))
+        print(notes(sys.argv[2]))
         return 0
     version, found = problems(sys.argv[1] if len(sys.argv) > 1 else None)
     for problem in found:
