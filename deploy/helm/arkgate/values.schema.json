@@ -4,6 +4,7 @@
   "additionalProperties": false,
   "required": ["replicaCount", "image", "listener", "tls", "upstreams", "policy"],
   "properties": {
+    "logDetails": { "type": "boolean" },
     "threads": { "type": "integer", "minimum": 0, "maximum": 1024 },
     "replicaCount": {"type": "integer", "minimum": 0},
     "image": {

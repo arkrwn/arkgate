@@ -30,6 +30,10 @@ pub struct Config {
     /// is not known in advance and whose port a network policy protects.
     #[serde(default)]
     pub any_metrics_address: bool,
+    /// Write the host, the path without its query and the user agent of each
+    /// request to the audit log.
+    #[serde(default = "yes")]
+    pub log_details: bool,
     pub store: Option<SocketAddr>,
     pub replicas: Option<u32>,
     /// Worker threads of each listener. The default is one per available CPU.
@@ -37,6 +41,10 @@ pub struct Config {
     pub threads: Option<u32>,
     pub listeners: Vec<Listener>,
     pub upstreams: Vec<Upstream>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Where a proxy finds the snapshots that an admin role publishes.
@@ -142,7 +150,7 @@ fn kdl_config(text: &str) -> Result<Config> {
                     return Err("repeated replicas or threads".into());
                 }
             }
-            "store" | "metrics" | "any_metrics_address" | "state" | "policy"
+            "store" | "metrics" | "any_metrics_address" | "log_details" | "state" | "policy"
                 if fields.len() == 1 =>
             {
                 let value = fields.remove("").ok_or("expected positional argument")?;

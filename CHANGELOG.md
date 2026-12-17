@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- The web UI has an analytics page that counts every request of the last hour or day by decision, route, protection or reason, with filters
+- Events also show requests that were allowed. They can be filtered by decision, route, proxy and time, and the details say in words what happened, what each reason means and what each rule looks for
+- Audit records have the method, protocol, host, path without its query and user agent, and the country and network when the operator databases are there. `log_details #false` leaves out host, path and user agent, see [ADR 0030](docs/adr/0030-request-details-in-the-audit-log.md)
+- The policy page lists each rule and rate limit with the requests that it acted on in the last day
+
+### Changed
+
+- New design of the web UI with a navigation at the side, on small screens as a drawer
+- `/events` on the metrics listener also returns the latest 500 allowed requests
+
 ## [0.1.0-rc.3] - 2026-12-17
 
 The third release candidate. It is for tests, not for production.
