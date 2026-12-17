@@ -415,6 +415,26 @@ impl Provider {
     }
 }
 
+/// Checks one ID token against a key set without a provider to ask.
+#[cfg(fuzzing)]
+pub fn check_token(
+    cfg: Settings,
+    keys: Vec<Value>,
+    jwt: &str,
+    nonce: &str,
+) -> std::result::Result<(String, Vec<Role>, String), &'static str> {
+    let provider = Provider {
+        cfg,
+        tls: SslConnector::builder(SslMethod::tls()).unwrap().build(),
+        pending: Mutex::default(),
+        cache: Mutex::new(Cache {
+            attempted: Some(Instant::now()),
+            keys,
+        }),
+    };
+    provider.verify(jwt, nonce)
+}
+
 impl Cache {
     fn refresh(&mut self, time: Instant, fetch: impl FnOnce() -> Result<Value>) -> Result<()> {
         if self

@@ -15,7 +15,10 @@ arkgate-config = { path = "../crates/arkgate-config" }
 arkgate-engine = { path = "../crates/arkgate-engine" }
 arkgate-proxy = { path = "../crates/arkgate-proxy" }
 arkgate-state = { path = "../crates/arkgate-state" }
+http = "1"
+openssl = "0.10"
 pingora-http = "0.9.1"
+serde_json = "1.0"
 
 [workspace]
 
@@ -120,6 +123,27 @@ bench = false
 [[bin]]
 name = "strict_request"
 path = "fuzz_targets/strict_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "route_token"
+path = "fuzz_targets/route_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oidc_token"
+path = "fuzz_targets/oidc_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oidc_response"
+path = "fuzz_targets/oidc_response.rs"
 test = false
 doc = false
 bench = false
