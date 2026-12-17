@@ -50,20 +50,72 @@ removes everything again.
 
 `prod.yaml` runs the proxy role alone, built in release mode, for one host.
 It has no mock services. The listener requires mutual TLS, so put an
-ingress or load balancer in front that presents a client certificate.
+ingress or load balancer in front that presents a client certificate. Run
+everything here in `deploy/compose`.
 
 1. Edit `prod/arkgate.kdl` and set the upstream to the private address of
    the application. Edit `prod/policy.kdl`, or point `ARKGATE_CONFIG` at
    your own directory with both files.
 2. Put `tls.crt`, `tls.key` and `ca.crt` in a directory that the container
    user 10001 can read, and set `ARKGATE_TLS` to it. `ca.crt` is the
-   authority that signs the client certificate of the ingress.
+   authority that signs the client certificate of the ingress. For a test,
+   a throwaway set from OpenSSL is enough. It is not for anything that
+   matters:
+
+   ```sh
+   mkdir tls && cd tls
+   # The authority for the server and the client certificates.
+   openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 2 -subj "/CN=test-ca"
+   # The certificate of the proxy, for localhost.
+   openssl req -newkey rsa:2048 -nodes -keyout tls.key -out server.csr -subj "/CN=localhost"
+   printf "subjectAltName=DNS:localhost,IP:127.0.0.1\n" > server.ext
+   openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out tls.crt -days 2 -extfile server.ext
+   # A client certificate, as the ingress in front would present it.
+   openssl req -newkey rsa:2048 -nodes -keyout client.key -out client.csr -subj "/CN=test-client"
+   openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out client.crt -days 2
+   # OpenSSL lets only you read the key, and the container has its own user.
+   chmod 644 tls.key
+   cd ..
+   export ARKGATE_TLS=$PWD/tls
+   ```
 3. Check and start.
 
 ```sh
-cd deploy/compose
-ARKGATE_TLS=/path/to/tls docker compose -f prod.yaml --profile prod config --quiet
-ARKGATE_TLS=/path/to/tls docker compose -f prod.yaml --profile prod up -d --build
+docker compose -f prod.yaml --profile prod config --quiet
+docker compose -f prod.yaml --profile prod up -d --build
+```
+
+To try the requests, a server on the host stands in for the application. It
+shows an empty directory and listens only where the container reaches the host,
+at the gateway of its network:
+
+```sh
+gateway=$(docker network inspect arkgate-prod_default --format '{{(index .IPAM.Config 0).Gateway}}')
+python3 -m http.server 9000 --bind "$gateway" --directory "$(mktemp -d)" &
+sed -i "s/192.0.2.10:8080/$gateway:9000/" prod/arkgate.kdl
+docker compose -f prod.yaml --profile prod restart proxy
+```
+
+```sh
+# 200, the request reached the application, with the client certificate
+curl -s -o /dev/null -w '%{http_code}\n' --cacert tls/ca.crt --cert tls/client.crt --key tls/client.key https://localhost:8443/
+# 000, the listener refuses the TLS handshake without a client certificate
+curl -s -o /dev/null -w '%{http_code}\n' --cacert tls/ca.crt https://localhost:8443/
+```
+
+Add this rule inside the route of `prod/policy.kdl` to see a blocked request. The
+proxy takes it over within seconds:
+
+```kdl
+rule "admin" {
+    when { path prefix="/admin" }
+    action "block" status=403 reason="ADMIN"
+}
+```
+
+```sh
+# 403, the policy blocked it
+curl -s -o /dev/null -w '%{http_code}\n' --cacert tls/ca.crt --cert tls/client.crt --key tls/client.key https://localhost:8443/admin
 ```
 
 | Variable | Default | Meaning |
