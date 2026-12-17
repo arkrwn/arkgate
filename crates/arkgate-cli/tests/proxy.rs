@@ -90,6 +90,10 @@ struct Mock {
 }
 impl Mock {
     fn start() -> Self {
+        Self::slow(Duration::ZERO)
+    }
+
+    fn slow(delay: Duration) -> Self {
         let listener = bind();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -128,6 +132,7 @@ impl Mock {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 raw.push_str(std::str::from_utf8(&body).unwrap());
+                thread::sleep(delay);
                 seen.lock().unwrap().push(raw);
                 write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\nSet-Cookie: {MARK}\r\n\r\nok").unwrap();
             }
@@ -604,4 +609,123 @@ fn the_connection_limit_refuses_and_an_idle_connection_closes_on_sigterm() {
         "the idle connection was not closed: {read:?}"
     );
     eventually(|| d.process.0.try_wait().is_ok_and(|out| out.is_some()));
+}
+
+/// An upstream that answers an upgrade with 101 and then echoes the bytes.
+struct Upgrade {
+    addr: SocketAddr,
+    done: Arc<AtomicBool>,
+    task: Option<thread::JoinHandle<()>>,
+}
+
+impl Upgrade {
+    fn start() -> Self {
+        let listener = bind();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let mut mock = Self {
+            addr,
+            done,
+            task: None,
+        };
+        mock.task = Some(thread::spawn(move || {
+            for conn in listener.incoming() {
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut socket = conn.unwrap();
+                socket.set_read_timeout(Some(LIMIT)).unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut raw = String::new();
+                loop {
+                    if reader.read_line(&mut raw).unwrap() == 0 || raw.ends_with("\r\n\r\n") {
+                        break;
+                    }
+                }
+                socket
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                    )
+                    .unwrap();
+                let mut buffer = [0u8; 64];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if socket.write_all(&buffer[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+        mock
+    }
+}
+
+impl Drop for Upgrade {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.addr);
+        let _ = self.task.take().unwrap().join();
+    }
+}
+
+const SMALL: &str = r#"schema-version 1
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+"#;
+
+#[test]
+fn an_upgraded_connection_stays_open_past_the_head_deadline() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let app = Upgrade::start();
+    let sockets = [bind(), bind()];
+    let [plain, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(root.join("policy.kdl"), SMALL).unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            r#"policy "policy.kdl"
+state "state"
+metrics "{metrics}"
+listener bind="{plain}" mode="waf" fixed="app" head-timeout=1
+upstream name="app" address="{}"
+"#,
+            app.addr
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    eventually(|| TcpStream::connect(plain).is_ok());
+
+    let mut socket = TcpStream::connect(plain).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    socket
+        .write_all(b"GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        .unwrap();
+    let mut reader = BufReader::new(socket.try_clone().unwrap());
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        head.push_str(&line);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    // Longer than the head deadline, then both directions must still work.
+    thread::sleep(Duration::from_millis(1500));
+    socket.write_all(b"ping").unwrap();
+    let mut echoed = [0u8; 4];
+    reader.read_exact(&mut echoed).unwrap();
+    assert_eq!(&echoed, b"ping");
 }
