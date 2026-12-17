@@ -9,7 +9,32 @@ use std::{
     },
 };
 
+/// Longest text from a request in a record, in bytes.
+const LONGEST: usize = 256;
+
+/// At most `LONGEST` bytes, with a mark when something is missing.
+fn short(text: &str) -> String {
+    if text.len() <= LONGEST {
+        return text.to_owned();
+    }
+    format!("{}...", &text[..text.floor_char_boundary(LONGEST)])
+}
+
 impl AuditRecord {
+    /// Names the request: the request line without its query, the host name
+    /// and the user agent.
+    pub fn describe(&mut self, request: &pingora::http::RequestHeader, details: bool) {
+        self.method = short(request.method.as_str());
+        self.protocol = crate::protocol(request.version);
+        if !details {
+            return;
+        }
+        let header = |name| request.headers.get(name).and_then(|v| v.to_str().ok());
+        self.host = header("host").or(request.uri.host()).map(short);
+        self.path = Some(short(request.uri.path()));
+        self.user_agent = header("user-agent").map(short);
+    }
+
     pub fn start(mode: ListenerMode, peer: IpAddr, policy: String) -> Self {
         static SEQUENCE: AtomicU64 = AtomicU64::new(1);
         Self {
@@ -17,6 +42,13 @@ impl AuditRecord {
             request_id: SEQUENCE.fetch_add(1, Ordering::Relaxed),
             policy,
             mode,
+            method: String::new(),
+            protocol: "",
+            host: None,
+            path: None,
+            user_agent: None,
+            country: None,
+            asn: None,
             peer,
             client: peer,
             ingress: None,
@@ -45,9 +77,7 @@ pub struct Audit {
 fn write_line(out: &mut impl Write, event: &AuditRecord, metrics: &Metrics) -> io::Result<()> {
     let mut line = serde_json::to_string(event)?;
     line.push('\n');
-    if event.decision != "allow" {
-        metrics.remember(&line);
-    }
+    metrics.remember(&line, event.decision == "allow");
     out.write_all(line.as_bytes())?;
     out.flush()
 }
@@ -106,10 +136,27 @@ mod tests {
             "1-example".into(),
         );
         event.matched.push("rule\nname".into());
+        let target = format!("/a{}?token=hidden", "\u{e9}".repeat(200));
+        let target = target.replace('\u{e9}', "%C3%A9");
+        let mut request =
+            pingora::http::RequestHeader::build("POST", target.as_bytes(), None).unwrap();
+        request.insert_header("host", "example.com").unwrap();
+        request.insert_header("cookie", "hidden").unwrap();
+        request.insert_header("user-agent", "synthetic/1").unwrap();
+        event.describe(&request, false);
+        assert_eq!((event.method.as_str(), &event.path), ("POST", &None));
+        event.describe(&request, true);
+        assert_eq!(event.host.as_deref(), Some("example.com"));
+        assert_eq!(event.user_agent.as_deref(), Some("synthetic/1"));
+        assert_eq!(event.protocol, "HTTP/1.1");
+        let path = event.path.as_deref().unwrap();
+        assert!(path.starts_with("/a%C3") && path.ends_with("..."));
+        assert_eq!(path.len(), LONGEST + 3);
         event.engine_us = 10;
         let mut out = Vec::new();
         write_line(&mut out, &event, &metrics).unwrap();
         assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 1);
+        assert!(!String::from_utf8_lossy(&out).contains("hidden"));
         let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
         for key in ["headers", "body", "cookie", "authorization", "url", "query"] {
             assert!(value.get(key).is_none())

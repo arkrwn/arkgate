@@ -276,7 +276,13 @@ fn a_supplied_certificate_is_used_and_a_broken_one_stops_the_start() {
     {
         let _first = start(&serve, dir);
         let made = dir.join("admin/tls");
-        eventually(|| made.join("self-signed.crt").exists());
+        // It answers only after both files are complete.
+        let admin = Admin {
+            addr,
+            cert: made.join("self-signed.crt"),
+        };
+        let nobody = Person::default();
+        eventually(|| admin.cert.exists() && admin.send(&nobody, "GET", "/", &json!({})).is_some());
         fs::copy(made.join("self-signed.crt"), &own[0]).unwrap();
         fs::copy(made.join("self-signed.key"), &own[1]).unwrap();
     }

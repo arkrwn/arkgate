@@ -8,13 +8,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Recent events kept for the admin role.
+/// Recent events of each kind kept for the admin role.
 const EVENTS: usize = 500;
 
 #[derive(Clone)]
 pub struct Metrics {
-    /// Audit lines of the latest requests that were not simply allowed.
-    events: Arc<Mutex<VecDeque<String>>>,
+    /// Audit lines of the latest requests: those a rule had something to say
+    /// about, and those that were simply allowed. Apart, so that normal
+    /// traffic never pushes an attack out.
+    events: Arc<Mutex<[VecDeque<String>; 2]>>,
     registry: Registry,
     age: prometheus::IntGauge,
     store_up: prometheus::IntGauge,
@@ -93,21 +95,22 @@ impl Metrics {
         })
     }
     /// Keeps an audit line for `/events`. It holds no more than the log does.
-    pub fn remember(&self, line: &str) {
-        if let Ok(mut events) = self.events.lock() {
+    pub fn remember(&self, line: &str, allowed: bool) {
+        if let Ok(mut kinds) = self.events.lock() {
+            let events = &mut kinds[usize::from(allowed)];
             if events.len() == EVENTS {
                 events.pop_front();
             }
             events.push_back(line.trim_end().to_owned());
         }
     }
-    /// The remembered lines as a JSON array, oldest first.
+    /// The remembered lines as a JSON array, each kind oldest first.
     fn recent(&self) -> Vec<u8> {
         let events = match self.events.lock() {
             Ok(events) => events.clone(),
             Err(_) => return b"[]".to_vec(),
         };
-        let lines: Vec<&str> = events.iter().map(String::as_str).collect();
+        let lines: Vec<&str> = events.iter().flatten().map(String::as_str).collect();
         format!("[{}]", lines.join(",")).into_bytes()
     }
     pub fn geo_age(&self, seconds: u64) {

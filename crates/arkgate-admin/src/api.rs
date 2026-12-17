@@ -243,6 +243,10 @@ impl Api {
                 Ok(Reply::new(200, view))
             }
             ("GET", ["events"]) => Ok(Reply::new(200, json!({ "events": self.fleet.events() }))),
+            ("GET", ["statistics", range @ ("hour" | "day")]) => {
+                let view = self.fleet.statistics(now(), *range == "day");
+                Ok(Reply::new(200, serde_json::to_value(view).map_err(failed)?))
+            }
             ("GET", ["policy"]) => {
                 let version = self.policies.active()?;
                 let model = self.policies.check(&version.text).map(|c| c.policy).ok();
@@ -514,11 +518,13 @@ mod tests {
         }
     }
 
-    const ENDPOINTS: [(&str, &str); 15] = [
+    const ENDPOINTS: [(&str, &str); 17] = [
         ("GET", "session"),
         ("DELETE", "session"),
         ("GET", "overview"),
         ("GET", "events"),
+        ("GET", "statistics/hour"),
+        ("GET", "statistics/day"),
         ("GET", "policy"),
         ("POST", "policy/check"),
         ("GET", "versions"),
@@ -624,6 +630,7 @@ mod tests {
         for path in [
             "overview",
             "events",
+            "statistics/day",
             "policy",
             "versions",
             "proposals",

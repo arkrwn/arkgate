@@ -350,7 +350,13 @@ upstream name="trap" address="{}" honeypot=#true
     let events = events.split_once("\r\n\r\n").unwrap().1;
     let events: Vec<serde_json::Value> = serde_json::from_str(events).unwrap();
     assert!(events.iter().any(|e| e["decision"] == "block"));
-    assert!(events.iter().all(|e| e["decision"] != "allow"));
+    // The path is there without its query, also for a request that passed.
+    let of = |decision: &str| events.iter().find(|e| e["decision"] == decision);
+    let allowed = of("allow").unwrap();
+    assert_eq!(allowed["status"], 200);
+    assert!(allowed["path"].as_str().unwrap().starts_with('/'));
+    assert_eq!(allowed["host"], "example.com");
+    assert!(events.iter().all(|e| !e.to_string().contains('?')));
     assert!(events.iter().all(|e| !e.to_string().contains(MARK)));
     let replacement = POLICY.replace("/deny\" }", "/updated\" }");
     thread::scope(|scope| {

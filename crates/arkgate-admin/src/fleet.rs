@@ -16,6 +16,9 @@ const EVERY: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ANSWER: u64 = 16 << 20;
 const MINUTES: usize = 60;
+/// Quarters of an hour that the statistics of a day cover.
+const QUARTERS: usize = 96;
+/// Events of each kind, allowed and other, that one answer holds.
 const MAX_EVENTS: usize = 500;
 /// Most replicas that one service name can stand for.
 const MAX_FOUND: usize = 200;
@@ -37,6 +40,7 @@ pub struct Replica {
 /// Route, reason and decision of a group of requests.
 type Group = (String, String, String);
 
+/// Requests in one step of time, a minute or a quarter of an hour.
 #[derive(Clone, Debug, Default)]
 struct Minute {
     start: u64,
@@ -58,6 +62,7 @@ struct Counters {
 struct Inner {
     members: Vec<Member>,
     minutes: VecDeque<Minute>,
+    quarters: VecDeque<Minute>,
 }
 
 /// One replica and what it last answered.
@@ -66,6 +71,56 @@ struct Member {
     replica: Replica,
     last: Option<Counters>,
     events: Vec<Value>,
+}
+
+impl Minute {
+    /// Adds what happened between two readings of one proxy.
+    fn add(&mut self, last: &Counters, next: &Counters) {
+        // A counter that went down belongs to a restarted proxy.
+        let since = |new: u64, old: u64| if new >= old { new - old } else { new };
+        for (group, &count) in &next.groups {
+            let old = last.groups.get(group).copied().unwrap_or(0);
+            let delta = since(count, old);
+            if delta > 0 {
+                *self.groups.entry(group.clone()).or_default() += delta;
+            }
+        }
+        for (slot, &(bound, count)) in next.engine.iter().enumerate() {
+            let old = last.engine.get(slot).map_or(0, |v| v.1);
+            if self.engine.len() <= slot {
+                self.engine.push((bound, 0));
+            }
+            self.engine[slot].1 += since(count, old);
+        }
+    }
+}
+
+/// Upper bound in milliseconds of the time that 99% of inspections took.
+fn slowest<'a>(buckets: impl Iterator<Item = &'a Minute>) -> Option<f64> {
+    let mut engine: Vec<(f64, u64)> = Vec::new();
+    for bucket in buckets {
+        for (slot, &(bound, count)) in bucket.engine.iter().enumerate() {
+            if engine.len() <= slot {
+                engine.push((bound, 0));
+            }
+            engine[slot].1 += count;
+        }
+    }
+    let total = engine.last().map_or(0, |v| v.1);
+    let wanted = total - total / 100;
+    let bound = engine.iter().find(|v| v.1 >= wanted).map(|v| v.0 * 1000.0);
+    // Infinity is the last bucket and has no useful bound.
+    bound.filter(|ms| total > 0 && ms.is_finite())
+}
+
+fn rows<'a>(groups: impl IntoIterator<Item = (&'a Group, u64)>) -> Vec<Row> {
+    let row = |((route, reason, decision), count): (&Group, u64)| Row {
+        route: route.clone(),
+        reason: reason.clone(),
+        decision: decision.clone(),
+        count,
+    };
+    groups.into_iter().map(row).collect()
 }
 
 impl Member {
@@ -102,6 +157,22 @@ pub struct Overview {
     /// Groups that were not a plain allow in the same period, largest first.
     pub reasons: Vec<Row>,
     /// Upper bound in milliseconds of the time that 99% of inspections took.
+    pub inspection_ms: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Step {
+    pub start: u64,
+    pub groups: Vec<Row>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Statistics {
+    /// Seconds that each step covers.
+    pub step: u64,
+    pub first: u64,
+    pub last: u64,
+    pub steps: Vec<Step>,
     pub inspection_ms: Option<f64>,
 }
 
@@ -175,35 +246,28 @@ impl Fleet {
         let number = next.version.split('-').next().and_then(|n| n.parse().ok());
         replica.sequence = number.unwrap_or(0);
         replica.recovered = next.recovered;
-        let start = now - now % 60;
-        if inner.minutes.back().is_none_or(|m| m.start < start) {
-            inner.minutes.push_back(Minute {
-                start,
-                ..Minute::default()
-            });
-        }
-        while inner.minutes.len() > MINUTES {
-            inner.minutes.pop_front();
-        }
+        let buckets = [
+            (&mut inner.minutes, 60, MINUTES),
+            (&mut inner.quarters, 900, QUARTERS),
+        ];
         // The first reading only sets the starting point: the counters may
         // cover days before this process started.
-        if let (Some(last), Some(minute)) = (&member.last, inner.minutes.back_mut()) {
-            // A counter that went down belongs to a restarted proxy.
-            let since = |new: u64, old: u64| if new >= old { new - old } else { new };
-            for (group, &count) in &next.groups {
-                let old = last.groups.get(group).copied().unwrap_or(0);
-                let delta = since(count, old);
-                if delta > 0 {
-                    *minute.groups.entry(group.clone()).or_default() += delta;
-                }
+        for (queue, step, keep) in buckets {
+            let start = now - now % step;
+            if queue.back().is_none_or(|m| m.start < start) {
+                queue.push_back(Minute {
+                    start,
+                    ..Minute::default()
+                });
             }
-            for (slot, &(bound, count)) in next.engine.iter().enumerate() {
-                let old = last.engine.get(slot).map_or(0, |v| v.1);
-                if minute.engine.len() <= slot {
-                    minute.engine.push((bound, 0));
-                }
-                minute.engine[slot].1 += since(count, old);
+            while queue.len() > keep {
+                queue.pop_front();
             }
+            if let (Some(last), Some(bucket)) = (&member.last, queue.back_mut()) {
+                bucket.add(last, &next);
+            }
+        }
+        if let Some(last) = &member.last {
             replica.reload_failing = next.reload_failures > last.reload_failures;
         }
         member.last = Some(next);
@@ -221,7 +285,6 @@ impl Fleet {
         let first = (now - now % 60).saturating_sub(60 * (MINUTES as u64 - 1));
         let recent: Vec<&Minute> = inner.minutes.iter().filter(|m| m.start >= first).collect();
         let mut groups: BTreeMap<&Group, u64> = BTreeMap::new();
-        let mut engine: Vec<(f64, u64)> = Vec::new();
         let mut points = Vec::new();
         for minute in &recent {
             let mut point = Point {
@@ -241,34 +304,42 @@ impl Fleet {
                 *groups.entry(group).or_default() += count;
             }
             points.push(point);
-            for (slot, &(bound, count)) in minute.engine.iter().enumerate() {
-                if engine.len() <= slot {
-                    engine.push((bound, 0));
-                }
-                engine[slot].1 += count;
-            }
         }
-        let mut reasons: Vec<Row> = groups
-            .into_iter()
-            .map(|((route, reason, decision), count)| Row {
-                route: route.clone(),
-                reason: reason.clone(),
-                decision: decision.clone(),
-                count,
-            })
-            .collect();
+        let mut reasons = rows(groups);
         reasons.sort_by_key(|row| std::cmp::Reverse(row.count));
         reasons.truncate(50);
-        let total = engine.last().map_or(0, |v| v.1);
-        let wanted = total - total / 100;
-        let bound = engine.iter().find(|v| v.1 >= wanted).map(|v| v.0 * 1000.0);
         Overview {
             replicas: inner.members.iter().map(|m| m.replica.clone()).collect(),
             points,
             reasons,
-            // Infinity is the last bucket and has no useful bound.
-            inspection_ms: bound.filter(|ms| total > 0 && ms.is_finite()),
+            inspection_ms: slowest(recent.into_iter()),
         }
+    }
+
+    /// Every group in every step of the last hour or the last day.
+    pub fn statistics(&self, now: u64, day: bool) -> Statistics {
+        let (step, keep) = if day { (900, QUARTERS) } else { (60, MINUTES) };
+        let last = now - now % step;
+        let mut view = Statistics {
+            step,
+            first: last.saturating_sub(step * (keep as u64 - 1)),
+            last,
+            steps: Vec::new(),
+            inspection_ms: None,
+        };
+        let Ok(inner) = self.0.lock() else {
+            return view;
+        };
+        let all = if day { &inner.quarters } else { &inner.minutes };
+        let recent = || all.iter().filter(|b| b.start >= view.first);
+        let steps = recent().map(|b| Step {
+            start: b.start,
+            groups: rows(b.groups.iter().map(|(group, count)| (group, *count))),
+        });
+        let steps = steps.collect();
+        view.inspection_ms = slowest(recent());
+        view.steps = steps;
+        view
     }
 
     /// The latest events of all proxies, newest first.
@@ -286,7 +357,12 @@ impl Fleet {
         }
         let order = |e: &Value| (e["timestamp"].as_u64(), e["request_id"].as_u64());
         events.sort_by_key(|e| std::cmp::Reverse(order(e)));
-        events.truncate(MAX_EVENTS);
+        let mut kept = [0; 2];
+        events.retain(|e| {
+            let kind = &mut kept[usize::from(e["decision"] == "allow")];
+            *kind += 1;
+            *kind <= MAX_EVENTS
+        });
         events
     }
 }
@@ -453,6 +529,41 @@ mod tests {
             .map(|e| e["replica"].as_str().unwrap())
             .collect();
         assert_eq!(order, ["a", "b", "a"]);
+    }
+
+    #[test]
+    fn allowed_requests_never_push_out_the_others() {
+        let fleet = fleet(&["a"]);
+        let event = |time: u64, decision: &str| serde_json::json!({"timestamp": time, "request_id": 1, "decision": decision});
+        let mut all = vec![event(1, "block")];
+        all.extend((2..2000).map(|time| event(time, "allow")));
+        fleet.record("a", None, Some(all), 10);
+        let events = fleet.events();
+        assert_eq!(events.len(), MAX_EVENTS + 1);
+        assert_eq!(events.last().unwrap()["decision"], "block");
+    }
+
+    #[test]
+    fn statistics_cover_an_hour_and_a_day() {
+        let fleet = fleet(&["a"]);
+        let at = 900 * 2000;
+        for (after, allow, block) in [(0, 10, 0), (60, 20, 1), (7200, 50, 4)] {
+            let answer = metrics(allow, block, "1-a");
+            fleet.record("a", Some(answer), None, at + after);
+        }
+        let count = |view: &Statistics| -> u64 {
+            let groups = view.steps.iter().flat_map(|s| &s.groups);
+            groups.map(|g| g.count).sum()
+        };
+        let hour = fleet.statistics(at + 7200, false);
+        assert_eq!((hour.step, hour.last - hour.first), (60, 59 * 60));
+        assert_eq!(count(&hour), 33);
+        let day = fleet.statistics(at + 7200, true);
+        assert_eq!((day.step, day.last - day.first), (900, 95 * 900));
+        assert_eq!(count(&day), 44);
+        assert_eq!(day.steps[0].groups.len(), 2);
+        assert_eq!(count(&fleet.statistics(at + 90_000, true)), 33);
+        assert_eq!(count(&fleet.statistics(at + 200_000, true)), 0);
     }
 
     #[test]
