@@ -22,7 +22,7 @@ const MAX_BODY: usize = 2 * crate::policies::MAX_TEXT + 4096;
 const READ_TIME: Duration = Duration::from_secs(15);
 
 /// The files of the web UI are part of the binary.
-const PAGES: [(&str, &str, &str); 8] = [
+const PAGES: [(&str, &str, &str); 9] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -57,6 +57,11 @@ const PAGES: [(&str, &str, &str); 8] = [
         "/style.css",
         "text/css; charset=utf-8",
         include_str!("../ui/style.css"),
+    ),
+    (
+        "/query.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/query.js"),
     ),
     ("/mark.svg", "image/svg+xml", include_str!("../ui/mark.svg")),
 ];
@@ -327,7 +332,7 @@ pub fn serve(config: Config) -> Result<()> {
         certificate.key.to_str().ok_or("invalid TLS path")?,
     )?;
     settings.check_private_key()?;
-    fleet.watch(config.proxies.clone())?;
+    fleet.watch(config.proxies.clone(), api.history.clone())?;
     let kind = if certificate.self_signed {
         "self-signed"
     } else {

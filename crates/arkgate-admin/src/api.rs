@@ -6,6 +6,7 @@ use crate::{
     accounts::{Accounts, Role},
     config::Config,
     fleet::Fleet,
+    history::{History, Query},
     journal::Journal,
     now,
     policies::{Actor, Policies, Refusal},
@@ -15,7 +16,10 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     net::IpAddr,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 pub const COOKIE: &str = "__Host-arkgate";
@@ -122,6 +126,7 @@ pub struct Api {
     journal: Journal,
     policies: Policies,
     fleet: Fleet,
+    pub(crate) history: Arc<History>,
     sign_ins: AtomicUsize,
     oidc_sign_ins: AtomicUsize,
 }
@@ -168,6 +173,7 @@ fn token(cookies: &str) -> Option<&str> {
 impl Api {
     pub fn open(config: &Config, fleet: Fleet) -> Result<Self> {
         std::fs::create_dir_all(&config.state)?;
+        let history = Arc::new(History::open(&config.state, config.history_days.into())?);
         let journal = Journal::open(&config.state)?;
         Ok(Self {
             oidc: config
@@ -181,6 +187,7 @@ impl Api {
             policies: Policies::open(config, &journal)?,
             journal,
             fleet,
+            history,
             sign_ins: AtomicUsize::new(0),
             oidc_sign_ins: AtomicUsize::new(0),
         })
@@ -243,9 +250,14 @@ impl Api {
                 Ok(Reply::new(200, view))
             }
             ("GET", ["events"]) => Ok(Reply::new(200, json!({ "events": self.fleet.events() }))),
-            ("GET", ["statistics", range @ ("hour" | "day")]) => {
-                let view = self.fleet.statistics(now(), *range == "day");
-                Ok(Reply::new(200, serde_json::to_value(view).map_err(failed)?))
+            // It changes nothing. A path or an address in a filter does not
+            // belong into a URL, where logs and histories keep it.
+            ("POST", ["analytics"]) => {
+                let query: Query = body(request)?;
+                let found = self.history.search(&query, now());
+                let view = found.map_err(|mistake| Reply::error(422, &mistake))?;
+                let view = serde_json::to_value(view.map_err(failed)?);
+                Ok(Reply::new(200, view.map_err(failed)?))
             }
             ("GET", ["policy"]) => {
                 let version = self.policies.active()?;
@@ -518,13 +530,12 @@ mod tests {
         }
     }
 
-    const ENDPOINTS: [(&str, &str); 17] = [
+    const ENDPOINTS: [(&str, &str); 16] = [
         ("GET", "session"),
         ("DELETE", "session"),
         ("GET", "overview"),
         ("GET", "events"),
-        ("GET", "statistics/hour"),
-        ("GET", "statistics/day"),
+        ("POST", "analytics"),
         ("GET", "policy"),
         ("POST", "policy/check"),
         ("GET", "versions"),
@@ -630,7 +641,6 @@ mod tests {
         for path in [
             "overview",
             "events",
-            "statistics/day",
             "policy",
             "versions",
             "proposals",
@@ -638,6 +648,10 @@ mod tests {
         ] {
             assert_eq!(admin.send(&cleo, "GET", path, json!({})).status, 200);
         }
+        let ask = |query| admin.send(&cleo, "POST", "analytics", query);
+        assert_eq!(ask(json!({"last": 60})).body["total"], 0);
+        assert_eq!(ask(json!({"last": 60, "group": "body"})).status, 422);
+        assert_eq!(ask(json!({"last": 60, "surprise": 1})).status, 400);
         // A role that is taken away counts for a session that is open.
         let accounts = &admin.api.accounts;
         accounts.set("ben", &[], "another-password-2").unwrap();
