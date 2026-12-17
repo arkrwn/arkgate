@@ -735,3 +735,77 @@ upstream name="app" address="{}"
     reader.read_exact(&mut echoed).unwrap();
     assert_eq!(&echoed, b"ping");
 }
+
+/// Reads one response from a kept-alive connection.
+fn one_response(reader: &mut BufReader<TcpStream>) {
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(!line.is_empty(), "the connection ended");
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let mut body = [0u8; 2];
+    reader.read_exact(&mut body).unwrap();
+}
+
+#[test]
+fn many_requests_on_one_connection_do_not_add_layers() {
+    let d = deadlines();
+    let socket = TcpStream::connect(d.plain).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    let mut writer = socket.try_clone().unwrap();
+    let mut reader = BufReader::new(socket);
+    let (mut first, mut last) = (Duration::ZERO, Duration::ZERO);
+    for number in 0..20_000 {
+        let begun = Instant::now();
+        writer
+            .write_all(b"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .unwrap();
+        one_response(&mut reader);
+        let took = begun.elapsed();
+        if number < 1_000 {
+            first += took;
+        }
+        if number >= 19_000 {
+            last += took;
+        }
+    }
+    // A layer per request would make the last ones far slower than the first.
+    assert!(
+        last < first * 3 + Duration::from_millis(500),
+        "first 1000 {first:?}, last 1000 {last:?}"
+    );
+}
+
+#[test]
+fn a_kept_alive_connection_keeps_its_slot() {
+    let d = deadlines();
+    let mut first = TcpStream::connect(d.limited).unwrap();
+    first.set_read_timeout(Some(LIMIT)).unwrap();
+    let mut reader = BufReader::new(first.try_clone().unwrap());
+    for round in 0..3 {
+        first
+            .write_all(b"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .unwrap();
+        one_response(&mut reader);
+        let gauge = scrape(d.metrics);
+        assert!(
+            gauge.contains("arkgate_downstream_connections{listener="),
+            "{gauge}"
+        );
+        // The kept-alive connection still holds the only slot.
+        let mut second = TcpStream::connect(d.limited).unwrap();
+        second
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = second.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        let mut text = String::new();
+        let _ = second.read_to_string(&mut text);
+        assert!(
+            text.is_empty(),
+            "round {round}: the second connection was served: {text:?}"
+        );
+    }
+}

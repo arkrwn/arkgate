@@ -25,10 +25,12 @@ no unsafe.
   deadline the read fails with a timeout. When at least one byte of the head
   had come, the wrapper writes `408 Request Timeout` with `Connection: close`
   best effort and the connection closes. Without a byte it closes silently.
+- The wrapper stays on a connection for its whole life. Pingora hands the
+  returned stream back for the next request of a kept-alive connection, so
+  `process_new` drives those requests in a loop, with one clock per request
+  and one connection slot held from the first request to the close.
 - The end of the head is signalled from `early_request_filter`, the earliest
-  request filter, through a task local clock. A connection whose first bytes
-  are the HTTP/2 preface disarms the deadline, because HTTP/2 has no textual
-  head and its idle time is `h2_idle_timeout`.
+  request filter, through a task local clock.
 - `head-timeout` is per listener. The default is 10 seconds, the range 1 to
   60.
 - `max-connections` is per listener, and zero means no limit, which is the
@@ -58,5 +60,10 @@ no unsafe.
   Pingora closes a broken downstream without an answer.
 - Every keep-alive request gets its own deadline. A pipelined request behind
   the first head is not limited on its own.
+- HTTP/2 is not handled, because the listener does not offer it today: no
+  `enable_h2` and `h2c` is off. When it is turned on, this deadline needs
+  another look: an HTTP/2 stream head is a frame, not text, streams are
+  multiplexed, and Pingora may process a stream in a spawned task where the
+  task local clock is not set.
 - HTTP/2, WebSocket upgrades, long uploads and `Expect: 100-continue` are not
   changed: the head marker ends the deadline, and no byte is held back.

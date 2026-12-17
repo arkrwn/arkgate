@@ -5,6 +5,11 @@
 //! The wrapper in front of the HTTP proxy watches the reads of a request and
 //! fails them when the head took longer than its deadline. It never parses the
 //! request itself, so the parser and the strict check see the same bytes.
+//!
+//! One wrapper stays on a connection for its whole life, because Pingora hands
+//! the returned stream back for the next request of a kept-alive connection.
+//! Only its clock is new for each request, and its connection slot is held
+//! until the connection is gone.
 
 use crate::metrics::Metrics;
 use pingora::{
@@ -18,7 +23,7 @@ use pingora::{
     server::ShutdownWatch,
 };
 use std::{
-    io,
+    fmt, io,
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -32,8 +37,6 @@ use tokio::{
     time::{Sleep, sleep_until},
 };
 
-/// The connection preface of HTTP/2. It has no textual request head.
-const H2: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// The answer to a head that came too late.
 const TIMEOUT: &[u8] =
     b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
@@ -57,10 +60,8 @@ struct Clock {
     /// When the first byte came. Until then the usual idle wait applies.
     start: Mutex<Option<Instant>>,
     head: Duration,
-    /// The head was parsed, or this is HTTP/2.
+    /// The head was parsed.
     done: AtomicBool,
-    /// The first bytes, to tell HTTP/2 from HTTP/1. None once it cannot be H2.
-    prefix: Mutex<Option<Vec<u8>>>,
 }
 
 impl Clock {
@@ -69,7 +70,6 @@ impl Clock {
             start: Mutex::new(None),
             head,
             done: AtomicBool::new(false),
-            prefix: Mutex::new(Some(Vec::new())),
         }
     }
 
@@ -81,38 +81,39 @@ impl Clock {
         self.done.load(Ordering::Relaxed)
     }
 
-    /// Records bytes from the client and returns the deadline of the head.
-    fn saw(&self, bytes: &[u8]) -> Instant {
-        let started = {
-            let mut start = self.start.lock().unwrap_or_else(|error| error.into_inner());
-            *start.get_or_insert_with(Instant::now)
-        };
-        {
-            let mut prefix = self
-                .prefix
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Some(collected) = prefix.as_mut() {
-                let room = H2.len().saturating_sub(collected.len());
-                collected.extend_from_slice(&bytes[..bytes.len().min(room)]);
-                if !H2.starts_with(collected) {
-                    *prefix = None;
-                } else if collected.len() == H2.len() {
-                    self.done();
-                }
-            }
-        }
-        started + self.head
+    /// Notes that bytes came and returns the deadline of the head.
+    fn saw(&self) -> Instant {
+        let mut start = self.start.lock().unwrap_or_else(|error| error.into_inner());
+        *start.get_or_insert_with(Instant::now) + self.head
+    }
+}
+
+/// Counts one connection while it is open.
+struct Slot {
+    open: Arc<AtomicUsize>,
+    metrics: Metrics,
+    listener: String,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::Relaxed);
+        self.metrics.connection(&self.listener, -1);
     }
 }
 
 /// The stream with the deadline of the request head.
-#[derive(Debug)]
 struct Timed {
     inner: Box<dyn IO>,
     clock: Arc<Clock>,
     timer: Option<Pin<Box<Sleep>>>,
     answered: bool,
+}
+
+impl fmt::Debug for Timed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Timed")
+    }
 }
 
 impl AsyncRead for Timed {
@@ -144,9 +145,10 @@ impl AsyncRead for Timed {
         let before = buf.filled().len();
         let result = Pin::new(&mut this.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = &result {
-            let fresh = buf.filled()[before..].to_vec();
-            if !fresh.is_empty() && !this.clock.finished() {
-                let deadline = this.clock.saw(&fresh);
+            let filled = buf.filled();
+            if filled.len() > before && !this.clock.finished() {
+                // No copy: the clock only needs to know that a byte came.
+                let deadline = this.clock.saw();
                 if this.timer.is_none() {
                     this.timer = Some(Box::pin(sleep_until(deadline.into())));
                     if let Some(timer) = this.timer.as_mut() {
@@ -249,7 +251,7 @@ pub struct HeadLimit<A> {
     head: Duration,
     /// Most connections at the same time, or zero for no limit.
     limit: usize,
-    open: AtomicUsize,
+    open: Arc<AtomicUsize>,
     metrics: Metrics,
 }
 
@@ -266,18 +268,9 @@ impl<A> HeadLimit<A> {
             listener,
             head,
             limit,
-            open: AtomicUsize::new(0),
+            open: Arc::new(AtomicUsize::new(0)),
             metrics,
         }
-    }
-}
-
-/// Counts one connection while it is served.
-struct Slot<A>(Arc<HeadLimit<A>>);
-impl<A> Drop for Slot<A> {
-    fn drop(&mut self) {
-        self.0.open.fetch_sub(1, Ordering::Relaxed);
-        self.0.metrics.connection(&self.0.listener, -1);
     }
 }
 
@@ -295,26 +288,35 @@ impl<A: ServerApp + Send + Sync + 'static> ServerApp for HeadLimit<A> {
             return None;
         }
         self.metrics.connection(&self.listener, 1);
-        let _slot = Slot(self.clone());
-        let clock = Arc::new(Clock::new(self.head));
-        let timed: Stream = Box::new(Timed {
+        // One slot for the whole connection, also between its requests.
+        let _slot = Slot {
+            open: self.open.clone(),
+            metrics: self.metrics.clone(),
+            listener: self.listener.clone(),
+        };
+        // One wrapper for the whole connection. Pingora returns the stream
+        // after every request of a kept-alive connection, so the requests are
+        // driven here in a loop, each with its own clock.
+        let mut timed = Timed {
             inner: stream,
-            clock: clock.clone(),
+            clock: Arc::new(Clock::new(self.head)),
             timer: None,
             answered: false,
-        });
-        let mut watch = shutdown.clone();
-        let stopping = async move {
-            while !*watch.borrow() {
-                if watch.changed().await.is_err() {
-                    break;
-                }
-            }
         };
-        let served = CLOCK.scope(clock, self.inner.process_new(timed, shutdown));
-        tokio::select! {
-            _ = stopping => None,
-            served = served => served,
+        loop {
+            let clock = Arc::new(Clock::new(self.head));
+            timed.clock = clock.clone();
+            timed.timer = None;
+            timed.answered = false;
+            let served = CLOCK
+                .scope(clock, self.inner.process_new(Box::new(timed), shutdown))
+                .await;
+            let stream = served?;
+            timed = match stream.into_any().downcast::<Timed>() {
+                Ok(timed) => *timed,
+                // The stream that comes back is the one that went in.
+                Err(_) => return None,
+            };
         }
     }
 }
