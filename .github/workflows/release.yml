@@ -136,7 +136,6 @@ jobs:
 
   rehearse:
     name: Image without upload
-    if: github.ref_type != 'tag'
     needs: [check, binary]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -180,7 +179,9 @@ jobs:
   publish:
     name: Image and draft release
     if: github.ref_type == 'tag'
-    needs: [check, binary]
+    # Nothing is uploaded before the same files have run as an image and the
+    # steps of the README have worked with the archive.
+    needs: [check, binary, first-run, rehearse]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -216,6 +217,14 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ needs.check.outputs.version }}
             org.opencontainers.image.licenses=Apache-2.0
+      - name: Start the uploaded image for both architectures
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          for arch in amd64 arm64; do
+            test "$(docker run --rm --pull always --platform "linux/$arch" "$IMAGE@$DIGEST" --version)" = "arkgate $VERSION"
+          done
       - name: Attest the files
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
