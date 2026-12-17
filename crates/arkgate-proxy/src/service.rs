@@ -113,7 +113,7 @@ struct Context {
     audit: Option<AuditRecord>,
     authorized: Option<SocketAddr>,
     response: Option<Held>,
-    cors: Option<Box<arkgate_engine::ir::Cors>>,
+    cors_route: Option<std::num::NonZeroUsize>,
     _open: Request,
 }
 
@@ -271,7 +271,7 @@ impl ProxyHttp for Proxy {
             audit: None,
             authorized: None,
             response: None,
-            cors: None,
+            cors_route: None,
             _open: self.open.enter(),
         }
     }
@@ -314,29 +314,38 @@ impl ProxyHttp for Proxy {
             && a.decision != "divert"
         {
             let policy = inspection.snapshot.engine.policy();
-            let route = policy
+            let Some((index, route)) = policy
                 .routes
                 .iter()
-                .find(|r| Some(&r.id) == a.route.as_ref());
-            if mode != crate::ListenerMode::Waf {
-                ctx.cors = route.and_then(|r| r.cors.clone());
+                .enumerate()
+                .find(|(_, r)| Some(&r.id) == a.route.as_ref())
+            else {
+                return Ok(false);
+            };
+            // Retain only an index into this request's immutable snapshot.
+            let cors = route
+                .cors
+                .as_deref()
+                .filter(|_| mode != crate::ListenerMode::Waf);
+            if cors.is_some() {
+                ctx.cors_route = std::num::NonZeroUsize::new(index + 1);
             }
-            let settings = route
-                .and_then(|r| r.crs.clone())
-                .filter(|settings| settings.inspect_responses);
-            if let Some(settings) = settings {
+            if let Some(settings) = route
+                .crs
+                .as_ref()
+                .filter(|settings| settings.inspect_responses)
+            {
                 // With the whole request in hand the response is fetched here,
                 // so that a rejected response gets a status of its own. A
                 // request body that is still arriving goes through the proxy
                 // flow, where a rejected response can only be cut off.
                 if s.is_body_done() || s.is_body_empty() {
-                    let snapshot = inspection.snapshot.clone();
-                    self.fetch(s, a, peer, &settings, &snapshot.engine, ctx.cors.as_deref())
+                    self.fetch(s, a, peer, settings, &inspection.snapshot.engine, cors)
                         .await?;
                     return Ok(true);
                 }
                 ctx.response = Some(Held {
-                    settings,
+                    settings: settings.clone(),
                     status: 0,
                     headers: vec![],
                     body: vec![],
@@ -364,7 +373,12 @@ impl ProxyHttp for Proxy {
             response.remove_header("content-length");
             response.insert_header("transfer-encoding", "chunked")?;
         }
-        if let Some(c) = ctx.cors.as_deref() {
+        if let Some(index) = ctx.cors_route
+            && let Some(inspection) = &ctx.inspection
+            && let Some(c) = inspection.snapshot.engine.policy().routes[index.get() - 1]
+                .cors
+                .as_deref()
+        {
             crate::cors::decorate(c, &s.req_header().headers, response)?;
         }
         Ok(())

@@ -535,4 +535,23 @@ route "app" {{
         );
     }
     assert_eq!(app.seen.lock().unwrap().len(), 3);
+    let warnings = || {
+        fs::read_to_string(root.join("err"))
+            .unwrap()
+            .matches("ignore experimental CORS")
+            .count()
+    };
+    assert_eq!(warnings(), 1);
+    let path = root.join("policy.kdl");
+    let policy = fs::read_to_string(&path).unwrap();
+    fs::write(&path, policy.replace("max-age=600", "max-age=300")).unwrap();
+    eventually(|| warnings() == 2);
+    let changed = call(combined, "OPTIONS", "/private", &pre);
+    assert!(changed.contains("access-control-max-age: 300"));
+    fs::write(&path, policy.replace(cors, "")).unwrap();
+    eventually(|| status(&call(combined, "OPTIONS", "/private", &pre)) == 401);
+    let unchanged = call(combined, "GET", "/cors", origin);
+    assert!(unchanged.contains("access-control-allow-origin: *"));
+    assert!(unchanged.contains("access-control-expose-headers: x-old"));
+    assert_eq!(warnings(), 2);
 }
