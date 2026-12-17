@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- A KDL policy with many paths such as `/group/app/-/jobs`, which GitLab uses, was refused as a document with too many hidden blocks. `/-` in strings and comment lines no longer counts
 - An inspection that waited for a worker until its `max-inspect-time` was over could still start when the proxy was very busy. It is now dropped and counts as a timeout
 ### Added
 

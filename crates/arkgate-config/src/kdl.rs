@@ -35,13 +35,32 @@ fn hidden_block_past_limit(input: &str) -> Option<usize> {
     None
 }
 
-/// Parses a KDL document into a policy, with line and column on errors.
-pub fn from_str(input: &str) -> Result<Policy, ConfigError> {
-    if let Some(at) = hidden_block_past_limit(input) {
-        let message = "too many blocks behind /- for a document of this size. Use // or /* */ for some of them".to_string();
-        return Err(make_error(input, Some(at), message));
+/// The document with `/_` for each `/-` that seems to be in a string or in a
+/// comment line, such as the path "/group/app/-/jobs". Every offset stays.
+///
+/// This is a guess, and [`from_str`] does not trust it: outside of strings and
+/// comments `/_` is never valid KDL. So when the parser accepts this copy, the
+/// guess was right, and the document itself has no other hidden blocks.
+fn without_quoted_dashes(input: &str) -> String {
+    let mut copy = String::with_capacity(input.len());
+    for line in input.split_inclusive('\n') {
+        let comment = line.trim_start().starts_with("//");
+        let (mut quoted, mut escaped, mut slash) = (false, false, false);
+        for c in line.chars() {
+            let hide = slash && c == '-' && (quoted || comment);
+            copy.push(if hide { '_' } else { c });
+            if c == '"' && !escaped {
+                quoted = !quoted;
+            }
+            escaped = c == '\\' && !escaped;
+            slash = c == '/';
+        }
     }
-    let document = KdlDocument::parse_v2(input).map_err(|error| {
+    copy
+}
+
+fn parse(input: &str) -> Result<KdlDocument, ConfigError> {
+    KdlDocument::parse_v2(input).map_err(|error| {
         let (message, offset) = match error.diagnostics.first() {
             Some(diagnostic) => {
                 let mut message = diagnostic
@@ -59,7 +78,20 @@ pub fn from_str(input: &str) -> Result<Policy, ConfigError> {
             None => ("invalid KDL".to_string(), None),
         };
         make_error(input, offset, message)
-    })?;
+    })
+}
+
+/// Parses a KDL document into a policy, with line and column on errors.
+pub fn from_str(input: &str) -> Result<Policy, ConfigError> {
+    if hidden_block_past_limit(input).is_some() {
+        let copy = without_quoted_dashes(input);
+        if let Some(at) = hidden_block_past_limit(&copy) {
+            let message = "too many blocks behind /- for a document of this size. Use // or /* */ for some of them".to_string();
+            return Err(make_error(input, Some(at), message));
+        }
+        parse(&copy)?;
+    }
+    let document = parse(input)?;
     Reader { input }.policy(&document)
 }
 
@@ -1690,6 +1722,36 @@ mod tests {
             + &rule.repeat(8)
             + &"/-cidr-list \"a\" \"10.0.0.0/8\"\n".repeat(100);
         assert!(from_str(&nodes).is_ok(), "{:?}", from_str(&nodes));
+    }
+
+    #[test]
+    fn a_dash_behind_a_slash_in_a_string_is_text() {
+        // Such paths are common, for example in GitLab.
+        let mut text = "schema-version 1\n".to_owned();
+        for i in 0..40 {
+            text += &format!(
+                "// like /app{i}/-/jobs {{\nroute \"r{i}\" {{\n match path=\"/app{i}/-/jobs\"\n upstream \"app\"\n on-engine-error \"fail-closed\"\n}}\n"
+            );
+        }
+        let policy = from_str(&text).unwrap();
+        assert_eq!(policy.routes.len(), 40);
+        assert!(format!("{:?}", policy.routes[7]).contains("/app7/-/jobs"));
+        assert_eq!(from_str(&to_string(&policy).unwrap()), Ok(policy));
+        // An error is still reported at its own place.
+        let (_, line, _) = error_of(&(text.clone() + "route {"));
+        assert_eq!(line, Some(text.lines().count() as u32 + 1));
+        // Real hidden blocks cannot pretend to be in a string.
+        let start = std::time::Instant::now();
+        for unit in [
+            "/* \" */ /-a {",
+            "a #\"\"\"# /-{",
+            "a \"\\\\\" /-{",
+            "\"\"\"\n\" /-a {\n",
+            "/-a \"/-\" {",
+        ] {
+            assert!(from_str(&unit.repeat(60)).is_err(), "{unit:?}");
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]
