@@ -33,27 +33,72 @@ A walk through:
 
 - **Overview:** the state of each proxy, the requests of the last hour and the
   latest ones that a rule acted on
-- **Analytics:** every request of the last hour or day by decision, route,
-  protection or reason, with filters. The view Attacks leaves out what was
-  allowed
-- **Events:** single requests, allowed and blocked, with search and filters. A
+- **Analytics:** the number of requests by decision, protection, path, client
+  or any other field, with a chart and the most frequent values. The view
+  Attacks leaves out what was allowed
+- **Events:** the single requests behind those numbers, allowed and blocked. A
   row opens and says what happened, which rules matched and what they look
   for
 - **Policy:** the routes, and each rule with the requests that it acted on in
   the last day
 
-Counts are complete from the moment the admin role started. Events and the
-lists of addresses, hosts and paths come from the latest 500 allowed and 500
-other requests of each proxy.
+### Period, filters and refresh
 
-An event has the method, host, path and user agent of a request. It never has
-the query, other headers or the body. If your application puts secrets or
-personal data into paths, add this line to the process file of the proxy. It
-then records none of host, path and user agent:
+Analytics and Events share one period and one set of filters:
+
+- **Period:** a preset, the last number of minutes, hours, days, weeks or
+  months, or a start and an end. Mark a part of the chart with the pointer to
+  look at that part only
+- **Filters:** decision, path, host, client address or network, method,
+  status, user agent, Referer, Origin, country, network, route, reason, rule,
+  proxy and recorded headers, each with operators such as "is not", "contains"
+  and "starts with". All filters have to match. Several values in one filter
+  are alternatives
+- **Only and without:** a value in a list, in the legend of the chart or in a
+  row of the events has two buttons. Plus shows only this value, minus leaves
+  it out
+- **Refresh:** every 5 seconds to 5 minutes, or off. Periods of more than a
+  day refresh once a minute at most. A period with an end does not refresh
+
+The address of the page holds the question, so a bookmark or a link opens the
+same view. It stands after the `#`, which browsers do not send to servers.
+
+### What is stored
+
+The admin role reads the latest requests of each proxy every 5 seconds and
+stores them in `state/history`. Under load these are a sample. Each stored
+request then stands for several, so that the sums follow the counters of the
+proxies. The page says when numbers are estimates and from how many stored
+requests they come. The log of the proxies is the complete record.
+
+- At most 10,000 allowed and 10,000 other requests per hour are kept, and
+  about 200 of each after 25 hours
+- Requests are deleted after 31 days. `history-days` in the process file
+  changes that
+- The history takes 512 MiB at most. The oldest requests go first
+
+The history has client addresses and paths, so treat it as personal data. The
+reasons are in [ADR 0031](adr/0031-request-history-of-the-admin-role.md).
+
+### What an event holds
+
+An event includes the method, host, path without its query, user agent,
+Origin and Referer. Only HTTP and HTTPS referers are recorded, without
+credentials, query or fragment. The body stays out. If paths contain
+personal data or secrets, keep only the method and protocol from these
+request details by adding this line to the proxy process file.
 
 ```kdl
 log_details #false
 ```
+
+With details enabled, add one `log_header "x-app-version"` line per extra
+request header, up to eight. Use `log_headers = ["x-app-version"]` in TOML,
+the same array under `log_headers` in JSON or `logHeaders` in Helm. Names
+are lowercase in events. Repeated values are joined with a comma and space
+before truncation at 256 bytes. The proxy rejects duplicate names, common
+credential and cookie headers and names containing `token`, `secret`,
+`password` or `session`. Check that the values are safe to log.
 
 The country and the network of a client appear when the proxy has the
 [databases](config-kdl.md) for them. The reasons are in
@@ -99,6 +144,7 @@ Paths are relative to the file. JSON and TOML work as well. Start it with
 | `bind` | A loopback or private address |
 | `public-key "trust/signing.pub"` | A copy of the public key for proxies that cannot read `state`. Not allowed inside `store` |
 | `snapshot-token "token"` | File with a token of 32 to 256 visible characters. Lets proxies on other hosts fetch snapshots |
+| `history-days 31` | Days that requests stay in the history, 1 to 366 |
 | `any-address #true` | Allows `0.0.0.0` or `[::]`, for a container whose port is published on a private address |
 | `name "waf.example.com"` | An extra name or address in the self-signed certificate. Can be repeated |
 | `tls cert="..." key="..."` | Your own certificate chain and key in PEM form |

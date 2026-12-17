@@ -5,6 +5,10 @@
   "required": ["replicaCount", "image", "listener", "tls", "upstreams", "policy"],
   "properties": {
     "logDetails": { "type": "boolean" },
+    "logHeaders": {
+      "type": "array", "maxItems": 8, "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
     "threads": { "type": "integer", "minimum": 0, "maximum": 1024 },
     "replicaCount": {"type": "integer", "minimum": 0},
     "image": {

@@ -20,10 +20,34 @@ fn short(text: &str) -> String {
     format!("{}...", &text[..text.floor_char_boundary(LONGEST)])
 }
 
+fn referer(value: &http::HeaderValue) -> Option<String> {
+    let uri = value.to_str().ok()?.parse::<http::Uri>().ok()?;
+    let scheme = uri.scheme_str()?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let authority = uri.authority()?.as_str().rsplit('@').next()?;
+    let host = uri.host()?;
+    if host.is_empty() || (authority != host && uri.port_u16().is_none()) {
+        return None;
+    }
+    if host.starts_with('[') {
+        host.strip_prefix('[')?
+            .strip_suffix(']')?
+            .parse::<std::net::Ipv6Addr>()
+            .ok()?;
+    }
+    Some(short(&format!("{scheme}://{authority}{}", uri.path())))
+}
+
 impl AuditRecord {
-    /// Names the request: the request line without its query, the host name
-    /// and the user agent.
-    pub fn describe(&mut self, request: &pingora::http::RequestHeader, details: bool) {
+    /// Record only the request details selected at startup.
+    pub fn describe(
+        &mut self,
+        request: &pingora::http::RequestHeader,
+        details: bool,
+        names: &[String],
+    ) {
         self.method = short(request.method.as_str());
         self.protocol = crate::protocol(request.version);
         if !details {
@@ -33,6 +57,27 @@ impl AuditRecord {
         self.host = header("host").or(request.uri.host()).map(short);
         self.path = Some(short(request.uri.path()));
         self.user_agent = header("user-agent").map(short);
+        self.origin = header("origin").map(short);
+        self.referer = request.headers.get("referer").and_then(referer);
+        for name in names {
+            let mut values = request.headers.get_all(name).iter().filter_map(|v| {
+                if name == "referer" {
+                    referer(v)
+                } else {
+                    v.to_str().ok().map(short)
+                }
+            });
+            if let Some(mut joined) = values.next() {
+                for value in values {
+                    if joined.len() > LONGEST {
+                        break;
+                    }
+                    joined.push_str(", ");
+                    joined.push_str(&value);
+                }
+                self.headers.insert(name.clone(), short(&joined));
+            }
+        }
     }
 
     pub fn start(mode: ListenerMode, peer: IpAddr, policy: String) -> Self {
@@ -47,6 +92,9 @@ impl AuditRecord {
             host: None,
             path: None,
             user_agent: None,
+            referer: None,
+            origin: None,
+            headers: Default::default(),
             country: None,
             asn: None,
             peer,
@@ -127,6 +175,48 @@ impl Audit {
 mod tests {
     use super::*;
     #[test]
+    fn referer_keeps_only_http_location() {
+        let clean = |raw: &[u8]| referer(&http::HeaderValue::from_bytes(raw).unwrap());
+        assert_eq!(
+            clean(b"https://user:pass@example.com:8080/page?q=hidden#hidden").as_deref(),
+            Some("https://example.com:8080/page")
+        );
+        assert_eq!(
+            clean(b"http://[::1]/page#hidden").as_deref(),
+            Some("http://[::1]/page")
+        );
+        for raw in [
+            b"ftp://example.com/".as_slice(),
+            b"/relative",
+            b"http://:80/",
+            b"http://host:bad/",
+            b"http://host/\xff",
+        ] {
+            assert_eq!(clean(raw), None);
+        }
+    }
+
+    #[test]
+    fn selected_headers_obey_detail_and_length_limits() {
+        let mut event =
+            AuditRecord::start(ListenerMode::Waf, "192.0.2.1".parse().unwrap(), "1".into());
+        let mut request = pingora::http::RequestHeader::build("GET", b"/", None).unwrap();
+        let long = "a".repeat(300);
+        request.insert_header("origin", &long).unwrap();
+        request
+            .insert_header("referer", "http://host/path?hidden")
+            .unwrap();
+        request.insert_header("x-app", &long).unwrap();
+        let names = ["referer".to_owned(), "x-app".to_owned()];
+        event.describe(&request, false, &names);
+        assert!(event.origin.is_none() && event.referer.is_none() && event.headers.is_empty());
+        event.describe(&request, true, &names);
+        assert_eq!(event.origin, Some(short(&long)));
+        assert_eq!(event.headers["x-app"], short(&long));
+        assert_eq!(event.headers["referer"], "http://host/path");
+    }
+
+    #[test]
     fn one_line_per_event_and_reserved_block_capacity() {
         let metrics = Metrics::new().unwrap();
         metrics.reload("success", "1-example");
@@ -143,9 +233,9 @@ mod tests {
         request.insert_header("host", "example.com").unwrap();
         request.insert_header("cookie", "hidden").unwrap();
         request.insert_header("user-agent", "synthetic/1").unwrap();
-        event.describe(&request, false);
+        event.describe(&request, false, &[]);
         assert_eq!((event.method.as_str(), &event.path), ("POST", &None));
-        event.describe(&request, true);
+        event.describe(&request, true, &[]);
         assert_eq!(event.host.as_deref(), Some("example.com"));
         assert_eq!(event.user_agent.as_deref(), Some("synthetic/1"));
         assert_eq!(event.protocol, "HTTP/1.1");

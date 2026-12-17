@@ -62,7 +62,8 @@ small sample application, and the web UI. Everything listens on loopback only.
   in front of `docker compose` and open that port. If port 18080 is in use,
   set `ARKGATE_PORT=18088` and pass `-port 18088` to `testkit/test.py`.
 - **In the web UI:** Events shows each request of the test cases with the
-  reason why it was blocked or allowed. Analytics counts them.
+  reason why it was blocked or allowed. Analytics counts them. Both refresh by
+  themselves and filter by period, path, client, header and more.
 - **Test cases:** the last command sends harmless requests and requests that
   look like attacks, and compares the answers. The steps are below.
 
@@ -414,7 +415,7 @@ No production traffic has run through any of it yet.
 | KDL, JSON and TOML | One policy model, the same hash in every format, with tests inside the policy | Yes | Yes | | |
 | Reload and recovery | Replaces a policy without a restart and starts from the last good one when the new one is broken | Yes | Yes | | |
 | Signed snapshots | Proxies accept only signed policies, from a shared directory or over HTTPS | Yes | Yes | | |
-| Web UI and admin API | Overview, analytics, events with filters, policy editor, versions and audit log, over TLS | Yes | Yes | | |
+| Web UI and admin API | Overview, analytics and events with a history of 31 days and filters, policy editor, versions and audit log, over TLS | Yes | Yes | | |
 | Roles and approval | Editor, approver and viewer. An enforcing change needs a second person | Yes | Yes | | |
 | OpenID Connect | Sign-in for the web UI with PKCE and roles from a claim | Yes | Yes | | |
 | Audit log and metrics | JSON records on stdout and Prometheus metrics | Yes | Yes | | |

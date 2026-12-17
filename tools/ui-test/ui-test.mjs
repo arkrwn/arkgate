@@ -91,9 +91,9 @@ function freePort() {
 }
 
 // One HTTP request. With `ca` it is HTTPS and only that certificate is trusted.
-function get(port, path, ca) {
+function get(port, path, ca, headers = {}) {
   return new Promise((resolve, reject) => {
-    const options = { host: "127.0.0.1", port, path, method: "GET", timeout: 3000 };
+    const options = { host: "127.0.0.1", port, path, method: "GET", timeout: 3000, headers };
     if (ca) options.ca = ca;
     const request = (ca ? https : http).request(options, (response) => {
       let body = "";
@@ -442,7 +442,7 @@ async function main() {
     ]) {
       writeFileSync(
         join(dir, `proxy-${name}.kdl`),
-        `managed store="store" key="admin/signing.pub"\nstate "state-${name}"\nmetrics "127.0.0.1:${metrics}"\nthreads 1\nlistener bind="127.0.0.1:${port}" mode="waf" fixed="app"\nupstream name="app" address="127.0.0.1:${app}"\n`,
+        `managed store="store" key="admin/signing.pub"\nstate "state-${name}"\nmetrics "127.0.0.1:${metrics}"\nlog_header "x-app-version"\nthreads 1\nlistener bind="127.0.0.1:${port}" mode="waf" fixed="app"\nupstream name="app" address="127.0.0.1:${app}"\n`,
       );
     }
 
@@ -628,8 +628,21 @@ async function main() {
     await step("new requests appear while a control has the focus", async () => {
       await fill("refresh", "5");
       await page.js(`document.getElementById("refresh").focus()`);
-      await get(aPort, "/seen-later");
+      await get(aPort, "/seen-later", undefined, { "X-App-Version": "2.1", Referer: "https://shop.example/start?private=1" });
       await page.waitFor("the new request", rows(`(seen) => seen.includes("Allowed /seen-later")`), FLEET_WAIT);
+    });
+
+    await step("a recorded header and the referer work as filters", async () => {
+      await page.js(`document.activeElement.blur()`);
+      await press("main .toolbar button", "Add filter");
+      await fill("filter-field", "header:x-app-version");
+      await fill("filter-value", "2.1");
+      await page.js(`document.querySelector(".sheet form").requestSubmit()`);
+      await page.waitFor("the request with the header", rows(`(seen) => seen.length === 1 && seen[0] === "Allowed /seen-later"`));
+      await page.js(`document.querySelector("main tbody .toggle").click()`);
+      const details = await page.js(`document.querySelector("main tr.more").innerText`);
+      assert(details.includes("https://shop.example/start") && !details.includes("private"), `the referer is wrong: ${details}`);
+      await press("main .pill button", "Remove the filter Header");
     });
 
     await step("the analytics count, group and filter the requests", async () => {
