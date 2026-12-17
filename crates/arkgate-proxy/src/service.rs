@@ -649,17 +649,34 @@ pub fn serve(config: Config) -> Startup<()> {
     std::thread::Builder::new()
         .name("policy-reload".into())
         .spawn(move || {
+            let mut refused = false;
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 metrics.geo_age(live.get().geo.age());
                 keys.refresh();
                 let result = match live.reload() {
-                    Ok(false) => continue,
+                    Ok(false) => {
+                        refused = false;
+                        continue;
+                    }
                     Ok(true) => {
                         governor.retain(live.get().engine.policy());
+                        refused = false;
+                        eprintln!("policy: {} is active", live.get().version);
                         "success"
                     }
-                    Err(_) => "failure",
+                    Err(_) => {
+                        // The reason can contain parts of the policy, so it
+                        // stays out of the log. Once for a series is enough.
+                        if !refused {
+                            eprintln!(
+                                "policy: the new version is refused and the old one stays active, \
+                                 `arkgate test` on the policy file shows the reason"
+                            );
+                        }
+                        refused = true;
+                        "failure"
+                    }
                 };
                 metrics.reload(result, &live.get().version);
             }
