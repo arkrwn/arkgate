@@ -77,7 +77,35 @@ The archive for `amd64` was also tried on other systems. Ubuntu 22.04, Ubuntu
 Linux 9, Amazon Linux 2023 and Debian 12 slim only the start and the check of a
 policy were tried, and they work. On Alpine 3.22 the binary does not start.
 
+## Twice the rate that it holds, 2026-12-17
+
+[overload.py](../scripts/overload.py) first looks for the highest rate that a
+proxy holds and then sends twice as much for four minutes. Meanwhile the policy
+file changes every two seconds: to a good policy, to a broken one and to one
+whose embedded test fails. The bad ones have no rules, so an attack at the
+upstream would show that one of them became active. Build of commit c30d09f on
+two E2B machines, with separate CPUs for the proxy and for the load.
+
+| Measure | 1 CPU for the proxy | 4 CPUs for the proxy |
+| --- | --- | --- |
+| Requests per second, held and sent | 1500, 3000 | 3000, 6000 |
+| Answers with 200, 403 and 503 | 365509, 18330, 336161 | 1370523, 68568, 909 |
+| Requests without an answer | 0 | 0 |
+| Attacks at the upstream | 0 | 0 |
+| Bad policies written and active | 72, 0 | 84, 0 |
+| Slowest good policy until active | 3.4 s | 2.1 s |
+| Highest memory, first and second half | 311, 310 MiB | 377, 383 MiB |
+| Exit after SIGTERM under this load | 0.5 s, code 0 | 0.6 s, code 0 |
+
+Then 300 clients started a TLS handshake and never finished it, and 100 others
+sent one byte of a request per second. Normal TLS clients next to them all got
+200, with a p99 of 4.1 and 2.6 ms. The unfinished handshakes were closed within
+a minute. The slow clients were not: the limit of 60 seconds is for each read
+and not for the whole request head, so such a client keeps its connection as
+long as it sends something. A public listener only accepts an edge with a client
+certificate, so let that edge limit how long a request may take to arrive.
+
 ## What it does not show
 
-TLS, a real network, real traffic, and what only a long time brings, such as
+A real network, real traffic, and what only a long time brings, such as
 the rotation of keys and certificates.
