@@ -110,8 +110,23 @@ Two or more conditions directly under `when` must all be true.
 String operators: `exact`, `prefix`, `suffix`, `contains`, `regex`. Each condition takes exactly one operator.
 
 ```kdl
-when {
-    not { json "/query/type" { in "match" "term" "range" } }
+schema-version 1
+route "search" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 16384
+        max-inspect-time "5ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+    rule "query-type" {
+        when {
+            not { json "/query/type" { in "match" "term" "range" } }
+        }
+        action "block" status=403 reason="QUERY_TYPE"
+    }
 }
 ```
 
@@ -128,13 +143,25 @@ action "divert" to="honeypot" strip-credentials=#true reason="REASON_CODE"
 ## Rate limit
 
 ```kdl
-rate-limit "login-per-ip" {
-    key "client-ip"
-    key "json" "/username" lowercase=#true hash=#true
-    limit 10 per="1m" burst=5
-    scope "global"
-    on-store-error "local"
-    action "block" status=429 reason="RL_LOGIN_IP"
+schema-version 1
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 16384
+        max-inspect-time "5ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+    rate-limit "login-per-ip" {
+        key "client-ip"
+        key "json" "/username" lowercase=#true hash=#true
+        limit 10 per="1m" burst=5
+        scope "global"
+        on-store-error "local"
+        action "block" status=429 reason="RL_LOGIN_IP"
+    }
 }
 ```
 
@@ -248,6 +275,7 @@ import report at the top level. The path is relative to the policy file
 and must stay inside its directory.
 
 ```kdl
+schema-version 1
 crs "crs/report.json"
 
 route "app" {
@@ -284,6 +312,7 @@ It applies to each route without a `crs` setting of its own. A route
 opts out with `crs "off"`. Requests that match no route are not covered.
 
 ```kdl
+schema-version 1
 crs "crs/report.json" mode="shadow" {
     max-bytes 65536
     max-inspect-time "50ms"
