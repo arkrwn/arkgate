@@ -70,7 +70,10 @@ admin:
   # A secret with the key `token`, 32 to 256 visible characters. Who has it
   # can read the policy.
   tokenSecretName: ""
-  # Holds the signing key, accounts, versions and the admin audit log.
+  # Days that requests stay in the history for analytics and events, 1 to 366.
+  historyDays: 31
+  # Holds the signing key, accounts, versions, the admin audit log and up to
+  # 512 MiB of request history.
   storage:
     size: 1Gi
     className: ""

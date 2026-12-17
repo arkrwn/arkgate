@@ -590,44 +590,65 @@ async function main() {
       }
     });
 
-    await step("the events show the blocked requests", async () => {
-      await page.click("Events", "nav a");
-      await page.waitFor(
-        "both proxies in the events",
-        `document.body.innerText.includes("DENY") && ["proxy-a", "proxy-b"].every((name) => [...document.querySelectorAll("#proxy option")].some((one) => one.value === name))`,
-        FLEET_WAIT,
-      );
-    });
+    // Text that only shows up when the mouse is over it still has a button.
+    const press = (selector, label) =>
+      page.js(`(() => { const one = [...document.querySelectorAll(${JSON.stringify(selector)})].find((one) => (one.getAttribute("aria-label") ?? one.textContent).startsWith(${JSON.stringify(label)})); if (!one) throw new Error("no button " + ${JSON.stringify(label)}); one.click(); })()`);
+    const fill = (id, value) =>
+      page.js(`(() => { const one = document.getElementById(${JSON.stringify(id)}); one.value = ${JSON.stringify(value)}; one.dispatchEvent(new Event("change")); })()`);
+    const rows = (wanted) => `(() => { const seen = [...document.querySelectorAll("main tr.event-row")].map((one) => one.children[2].querySelector(".state").textContent + " " + one.children[5].querySelector(".path").textContent); return (${wanted})(seen); })()`;
 
-    await step("an allowed request is there too, and the filters work", async () => {
-      await page.waitFor("an allowed request", `[...document.querySelectorAll("main .state")].some((one) => one.textContent === "Allowed")`, FLEET_WAIT);
-      const choose = (id, value) =>
-        page.js(`(() => { const one = document.getElementById(${JSON.stringify(id)}); one.value = ${JSON.stringify(value)}; one.dispatchEvent(new Event("change")); one.blur(); })()`);
-      const seen = () => page.js(`[...new Set([...document.querySelectorAll("main tbody .state")].map((one) => one.textContent))].join()`);
-      const press = (label) => page.js(`[...document.querySelectorAll("main .chip")].find((one) => one.textContent.startsWith(${JSON.stringify(label)})).click()`);
-      await press("Blocked");
-      assert((await seen()) === "Blocked", `with the filter for blocked requests the page shows: ${await seen()}`);
+    await step("the events show the blocked and the allowed requests", async () => {
+      await page.click("Events", "nav a");
+      await page.waitFor("both proxies", rows(`(seen) => seen.filter((one) => one === "Blocked /deny").length >= 2 && seen.includes("Allowed /")`), FLEET_WAIT);
+      await press("main .chip", "Blocked");
+      await page.waitFor("only blocked requests", rows(`(seen) => seen.length >= 2 && seen.every((one) => one.startsWith("Blocked"))`));
       await page.js(`document.querySelector("main tbody .toggle").click()`);
       const details = await page.js(`document.querySelector("main tr.more").innerText`);
       for (const part of ["the application did not see the request", "/deny", "DENY"]) {
         assert(details.includes(part), `the details do not say "${part}": ${details}`);
       }
-      await press("All");
-      await choose("proxy", "proxy-a");
-      const proxies = await page.js(`document.querySelector("main tbody").innerText`);
-      assert(proxies.includes("/deny"), `no event of one proxy: ${proxies}`);
-      await choose("proxy", "");
+      await press("main .chip", "All");
     });
 
-    await step("the analytics count and filter the requests", async () => {
+    await step("filters are added, excluded and kept in the address", async () => {
+      await page.waitFor("all requests", rows(`(seen) => seen.includes("Allowed /")`));
+      await press("main tr.event-row .picks button", "Without Path /deny");
+      await page.waitFor("no request for /deny", rows(`(seen) => seen.length > 0 && !seen.some((one) => one.endsWith("/deny"))`));
+      assert((await page.js(`document.querySelector(".pill").innerText`)).includes("Path is not /deny"), "the filter has no pill");
+      assert((await page.js("location.hash")).includes("is_not"), "the address does not hold the filter");
+      await press("main .pill button", "Remove the filter Path");
+      await press("main .toolbar button", "Add filter");
+      await fill("filter-field", "client");
+      await fill("filter-value", "127.0.0.0/8");
+      await page.js(`document.querySelector(".sheet form").requestSubmit()`);
+      await page.waitFor("the requests of a network", rows(`(seen) => seen.includes("Blocked /deny") && document.querySelector(".pill")?.innerText.includes("127.0.0.0/8")`));
+      await page.js(`[...document.querySelectorAll(".pill button")].find((one) => one.getAttribute("aria-label")?.startsWith("Remove")).click()`);
+    });
+
+    await step("new requests appear while a control has the focus", async () => {
+      await fill("refresh", "5");
+      await page.js(`document.getElementById("refresh").focus()`);
+      await get(aPort, "/seen-later");
+      await page.waitFor("the new request", rows(`(seen) => seen.includes("Allowed /seen-later")`), FLEET_WAIT);
+    });
+
+    await step("the analytics count, group and filter the requests", async () => {
       await page.click("Analytics", "nav a");
       await page.waitFor("the chart", `document.body.innerText.includes("Requests over time") && !!document.querySelector(".chart svg path.line")`, FLEET_WAIT);
-      await page.click("Last 24 hours", "main button");
-      await page.waitFor("the numbers of a day", `document.querySelector(".chart svg")?.getAttribute("aria-label").startsWith("Requests per 15 minutes")`);
-      await page.click("Attacks", "main button");
+      await page.js(`document.querySelector(".popover .period").click()`);
+      await press(".presets button", "Last 24 hours");
+      await page.waitFor("the numbers of a day", `document.querySelector(".chart .frame svg")?.getAttribute("aria-label").startsWith("Requests per 15 minutes")`);
+      await page.js(`document.querySelector(".popover .period").click()`);
+      await page.js(`document.getElementById("amount").value = "20"; document.getElementById("unit").value = "minute"; document.querySelector(".sheet form").requestSubmit()`);
+      await page.waitFor("the last 20 minutes", `document.querySelector(".period").innerText.includes("Last 20 minutes") && document.querySelector(".chart .frame svg")?.getAttribute("aria-label").startsWith("Requests per 10 seconds")`);
+      await fill("by", "replica");
+      await page.waitFor("both proxies in the legend", `["proxy-a", "proxy-b"].every((name) => document.querySelector(".legend").innerText.includes(name))`);
+      await press("main .segments button", "Attacks");
       await page.waitFor("the bars", `!!document.querySelector(".chart svg .bars rect")`);
-      await page.js(`[...document.querySelectorAll(".ranked button")].find((one) => one.textContent.includes("DENY")).click()`);
-      await page.waitFor("the events with that reason", `document.querySelector("main h1")?.innerText === "Events" && document.getElementById("text").value === "DENY"`);
+      await press(".ranked .picks button", "Without Path /deny");
+      await page.waitFor("nothing left", `document.body.innerText.includes("No request matches the filters.")`);
+      await press("main .pill button", "Remove the filter Path");
+      await page.waitFor("the bars again", `!!document.querySelector(".chart svg .bars rect")`);
     });
 
     await step("no console error and no policy violation", async () => {

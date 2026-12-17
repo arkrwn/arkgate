@@ -34,6 +34,12 @@ const ICONS = {
   menu: "M4 7h16M4 12h16M4 17h16",
   side: "M4 5h16v14H4zM9.5 5v14",
   chevron: "M9 6l6 6-6 6",
+  clock: "M12 20.5a8.5 8.5 0 1 0 0-17 8.5 8.5 0 0 0 0 17zM12 7.5V12l3 2",
+  filter: "M4 6h16l-6.2 7.2V19l-3.6 1.5v-7.3z",
+  refresh: "M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 3.5v4h-4",
+  close: "M7 7l10 10M17 7 7 17",
+  only: "M12 5v14M5 12h14",
+  without: "M5 12h14",
   search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM16 16l4.5 4.5",
 };
 export const icon = (name) => shape("svg", { class: "icon", viewBox: "0 0 24 24", "aria-hidden": "true" }, shape("path", { d: ICONS[name] }));

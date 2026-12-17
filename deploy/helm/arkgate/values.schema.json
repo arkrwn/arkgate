@@ -59,6 +59,11 @@
         "enabled": {
           "type": "boolean"
         },
+        "historyDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 366
+        },
         "publicKey": {
           "type": "string",
           "pattern": "^$|^-----BEGIN PUBLIC KEY-----"
