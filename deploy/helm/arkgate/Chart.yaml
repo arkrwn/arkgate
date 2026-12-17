@@ -2,6 +2,6 @@ apiVersion: v2
 name: arkgate
 description: Arkgate proxy role. Runs the WAF and gateway data plane from a file policy.
 type: application
-version: 0.1.0-rc.2
-appVersion: "0.1.0-rc.2"
+version: 0.1.0-rc.3
+appVersion: "0.1.0-rc.3"
 kubeVersion: ">=1.27.0-0"

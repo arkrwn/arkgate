@@ -140,7 +140,7 @@ Debian 12, Ubuntu 22.04, Rocky Linux 9, Amazon Linux 2023 and Fedora have.
 Alpine has musl in place of glibc, so use the image there.
 
 ```sh
-VERSION=0.1.0-rc.2
+VERSION=0.1.0-rc.3
 ARCH=amd64
 NAME=arkgate-$VERSION-linux-$ARCH
 URL=https://github.com/arkrwn/arkgate/releases/download/v$VERSION
@@ -366,7 +366,7 @@ It contains no code of Coraza or KrakenD.
 
 ## Features
 
-State of version 0.1.0-rc.2.
+State of version 0.1.0-rc.3.
 
 - **Ready:** built, documented and meant for use
 - **Tested:** automated tests run it through a real process or container.
