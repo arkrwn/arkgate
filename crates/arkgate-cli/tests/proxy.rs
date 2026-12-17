@@ -370,6 +370,11 @@ upstream name="trap" address="{}" honeypot=#true
     fs::write(&policy, "invalid SYNTHETIC_CANARY").unwrap();
     eventually(|| scrape(metrics).contains("result=\"failure\""));
     assert_eq!(status(&request(waf, "still-active", "/updated", "")), 403);
+    // The log says it once, not with every try.
+    eventually(|| scrape(metrics).contains("result=\"failure\"} 2"));
+    let log = fs::read_to_string(root.join("err")).unwrap();
+    assert_eq!(log.matches(" is active").count(), 1, "{log}");
+    assert_eq!(log.matches("is refused").count(), 1, "{log}");
     drop(process);
     let restart = start(root, metrics);
     eventually(|| TcpStream::connect(waf).is_ok());

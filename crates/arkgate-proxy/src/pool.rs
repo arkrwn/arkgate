@@ -9,7 +9,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::Ordering,
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     time::{Duration, Instant},
@@ -63,14 +63,14 @@ impl Pool {
         task: impl FnOnce() -> T + Send + 'static,
     ) -> Outcome<T> {
         let (reply, answer) = oneshot::channel();
-        let abandoned = Arc::new(AtomicBool::new(false));
-        let flag = abandoned.clone();
+        let asked = Instant::now();
         let job: Job = Box::new(move || {
-            // Nobody waits for this any more.
-            if flag.load(Ordering::Relaxed) {
+            // Nobody waits for this any more, or the time is up and a busy
+            // caller has not noticed yet.
+            let start = Instant::now();
+            if reply.is_closed() || start.duration_since(asked) >= budget {
                 return;
             }
-            let start = Instant::now();
             let result = catch_unwind(AssertUnwindSafe(task));
             let _ = reply.send(result.map(|value| (value, start.elapsed())));
         });
@@ -80,11 +80,10 @@ impl Pool {
         }
         match tokio::time::timeout(budget, answer).await {
             Ok(Ok(Ok((value, elapsed)))) => Outcome::Done(value, elapsed),
-            Ok(_) => Outcome::Failed,
-            Err(_) => {
-                abandoned.store(true, Ordering::Relaxed);
-                Outcome::Timeout
-            }
+            Ok(Ok(Err(_))) => Outcome::Failed,
+            // A decision that comes a moment late is still complete and
+            // counts. No answer means that the work did not start in time.
+            Ok(Err(_)) | Err(_) => Outcome::Timeout,
         }
     }
 }
@@ -188,7 +187,7 @@ pub(crate) fn select(large: bool, crs: bool) -> Option<&'static Pool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::channel;
+    use std::sync::{atomic::AtomicBool, mpsc::channel};
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -245,6 +244,41 @@ mod tests {
         assert_eq!(outcome, Outcome::Timeout);
         assert!(start.elapsed() < Duration::from_secs(2));
         release.send(()).unwrap();
+    }
+
+    #[test]
+    fn work_does_not_start_after_the_deadline_of_a_busy_caller() {
+        let pool = Arc::new(Pool::new(1, 4).unwrap());
+        let (release, hold) = channel::<()>();
+        let (started, running) = channel::<()>();
+        runtime().block_on(async {
+            let busy = pool.clone();
+            let first = tokio::spawn(async move {
+                let wait = move || {
+                    started.send(()).unwrap();
+                    let _ = hold.recv();
+                };
+                busy.run(Duration::from_secs(5), wait).await
+            });
+            tokio::task::spawn_blocking(move || running.recv().unwrap())
+                .await
+                .unwrap();
+            let ran = Arc::new(AtomicBool::new(false));
+            let flag = ran.clone();
+            let late = pool.run(Duration::from_millis(5), move || {
+                flag.store(true, Ordering::Relaxed)
+            });
+            let (late, ()) = tokio::join!(biased; late, async {
+                // The worker is free again only after the deadline, and this
+                // thread is too busy to see the deadline pass.
+                std::thread::sleep(Duration::from_millis(30));
+                release.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(30));
+            });
+            assert_eq!(late, Outcome::Timeout);
+            assert!(!ran.load(Ordering::Relaxed));
+            assert!(matches!(first.await.unwrap(), Outcome::Done((), _)));
+        });
     }
 
     #[test]
