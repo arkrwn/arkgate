@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- A proxy that refuses a changed policy file says so in its log, and it also names each new version that becomes active. Only the metric `arkgate_reload_total` showed it before
+
 ## [0.1.0-rc.2] - 2026-12-17
 
 The second release candidate. It is for tests, not for production.
