@@ -298,6 +298,7 @@ def main():
         ("Descriptors come back 70 s after the load", after["fds"] <= before["fds"] + 10),
         ("Every normal TLS client got 200 next to unfinished and slow ones", set(tls["answers"]) == {200}),
         ("Descriptors of unfinished and slow TLS clients come back", tls["fds_after"] <= tls["fds_before"] + 10),
+        ("A slow head is cut: no slow client is open after 60 s", tls["slow_after_60_s"] == 0),
         ("SIGTERM under load ends with 0 within 30 s", end["exit"] == 0 and end["seconds"] < 30),
         ("The audit log has no damaged line", end["audit_lines"] > 0 and end["damaged"] == 0),
         ("No attack reached the upstream while the proxy stopped", reached_end == 0),

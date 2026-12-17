@@ -13,7 +13,7 @@ use openssl::ssl::SslVerifyMode;
 use pingora::{
     listeners::tls::TlsSettings,
     prelude::*,
-    proxy::{FailToProxy, ProxyWarnLogContext, http_proxy_service_with_name},
+    proxy::{FailToProxy, ProxyWarnLogContext},
     server::{ExecutionPhase, Server},
     services::listening::Service,
 };
@@ -268,6 +268,12 @@ impl ProxyHttp for Proxy {
             response: None,
             _open: self.open.enter(),
         }
+    }
+
+    /// The deadline of the request head ends as soon as the head is parsed.
+    async fn early_request_filter(&self, _: &mut Session, _: &mut Context) -> Result<()> {
+        crate::head::head_done();
+        Ok(())
     }
 
     async fn request_filter(&self, s: &mut Session, ctx: &mut Context) -> Result<bool> {
@@ -628,7 +634,16 @@ pub fn serve(config: Config) -> Startup<()> {
             open: open.clone(),
         };
         let bind = l.bind.to_string();
-        let mut service = http_proxy_service_with_name(&server.configuration, proxy, &bind);
+        let mut proxy = pingora::proxy::HttpProxy::new(proxy, server.configuration.clone());
+        proxy.handle_init_modules();
+        let app = crate::head::HeadLimit::new(
+            Arc::new(proxy),
+            bind.clone(),
+            Duration::from_secs(u64::from(l.head_timeout.unwrap_or(10))),
+            l.max_connections.unwrap_or(0) as usize,
+            metrics.clone(),
+        );
+        let mut service = Service::new(bind.clone(), app);
         if let (Some(cert), Some(key)) = (&l.cert, &l.key) {
             let mut tls = TlsSettings::intermediate(cert, key)?;
             tls.check_private_key()?;

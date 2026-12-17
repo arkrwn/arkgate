@@ -57,7 +57,7 @@ route "api" {
     on-engine-error "fail-closed"
     body content-type="application/json" {
         max-bytes 1024
-        max-inspect-time "1000ms"
+        max-inspect-time "5000ms"
         on-oversize "block" status=413
         on-unparseable "block" status=400
     }
@@ -398,4 +398,210 @@ upstream name="trap" address="{}" honeypot=#true
             assert!(text.contains("SHADOW_LIMIT"));
         }
     }
+}
+
+/// A process with a head deadline on one listener and a connection limit on
+/// another.
+struct Deadlines {
+    _base: tempfile::TempDir,
+    _app: Mock,
+    process: Process,
+    plain: SocketAddr,
+    limited: SocketAddr,
+    metrics: SocketAddr,
+}
+
+fn deadlines() -> Deadlines {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let app = Mock::start();
+    let sockets = [bind(), bind(), bind()];
+    let [plain, limited, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        r#"schema-version 1
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 1024
+        max-inspect-time "5000ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            r#"policy "policy.kdl"
+state "state"
+metrics "{metrics}"
+listener bind="{plain}" mode="waf" fixed="app" head-timeout=1
+listener bind="{limited}" mode="waf" fixed="app" max-connections=1
+upstream name="app" address="{}"
+"#,
+            app.addr
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let process = start(root, metrics);
+    eventually(|| TcpStream::connect(plain).is_ok() && TcpStream::connect(limited).is_ok());
+    Deadlines {
+        _base: base,
+        _app: app,
+        process,
+        plain,
+        limited,
+        metrics,
+    }
+}
+
+#[test]
+fn a_slow_head_is_cut_and_a_slow_body_is_not() {
+    let d = deadlines();
+    // One byte per 100 ms: the head cannot finish inside the 1 s deadline.
+    let mut reader = TcpStream::connect(d.plain).unwrap();
+    reader
+        .set_read_timeout(Some(Duration::from_secs(6)))
+        .unwrap();
+    let mut writer = reader.try_clone().unwrap();
+    writer
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Slow: ")
+        .unwrap();
+    let slow = thread::spawn(move || {
+        for _ in 0..60 {
+            if writer.write_all(b"a").is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let mut answer = String::new();
+    reader.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains("408 Request Timeout"), "{answer:?}");
+    slow.join().unwrap();
+
+    // A complete head, then a body that takes longer than the deadline.
+    let mut socket = TcpStream::connect(d.plain).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    socket
+        .write_all(
+            b"POST /input HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: 7\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    for byte in b"{\"a\":1}" {
+        socket.write_all(&[*byte]).unwrap();
+        thread::sleep(Duration::from_millis(300));
+    }
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert_eq!(status(&response), 200, "{response}");
+}
+
+#[test]
+fn pipelining_and_expect_continue_still_work() {
+    let d = deadlines();
+    // Two requests on one kept-alive connection.
+    let mut socket = TcpStream::connect(d.plain).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    let mut reader = BufReader::new(socket.try_clone().unwrap());
+    for path in ["/a", "/b"] {
+        socket
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: example.com\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut response = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(!line.is_empty(), "no answer to {path}: {response}");
+            response.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+        let mut body = [0u8; 2];
+        reader.read_exact(&mut body).unwrap();
+    }
+
+    // Expect: 100-continue, then the body.
+    let mut socket = TcpStream::connect(d.plain).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    socket
+        .write_all(
+            b"POST /input HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: 7\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    let mut reader = BufReader::new(socket.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("100"), "{line:?}");
+    socket.write_all(b"{\"a\":1}").unwrap();
+    let mut rest = String::new();
+    reader.read_to_string(&mut rest).unwrap();
+    assert_eq!(status(&rest), 200, "{rest}");
+}
+
+#[test]
+fn the_connection_limit_refuses_and_an_idle_connection_closes_on_sigterm() {
+    let mut d = deadlines();
+    let first = TcpStream::connect(d.limited).unwrap();
+    eventually(|| scrape(d.metrics).contains("arkgate_downstream_connections{listener="));
+    // The first connection waits for its head and holds the only slot.
+    let mut second = TcpStream::connect(d.limited).unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    second
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .unwrap();
+    let mut text = String::new();
+    let _ = second.read_to_string(&mut text);
+    assert!(
+        text.is_empty(),
+        "the second connection was served: {text:?}"
+    );
+    let refused = scrape(d.metrics);
+    assert!(
+        refused.contains("arkgate_downstream_refused_total"),
+        "{refused}"
+    );
+    drop(first);
+    // The slot is free again.
+    eventually(|| {
+        let mut socket = match TcpStream::connect(d.limited) {
+            Ok(socket) => socket,
+            Err(_) => return false,
+        };
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        if socket
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .is_err()
+        {
+            return false;
+        }
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).is_ok() && answer.contains("200")
+    });
+
+    // An idle connection closes when the process is asked to stop.
+    let mut idle = TcpStream::connect(d.plain).unwrap();
+    idle.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let pid = d.process.0.id().to_string();
+    Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    let mut closed = [0u8; 1];
+    let read = idle.read(&mut closed);
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "the idle connection was not closed: {read:?}"
+    );
+    eventually(|| d.process.0.try_wait().is_ok_and(|out| out.is_some()));
 }

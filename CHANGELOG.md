@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `head-timeout` per listener: a deadline for a whole request head, counted from its first byte, with `408 Request Timeout` for a late one. `max-connections` per listener limits the connections served at once. New metrics: `arkgate_downstream_connections`, `arkgate_downstream_refused_total` and `arkgate_head_timeout_total`. See ADR 0029
+
 ## [0.1.0-rc.3] - 2026-12-17
 
 The third release candidate. It is for tests, not for production.
