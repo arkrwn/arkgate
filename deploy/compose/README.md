@@ -6,6 +6,10 @@ Starts everything that is needed to try Arkgate on one machine. Use synthetic
 traffic only. The first build downloads images, dependencies and the
 [OWASP Core Rule Set](https://github.com/coreruleset/coreruleset).
 
+Docker has to run first. `docker info` shows no error then. On a Mac, open
+Docker Desktop or run `colima start`. The message "failed to connect to the
+docker API" means that it does not run, and `sudo` does not help.
+
 ```sh
 cd deploy/compose
 docker compose --profile dev up -d --build

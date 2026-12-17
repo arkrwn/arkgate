@@ -65,11 +65,15 @@ pub struct AuditRecord {
     pub mode: ListenerMode,
     pub method: String,
     pub protocol: &'static str,
-    /// This and the next two are absent when `log_details` is off.
+    /// Request details are absent when `log_details` is off.
     pub host: Option<String>,
     /// Without the query.
     pub path: Option<String>,
     pub user_agent: Option<String>,
+    pub referer: Option<String>,
+    pub origin: Option<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub headers: std::collections::BTreeMap<String, String>,
     /// From the operator's databases, when the process file names them.
     pub country: Option<String>,
     pub asn: Option<u32>,

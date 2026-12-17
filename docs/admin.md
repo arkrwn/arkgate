@@ -46,14 +46,23 @@ Counts are complete from the moment the admin role started. Events and the
 lists of addresses, hosts and paths come from the latest 500 allowed and 500
 other requests of each proxy.
 
-An event has the method, host, path and user agent of a request. It never has
-the query, other headers or the body. If your application puts secrets or
-personal data into paths, add this line to the process file of the proxy. It
-then records none of host, path and user agent:
+An event includes the method, host, path without its query, user agent,
+Origin and Referer. Only HTTP and HTTPS referers are recorded, without
+credentials, query or fragment. The body stays out. If paths contain
+personal data or secrets, keep only the method and protocol from these
+request details by adding this line to the proxy process file.
 
 ```kdl
 log_details #false
 ```
+
+With details enabled, add one `log_header "x-app-version"` line per extra
+request header, up to eight. Use `log_headers = ["x-app-version"]` in TOML,
+the same array under `log_headers` in JSON or `logHeaders` in Helm. Names
+are lowercase in events. Repeated values are joined with a comma and space
+before truncation at 256 bytes. The proxy rejects duplicate names, common
+credential and cookie headers and names containing `token`, `secret`,
+`password` or `session`. Check that the values are safe to log.
 
 The country and the network of a client appear when the proxy has the
 [databases](config-kdl.md) for them. The reasons are in
