@@ -9,6 +9,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - An inspection that waited for a worker until its `max-inspect-time` was over could still start when the proxy was very busy. It is now dropped and counts as a timeout
+### Added
+
+- The release archive has a process file and two policies in `quickstart`, and the README goes from the download to requests that pass and requests that are blocked, also with the OWASP Core Rule Set. Each build of the archives follows these steps
+### Fixed
+
+- A proxy that refuses a changed policy file says so in its log, and it also names each new version that becomes active. Only the metric `arkgate_reload_total` showed it before
 
 ## [0.1.0-rc.2] - 2026-12-17
 

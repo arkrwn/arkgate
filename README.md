@@ -153,6 +153,40 @@ cd "$NAME"
 ./arkgate check examples/search.kdl
 ```
 
+Then start it in front of a small application. Both run in the background here:
+
+```sh
+python3 -m http.server 9000 --bind 127.0.0.1 &  # stands in for your application
+./arkgate serve quickstart/arkgate.kdl &
+```
+
+The proxy listens on `127.0.0.1:8080`. [quickstart/policy.kdl](quickstart/policy.kdl)
+lets a request pass and blocks one path:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/       # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/admin  # 403
+```
+
+The archive has no CRS rules, because they are a project of their own. Download
+and import them, then use the policy that has them. The running proxy takes it
+over within seconds:
+
+```sh
+curl -fLO https://github.com/coreruleset/coreruleset/releases/download/v4.25.2/coreruleset-4.25.2-minimal.tar.gz
+echo "a2d4b2a5bb4f397f7e40d4e22d0346350706a5f17c1cfefc09e8b9740e00d87e  coreruleset-4.25.2-minimal.tar.gz" | sha256sum --check
+tar -xzf coreruleset-4.25.2-minimal.tar.gz
+./arkgate import-crs coreruleset-4.25.2/rules/*.conf > quickstart/crs.json
+cp quickstart/policy-crs.kdl quickstart/policy.kdl
+sleep 5
+curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8080/?q=hello'                       # 200
+curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8080/?q=%3Cscript%3Ealert(1)%3C/script%3E'  # 403
+```
+
+[docs/crs.md](docs/crs.md) says what the importer covers and what it skips.
+Stop both processes with `kill %1 %2`. To protect your own application, change
+the address of `upstream` in [quickstart/arkgate.kdl](quickstart/arkgate.kdl).
+
 The image is `ghcr.io/arkrwn/arkgate` with the version as tag. The
 [release guide](docs/release.md#verify) shows how to verify where both come
 from. The [Compose guide](deploy/compose/README.md) and the
