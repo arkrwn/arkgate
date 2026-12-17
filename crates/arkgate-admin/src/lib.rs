@@ -10,7 +10,7 @@ pub mod api;
 pub mod config;
 pub mod fleet;
 pub mod history;
-mod journal;
+pub mod journal;
 #[cfg(not(fuzzing))]
 mod oidc;
 #[cfg(fuzzing)]
