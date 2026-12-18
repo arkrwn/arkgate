@@ -6,6 +6,7 @@ raw results and a report. The numbers describe a short run on a shared
 machine. They are not a sizing estimate and not a soak test.
 
 Usage: bench.py <directory of the pinned CRS rule set> [--quick]
+       bench.py --http2-only [--quick]
 """
 import json
 import os
@@ -17,13 +18,15 @@ import subprocess
 import sys
 import time
 
+HTTP2_ONLY = "--http2-only" in sys.argv
 QUICK = "--quick" in sys.argv
-RULES = pathlib.Path(sys.argv[1]).resolve()
+ARGS = [arg for arg in sys.argv[1:] if arg not in ("--http2-only", "--quick")]
+RULES = pathlib.Path(ARGS[0]).resolve() if ARGS else None
 ROOT = pathlib.Path.cwd()
 BIN = ROOT / "target"
-OUT = ROOT / "reports" / "bench"
+OUT = ROOT / "reports" / ("bench-http2" if HTTP2_ONLY else "bench")
 RAW = OUT / "raw"
-WORK = ROOT / "bench-work"
+WORK = ROOT / ("bench-work-http2" if HTTP2_ONLY else "bench-work")
 RATES = [200, 500] if QUICK else [100, 300, 1000]
 SECONDS = 4 if QUICK else 15
 LADDER = [500, 1000] if QUICK else [200, 500, 1000, 2000, 4000, 8000]
@@ -138,7 +141,7 @@ def coraza(tier, app):
                     "--upstream", f"127.0.0.1:{app.port}", "--rules", str(RULES)], port)
 
 
-def load(targets, rate, seconds, attacks, watch=None, novel=False, in_flight=None, connections=None, queue=True, first=0, prefix=()):
+def load(targets, rate, seconds, attacks, watch=None, novel=False, in_flight=None, connections=None, queue=True, first=0, prefix=(), scheme="http", http2=False, insecure=False):
     """Run the load generator. Sample `watch` once a second while it runs."""
     args = [*prefix, BIN / "bench", "load", "--targets", ",".join(f"127.0.0.1:{t.port}" for t in targets),
             "--rate", str(rate), "--seconds", str(seconds)]
@@ -152,6 +155,12 @@ def load(targets, rate, seconds, attacks, watch=None, novel=False, in_flight=Non
         args += ["--connections", str(connections)]
     if not queue:
         args.append("--queue=false")
+    if scheme != "http":
+        args += ["--scheme", scheme]
+    if http2:
+        args.append("--http2")
+    if insecure:
+        args.append("--insecure")
     print("load", *args[3:], file=sys.stderr, flush=True)
     process = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
     samples = []
@@ -260,13 +269,103 @@ def isolated_overload():
                     (f"overload-{trial}", held * 4, 10)])
 
 
+def arkgate_tls(app, http2):
+    port, metrics = free_port(), free_port()
+    protocol = "http2" if http2 else "http1"
+    home = WORK / f"arkgate-{protocol}-{port}"
+    home.mkdir(parents=True)
+    shutil.copy(WORK / "cert.pem", home / "cert.pem")
+    shutil.copy(WORK / "key.pem", home / "key.pem")
+    (home / "policy.kdl").write_text(POLICY["t0"])
+    settings = "http2=#true" if http2 else ""
+    (home / "arkgate.kdl").write_text(
+        f'policy "policy.kdl"\nstate "state"\nmetrics "127.0.0.1:{metrics}"\n'
+        f'listener bind="127.0.0.1:{port}" mode="waf" fixed="app" cert="cert.pem" key="key.pem" {settings}\n'
+        f'upstream name="app" address="127.0.0.1:{app.port}"\n')
+    return Started([BIN / "release" / "arkgate", "serve", "arkgate.kdl"],
+                   port, cwd=home)
+
+
+def command_version(args):
+    try:
+        return subprocess.run(args, capture_output=True, text=True).stdout.strip().splitlines()[0]
+    except (OSError, IndexError):
+        return "unknown"
+
+
+def http2_only():
+    if RULES is not None:
+        sys.exit("--http2-only does not take a CRS directory")
+    made = subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256",
+        "-days", "1", "-nodes", "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        "-keyout", str(WORK / "key.pem"), "-out", str(WORK / "cert.pem"),
+    ], capture_output=True)
+    if made.returncode:
+        sys.exit(made.stderr.decode())
+    app = upstream()
+    targets = []
+    rows = []
+    try:
+        for http2 in (False, True):
+            label = "http2" if http2 else "http1"
+            targets.append((label, arkgate_tls(app, http2), http2))
+        for index, rate in enumerate(RATES):
+            order = targets if index % 2 == 0 else list(reversed(targets))
+            for label, target, http2 in order:
+                result = save(f"{label}-rate-{rate}",
+                              load([target], rate, SECONDS, False, target,
+                                   scheme="https", http2=http2, insecure=True))
+                expected = "HTTP/2.0" if http2 else "HTTP/1.1"
+                if result.get("protocols") != {expected: result["answered"]}:
+                    raise RuntimeError(
+                        f"{label} at {rate} negotiated {result.get('protocols')}, expected {expected}")
+                rows.append((label, rate, result))
+    finally:
+        for _, target, _ in targets:
+            target.stop()
+        app.stop()
+
+    memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1 << 20)
+    lines = [
+        "# HTTP/1.1 and HTTP/2 bounded benchmark", "",
+        "Paired T0 requests against identical Arkgate listeners on one shared machine.",
+        "Order alternates at each rate. This is a short synthetic run, not a sizing",
+        "estimate, a soak test, or evidence that one protocol is faster in production.", "",
+        "## Environment", "",
+        f"- Machine: {platform.platform()}, {os.cpu_count()} logical CPUs, {memory} MiB memory",
+        f"- Commit: {command_version(['git', 'rev-parse', 'HEAD'])}",
+        f"- {command_version(['rustc', '--version'])}, {command_version(['go', 'version'])}",
+        f"- Load: {SECONDS} s per rate, rates {RATES}, open loop, loopback TLS only",
+        "- Mix: the existing T0 mix, 70% GET, 20% POST 1 KiB, 8% POST 16 KiB, 2% POST 60 KiB JSON",
+        "- Every answer is checked with Go's resp.Proto. Raw JSON is in `raw/`.", "",
+        "| Protocol | Rate | Answered | No answer | Achieved RPS | p50 ms | p95 ms | p99 ms | Peak RSS MiB | CPU s |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for label, rate, result in rows:
+        target = result.get("target", {})
+        rss = f"{target['peak_rss_kib'] / 1024:.0f}" if target else ""
+        lines.append(
+            f"| {label} | {rate} | {result['answered']} | {result['no_answer']} | "
+            f"{result['achieved_rps']:.2f} | {result['p50_ms']:.2f} | {result['p95_ms']:.2f} | "
+            f"{result['p99_ms']:.2f} | {rss} | {target.get('cpu_s', '')} |")
+    (OUT / "report.md").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines))
+
+
 def main():
+    if not HTTP2_ONLY and RULES is None:
+        sys.exit("usage: bench.py <directory of the pinned CRS rule set> [--quick]")
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 65536) if hard > 0 else 65536, hard))
     shutil.rmtree(WORK, ignore_errors=True)
     shutil.rmtree(OUT, ignore_errors=True)
     WORK.mkdir()
     RAW.mkdir(parents=True)
+    if HTTP2_ONLY:
+        http2_only()
+        return
     with open(WORK / "import.json", "w") as out:
         subprocess.run([BIN / "release" / "arkgate", "import-crs"]
                        + sorted(str(p) for p in (RULES / "rules").glob("*.conf")),
