@@ -647,6 +647,41 @@ mod tests {
     }
 
     #[test]
+    fn usage_is_sampled_and_old_credentials_are_pruned() {
+        let a = admin();
+        let issue = |who: &Person| {
+            a.send(
+                who,
+                "POST",
+                "tokens",
+                json!({"name":"client","expires":now()+600}),
+            )
+            .body
+        };
+        let ada = a.sign_in("ada");
+        let first = issue(&ada);
+        let mut req = request("GET", "overview", json!({}));
+        req.authorization = Some(format!("Bearer {}", first["token"].as_str().unwrap()));
+        for _ in 0..50 {
+            assert_eq!(a.api.handle(&req).status, 200);
+        }
+        let list = a.send(&ada, "GET", "tokens", json!({})).body;
+        assert!(list["tokens"][0]["used"].is_u64());
+        req.path = "/api/v1/tokens".into();
+        for _ in 0..2 {
+            assert_eq!(a.api.handle(&req).status, 403);
+        }
+        let log = a.api.journal.latest(100).unwrap();
+        for action in ["token-use", "token-denied"] {
+            assert_eq!(log.iter().filter(|e| e.action == action).count(), 1);
+        }
+        a.api.accounts.remove("ada").unwrap();
+        issue(&a.sign_in("ben"));
+        let file = fs::read_to_string(a.dir.path().join("admin/tokens.json")).unwrap();
+        assert!(!file.contains(first["id"].as_str().unwrap()));
+    }
+
+    #[test]
     fn personal_access_is_scoped_audited_and_revocable() {
         let a = admin();
         let ada = a.sign_in("ada");
@@ -684,6 +719,9 @@ mod tests {
             assert_eq!(use_key(&a.api, writer, "POST", path, json!({})), 403);
         }
         for (method, path) in [
+            ("GET", "accounts"),
+            ("POST", "accounts"),
+            ("POST", "accounts/x/roles"),
             ("GET", "sessions"),
             ("DELETE", "sessions/id"),
             ("GET", "tokens"),

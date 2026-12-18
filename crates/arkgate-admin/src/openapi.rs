@@ -55,6 +55,7 @@ pub fn document() -> Value {
         ("401", "Sign in first."),
         ("403", "Permission or request token refused"),
         ("404", "Not found."),
+        ("408", "The request took too long to arrive."),
         ("409", "Policy or proposal changed"),
         ("413", "Request too large"),
         ("415", "Send application/json."),
@@ -93,7 +94,7 @@ pub fn document() -> Value {
         let mut op =
             json!({"summary":summary,"security":security,"responses":{(code):response(&example)}});
         for err in [
-            "400", "401", "403", "404", "409", "413", "415", "422", "429", "500", "503",
+            "400", "401", "403", "404", "408", "409", "413", "415", "422", "429", "500", "503",
         ] {
             op["responses"][err] = json!({"$ref":format!("#/components/responses/{err}")});
         }
@@ -162,7 +163,7 @@ pub fn document() -> Value {
         "List your local access tokens",
         false,
         Value::Null,
-        json!({"tokens":[{"id":"abcd","name":"report","scope":"read","expires":1800000000}]}),
+        json!({"tokens":[{"id":"abcd","name":"report","scope":"read","used":null,"expires":1800000000}]}),
     );
     add(
         "post",

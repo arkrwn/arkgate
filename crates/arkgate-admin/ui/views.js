@@ -469,9 +469,9 @@ export async function tokens() {
         secret.replaceChildren();
         await refresh();
       });
-      return el("tr", {}, [token.name, token.scope, when(token.expires), revoke].map((v) => el("td", {}, v)));
+      return el("tr", {}, [token.name, token.scope, when(token.expires), token.used ? when(token.used) : "Not since startup", revoke].map((v) => el("td", {}, v)));
     });
-    list.replaceChildren(rows.length ? table(["Name", "Scope", "Expires", "Action"], rows, "Access tokens") : el("p", {}, "No active tokens."));
+    list.replaceChildren(rows.length ? table(["Name", "Scope", "Expires", "Last used", "Action"], rows, "Access tokens") : el("p", {}, "No active tokens."));
   };
   const create = action("Create token", async () => {
     if (!name.value.trim()) return name.focus();
