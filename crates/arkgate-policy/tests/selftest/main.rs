@@ -89,6 +89,7 @@ fn policy() -> Policy {
             rate_limits: Vec::new(),
             crs: None,
             crs_off: false,
+            rewrite: None,
         }],
         ..Policy::default()
     }

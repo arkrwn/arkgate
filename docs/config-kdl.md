@@ -71,6 +71,22 @@ route "auth-login" {
 - `max-depth`, `max-keys` and `schema` are optional. The default key budget is 1024 across all nested objects, including objects in arrays.
 - For `application/x-www-form-urlencoded`, decoded fields form an object of strings. Use JSON pointers for field matches. Duplicate decoded names, empty names, invalid encoding and key budget violations follow `on-unparseable`. Compressed request bodies on inspected routes return 415.
 
+### Request rewrite
+
+```kdl
+rewrite {
+    request-header "X-Forwarded-User" set="gateway"
+    request-header "X-Client-Secret" remove=#true
+    host "api.internal"
+}
+```
+
+- Experimental and off by default. The WAF, JWT check and route selection see the request as the client sent it. The rewrite runs only when the request continues to an upstream, and the audit record keeps the original request.
+- `request-header` needs exactly one of `set` or `remove`. `set` replaces every value with one value, and `remove` deletes the header.
+- `host` is the only way to change the Host header.
+- Refused names: hop-by-hop headers, `Content-Length`, `Host` in `request-header`, and pseudo headers.
+- At most 16 header changes, a name of 255 bytes, a value of 1024 bytes, and 8 KiB of values in total.
+
 ## Rule
 
 ```kdl

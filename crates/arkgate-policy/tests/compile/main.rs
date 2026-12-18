@@ -66,6 +66,7 @@ fn route(id: &str) -> Route {
         rate_limits: Vec::new(),
         crs: None,
         crs_off: false,
+        rewrite: None,
     }
 }
 

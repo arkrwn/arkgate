@@ -56,6 +56,24 @@ pub struct Route {
     pub rate_limits: Vec<RateLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crs: Option<CrsRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<RewriteRoute>,
+}
+
+/// Changes the request after inspection and before the upstream sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewriteRoute {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_headers: Vec<HeaderEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "action")]
+pub enum HeaderEdit {
+    Set { name: String, value: String },
+    Remove { name: String },
 }
 
 /// How a route applies the imported CRS program to requests.
@@ -379,6 +397,7 @@ mod tests {
                     reason: ReasonCode::new("RL_LOGIN_IP").unwrap(),
                 }],
                 crs: None,
+                rewrite: None,
             }],
             rules: Vec::new(),
             exceptions: Vec::new(),

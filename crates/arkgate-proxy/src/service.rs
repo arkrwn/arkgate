@@ -313,6 +313,22 @@ impl ProxyHttp for Proxy {
             inspection.retry_after.get().copied(),
         )
         .await?;
+        // The upstream sees the rewrite, but the WAF, JWT and the audit
+        // record above saw the request as the client sent it. A diverted
+        // request is isolated for the decoy and is not rewritten.
+        if ctx.authorized.is_some()
+            && a.decision != "divert"
+            && let Some(rewrite) = inspection
+                .snapshot
+                .engine
+                .policy()
+                .routes
+                .iter()
+                .find(|r| Some(&r.id) == a.route.as_ref())
+                .and_then(|r| r.rewrite.as_ref())
+        {
+            crate::rewrite::apply(s.req_header_mut(), rewrite)?;
+        }
         // An allowed request on a route that inspects responses holds the
         // response back. A diverted request goes to a decoy and is not held.
         if let Some(peer) = ctx.authorized

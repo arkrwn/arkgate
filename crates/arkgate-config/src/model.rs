@@ -91,6 +91,30 @@ pub struct Route {
     /// Do not apply the policy wide CRS setting to this route.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub crs_off: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<Rewrite>,
+}
+
+/// Changes the request before it reaches the upstream.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Rewrite {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_headers: Vec<HeaderEdit>,
+    /// Replaces the Host header when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+/// One request header change. Exactly one of `set` and `remove` applies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct HeaderEdit {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove: bool,
 }
 
 /// Applies the imported CRS rules to requests on a route.
@@ -436,6 +460,7 @@ mod tests {
                 rate_limits: Vec::new(),
                 crs: None,
                 crs_off: false,
+                rewrite: None,
             }],
             ..Policy::default()
         }
