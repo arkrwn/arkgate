@@ -147,3 +147,10 @@ path = "fuzz_targets/oidc_response.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "admin_analytics"
+path = "fuzz_targets/admin_analytics.rs"
+test = false
+doc = false
+bench = false
