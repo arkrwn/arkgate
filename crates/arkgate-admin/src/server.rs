@@ -275,6 +275,13 @@ impl ServeHttp for App {
             host: text("host"),
             origin: head.headers.contains_key("origin").then(|| text("origin")),
             content_type: text("content-type"),
+            authorization: head.headers.contains_key("authorization").then(|| {
+                if head.headers.get_all("authorization").iter().count() == 1 {
+                    text("authorization")
+                } else {
+                    String::new()
+                }
+            }),
             cookie: text("cookie"),
             csrf: text("x-arkgate-token"),
             background: head.headers.contains_key("x-arkgate-background"),
