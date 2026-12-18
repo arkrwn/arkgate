@@ -179,7 +179,7 @@ export async function statistics(_, link) {
     if (mark) [...body.querySelectorAll("button, select")].find((one) => [one.id, one.getAttribute("aria-label"), one.textContent].includes(mark))?.focus({ preventScroll: true });
   };
   await load(false);
-  every(bar.tick, 1);
+  every(bar.tick, 1, body);
   return [head("Analytics", "Every request that the proxies counted, also the allowed ones."), bar.bar, bar.pills, body];
 }
 
@@ -278,7 +278,7 @@ export async function events(_, link) {
     );
   };
   await load(false);
-  every(bar.tick, 1);
+  every(bar.tick, 1, body);
   return [head("Events", "Single requests with the reason why they were blocked or allowed. Arkgate does not record queries, bodies, cookies or tokens."), bar.bar, bar.pills, sums, body];
 }
 
