@@ -33,6 +33,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0031](0031-request-history-of-the-admin-role.md) | The admin role keeps a history of requests | Accepted |
 | [0035](0035-accounts-in-the-web-ui.md) | Accounts are managed in the web UI by a role of its own | Accepted |
 | [0017](0017-crs-gate-closed.md) | The CRS regression gate is closed for the documented subset | Accepted |
+| [0039](0039-optional-clickhouse-analytics.md) | Optional ClickHouse storage for analytics | Proposed |
 
 ## Template
 
