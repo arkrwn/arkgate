@@ -1,12 +1,21 @@
 //! HTTP/2 wire tests use synthetic certificates and ephemeral loopback sockets.
+mod h2wire;
+
+use h2wire::{Client, Event, RawClient};
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use std::{
     fs::{self, File},
+    io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     process::{Child, Command},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
+use tokio::time::timeout;
 
 const LIMIT: Duration = Duration::from_secs(10);
 const POLICY: &str = r#"schema-version 1
@@ -28,8 +37,91 @@ fn bind() -> TcpListener {
 fn eventually(mut ok: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ok() {
-        assert!(start.elapsed() < LIMIT, "local service did not start");
+        assert!(
+            start.elapsed() < LIMIT,
+            "local service did not reach expected state"
+        );
         thread::sleep(Duration::from_millis(30));
+    }
+}
+
+struct Mock {
+    addr: SocketAddr,
+    seen: Arc<Mutex<Vec<String>>>,
+    done: Arc<AtomicBool>,
+    task: Option<thread::JoinHandle<()>>,
+}
+
+impl Mock {
+    fn start() -> Self {
+        let listener = bind();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let thread_seen = seen.clone();
+        let thread_done = done.clone();
+        let task = thread::spawn(move || {
+            for connection in listener.incoming() {
+                if thread_done.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut socket) = connection else {
+                    break;
+                };
+                let seen = thread_seen.clone();
+                thread::spawn(move || {
+                    socket.set_read_timeout(Some(LIMIT)).unwrap();
+                    let mut reader = BufReader::new(socket.try_clone().unwrap());
+                    let mut raw = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let end = line == "\r\n";
+                        raw.push_str(&line);
+                        if end {
+                            break;
+                        }
+                    }
+                    let length = raw
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    raw.push_str(std::str::from_utf8(&body).unwrap());
+                    seen.lock().unwrap().push(raw.clone());
+                    if raw.starts_with("GET /slow") {
+                        thread::sleep(Duration::from_millis(300));
+                    }
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        Self {
+            addr,
+            seen,
+            done,
+            task: Some(task),
+        }
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.addr);
+        let _ = self.task.take().unwrap().join();
     }
 }
 
@@ -44,15 +136,31 @@ impl Drop for Process {
 
 struct Fixture {
     _process: Process,
-    _dir: tempfile::TempDir,
+    mock: Mock,
+    dir: tempfile::TempDir,
     addr: SocketAddr,
+}
+
+impl Fixture {
+    fn seen(&self) -> Vec<String> {
+        self.mock.seen()
+    }
+
+    fn audit(&self) -> Vec<serde_json::Value> {
+        fs::read_to_string(self.dir.path().join("audit.log"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
 }
 
 fn start(settings: &str) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path();
-    let sockets = [bind(), bind(), bind()];
-    let [addr, metrics, upstream] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    let mock = Mock::start();
+    let sockets = [bind(), bind()];
+    let [addr, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
     drop(sockets);
     fs::write(base.join("policy.kdl"), POLICY).unwrap();
     let cert = base.join("cert.pem");
@@ -88,11 +196,12 @@ fn start(settings: &str) -> Fixture {
         format!(
             "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\n\
              listener bind=\"{addr}\" mode=\"waf\" fixed=\"app\" cert=\"cert.pem\" key=\"key.pem\" {settings}\n\
-             upstream name=\"app\" address=\"{upstream}\"\n"
+             upstream name=\"app\" address=\"{}\"\n",
+            mock.addr
         ),
     )
     .unwrap();
-    let process = Process(
+    let mut process = Process(
         Command::new(env!("CARGO_BIN_EXE_arkgate"))
             .args(["serve", "arkgate.kdl"])
             .current_dir(base)
@@ -101,10 +210,18 @@ fn start(settings: &str) -> Fixture {
             .spawn()
             .unwrap(),
     );
-    eventually(|| TcpStream::connect(metrics).is_ok());
+    eventually(|| {
+        assert!(
+            process.0.try_wait().unwrap().is_none(),
+            "{}",
+            fs::read_to_string(base.join("error.log")).unwrap()
+        );
+        TcpStream::connect(metrics).is_ok()
+    });
     Fixture {
         _process: process,
-        _dir: dir,
+        mock,
+        dir,
         addr,
     }
 }
@@ -117,6 +234,45 @@ fn alpn(fixture: &Fixture, protocols: &[u8]) -> Option<Vec<u8>> {
     stream.set_read_timeout(Some(LIMIT)).unwrap();
     let stream = tls.build().connect("localhost", stream).unwrap();
     stream.ssl().selected_alpn_protocol().map(<[u8]>::to_vec)
+}
+
+fn http1_status(fixture: &Fixture, path: &str) -> u16 {
+    let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
+    tls.set_verify(SslVerifyMode::NONE);
+    tls.set_alpn_protos(b"\x08http/1.1").unwrap();
+    let stream = TcpStream::connect(fixture.addr).unwrap();
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    let mut stream = tls.build().connect("localhost", stream).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+fn get<'a>(authority: &'a str, path: &'a str) -> [(&'a str, &'a str); 4] {
+    [
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", authority),
+        (":path", path),
+    ]
+}
+
+async fn assert_rejected(addr: SocketAddr, fields: &[(&str, &str)]) {
+    let mut client = RawClient::connect(addr).await;
+    client.request(fields).await;
+    let event = client.read_event().await;
+    assert!(
+        matches!(
+            event,
+            Event::Status(400) | Event::Reset(1) | Event::GoAway(1)
+        ),
+        "{event:?} for {fields:?}"
+    );
 }
 
 #[test]
@@ -137,4 +293,300 @@ fn alpn_is_opt_in_and_keeps_http1_fallback() {
         alpn(&h2, b"\x08http/1.1").as_deref(),
         Some(b"http/1.1".as_slice())
     );
+    assert_eq!(http1_status(&h2, "/deny"), 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_requests_on_one_connection_have_independent_decisions_and_audit() {
+    let fixture = start("http2=#true");
+    let mut client = Client::connect(fixture.addr).await;
+    assert_eq!(client.status("/safe", &[]).await, 200);
+    assert_eq!(client.status("/deny", &[]).await, 403);
+    assert_eq!(client.status("/safe-again", &[]).await, 200);
+
+    let seen = fixture.seen();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen.iter().all(|request| !request.starts_with("GET /deny")));
+    eventually(|| fixture.audit().len() >= 3);
+    let events = fixture.audit();
+    assert_eq!(events.len(), 3, "{events:?}");
+    let ids: std::collections::HashSet<u64> = events
+        .iter()
+        .map(|event| event["request_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    let host = format!("localhost:{}", fixture.addr.port());
+    for event in &events {
+        assert_eq!(event["protocol"], "HTTP/2.0");
+        assert_eq!(event["host"], host);
+    }
+    let deny = events
+        .iter()
+        .find(|event| event["path"] == "/deny")
+        .unwrap();
+    assert_eq!(deny["decision"], "block");
+    assert_eq!(deny["status"], 403);
+    assert_eq!(deny["reasons"], serde_json::json!(["DENY"]));
+    for path in ["/safe", "/safe-again"] {
+        let event = events.iter().find(|event| event["path"] == path).unwrap();
+        assert_eq!(event["decision"], "allow");
+        assert_eq!(event["status"], 200);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_only_uses_the_same_value_for_routing_and_audit() {
+    let fixture = start("http2=#true");
+    let authority = format!("localhost:{}", fixture.addr.port());
+    let mut client = RawClient::connect(fixture.addr).await;
+    client
+        .request(&[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":path", "/safe"),
+            ("host", &authority),
+        ])
+        .await;
+    assert_eq!(client.read_event().await, Event::Status(200));
+    eventually(|| !fixture.seen().is_empty() && !fixture.audit().is_empty());
+    let seen = fixture.seen();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0]
+            .to_ascii_lowercase()
+            .contains(&format!("host: {authority}"))
+    );
+    let events = fixture.audit();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["host"], authority);
+    assert_eq!(events[0]["path"], "/safe");
+    assert_eq!(events[0]["decision"], "allow");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_pseudo_headers_and_authorities_are_rejected_on_wire() {
+    let fixture = start("http2=#true");
+    let authority = format!("localhost:{}", fixture.addr.port());
+    let valid = get(&authority, "/safe");
+
+    let mut client = RawClient::connect(fixture.addr).await;
+    client.request(&valid).await;
+    assert_eq!(client.read_event().await, Event::Status(200));
+    drop(client);
+
+    assert_rejected(
+        fixture.addr,
+        &[
+            (":scheme", "https"),
+            (":authority", &authority),
+            (":path", "/safe"),
+        ],
+    )
+    .await;
+    assert_rejected(
+        fixture.addr,
+        &[
+            (":method", "GET"),
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", &authority),
+            (":path", "/safe"),
+        ],
+    )
+    .await;
+    assert_rejected(
+        fixture.addr,
+        &[
+            (":method", "GET"),
+            (":authority", &authority),
+            (":path", "/safe"),
+        ],
+    )
+    .await;
+    assert_rejected(
+        fixture.addr,
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":scheme", "https"),
+            (":authority", &authority),
+            (":path", "/safe"),
+        ],
+    )
+    .await;
+    assert_rejected(
+        fixture.addr,
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", &authority),
+        ],
+    )
+    .await;
+    assert_rejected(
+        fixture.addr,
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", &authority),
+            (":path", "/safe"),
+            (":path", "/safe"),
+        ],
+    )
+    .await;
+    assert_rejected(
+        fixture.addr,
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", &authority),
+            ("x-first", "1"),
+            (":path", "/safe"),
+        ],
+    )
+    .await;
+    assert_rejected(
+        fixture.addr,
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", &authority),
+            (":path", "/safe"),
+            (":unknown", "x"),
+        ],
+    )
+    .await;
+    assert_rejected(
+        fixture.addr,
+        &[(":method", "GET"), (":scheme", "https"), (":path", "/safe")],
+    )
+    .await;
+    assert_rejected(
+        fixture.addr,
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", &authority),
+            (":path", "/safe"),
+            ("host", "other.example"),
+        ],
+    )
+    .await;
+    assert_rejected(
+        fixture.addr,
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", &authority),
+            (":path", "/safe"),
+            ("host", &authority),
+            ("host", &authority),
+        ],
+    )
+    .await;
+    assert_eq!(
+        fixture.seen().len(),
+        1,
+        "an invalid request reached upstream"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_specific_fields_are_rejected_on_wire() {
+    let fixture = start("http2=#true");
+    let authority = format!("localhost:{}", fixture.addr.port());
+    for name in [
+        "connection",
+        "http2-settings",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+        "te",
+    ] {
+        let mut fields = get(&authority, "/safe").to_vec();
+        fields.push((name, "value"));
+        assert_rejected(fixture.addr, &fields).await;
+    }
+    assert!(fixture.seen().is_empty());
+
+    let mut client = RawClient::connect(fixture.addr).await;
+    let mut fields = get(&authority, "/safe").to_vec();
+    fields.push(("te", "trailers"));
+    client.request(&fields).await;
+    assert_eq!(client.read_event().await, Event::Status(200));
+    assert_eq!(fixture.seen().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_streams_are_bounded() {
+    let fixture = start("http2=#true http2-max-streams=2");
+    let authority = format!("localhost:{}", fixture.addr.port());
+    let mut client = RawClient::connect(fixture.addr).await;
+    for _ in 0..3 {
+        client.request(&get(&authority, "/slow")).await;
+    }
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        events.push(client.read_event().await);
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| **event == Event::Status(200))
+            .count(),
+        2,
+        "{events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| **event == Event::Reset(7))
+            .count(),
+        1,
+        "{events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn header_list_size_is_bounded() {
+    let fixture = start("http2=#true http2-max-header-bytes=1024");
+    let mut client = Client::connect(fixture.addr).await;
+    let large = "x".repeat(2048);
+    let response = client.request("/safe", &[("x-large", &large)]).unwrap();
+    let response = timeout(LIMIT, response).await.unwrap().unwrap();
+    assert_eq!(response.status(), 431);
+    assert!(fixture.seen().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rapid_reset_is_bounded_per_connection() {
+    let fixture = start("http2=#true http2-max-resets=2");
+    let authority = format!("localhost:{}", fixture.addr.port());
+    let mut client = RawClient::connect(fixture.addr).await;
+    for _ in 0..12 {
+        let stream = client.request(&get(&authority, "/safe")).await;
+        client.reset(stream, 8).await;
+    }
+    let reason = loop {
+        match client.read_event().await {
+            Event::GoAway(reason) => break reason,
+            Event::Closed => panic!("connection closed without GOAWAY"),
+            _ => {}
+        }
+    };
+    assert_eq!(reason, 11, "expected ENHANCE_YOUR_CALM");
+
+    let mut healthy = RawClient::connect(fixture.addr).await;
+    healthy.request(&get(&authority, "/safe")).await;
+    assert_eq!(healthy.read_event().await, Event::Status(200));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_connection_closes() {
+    let fixture = start("http2=#true http2-idle-timeout=1");
+    let mut client = RawClient::connect(fixture.addr).await;
+    let started = Instant::now();
+    assert_eq!(client.read_event().await, Event::Closed);
+    assert!(started.elapsed() >= Duration::from_millis(900));
 }

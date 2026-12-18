@@ -141,10 +141,15 @@ dependencies = [
  "arkgate-engine",
  "arkgate-policy",
  "arkgate-proxy",
+ "bytes",
  "clap",
+ "h2",
+ "http",
  "openssl",
  "serde_json",
  "tempfile",
+ "tokio",
+ "tokio-openssl",
 ]
 
 [[package]]
