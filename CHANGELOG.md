@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - The Settings page shows what the process file of the admin role says, for an admin. A file with a secret shows its path only
+- [Experimental CORS](docs/config-kdl.md#experimental-cors) per gateway route, off by default
 - The admin role offers [MCP tools](docs/admin.md#mcp) for reading and proposing changes over HTTPS
 - The API page shows the OpenAPI examples and sends requests with the current session
 - The admin API serves its OpenAPI 3.1 description at `/api/v1/openapi.json`
