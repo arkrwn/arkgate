@@ -41,6 +41,13 @@ A walk through:
   for
 - **Policy:** the routes, and each rule with the requests that it acted on in
   the last day
+- **Change the policy:** next to the text there is a form for one rule:
+  conditions from a field, a comparison and a value, joined with all, one of
+  and not, and the action. The form writes the rule into the text, reads an
+  existing rule back from it, and counts how many requests of the last 24
+  hours its conditions match, where the history can answer that. On Analytics
+  and Events, **Make a rule from these filters** opens it with the filters
+  as conditions. What gets proposed and approved is always the text
 - **Profile:** opens from your name at the top. Change your own password, see
   where you are signed in and end those sessions. The look and the time zone
   of the times are kept in the browser
@@ -340,7 +347,8 @@ one on the **Settings** page with a name, an address that starts with
 | --- | --- |
 | Changes | `change.proposed`, `change.approved`, `change.rejected`, `change.withdrawn`, `change.published`, `change.publish_failed`, and `change.active` when every proxy runs a version |
 | Proxies | `proxy.unreachable` after 30 seconds without an answer, `proxy.back`, `proxy.policy_refused` |
-| Accounts | `account.created`, `account.roles_changed`, `account.password_set`, `account.password_changed`, `account.removed`, `account.sign_in_failing`, and `webhook.created`, `webhook.changed`, `webhook.secret_replaced`, `webhook.removed` |
+| Accounts | `account.created`, `account.roles_changed`, `account.password_set`, `account.password_changed`, `account.removed`, `account.sign_in_failing`, and `webhook.created`, `webhook.changed`, `webhook.secret_replaced`, `webhook.removed`, `alert.created`, `alert.changed`, `alert.removed` |
+| Alerts | `alert.fired` and `alert.ended`, see [Alerts](#alerts) |
 
 A message is a `POST` with a JSON body. More fields can come later.
 
@@ -369,6 +377,30 @@ answers, and **Test** sends a message of the event `webhook.test`.
 A receiver with a private address is refused unless the process file has
 `webhook-private #true`. The reasons are in
 [ADR 0036](adr/0036-webhooks.md).
+
+## Alerts
+
+An alert counts requests and tells the webhooks when there are many. An
+admin makes one in **Analytics**: set the filters that show the traffic,
+for example blocked requests on `/login`, and choose **Alert on these
+filters**. **New alert** on the Settings page makes one that counts all
+requests.
+
+An alert has a limit and a period of 1 to 60 minutes. Twice a minute the
+admin role counts the requests of the period that match. When the count
+reaches the limit, webhooks of the kind Alerts get `alert.fired`. When it
+is under the limit again, they get `alert.ended`. Nothing is sent in
+between.
+
+```json
+{"id":"9b2e4a...","time":1797580800,"event":"alert.fired","kind":"alert","webhook":"chat","target":"blocked logins","detail":"130 requests in 5 minutes. That reached the limit of 100.","count":130,"limit":100,"minutes":5}
+```
+
+The count is the one that Analytics shows, so under load it is an estimate
+from a sample, and it follows the traffic by about half a minute. Requests
+that pass while the admin role does not run are not counted. At most 16
+alerts exist. The reasons are in
+[ADR 0038](adr/0038-alerts-on-request-counts.md).
 
 ## Audit log
 

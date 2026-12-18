@@ -148,7 +148,7 @@ pub fn document() -> Value {
             security = json!([]);
         }
         let code = match (method, path) {
-            ("post", "/proposals" | "/tokens" | "/webhooks") => "201",
+            ("post", "/proposals" | "/tokens" | "/webhooks" | "/alerts") => "201",
             ("post", "/webhooks/{id}/test") => "202",
             _ => "200",
         };
@@ -159,7 +159,7 @@ pub fn document() -> Value {
         ] {
             op["responses"][err] = json!({"$ref":format!("#/components/responses/{err}")});
         }
-        let text = ["/tokens/", "/sessions/", "/webhooks/"]
+        let text = ["/tokens/", "/sessions/", "/webhooks/", "/alerts/"]
             .iter()
             .any(|start| path.starts_with(start));
         if path.contains("{id}") {
@@ -252,6 +252,10 @@ pub fn document() -> Value {
         Value::Null,
         json!({}),
     );
+    let filter = object(
+        json!({"field":s,"op":{"enum":["is","is_not","contains","not_contains","starts_with","not_starts_with","at_least","at_most"]},"values":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"string","maxLength":512}}}),
+        &["field", "op", "values"],
+    );
     let secret = json!({"type":"string","format":"password","description":"Your own password. A session alone is not enough for this change."});
     let roles = json!({"type":"array","items":{"type":"string","enum":["viewer","editor","approver","admin"]}});
     let events =
@@ -343,10 +347,10 @@ pub fn document() -> Value {
     add(
         "get",
         "/webhooks",
-        "List the webhooks and their last deliveries as an admin",
+        "List the webhooks with their last deliveries and the alerts as an admin",
         false,
         Value::Null,
-        json!({"webhooks":[],"private":false}),
+        json!({"webhooks":[],"alerts":[],"private":false}),
     );
     add(
         "post",
@@ -404,6 +408,43 @@ pub fn document() -> Value {
         request(json!({}), &[], json!({})),
         json!({}),
     );
+    let alert = json!({"password":secret,"name":s,"filters":{"type":"array","maxItems":20,"items":filter},"limit":{"type":"integer","minimum":1},"minutes":{"type":"integer","minimum":1,"maximum":60},"enabled":{"type":"boolean"}});
+    add(
+        "post",
+        "/alerts",
+        "Create an alert on the number of requests that match filters, as an admin",
+        false,
+        request(
+            alert.clone(),
+            &["password", "name", "filters", "limit", "minutes"],
+            json!({"password":"example","name":"admin area","filters":[{"field":"path","op":"starts_with","values":["/admin"]}],"limit":100,"minutes":5}),
+        ),
+        json!({"id":"abcd"}),
+    );
+    add(
+        "post",
+        "/alerts/{id}/change",
+        "Change the name, filters, limit, period or state of an alert as an admin",
+        false,
+        request(
+            alert,
+            &["password"],
+            json!({"password":"example","limit":200}),
+        ),
+        json!({}),
+    );
+    add(
+        "post",
+        "/alerts/{id}/remove",
+        "Remove an alert as an admin",
+        false,
+        request(
+            json!({"password":secret}),
+            &["password"],
+            json!({"password":"example"}),
+        ),
+        json!({}),
+    );
     add(
         "get",
         "/overview",
@@ -419,10 +460,6 @@ pub fn document() -> Value {
         true,
         Value::Null,
         json!({"events":[]}),
-    );
-    let filter = object(
-        json!({"field":s,"op":{"enum":["is","is_not","contains","not_contains","starts_with","not_starts_with","at_least","at_most"]},"values":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"string","maxLength":512}}}),
-        &["field", "op", "values"],
     );
     add(
         "post",
@@ -547,7 +584,9 @@ pub fn check(request: &crate::api::Request, reply: &crate::api::Reply) {
     let mut parts: Vec<_> = path.split('/').collect();
     if parts.len() > 2 {
         match parts[1] {
-            "versions" | "proposals" | "tokens" | "sessions" | "webhooks" => parts[2] = "{id}",
+            "versions" | "proposals" | "tokens" | "sessions" | "webhooks" | "alerts" => {
+                parts[2] = "{id}"
+            }
             "accounts" => parts[2] = "{name}",
             _ => (),
         }
