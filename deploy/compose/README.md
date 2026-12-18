@@ -133,6 +133,11 @@ curl -s -o /dev/null -w '%{http_code}\n' --cacert tls/ca.crt --cert tls/client.c
 A listener uses one worker thread per CPU that the container can see. Add
 `threads <n>` to the process file to set the number yourself.
 
+HTTP/2 is experimental and off by default. In `prod/arkgate.kdl`, review the
+listener limits and change `http2=#false` to `http2=#true` to offer `h2` and
+`http/1.1` through ALPN. The dev profile uses cleartext HTTP and does not offer
+h2c. See [listener settings](../../docs/config-kdl.md#process-listeners).
+
 Audit records go to the container log as JSON lines. Metrics listen on
 loopback inside the container only, unless the admin role is added. The `snapshots` volume holds the last
 known good policy and its signing key. This profile has not been run under

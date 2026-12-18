@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -114,6 +115,7 @@ type sample struct {
 	second    int
 	reused    bool
 	firstByte time.Duration
+	proto     string
 }
 
 func percentile(sorted []time.Duration, p float64) float64 {
@@ -122,6 +124,28 @@ func percentile(sorted []time.Duration, p float64) float64 {
 	}
 	at := int(float64(len(sorted)-1) * p)
 	return float64(sorted[at].Microseconds()) / 1000
+}
+
+func newTransport(conns int, scheme string, http2 bool, insecure bool) (*http.Transport, error) {
+	transport := &http.Transport{MaxIdleConnsPerHost: 4096, MaxConnsPerHost: conns, DisableCompression: true}
+	switch scheme {
+	case "http":
+		if http2 {
+			return nil, fmt.Errorf("HTTP/2 requires https")
+		}
+	case "https":
+		// Verification is disabled only for the synthetic certificate created by bench.py.
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: insecure, NextProtos: []string{"http/1.1"}}
+		if http2 {
+			transport.ForceAttemptHTTP2 = true
+			transport.TLSClientConfig.NextProtos = []string{"h2", "http/1.1"}
+		} else {
+			transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+		}
+	default:
+		return nil, fmt.Errorf("unsupported URL scheme %q", scheme)
+	}
+	return transport, nil
 }
 
 // load sends requests at a constant arrival rate, whatever the target does.
@@ -138,6 +162,9 @@ func load(args []string) {
 	limit := flags.Int64("max-in-flight", 1000, "requests in flight above which new ones are not sent")
 	conns := flags.Int("connections", 0, "connections per target at most, 0 for no limit")
 	queue := flags.Bool("queue", true, "let requests wait for a free connection; false counts them as not sent")
+	scheme := flags.String("scheme", "http", "URL scheme, http or https")
+	http2 := flags.Bool("http2", false, "negotiate HTTP/2 over TLS")
+	insecure := flags.Bool("insecure", false, "skip verification of the synthetic benchmark certificate")
 	flags.Parse(args)
 	hosts := strings.Split(*targets, ",")
 	mix := shapes(*attacks)
@@ -147,7 +174,10 @@ func load(args []string) {
 			wheel = append(wheel, i)
 		}
 	}
-	transport := &http.Transport{MaxIdleConnsPerHost: 4096, MaxConnsPerHost: *conns, DisableCompression: true}
+	transport, err := newTransport(*conns, *scheme, *http2, *insecure)
+	if err != nil {
+		fail(err)
+	}
 	client := &http.Client{Transport: transport, Timeout: *timeout}
 	total := *rate * *seconds
 	samples := make([]sample, total)
@@ -170,7 +200,7 @@ func load(args []string) {
 		// waiting here would age the request before the target can see it.
 		full := !*queue && *conns > 0 && atomic.LoadInt64(&inFlight) >= int64(*conns*len(hosts))
 		if full || atomic.LoadInt64(&inFlight) >= *limit {
-			samples[i] = sample{s.kind, 0, 0, 0, int(time.Since(start).Seconds()), false, 0}
+			samples[i] = sample{s.kind, 0, 0, 0, int(time.Since(start).Seconds()), false, 0, ""}
 			atomic.AddInt64(&shed, 1)
 			continue
 		}
@@ -185,7 +215,7 @@ func load(args []string) {
 				}
 			}
 			defer atomic.AddInt64(&inFlight, -1)
-			url := "http://" + hosts[i%len(hosts)] + s.path
+			url := *scheme + "://" + hosts[i%len(hosts)] + s.path
 			body := s.body
 			if *novel && !s.attack {
 				// A million apart, so the values of two requests never overlap.
@@ -219,15 +249,17 @@ func load(args []string) {
 				}}
 			req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 			status := 0
+			proto := ""
 			if resp, err := client.Do(req); err == nil {
 				io.Copy(io.Discard, resp.Body)
 				resp.Body.Close()
 				status = resp.StatusCode
+				proto = resp.Proto
 			} else {
 				count, _ := failures.LoadOrStore(reason(err), new(int64))
 				atomic.AddInt64(count.(*int64), 1)
 			}
-			samples[i] = sample{s.kind, time.Since(due), time.Duration(sent.Load()), status, int(time.Since(start).Seconds()), reused.Load(), time.Duration(firstByte.Load())}
+			samples[i] = sample{s.kind, time.Since(due), time.Duration(sent.Load()), status, int(time.Since(start).Seconds()), reused.Load(), time.Duration(firstByte.Load()), proto}
 		}(i, s)
 	}
 	wg.Wait()
@@ -309,7 +341,14 @@ func load(args []string) {
 		sort.Slice(list, func(a, b int) bool { return list[a] < list[b] })
 		series = append(series, map[string]any{"second": second, "done": len(list), "p99_ms": percentile(list, 0.99)})
 	}
+	protocols := map[string]int{}
+	for _, sample := range samples {
+		if sample.status != 0 {
+			protocols[sample.proto]++
+		}
+	}
 	json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"protocols":        protocols,
 		"reused_503_count": len(reuse), "reused_503_after_write_to_first_byte_p99_ms": percentile(reuse, .99),
 		"rate": *rate, "seconds": *seconds, "sent": total, "elapsed_s": elapsed,
 		"answered": len(ok), "no_answer": total - len(ok),
