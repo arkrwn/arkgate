@@ -54,6 +54,7 @@ const ICONS = {
   close: "M7 7l10 10M17 7 7 17",
   only: "M12 5v14M5 12h14",
   without: "M5 12h14",
+  settings: "M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5",
   profile: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4.5 20a7.5 7.5 0 0 1 15 0",
   search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM16 16l4.5 4.5",
 };

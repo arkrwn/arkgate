@@ -6,17 +6,18 @@
 //! fails them when the head took longer than its deadline. It never parses the
 //! request itself, so the parser and the strict check see the same bytes.
 //!
-//! One wrapper stays on a connection for its whole life, because Pingora hands
-//! the returned stream back for the next request of a kept-alive connection.
-//! Only its clock is new for each request, and its connection slot is held
-//! until the connection is gone.
+//! One wrapper stays on a connection for its whole life. Pingora serves all
+//! HTTP/1 requests of a connection inside one call, so the loop over the
+//! requests is here instead: each request gets a clock of its own, and the
+//! connection slot is held until the connection is gone.
 
 use crate::metrics::Metrics;
 use pingora::{
-    apps::ServerApp,
+    apps::{HttpPersistentSettings, HttpServerApp, ServerApp},
     protocols::{
         ALPN, GetProxyDigest, GetSocketDigest, GetTimingDigest, IO, Peek, Shutdown, SocketDigest,
         Ssl, Stream, TimingDigest, UniqueID,
+        http::ServerSession,
         raw_connect::ProxyDigest,
         tls::{SslDigest, TlsRef},
     },
@@ -36,6 +37,9 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     time::{Sleep, sleep_until},
 };
+
+/// Seconds that Pingora waits for the next request of a connection.
+const KEEPALIVE: u64 = 60;
 
 /// The answer to a head that came too late.
 const TIMEOUT: &[u8] =
@@ -286,7 +290,7 @@ impl<A> HeadLimit<A> {
 }
 
 #[async_trait::async_trait]
-impl<A: ServerApp + Send + Sync + 'static> ServerApp for HeadLimit<A> {
+impl<A: HttpServerApp + Send + Sync + 'static> ServerApp for HeadLimit<A> {
     async fn process_new(
         self: &Arc<Self>,
         stream: Stream,
@@ -305,31 +309,59 @@ impl<A: ServerApp + Send + Sync + 'static> ServerApp for HeadLimit<A> {
             metrics: self.metrics.clone(),
             listener: self.listener.clone(),
         };
-        // One wrapper for the whole connection. Pingora returns the stream
-        // after every request of a kept-alive connection, so the requests are
-        // driven here in a loop, each with its own clock.
+        let options = self.inner.server_options();
+        let other = options.is_some_and(|options| options.h2c || options.force_custom)
+            || matches!(
+                stream.selected_alpn_proto(),
+                Some(ALPN::H2 | ALPN::Custom(_))
+            );
+        let reuses = options.and_then(|options| options.keepalive_request_limit);
+        let clock = Arc::new(Clock::new(self.head));
         let mut timed = Timed {
             inner: stream,
-            clock: Arc::new(Clock::new(self.head)),
+            clock: clock.clone(),
             timer: None,
             answered: false,
             wrote: false,
         };
+        if other {
+            // Not HTTP/1: Pingora drives the connection, and the clock is
+            // that of its first bytes.
+            let served = ServerApp::process_new(&self.inner, Box::new(timed), shutdown);
+            return CLOCK.scope(clock, served).await;
+        }
+        // The loop over the requests of a kept-alive connection, as Pingora
+        // has it, so that every request starts with a new clock.
+        let mut kept = None;
+        let mut first = true;
         loop {
             let clock = Arc::new(Clock::new(self.head));
             timed.clock = clock.clone();
             timed.timer = None;
             timed.answered = false;
             timed.wrote = false;
-            let served = CLOCK
-                .scope(clock, self.inner.process_new(Box::new(timed), shutdown))
-                .await;
-            let stream = served?;
+            let mut session = ServerSession::new_http1(Box::new(timed));
+            if first {
+                // No new requests on a connection of a service that stops.
+                let stops = *shutdown.borrow();
+                session.set_keepalive((!stops).then_some(KEEPALIVE));
+                session.set_keepalive_reuses_remaining(reuses);
+                first = false;
+            } else if let Some(kept) = kept.take() {
+                HttpPersistentSettings::apply_to_session(kept, &mut session);
+            }
+            let served = self.inner.process_new_http(session, shutdown);
+            let (stream, settings) = CLOCK.scope(clock, served).await?.consume();
+            kept = settings;
             timed = match stream.into_any().downcast::<Timed>() {
                 Ok(timed) => *timed,
                 // The stream that comes back is the one that went in.
                 Err(_) => return None,
             };
         }
+    }
+
+    async fn cleanup(&self) {
+        self.inner.http_cleanup().await;
     }
 }

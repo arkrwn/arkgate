@@ -157,6 +157,8 @@ Paths are relative to the file. JSON and TOML work as well. Start it with
 | `public-key "trust/signing.pub"` | A copy of the public key for proxies that cannot read `state`. Not allowed inside `store` |
 | `snapshot-token "token"` | File with a token of 32 to 256 visible characters. Lets proxies on other hosts fetch snapshots |
 | `history-days 31` | Days that requests stay in the history, 1 to 366 |
+| `webhook-private #true` | Lets webhooks go to private addresses, for a receiver in the same network |
+| `webhook-ca "trust/hooks.pem"` | Extra certificate authorities for the receivers of webhooks |
 | `any-address #true` | Allows `0.0.0.0` or `[::]`, for a container whose port is published on a private address |
 | `name "waf.example.com"` | An extra name or address in the self-signed certificate. Can be repeated |
 | `tls cert="..." key="..."` | Your own certificate chain and key in PEM form |
@@ -223,8 +225,8 @@ certificate. A new certificate needs a restart.
 
 ## Accounts
 
-Accounts are managed on the host. The password is one line on standard
-input with at least 12 characters.
+The first accounts are made on the host. The password is one line on
+standard input with at least 12 characters.
 
 ```bash
 arkgate account admin.kdl set ada --role editor < password-file
@@ -241,6 +243,18 @@ sessions.
 | `viewer` | Read everything in the UI |
 | `editor` | Also check a policy and propose a change |
 | `approver` | Also approve or reject a change of somebody else |
+| `admin` | Manage accounts on the Settings page. It neither proposes nor approves |
+
+An account with the role `admin` creates accounts, changes roles, sets a
+password and removes accounts on the **Settings** page. Each of these asks
+for the password of the admin, so a session that somebody else got hold of
+cannot do it. Nobody changes their own account there, and the audit log
+records every change. Give the role to nobody to keep accounts on the host
+only. [ADR 0035](adr/0035-accounts-in-the-web-ui.md) has the reasons.
+
+```bash
+arkgate account admin.kdl set root --role admin < password-file
+```
 
 A local session ends after 30 minutes without use and after 12 hours in any case.
 After five wrong passwords for a name from one address there is a pause
@@ -305,6 +319,47 @@ writes require the same origin and CSRF header. Each account can have 16
 active tokens. The list includes the last use since startup in Unix seconds
 (`used`, null if unused). The journal records creation and revocation, plus
 one use per hour and one scope denial per minute at most for each token.
+
+## Webhooks
+
+A webhook sends a message to another system when something happens: a
+chat, a SIEM, an on-call service. An account with the role `admin` creates
+one on the **Settings** page with a name, an address that starts with
+`https://`, and the kinds of events.
+
+| Kind | Events |
+| --- | --- |
+| Changes | `change.proposed`, `change.approved`, `change.rejected`, `change.withdrawn`, `change.published`, `change.publish_failed`, and `change.active` when every proxy runs a version |
+| Proxies | `proxy.unreachable` after 30 seconds without an answer, `proxy.back`, `proxy.policy_refused` |
+| Accounts | `account.created`, `account.roles_changed`, `account.password_set`, `account.password_changed`, `account.removed`, `account.sign_in_failing`, and `webhook.created`, `webhook.changed`, `webhook.secret_replaced`, `webhook.removed` |
+
+A message is a `POST` with a JSON body. More fields can come later.
+
+```json
+{"id":"5f0c1d...","time":1797580800,"event":"change.proposed","kind":"change","webhook":"chat","who":"ada","target":"7","detail":"Block the old API"}
+```
+
+The secret is shown once, when the webhook is created. The receiver checks
+each message with it:
+
+1. Read `Arkgate-Signature: t=<seconds>,v1=<hex>`
+2. Compute HMAC-SHA-256 with the secret over `<Arkgate-Id>.<seconds>.<body>`
+   and compare it with `v1` in constant time
+3. Refuse a message whose time is more than five minutes away, and one
+   whose id came before
+
+```bash
+printf '%s.%s.%s' "$ID" "$T" "$BODY" | openssl dgst -sha256 -hmac "$SECRET"
+```
+
+Answer with a status from 200 to 299 within 5 seconds. Anything else is
+sent again with growing pauses for a day, so a message can arrive twice. A
+redirect is not followed. The page shows the last attempts with their
+answers, and **Test** sends a message of the event `webhook.test`.
+
+A receiver with a private address is refused unless the process file has
+`webhook-private #true`. The reasons are in
+[ADR 0036](adr/0036-webhooks.md).
 
 ## Audit log
 
