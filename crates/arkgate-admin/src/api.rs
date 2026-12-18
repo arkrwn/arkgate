@@ -276,8 +276,10 @@ impl Api {
                 let query: Query = body(request)?;
                 let found = self.history.search(&query, now());
                 let view = found.map_err(|mistake| Reply::error(422, &mistake))?;
-                let view = serde_json::to_value(view.map_err(failed)?);
-                Ok(Reply::new(200, view.map_err(failed)?))
+                let answer = view.map_err(failed)?;
+                let mut view = serde_json::to_value(&answer).map_err(failed)?;
+                view["sampled"] = json!(answer.total > answer.stored);
+                Ok(Reply::new(200, view))
             }
             ("GET", ["policy"]) => {
                 let version = self.policies.active()?;

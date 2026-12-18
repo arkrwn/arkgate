@@ -23,10 +23,36 @@ fn response(example: &Value) -> Value {
             fields[name] = match value {
                 Value::Array(_) => json!({"type":"array"}),
                 Value::Object(_) => json!({"type":"object"}),
+                Value::Bool(_) => json!({"type":"boolean"}),
                 Value::String(_) => json!({"type":"string"}),
                 Value::Number(_) => json!({"type":"integer"}),
                 _ => json!({}),
             };
+            match name.as_str() {
+                "rows" | "events" => {
+                    fields[name] =
+                        json!({"type":"array","items":{"$ref":"#/components/schemas/Event"}})
+                }
+                "groups" | "decisions" => {
+                    fields[name] =
+                        json!({"type":"array","items":{"$ref":"#/components/schemas/Series"}})
+                }
+                "proposal" => fields[name] = json!({"$ref":"#/components/schemas/Proposal"}),
+                "proposals" => {
+                    fields[name] =
+                        json!({"type":"array","items":{"$ref":"#/components/schemas/Proposal"}})
+                }
+                "total" => {
+                    fields[name]["description"] =
+                        json!("Estimated request count including sample weights.")
+                }
+                "stored" => {
+                    fields[name]["description"] =
+                        json!("Matching stored records before the rows limit.")
+                }
+                "sampled" => fields[name]["description"] = json!("True when total exceeds stored."),
+                _ => (),
+            }
             if matches!(
                 name.as_str(),
                 "active" | "model" | "oldest" | "inspection_ms"
@@ -38,6 +64,41 @@ fn response(example: &Value) -> Value {
     json!({"description":"Success","content":{"application/json":{"schema":object(fields,&required),"example":example}}})
 }
 
+fn schemas() -> Value {
+    let s = json!({"type":"string"});
+    let n = json!({"type":"integer","minimum":0});
+    let optional = json!({"type":["string","null"]});
+    let nullable = json!({"type":["integer","null"]});
+    let strings = json!({"type":"array","items":s});
+    let event = object(
+        json!({
+            "timestamp":n,"request_id":n,"replica":s,"weight":{"type":"number","exclusiveMinimum":0},
+            "policy":s,"mode":s,"method":s,"protocol":s,"host":optional,"path":optional,
+            "user_agent":optional,"origin":optional,"referer":optional,
+            "headers":{"type":"object","additionalProperties":s},"country":optional,"asn":nullable,
+            "route":optional,"peer":s,"ingress":optional,"client":s,"identity_discarded":{"type":"boolean"},
+            "decision":s,"reasons":strings,"shadow_reasons":strings,"matched":strings,"score":nullable,
+            "engine_us":n,"total_us":n,"status":n
+        }),
+        &["timestamp", "request_id", "replica", "decision"],
+    );
+    let proposal = object(
+        json!({
+            "id":n,"author":s,"created":n,"summary":s,"base":n,"hash":s,
+            "state":{"type":"string","enum":["pending","approved","rejected","withdrawn"]},
+            "decided_by":optional,"decided":nullable,"note":s,"text":s
+        }),
+        &[
+            "id", "author", "created", "summary", "base", "hash", "state",
+        ],
+    );
+    let series = object(
+        json!({"name":optional,"total":n,"values":{"type":"array","items":n}}),
+        &["name", "total", "values"],
+    );
+    json!({"Event":event,"Proposal":proposal,"Series":series})
+}
+
 pub fn document() -> Value {
     let mut doc = json!({
         "openapi":"3.1.0",
@@ -47,7 +108,7 @@ pub fn document() -> Value {
             "session":{"type":"apiKey","in":"cookie","name":super::api::COOKIE},
             "csrf":{"type":"apiKey","in":"header","name":"X-Arkgate-Token"},
             "token":{"type":"http","scheme":"bearer"}
-        },"responses":{}},
+        },"responses":{},"schemas":schemas()},
         "paths":{}
     });
     for (code, message) in [
@@ -215,7 +276,7 @@ pub fn document() -> Value {
             &[],
             json!({"last":3600,"rows":20}),
         ),
-        json!({"step":30,"first":0,"last":3570,"from":0,"to":3600,"total":0,"stored":0,"oldest":null,"decisions":[],"groups":[],"top":{},"inspection_ms":null,"rows":[]}),
+        json!({"step":30,"first":0,"last":3570,"from":0,"to":3600,"total":0,"stored":0,"sampled":false,"oldest":null,"decisions":[],"groups":[],"top":{},"inspection_ms":null,"rows":[]}),
     );
     add(
         "get",
@@ -340,17 +401,44 @@ pub fn check(request: &crate::api::Request, reply: &crate::api::Reply) {
         answer = DOC.pointer(&reference[1..]).unwrap();
     }
     let schema = &answer["content"]["application/json"]["schema"];
-    for key in schema["required"].as_array().expect("undocumented status") {
-        let name = key.as_str().unwrap();
-        let value = reply
-            .body
-            .get(name)
-            .unwrap_or_else(|| panic!("{path} lacks {name}"));
-        let kind = &schema["properties"][name]["type"];
+    validate(&DOC, schema, &reply.body, path);
+}
+
+#[cfg(test)]
+fn validate(doc: &Value, schema: &Value, value: &Value, path: &str) {
+    if let Some(reference) = schema["$ref"].as_str() {
+        return validate(doc, doc.pointer(&reference[1..]).unwrap(), value, path);
+    }
+    if let Some(keys) = schema["required"].as_array() {
+        for key in keys {
+            let name = key.as_str().unwrap();
+            assert!(value.get(name).is_some(), "{path} lacks {name}");
+        }
+    }
+    if let Some(map) = value.as_object() {
+        for (field, v) in map {
+            if let Some(property) = schema["properties"]
+                .get(field)
+                .or_else(|| schema.get("additionalProperties"))
+            {
+                validate(doc, property, v, field);
+            }
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        for item in value.as_array().unwrap() {
+            validate(doc, items, item, path);
+        }
+    }
+    if let Some(choices) = schema["enum"].as_array() {
+        assert!(choices.contains(value), "{path}");
+    }
+    if let Some(kind) = schema.get("type") {
         let fits = |k: &Value| match k.as_str().unwrap() {
             "array" => value.is_array(),
             "object" => value.is_object(),
             "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
             "integer" => value.is_u64(),
             "number" => value.is_number(),
             "null" => value.is_null(),
@@ -359,7 +447,7 @@ pub fn check(request: &crate::api::Request, reply: &crate::api::Reply) {
         assert!(
             kind.as_array()
                 .map_or_else(|| fits(kind), |types| types.iter().any(fits)),
-            "{path} {name}"
+            "{path}"
         );
     }
 }
@@ -383,25 +471,38 @@ mod tests {
             .split_once("_ => Err(")
             .unwrap()
             .0;
-        for line in router
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with("(\""))
-        {
-            let (methods, pattern) = line.split_once(", [").expect("router pattern");
-            let parts = pattern.split_once(']').unwrap().0.split(", ");
-            let path = parts
-                .map(|p| {
-                    if p.starts_with('"') {
-                        p.trim_matches('"')
-                    } else {
-                        "{id}"
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("/");
-            for method in methods[1..].split(" | ") {
-                routes.insert((method.trim_matches('"').to_lowercase(), format!("/{path}")));
+        // Ignore layout: rustfmt wraps longer alternatives across lines.
+        let compact: String = router.split_whitespace().collect();
+        for pattern in compact.split("]").filter_map(|prefix| {
+            let (methods, parts) = prefix.rsplit_once(",[")?;
+            let (_, methods) = methods.rsplit_once("(\"")?;
+            Some((methods, parts))
+        }) {
+            let (methods, rest) = pattern;
+            let mut paths = vec![String::new()];
+            for part in rest.trim_end_matches(',').split(',') {
+                let choices: Vec<_> = if let Some((_, options)) = part.split_once("@(") {
+                    options
+                        .trim_end_matches(')')
+                        .split('|')
+                        .map(|v| v.trim_matches('"'))
+                        .collect()
+                } else if part.starts_with('"') {
+                    vec![part.trim_matches('"')]
+                } else if part == "name" {
+                    vec!["{name}"]
+                } else {
+                    vec!["{id}"]
+                };
+                paths = paths
+                    .iter()
+                    .flat_map(|base| choices.iter().map(move |choice| format!("{base}/{choice}")))
+                    .collect();
+            }
+            for method in methods.split('|') {
+                for path in &paths {
+                    routes.insert((method.trim_matches('"').to_lowercase(), path.clone()));
+                }
             }
         }
         let doc = document();
