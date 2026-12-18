@@ -122,6 +122,10 @@ pub struct Rewrite {
     /// Replaces the Host header when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepend_prefix: Option<String>,
 }
 
 /// One request header change. Exactly one of `set` and `remove` applies.

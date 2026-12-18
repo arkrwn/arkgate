@@ -397,7 +397,7 @@ No production traffic has run through any of it yet.
 | Mutual TLS and trusted ingress | Client certificates, and the client address only from peers you trust | Yes | Yes | | |
 | WebSocket | Inspects the handshake. Messages after it pass without inspection | Yes | Unit tests | | |
 | Overload protection | Limits inspections in progress and refuses the rest with 503 | Yes | Yes | | |
-| [Route rewrite](docs/config-kdl.md#request-rewrite) | Request header changes and an explicit Host before the upstream, after inspection, off by default | | Unit tests | Yes | |
+| [Route rewrite](docs/config-kdl.md#request-rewrite) | Request header changes, an explicit Host and an upstream path prefix, after inspection, off by default | | Yes | Yes | |
 | **Detection** | | | | | |
 | Own rules | Conditions on address, method, host, path, query, headers and JSON fields | Yes | Yes | | |
 | Actions | Block, own answer, or diversion to a honeypot | Yes | Yes | | |

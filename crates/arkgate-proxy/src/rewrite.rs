@@ -33,6 +33,86 @@ pub fn apply(req: &mut RequestHeader, rewrite: &RewriteRoute) -> pingora::Result
             }
         }
     }
+    path(req, rewrite)?;
+    Ok(())
+}
+
+fn path(req: &mut RequestHeader, rewrite: &RewriteRoute) -> pingora::Result<()> {
+    if rewrite.strip_prefix.is_none() && rewrite.prepend_prefix.is_none() {
+        return Ok(());
+    }
+    let raw = req.uri.path();
+    let rest = match &rewrite.strip_prefix {
+        Some(prefix) => {
+            let Some(rest) = raw.strip_prefix(prefix.as_str()) else {
+                return Err(Error::explain(
+                    ErrorType::HTTPStatus(500),
+                    "the path does not start with the strip prefix",
+                ));
+            };
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return Err(Error::explain(
+                    ErrorType::HTTPStatus(500),
+                    "the strip prefix ends inside a path segment",
+                ));
+            }
+            rest
+        }
+        None => raw,
+    };
+    if rest.split('/').any(|segment| segment == "..") {
+        return Err(Error::explain(
+            ErrorType::HTTPStatus(500),
+            "the rewritten path has a `..` segment",
+        ));
+    }
+    let mut candidate = String::new();
+    if let Some(prefix) = &rewrite.prepend_prefix {
+        candidate.push_str(prefix.trim_end_matches('/'));
+    }
+    candidate.push_str(rest);
+    if candidate.is_empty() {
+        candidate.push('/');
+    }
+    if !candidate.starts_with('/') {
+        return Err(Error::explain(
+            ErrorType::HTTPStatus(500),
+            "the rewritten path does not start with a slash",
+        ));
+    }
+    let normalized = crate::strict::rewritten_path(&candidate).ok_or_else(|| {
+        Error::explain(
+            ErrorType::HTTPStatus(500),
+            "the rewritten path is not valid",
+        )
+    })?;
+    if let Some(prefix) = &rewrite.prepend_prefix {
+        let base = crate::strict::rewritten_path(prefix).ok_or_else(|| {
+            Error::explain(
+                ErrorType::HTTPStatus(500),
+                "the prepend prefix is not valid",
+            )
+        })?;
+        let base = base.trim_end_matches('/');
+        if !(normalized == base || normalized.starts_with(&format!("{base}/"))) {
+            return Err(Error::explain(
+                ErrorType::HTTPStatus(500),
+                "the rewritten path escapes the prepended prefix",
+            ));
+        }
+    }
+    let query = req
+        .uri
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    let uri = format!("{candidate}{query}").parse().map_err(|_| {
+        Error::explain(
+            ErrorType::HTTPStatus(500),
+            "the rewritten path is not valid",
+        )
+    })?;
+    req.set_uri(uri);
     Ok(())
 }
 
@@ -61,6 +141,8 @@ mod tests {
                 },
             ],
             host: Some("upstream.internal".into()),
+
+            ..RewriteRoute::default()
         };
         let mut req = request();
         apply(&mut req, &rewrite).unwrap();

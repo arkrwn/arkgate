@@ -381,6 +381,22 @@ impl Compiler<'_> {
         name.to_ascii_lowercase()
     }
 
+    fn path_prefix(&mut self, value: &str, location: &str) -> String {
+        if !value.starts_with('/') {
+            self.error(location, "a path prefix must start with `/`");
+        }
+        if value.len() > 1024 {
+            self.error(location, "a path prefix is at most 1024 bytes");
+        }
+        if value.chars().any(char::is_control) {
+            self.error(location, "a path prefix has no control characters");
+        }
+        if value.split('/').any(|segment| segment == "..") {
+            self.error(location, "a path prefix has no `..` segment");
+        }
+        value.to_owned()
+    }
+
     fn methods(&mut self, values: &[String], location: &str) -> Vec<String> {
         values
             .iter()
@@ -676,6 +692,14 @@ impl Compiler<'_> {
                 ir::RewriteRoute {
                     request_headers: headers,
                     host,
+                    strip_prefix: r
+                        .strip_prefix
+                        .as_ref()
+                        .map(|prefix| self.path_prefix(prefix, &field)),
+                    prepend_prefix: r
+                        .prepend_prefix
+                        .as_ref()
+                        .map(|prefix| self.path_prefix(prefix, &field)),
                 }
             }),
         }

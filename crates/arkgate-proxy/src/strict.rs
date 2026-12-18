@@ -129,6 +129,19 @@ pub fn validate(req: &RequestHeader, raw: &[u8]) -> Option<Target> {
     })
 }
 
+/// The path checks of a client request, for a path produced by a rewrite.
+/// Returns the normalized path, or `None` when the path is malformed.
+pub fn rewritten_path(raw: &str) -> Option<String> {
+    if !raw.starts_with('/') || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let normalized = normalize::path(raw).ok()?;
+    if normalized.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

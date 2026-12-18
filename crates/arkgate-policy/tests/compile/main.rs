@@ -837,6 +837,8 @@ fn rewrite_rejections_are_reported() {
             Rewrite {
                 request_headers: vec![header("Host", Some("x"), false)],
                 host: None,
+
+                ..Rewrite::default()
             },
             "cannot be rewritten",
         ),
@@ -847,6 +849,8 @@ fn rewrite_rejections_are_reported() {
                     header("x-a", Some("2"), false),
                 ],
                 host: None,
+
+                ..Rewrite::default()
             },
             "appears more than once",
         ),
@@ -854,6 +858,8 @@ fn rewrite_rejections_are_reported() {
             Rewrite {
                 request_headers: vec![header("X-A", Some("1"), true)],
                 host: None,
+
+                ..Rewrite::default()
             },
             "exactly one",
         ),
@@ -861,6 +867,8 @@ fn rewrite_rejections_are_reported() {
             Rewrite {
                 request_headers: vec![header("X-A", None, false)],
                 host: None,
+
+                ..Rewrite::default()
             },
             "exactly one",
         ),
@@ -868,6 +876,8 @@ fn rewrite_rejections_are_reported() {
             Rewrite {
                 request_headers: vec![header("X-A", Some(&value(1025)), false)],
                 host: None,
+
+                ..Rewrite::default()
             },
             "1024",
         ),
@@ -875,6 +885,8 @@ fn rewrite_rejections_are_reported() {
             Rewrite {
                 request_headers: vec![header("X-A", Some("a\nb"), false)],
                 host: None,
+
+                ..Rewrite::default()
             },
             "control",
         ),
@@ -884,6 +896,8 @@ fn rewrite_rejections_are_reported() {
                     .map(|i| header(&format!("X-{i}"), Some("v"), false))
                     .collect(),
                 host: None,
+
+                ..Rewrite::default()
             },
             "at most 16",
         ),
@@ -893,6 +907,8 @@ fn rewrite_rejections_are_reported() {
                     .map(|i| header(&format!("X-{i}"), Some(&value(1024)), false))
                     .collect(),
                 host: None,
+
+                ..Rewrite::default()
             },
             "8 KiB",
         ),
@@ -900,6 +916,8 @@ fn rewrite_rejections_are_reported() {
             Rewrite {
                 request_headers: Vec::new(),
                 host: Some("bad host".into()),
+
+                ..Rewrite::default()
             },
             "invalid host",
         ),
@@ -907,6 +925,8 @@ fn rewrite_rejections_are_reported() {
             Rewrite {
                 request_headers: vec![header("X-Forwarded-For", Some("1.2.3.4"), false)],
                 host: None,
+
+                ..Rewrite::default()
             },
             "cannot be rewritten",
         ),
@@ -978,4 +998,30 @@ route "web" {
         }
         assert!(!problems(&bad).is_empty());
     }
+}
+
+#[test]
+fn path_rewrite_rejections_are_reported() {
+    let long = format!("/{}", "a".repeat(1024));
+    for prefix in [
+        "api".to_string(),
+        "/a/../b".to_string(),
+        "/a\nb".to_string(),
+        long,
+    ] {
+        let mut p = policy();
+        p.routes[0].rewrite = Some(Rewrite {
+            strip_prefix: Some(prefix.clone()),
+            prepend_prefix: None,
+            ..Rewrite::default()
+        });
+        assert_problem(&p, "routes[search].rewrite", "path prefix");
+    }
+    let mut p = policy();
+    p.routes[0].rewrite = Some(Rewrite {
+        strip_prefix: Some("/api".into()),
+        prepend_prefix: Some("/v2".into()),
+        ..Rewrite::default()
+    });
+    assert!(problems(&p).is_empty(), "{:?}", problems(&p));
 }
