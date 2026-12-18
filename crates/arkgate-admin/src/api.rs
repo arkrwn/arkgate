@@ -3,7 +3,7 @@
 
 use crate::{
     Result,
-    accounts::{Accounts, Role},
+    accounts::{Accounts, MAX_PASSWORD, MIN_PASSWORD, Role},
     config::Config,
     fleet::Fleet,
     history::{History, Query},
@@ -99,6 +99,13 @@ struct SignIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct NewPassword {
+    current: String,
+    new: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Check {
     text: String,
 }
@@ -135,6 +142,9 @@ pub struct Api {
 struct Caller<'a> {
     name: String,
     roles: Vec<Role>,
+    /// The credential of a local account. An account of the sign-in provider
+    /// has none.
+    credential: Option<String>,
     peer: IpAddr,
     token: &'a str,
     csrf: String,
@@ -230,8 +240,26 @@ impl Api {
         match (request.method.as_str(), parts.as_slice()) {
             ("GET", ["session"]) => Ok(Reply::new(
                 200,
-                json!({"name":caller.name,"roles":caller.roles,"csrf":caller.csrf}),
+                json!({"name":caller.name,"roles":caller.roles,"csrf":caller.csrf,
+                    "local":caller.credential.is_some()}),
             )),
+            ("GET", ["sessions"]) => {
+                let credential = caller.credential.as_deref().unwrap_or("");
+                let open = self
+                    .sessions
+                    .of(&caller.name, credential, caller.token, now());
+                Ok(Reply::new(200, json!({ "sessions": open })))
+            }
+            ("DELETE", ["sessions", session]) => {
+                if !self.sessions.end_one(&caller.name, session) {
+                    return Err(Reply::error(404, "Not found."));
+                }
+                let name = &caller.name;
+                let logged = self.journal.write(name, Some(peer), "session-end", "", "");
+                logged.map_err(failed)?;
+                Ok(Reply::new(200, json!({})))
+            }
+            ("POST", ["password"]) => self.change_password(request, &caller),
             ("DELETE", ["session"]) => {
                 self.sessions.end(caller.token);
                 let name = &caller.name;
@@ -358,7 +386,9 @@ impl Api {
         };
         self.journal
             .write(&name, Some(peer), "sign-in", "", &detail)?;
-        let session = self.sessions.create(&name, "", Some(roles), now())?;
+        let session = self
+            .sessions
+            .create(&name, "", Some(roles), Some(peer), now())?;
         Ok(cookie(&session.token, 1800))
     }
 
@@ -373,6 +403,7 @@ impl Api {
         let session = session.ok_or_else(refused)?;
         // Read every time, so that a removed account or a changed role or
         // password counts from the next request on.
+        let local = session.roles.is_none();
         let roles = match session.roles {
             Some(roles) => roles,
             None => {
@@ -387,10 +418,53 @@ impl Api {
         Ok(Caller {
             name: session.name,
             roles,
+            credential: local.then_some(session.credential),
             peer,
             token,
             csrf: session.csrf,
         })
+    }
+
+    /// A person replaces their own password. It takes the current one, so a
+    /// session that somebody else got hold of is not enough.
+    fn change_password(&self, request: &Request, caller: &Caller) -> Answer {
+        let NewPassword { current, new } = body(request)?;
+        if caller.credential.is_none() {
+            let message = "The sign-in provider manages the password of this account.";
+            return Err(Reply::error(409, message));
+        }
+        if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&new.len()) {
+            let message = format!("A password has {MIN_PASSWORD} to {MAX_PASSWORD} bytes.");
+            return Err(Reply::error(422, &message));
+        }
+        if new == current {
+            let message = "The new password is the same as the current one.";
+            return Err(Reply::error(422, message));
+        }
+        let (name, peer) = (caller.name.as_str(), caller.peer);
+        // Guessing the current password here is as slow as at the sign-in.
+        let wait = self.attempts.wait(name, peer, now());
+        if wait > 0 {
+            let message = format!("Too many attempts. Try again in {wait} seconds.");
+            return Err(Reply::error(429, &message));
+        }
+        let busy = self.sign_ins.fetch_add(1, Ordering::Relaxed) >= MAX_SIGN_INS;
+        let checked = (!busy).then(|| self.accounts.verify(name, &current));
+        self.sign_ins.fetch_sub(1, Ordering::Relaxed);
+        let Some(checked) = checked else {
+            return Err(Reply::error(503, "Busy. Try again in a moment."));
+        };
+        let write = |action| self.journal.write(name, Some(peer), action, "", "");
+        if checked.map_err(failed)?.is_none() {
+            self.attempts.failed(name, peer, now());
+            write("password-change-failed").map_err(failed)?;
+            return Err(Reply::error(403, "The current password is wrong."));
+        }
+        let account = self.accounts.change_password(name, &new);
+        let account = account.map_err(failed)?;
+        self.sessions.renew(caller.token, &account.credential);
+        write("password-change").map_err(failed)?;
+        Ok(Reply::new(200, json!({})))
     }
 
     fn sign_in(&self, request: &Request, peer: IpAddr) -> Answer {
@@ -430,10 +504,11 @@ impl Api {
         self.attempts.succeeded(&name, peer);
         let logged = self.journal.write(&name, Some(peer), "sign-in", "", "");
         logged.map_err(failed)?;
-        let started = self.sessions.start(&account, now()).map_err(failed)?;
+        let started = self.sessions.start(&account, Some(peer), now());
+        let started = started.map_err(failed)?;
         let mut reply = Reply::new(
             200,
-            json!({"name":account.name,"roles":account.roles,"csrf":started.csrf}),
+            json!({"name":account.name,"roles":account.roles,"csrf":started.csrf,"local":true}),
         );
         reply.cookie = Some(cookie(&started.token, 12 * 60 * 60));
         Ok(reply)
@@ -530,9 +605,12 @@ mod tests {
         }
     }
 
-    const ENDPOINTS: [(&str, &str); 16] = [
+    const ENDPOINTS: [(&str, &str); 19] = [
         ("GET", "session"),
         ("DELETE", "session"),
+        ("GET", "sessions"),
+        ("DELETE", "sessions/0123456789abcdef"),
+        ("POST", "password"),
         ("GET", "overview"),
         ("GET", "events"),
         ("POST", "analytics"),
@@ -790,6 +868,60 @@ mod tests {
         assert_eq!(attempt("ben", PASSWORD), 200);
         let log = fs::read_to_string(admin.dir.path().join("admin/audit.jsonl")).unwrap();
         assert!(log.contains("sign-in-failed") && !log.contains("SYNTHETIC_SECRET"));
+    }
+
+    #[test]
+    fn a_person_changes_their_password_and_ends_their_sessions() {
+        let admin = admin();
+        let (here, there, ben) = (
+            admin.sign_in("ada"),
+            admin.sign_in("ada"),
+            admin.sign_in("ben"),
+        );
+        let list = |who: &Person| admin.send(who, "GET", "sessions", json!({})).body;
+        let open = list(&here);
+        let open = open["sessions"].as_array().unwrap();
+        assert_eq!(open.len(), 2);
+        assert_eq!(open.iter().filter(|s| s["current"] == true).count(), 1);
+        // Nobody ends the session of somebody else.
+        let other = open.iter().find(|s| s["current"] == false).unwrap();
+        let path = format!("sessions/{}", other["id"].as_str().unwrap());
+        assert_eq!(admin.send(&ben, "DELETE", &path, json!({})).status, 404);
+        assert_eq!(admin.send(&here, "DELETE", &path, json!({})).status, 200);
+        assert_eq!(admin.send(&there, "GET", "session", json!({})).status, 401);
+        // The password needs the current one and ends every other session.
+        let there = admin.sign_in("ada");
+        let new = "another-synthetic-2";
+        let change = |current: &str, new: &str| {
+            let body = json!({"current": current, "new": new});
+            admin.send(&here, "POST", "password", body).status
+        };
+        assert_eq!(change("wrong-password-12", new), 403);
+        assert_eq!(change(PASSWORD, "short"), 422);
+        assert_eq!(change(PASSWORD, PASSWORD), 422);
+        assert_eq!(change(PASSWORD, new), 200);
+        assert_eq!(admin.send(&here, "GET", "session", json!({})).status, 200);
+        assert_eq!(admin.send(&there, "GET", "session", json!({})).status, 401);
+        let old = json!({"name": "ada", "password": PASSWORD});
+        assert_eq!(
+            admin.api.handle(&request("POST", "session", old)).status,
+            401
+        );
+        let fresh = json!({"name": "ada", "password": new});
+        assert_eq!(
+            admin.api.handle(&request("POST", "session", fresh)).status,
+            200
+        );
+        // Roles stay, and the log has the actions without any password.
+        assert_eq!(
+            admin.send(&here, "GET", "session", json!({})).body["roles"],
+            json!(["editor", "approver"])
+        );
+        let log = fs::read_to_string(admin.dir.path().join("admin/audit.jsonl")).unwrap();
+        for action in ["session-end", "password-change-failed", "password-change"] {
+            assert!(log.contains(&format!("\"{action}\"")), "{action}");
+        }
+        assert!(!log.contains(new) && !log.contains("wrong-password-12"));
     }
 
     #[test]

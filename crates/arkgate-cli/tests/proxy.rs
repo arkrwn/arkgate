@@ -7,7 +7,7 @@ use std::{
     process::{Child, Command},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -68,8 +68,26 @@ route "api" {
 }
 "#;
 
+/// A listener on a port that nothing else takes while a test starts a proxy.
+///
+/// A test picks ports, releases them and starts a proxy on them. A port that
+/// the system chose could go to the next test in between, or to a connection
+/// that somebody opens: the tests open thousands, and each one takes a port
+/// of the same range for its own end. The proxy then cannot start, or a test
+/// talks to the proxy of another one. So the ports come from below that
+/// range, each one only once, starting at a place of this process.
 fn bind() -> TcpListener {
-    TcpListener::bind("127.0.0.1:0").unwrap()
+    const FIRST: u16 = 20_000;
+    const COUNT: u16 = 12_000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let own = (std::process::id() % u32::from(COUNT / 100)) as u16 * 100;
+    loop {
+        let port = FIRST + (own + NEXT.fetch_add(1, Ordering::Relaxed)) % COUNT;
+        // Taken by another program: the next one.
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            return listener;
+        }
+    }
 }
 fn eventually(mut ok: impl FnMut() -> bool) {
     let start = Instant::now();
@@ -105,23 +123,27 @@ impl Mock {
             task: None,
         };
         mock.task = Some(thread::spawn(move || {
+            // A proxy that gives up a request closes its connection. That
+            // ends this request and never the mock.
             for conn in listener.incoming() {
-                let mut socket = conn.unwrap();
                 if done.load(Ordering::Relaxed) {
                     break;
                 }
+                let Ok(mut socket) = conn else { continue };
                 socket.set_read_timeout(Some(LIMIT)).unwrap();
                 let mut reader = BufReader::new(&socket);
                 let mut raw = String::new();
                 loop {
-                    if reader.read_line(&mut raw).unwrap() == 0 {
-                        break;
-                    }
-                    if raw.ends_with("\r\n\r\n") {
-                        break;
+                    match reader.read_line(&mut raw) {
+                        Ok(count) if count > 0 && !raw.ends_with("\r\n\r\n") => {}
+                        Ok(_) => break,
+                        Err(_) => {
+                            raw.clear();
+                            break;
+                        }
                     }
                 }
-                if raw.is_empty() {
+                if !raw.ends_with("\r\n\r\n") {
                     continue;
                 }
                 let length = raw
@@ -130,11 +152,16 @@ impl Mock {
                     .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
                     .map_or(0, |(_, v)| v.trim().parse::<usize>().unwrap());
                 let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
                 raw.push_str(std::str::from_utf8(&body).unwrap());
                 thread::sleep(delay);
                 seen.lock().unwrap().push(raw);
-                write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\nSet-Cookie: {MARK}\r\n\r\nok").unwrap();
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\nSet-Cookie: {MARK}\r\n\r\nok"
+                );
             }
         }));
         mock
@@ -179,7 +206,7 @@ fn start(base: &Path, metrics: SocketAddr) -> Process {
             "{}",
             fs::read_to_string(base.join("err")).unwrap()
         );
-        TcpStream::connect(metrics).is_ok()
+        answers(metrics)
     });
     p
 }
@@ -208,6 +235,36 @@ fn status(resp: &str) -> u16 {
         .parse()
         .unwrap()
 }
+/// Whether a listener answers one request and closes.
+fn served(addr: SocketAddr) -> bool {
+    answer(addr).is_some_and(|response| response.starts_with("HTTP/1.1 200"))
+}
+
+/// Whether a listener answers a request at all. A proxy that only accepts
+/// connections does not serve them yet.
+fn answers(addr: SocketAddr) -> bool {
+    answer(addr).is_some_and(|response| response.starts_with("HTTP/1.1 "))
+}
+
+fn answer(addr: SocketAddr) -> Option<String> {
+    let mut socket = TcpStream::connect(addr).ok()?;
+    // A connection that the limit refused is closed already.
+    socket.set_read_timeout(Some(LIMIT)).ok()?;
+    let request = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+    let mut response = String::new();
+    socket.write_all(request).ok()?;
+    socket.read_to_string(&mut response).ok()?;
+    Some(response)
+}
+
+/// The connections that the proxy serves on a listener at this moment.
+fn open(metrics: SocketAddr, listener: SocketAddr) -> Option<i64> {
+    let name = format!("arkgate_downstream_connections{{listener=\"{listener}\"}} ");
+    let text = scrape(metrics);
+    let line = text.lines().find_map(|line| line.strip_prefix(&name))?;
+    line.trim().parse().ok()
+}
+
 fn scrape(addr: SocketAddr) -> String {
     local(addr, "/metrics")
 }
@@ -468,7 +525,13 @@ upstream name="app" address="{}"
     .unwrap();
     drop(sockets);
     let process = start(root, metrics);
-    eventually(|| TcpStream::connect(plain).is_ok() && TcpStream::connect(limited).is_ok());
+    eventually(|| TcpStream::connect(plain).is_ok());
+    // A connection that is only opened and dropped would take the one slot
+    // of the limited listener for a moment, at a time that nobody knows. So
+    // the listener is tried with a whole request, and the test starts when
+    // the proxy says that the slot is free again.
+    eventually(|| served(limited));
+    eventually(|| open(metrics, limited) == Some(0));
     Deadlines {
         _base: base,
         _app: app,
@@ -569,7 +632,7 @@ fn pipelining_and_expect_continue_still_work() {
 fn the_connection_limit_refuses_and_an_idle_connection_closes_on_sigterm() {
     let mut d = deadlines();
     let first = TcpStream::connect(d.limited).unwrap();
-    eventually(|| scrape(d.metrics).contains("arkgate_downstream_connections{listener="));
+    eventually(|| open(d.metrics, d.limited) == Some(1));
     // The first connection waits for its head and holds the only slot.
     let mut second = TcpStream::connect(d.limited).unwrap();
     second
@@ -647,20 +710,23 @@ impl Upgrade {
                 if flag.load(Ordering::Relaxed) {
                     break;
                 }
-                let mut socket = conn.unwrap();
+                let Ok(mut socket) = conn else { continue };
                 socket.set_read_timeout(Some(LIMIT)).unwrap();
                 let mut reader = BufReader::new(socket.try_clone().unwrap());
                 let mut raw = String::new();
-                loop {
-                    if reader.read_line(&mut raw).unwrap() == 0 || raw.ends_with("\r\n\r\n") {
+                while !raw.ends_with("\r\n\r\n") {
+                    if !reader.read_line(&mut raw).is_ok_and(|count| count > 0) {
                         break;
                     }
                 }
-                socket
-                    .write_all(
-                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
-                    )
-                    .unwrap();
+                // Pingora 0.9.1 ends an upgraded request when the 101 is there
+                // before it handled the end of the empty request body. A real
+                // server needs longer than that to answer, and so does this one.
+                thread::sleep(Duration::from_millis(100));
+                let switch = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                if !raw.ends_with("\r\n\r\n") || socket.write_all(switch).is_err() {
+                    continue;
+                }
                 let mut buffer = [0u8; 64];
                 loop {
                     match reader.read(&mut buffer) {
@@ -755,6 +821,29 @@ fn one_response(reader: &mut BufReader<TcpStream>) {
     }
     let mut body = [0u8; 2];
     reader.read_exact(&mut body).unwrap();
+}
+
+#[test]
+fn a_slow_head_of_a_later_request_is_cut() {
+    let d = deadlines();
+    let mut socket = TcpStream::connect(d.plain).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    let mut reader = BufReader::new(socket.try_clone().unwrap());
+    socket
+        .write_all(b"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .unwrap();
+    one_response(&mut reader);
+    // The second request of the connection never completes its head.
+    socket.write_all(b"GET /b HTTP/1.1\r\nHost: exa").unwrap();
+    let started = Instant::now();
+    let mut rest = String::new();
+    let _ = reader.read_to_string(&mut rest);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the slow head stayed open for {:?}",
+        started.elapsed()
+    );
+    assert!(rest.starts_with("HTTP/1.1 408"), "{rest:?}");
 }
 
 #[test]

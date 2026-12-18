@@ -7,6 +7,7 @@ use crate::{
     random_hex,
 };
 use openssl::{memcmp, sha::sha256};
+use serde::Serialize;
 use std::{collections::HashMap, net::IpAddr, sync::Mutex};
 
 /// A session ends after this many seconds without a request.
@@ -20,8 +21,23 @@ struct Session {
     credential: String,
     roles: Option<Vec<Role>>,
     csrf: String,
+    /// Where the person signed in from.
+    peer: Option<IpAddr>,
     created: u64,
     seen: u64,
+}
+
+/// A session as its owner sees it.
+#[derive(Debug, Serialize)]
+pub struct Open {
+    /// The start of the hash of the token. Enough to name a session, and
+    /// useless for anything else.
+    pub id: String,
+    pub peer: Option<IpAddr>,
+    pub created: u64,
+    pub seen: u64,
+    /// The session that asked.
+    pub current: bool,
 }
 
 impl Session {
@@ -50,8 +66,8 @@ pub struct Current {
 }
 
 impl Sessions {
-    pub fn start(&self, account: &Account, now: u64) -> Result<Started> {
-        self.create(&account.name, &account.credential, None, now)
+    pub fn start(&self, account: &Account, peer: Option<IpAddr>, now: u64) -> Result<Started> {
+        self.create(&account.name, &account.credential, None, peer, now)
     }
 
     pub(crate) fn create(
@@ -59,6 +75,7 @@ impl Sessions {
         name: &str,
         credential: &str,
         roles: Option<Vec<Role>>,
+        peer: Option<IpAddr>,
         now: u64,
     ) -> Result<Started> {
         let (token, csrf) = (random_hex(32)?, random_hex(32)?);
@@ -74,6 +91,7 @@ impl Sessions {
                 roles,
                 credential: credential.into(),
                 csrf: csrf.clone(),
+                peer,
                 created: now,
                 seen: now,
             },
@@ -103,6 +121,52 @@ impl Sessions {
     pub fn end(&self, token: &str) {
         if let Ok(mut entries) = self.entries.lock() {
             entries.remove(&sha256(token.as_bytes()));
+        }
+    }
+
+    /// The live sessions of one account, newest first. `token` is the one
+    /// that asks.
+    pub fn of(&self, name: &str, credential: &str, token: &str, now: u64) -> Vec<Open> {
+        let Ok(entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        let mine = sha256(token.as_bytes());
+        let own = |(_, s): &(&[u8; 32], &Session)| {
+            s.name == name && s.credential == credential && s.alive(now)
+        };
+        let mut open: Vec<Open> = entries
+            .iter()
+            .filter(own)
+            .map(|(key, session)| Open {
+                id: crate::hex(&key[..8]),
+                peer: session.peer,
+                created: session.created,
+                seen: session.seen,
+                current: *key == mine,
+            })
+            .collect();
+        open.sort_by_key(|session| std::cmp::Reverse(session.created));
+        open
+    }
+
+    /// Ends one session of an account by the name that `of` gave it.
+    pub fn end_one(&self, name: &str, id: &str) -> bool {
+        let Ok(mut entries) = self.entries.lock() else {
+            return false;
+        };
+        let found = entries
+            .iter()
+            .find(|(key, s)| s.name == name && same(&crate::hex(&key[..8]), id))
+            .map(|(key, _)| *key);
+        found.is_some_and(|key| entries.remove(&key).is_some())
+    }
+
+    /// Keeps one session over a change of the password, which ends the others.
+    pub fn renew(&self, token: &str, credential: &str) {
+        if let Ok(mut entries) = self.entries.lock()
+            && let Some(session) = entries.get_mut(&sha256(token.as_bytes()))
+        {
+            session.credential = credential.into();
         }
     }
 }
@@ -176,7 +240,7 @@ mod tests {
         accounts.set("ada", &[], "synthetic-password-1").unwrap();
         let account = accounts.find("ada").unwrap().unwrap();
         let sessions = Sessions::default();
-        let started = sessions.start(&account, 1000).unwrap();
+        let started = sessions.start(&account, None, 1000).unwrap();
         assert_eq!(
             sessions.find(&started.token, 1001, true).unwrap().name,
             "ada"
@@ -199,16 +263,31 @@ mod tests {
                 .find(&started.token, 1000 + LIFETIME, true)
                 .is_none()
         );
-        let second = sessions.start(&account, 1000).unwrap();
+        let second = sessions.start(&account, None, 1000).unwrap();
         sessions.end(&second.token);
         assert!(sessions.find(&second.token, 1001, true).is_none());
+        // Its owner sees a session and can end it, nobody else can.
+        let third = sessions.start(&account, None, 200_000).unwrap();
+        let fourth = sessions.start(&account, None, 200_001).unwrap();
+        let open = sessions.of("ada", &account.credential, &third.token, 200_002);
+        assert_eq!(open.len(), 2);
+        assert!(open[1].current && !open[0].current);
+        assert!(
+            sessions
+                .of("ben", &account.credential, "", 200_002)
+                .is_empty()
+        );
+        assert!(!sessions.end_one("ben", &open[0].id));
+        assert!(sessions.end_one("ada", &open[0].id));
+        assert!(sessions.find(&fourth.token, 200_002, true).is_none());
+        assert!(sessions.find(&third.token, 200_002, true).is_some());
     }
 
     #[test]
     fn oidc_activity_cannot_extend_the_role_grant() {
         let sessions = Sessions::default();
         let s = sessions
-            .create("oidc:test", "", Some(vec![Role::Editor]), 10)
+            .create("oidc:test", "", Some(vec![Role::Editor]), None, 10)
             .unwrap();
         assert!(sessions.find(&s.token, 10 + IDLE - 1, true).is_some());
         assert!(sessions.find(&s.token, 10 + IDLE, true).is_none());
