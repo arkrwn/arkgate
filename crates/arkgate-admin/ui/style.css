@@ -282,6 +282,9 @@ input:focus-visible, select:focus-visible { outline-offset: 0; box-shadow: 0 0 0
 .presets button { min-height: 34px; padding: 0 0.6rem; justify-content: flex-start; box-shadow: none; background: none; border-color: transparent; }
 .presets button:hover { background: var(--sunken); transform: none; }
 .presets button[aria-pressed="true"] { background: var(--sunken); border-color: var(--line); }
+.known { display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: 0.4rem; }
+.offer { min-height: 28px; max-width: 100%; padding: 0 0.6rem; border-radius: 99px; box-shadow: none; font: 0.82rem var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
+.sheet textarea { min-height: 4.5rem; resize: vertical; font: 0.9rem/1.5 var(--mono); }
 .legend-text { display: block; margin-bottom: 0.3rem; font-weight: 560; }
 .inline { display: flex; gap: 0.5rem; }
 .inline input { width: 5rem; }
@@ -292,12 +295,12 @@ input:focus-visible, select:focus-visible { outline-offset: 0; box-shadow: 0 0 0
 .now .icon, .period .icon, .add-filter .icon { width: 17px; height: 17px; }
 .loading .now .icon { animation: spin 0.8s linear infinite; }
 .pill { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 99px; background: var(--glass-strong); box-shadow: var(--low); }
-.pill button { min-height: 34px; border: 0; background: none; box-shadow: none; transform: none; }
+.pill > button, .pill > .popover > button { min-height: 34px; border: 0; background: none; box-shadow: none; transform: none; }
 .pill .popover > button { padding: 0 0.2rem 0 0.9rem; max-width: min(60vw, 34rem); font-weight: 500; }
 .pill .popover > button > span { overflow: hidden; text-overflow: ellipsis; }
-.pill i { font-style: normal; color: var(--soft); }
+.pill > .popover > button i { font-style: normal; color: var(--soft); }
 .pill > .quiet { width: 32px; border-radius: 50%; }
-.pill .icon { width: 14px; height: 14px; }
+.pill > button .icon { width: 14px; height: 14px; }
 .filters-on { position: relative; z-index: 5; }
 .basis { text-align: center; font-size: 0.9rem; }
 .title.row { justify-content: space-between; }
