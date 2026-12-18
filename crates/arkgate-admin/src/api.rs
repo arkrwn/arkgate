@@ -628,8 +628,17 @@ mod tests {
             "proposals/1/reject",
             "tokens",
             "session",
+            "password",
         ] {
             assert_eq!(use_key(&a.api, writer, "POST", path, json!({})), 403);
+        }
+        for (method, path) in [
+            ("GET", "sessions"),
+            ("DELETE", "sessions/id"),
+            ("GET", "tokens"),
+            ("DELETE", "tokens/id"),
+        ] {
+            assert_eq!(use_key(&a.api, writer, method, path, json!({})), 403);
         }
         let list = a.send(&ada, "GET", "tokens", json!({})).body;
         assert_eq!(list["tokens"].as_array().unwrap().len(), 2);

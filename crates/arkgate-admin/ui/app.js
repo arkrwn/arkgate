@@ -185,6 +185,7 @@ const PAGES = [
   ["events", "Events", "Monitor"],
   ["policy", "Policy", "Protect"],
   ["changes", "Changes", "Protect"],
+  ["tokens", "Access tokens", "Protect"],
   ["audit", "Audit log", "Protect"],
 ];
 

@@ -173,7 +173,9 @@ impl Api {
                 .map_err(failed)
         };
         let reply = if req.method == "GET" {
-            let tokens:Vec<_>=next.iter().filter(|t|mine(t)).map(|t| json!({"id":t.id,"name":t.grant.name,"scope":t.grant.scope,"expires":t.grant.expires})).collect();
+            let tokens: Vec<_> = next.iter().filter(|t| mine(t)).map(|t| {
+                json!({"id":t.id, "name":t.grant.name, "scope":t.grant.scope, "expires":t.grant.expires})
+            }).collect();
             return Ok(Reply::new(200, json!({"tokens":tokens})));
         } else if let Some(id) = id {
             let at = next
@@ -234,7 +236,11 @@ pub fn fuzz(data: &[u8]) {
 
 #[test]
 fn limit_resets_after_one_minute() {
-    let mut t:Token=serde_json::from_value(json!({"id":"a","hash":"","owner":"a","credential":"","grant":{"name":"report","expires":1}})).unwrap();
+    let mut t: Token = serde_json::from_value(json!({
+        "id":"a", "hash":"", "owner":"a", "credential":"",
+        "grant":{"name":"report", "expires":1}
+    }))
+    .unwrap();
     let at = Instant::now();
     for _ in 0..60 {
         assert!(t.admit(at));

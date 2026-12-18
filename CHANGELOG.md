@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Local accounts can issue and revoke scoped [access tokens](docs/admin.md#access-tokens) for the admin API
+
 <<<<<<< HEAD
 - The web UI has an analytics page that counts every request by decision, protection, path, client, host, header and more. It covers any period up to `history-days`, 31 by default, with filters that include or exclude values, and refreshes by itself. The admin role stores the requests for it, see [ADR 0031](docs/adr/0031-request-history-of-the-admin-role.md)
 - Events also show requests that were allowed. They have the same periods and filters as the analytics, and the details say in words what happened, what each reason means and what each rule looks for
