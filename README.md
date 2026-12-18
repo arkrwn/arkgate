@@ -377,14 +377,13 @@ It contains no code of Coraza or KrakenD.
 
 ## Features
 
-State of version 0.1.0-rc.3.
+State of version 0.1.0-rc.3 plus unreleased features on this branch.
 
 - **Ready:** built, documented and meant for use
 - **Tested:** automated tests run it through a real process or container.
   "Unit tests" means that only its code is tested
 - **Experimental:** off by default and can still change or go away, see the
-  [rules](docs/release.md#experimental-features). Nothing in this version is
-  experimental. The gateway features will start there
+  [rules](docs/release.md#experimental-features)
 - **Upcoming:** planned, not built
 
 No production traffic has run through any of it yet.
@@ -393,6 +392,7 @@ No production traffic has run through any of it yet.
 | --- | --- | --- | --- | --- | --- |
 | **Traffic** | | | | | |
 | Listener modes | `waf` in front of one upstream, `waf+gateway` and `gateway` that route by path, method or host | Yes | Yes | | |
+| [Route CORS](docs/config-kdl.md#experimental-cors) | Local preflight and browser response headers on gateway listeners, off by default | | Yes | Yes | |
 | Strict HTTP validation | Refuses requests that two servers could read differently | Yes | Yes | | |
 | Mutual TLS and trusted ingress | Client certificates, and the client address only from peers you trust | Yes | Yes | | |
 | WebSocket | Inspects the handshake. Messages after it pass without inspection | Yes | Unit tests | | |
@@ -415,6 +415,10 @@ No production traffic has run through any of it yet.
 | KDL, JSON and TOML | One policy model, the same hash in every format, with tests inside the policy | Yes | Yes | | |
 | Reload and recovery | Replaces a policy without a restart and starts from the last good one when the new one is broken | Yes | Yes | | |
 | Signed snapshots | Proxies accept only signed policies, from a shared directory or over HTTPS | Yes | Yes | | |
+| MCP server | [Read requests and propose policies](docs/admin.md#mcp) over HTTPS | Yes | Yes | | |
+| API page | [Read examples and send requests](docs/admin.md#openapi) in the web UI | Yes | Yes | | |
+| OpenAPI 3.1 | [Admin API description](docs/admin.md#openapi) with examples and errors | Yes | Yes | | |
+| Personal access tokens | [Read or propose changes](docs/admin.md#access-tokens) with expiry and a rate limit | Yes | Yes | | |
 | Web UI and admin API | Overview, analytics and events with a history of 31 days and filters, policy editor, versions and audit log, over TLS | Yes | Yes | | |
 | Roles and approval | Editor, approver and viewer. An enforcing change needs a second person | Yes | Yes | | |
 | OpenID Connect | Sign-in for the web UI with PKCE and roles from a claim | Yes | Yes | | |
@@ -423,7 +427,7 @@ No production traffic has run through any of it yet.
 | Helm chart | Proxy and admin role on Kubernetes | Yes | Yes | | |
 | Binaries and image | Linux on amd64 and arm64 with build provenance. The first one is the release candidate | Partly | Yes | | |
 | **Planned** | | | | | |
-| CORS, header and path rewrite | First of the [gateway features](https://github.com/arkrwn/arkgate/issues/175) | | | | Yes |
+| Header and path rewrite | Planned [gateway features](https://github.com/arkrwn/arkgate/issues/175) | | | | Yes |
 | HTTP/2 to clients | Needed for gRPC, see [#217](https://github.com/arkrwn/arkgate/issues/217) | | | | Yes |
 | Body transformation | Changes fields of requests and responses by declaration | | | | Yes |
 | Aggregation | One answer from several backends | | | | Yes |

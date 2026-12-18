@@ -1,6 +1,6 @@
 # 0039. Optional ClickHouse storage for analytics
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-18
 
 ## Context
@@ -45,9 +45,9 @@ response instead of requiring JSON.
 The background queue holds at most 10,000 events or 64 MiB, whichever is
 reached first. A slow or full ClickHouse causes retries with exponential
 backoff capped at 30 seconds. When the queue is full, the oldest events are
-dropped and `arkgate_clickhouse_dropped_total` increases. A restart can lose
-events that were only in memory. The metric counts drops while the process runs
-and is not a lifetime total after a restart. There is no unbounded disk spool
+dropped, and the overview of the admin API counts them in
+`clickhouse_dropped_total`. A restart can lose events that were only in memory.
+The count covers the time the process runs and is not a lifetime total. There is no unbounded disk spool
 in the first version.
 
 Analytics reads ClickHouse when it is available. If it is down, slow, or full,
@@ -84,17 +84,19 @@ CREATE TABLE arkgate_requests (
     replica LowCardinality(String),
     method LowCardinality(String),
     protocol LowCardinality(String),
-    host String,
-    path String,
-    user_agent String,
-    referer String,
-    origin String,
+    host Nullable(String),
+    path Nullable(String),
+    user_agent Nullable(String),
+    referer Nullable(String),
+    origin Nullable(String),
     headers Map(String, String),
-    country LowCardinality(String),
-    asn UInt32,
-    route LowCardinality(String),
+    country LowCardinality(Nullable(String)),
+    asn Nullable(UInt32),
+    route LowCardinality(Nullable(String)),
     peer String,
+    ingress Nullable(String),
     client String,
+    identity_discarded Bool,
     policy String,
     mode LowCardinality(String),
     decision LowCardinality(String),
@@ -113,6 +115,10 @@ ORDER BY (timestamp, replica, request_id)
 TTL timestamp + INTERVAL 31 DAY
 SETTINGS non_replicated_deduplication_window = 100;
 ```
+
+The columns follow the audit record of the proxy. A field that a request does
+not have is null, and no value is made up for it, since an empty text and a
+zero mean something else in Analytics.
 
 The TTL interval is generated from `history-days`, 31 by default and 366 at
 most. Changing `history-days` requires the operator to alter the table TTL and

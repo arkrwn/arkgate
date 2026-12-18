@@ -244,6 +244,22 @@ fn write_route(route: &Route) -> KdlNode {
             }),
         ),
     );
+    if let Some(c) = &route.cors {
+        let mut child = KdlNode::new("cors");
+        prop(&mut child, "credentials", KdlValue::Bool(c.credentials));
+        prop(&mut child, "max-age", KdlValue::Integer(c.max_age.into()));
+        for (key, values) in [
+            ("origins", &c.origins),
+            ("methods", &c.methods),
+            ("headers", &c.headers),
+            ("expose", &c.expose),
+        ] {
+            if !values.is_empty() {
+                push_child(&mut child, list(key, values));
+            }
+        }
+        push_child(&mut node, child);
+    }
     if let Some(body) = &route.body {
         push_child(&mut node, write_body(body));
     }
@@ -922,9 +938,14 @@ impl Reader<'_> {
         let id = self.string(entries.args[0])?;
         let (mut matcher, mut upstream, mut on_engine_error, mut body) = (None, None, None, None);
         let (mut rules, mut rate_limits) = (Vec::new(), Vec::new());
+        let mut cors = None;
         let mut crs = None;
         for child in self.children(node)? {
             match child.name().value() {
+                "cors" => {
+                    let value = self.cors(child)?;
+                    self.set_once(&mut cors, child, Box::new(value))?;
+                }
                 "crs" => {
                     let entries = self.entries(child, 0, 1, &["mode"])?;
                     let value = match entries.args.first() {
@@ -982,8 +1003,40 @@ impl Reader<'_> {
             body,
             rules,
             rate_limits,
+            cors,
             crs_off: matches!(crs, Some(None)),
             crs: crs.flatten(),
+        })
+    }
+
+    fn cors(&self, node: &KdlNode) -> Res<Cors> {
+        let entries = self.entries(node, 0, 0, &["credentials", "max-age"])?;
+        let (mut credentials, mut max_age) = (false, 0);
+        for (key, entry) in entries.props {
+            if key == "credentials" {
+                credentials = self.boolean(entry)?;
+            } else {
+                max_age = self.integer(entry)?;
+            }
+        }
+        let (mut origins, mut methods, mut headers, mut expose) = (None, None, None, None);
+        for child in self.children(node)? {
+            let slot = match child.name().value() {
+                "origins" => &mut origins,
+                "methods" => &mut methods,
+                "headers" => &mut headers,
+                "expose" => &mut expose,
+                _ => return self.unknown(child, "cors"),
+            };
+            self.set_once(slot, child, self.string_list(child)?)?;
+        }
+        Ok(Cors {
+            origins: self.require(origins, node, "origins")?,
+            methods: self.require(methods, node, "methods")?,
+            headers: headers.unwrap_or_default(),
+            expose: expose.unwrap_or_default(),
+            credentials,
+            max_age,
         })
     }
 

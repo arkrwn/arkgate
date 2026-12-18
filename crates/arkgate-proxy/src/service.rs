@@ -113,6 +113,7 @@ struct Context {
     audit: Option<AuditRecord>,
     authorized: Option<SocketAddr>,
     response: Option<Held>,
+    cors_route: Option<std::num::NonZeroUsize>,
     _open: Request,
 }
 
@@ -140,6 +141,7 @@ impl Proxy {
         addr: SocketAddr,
         settings: &arkgate_engine::ir::CrsRoute,
         engine: &arkgate_engine::Engine,
+        cors: Option<&arkgate_engine::ir::Cors>,
     ) -> Result<()> {
         use arkgate_engine::eval::{REASON_CRS_RESPONSE_INCOMPLETE, REASON_CRS_RESPONSE_SCORE};
         use arkgate_engine::{Mode, ir::BodyFailure};
@@ -171,6 +173,9 @@ impl Proxy {
             .iter()
             .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
             .collect();
+        if let Some(c) = cors {
+            crate::cors::decorate(c, &s.req_header().headers, &mut header)?;
+        }
         // A response to HEAD has no body and keeps the length it declares.
         let head = s.req_header().method == http::Method::HEAD;
         let declared = header.headers.get("content-length").cloned();
@@ -266,6 +271,7 @@ impl ProxyHttp for Proxy {
             audit: None,
             authorized: None,
             response: None,
+            cors_route: None,
             _open: self.open.enter(),
         }
     }
@@ -319,25 +325,38 @@ impl ProxyHttp for Proxy {
             && a.decision != "divert"
         {
             let policy = inspection.snapshot.engine.policy();
-            let route = policy
+            let Some((index, route)) = policy
                 .routes
                 .iter()
-                .find(|r| Some(&r.id) == a.route.as_ref());
-            let settings = route
-                .and_then(|r| r.crs.clone())
-                .filter(|settings| settings.inspect_responses);
-            if let Some(settings) = settings {
+                .enumerate()
+                .find(|(_, r)| Some(&r.id) == a.route.as_ref())
+            else {
+                return Ok(false);
+            };
+            // Retain only an index into this request's immutable snapshot.
+            let cors = route
+                .cors
+                .as_deref()
+                .filter(|_| mode != crate::ListenerMode::Waf);
+            if cors.is_some() {
+                ctx.cors_route = std::num::NonZeroUsize::new(index + 1);
+            }
+            if let Some(settings) = route
+                .crs
+                .as_ref()
+                .filter(|settings| settings.inspect_responses)
+            {
                 // With the whole request in hand the response is fetched here,
                 // so that a rejected response gets a status of its own. A
                 // request body that is still arriving goes through the proxy
                 // flow, where a rejected response can only be cut off.
                 if s.is_body_done() || s.is_body_empty() {
-                    let snapshot = inspection.snapshot.clone();
-                    self.fetch(s, a, peer, &settings, &snapshot.engine).await?;
+                    self.fetch(s, a, peer, settings, &inspection.snapshot.engine, cors)
+                        .await?;
                     return Ok(true);
                 }
                 ctx.response = Some(Held {
-                    settings,
+                    settings: settings.clone(),
                     status: 0,
                     headers: vec![],
                     body: vec![],
@@ -350,22 +369,29 @@ impl ProxyHttp for Proxy {
 
     async fn response_filter(
         &self,
-        _: &mut Session,
+        s: &mut Session,
         response: &mut ResponseHeader,
         ctx: &mut Context,
     ) -> Result<()> {
-        let Some(held) = ctx.response.as_mut() else {
-            return Ok(());
-        };
-        held.status = response.status.as_u16();
-        held.headers = response
-            .headers
-            .iter()
-            .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
-            .collect();
-        // The body may end early, so its length cannot be promised.
-        response.remove_header("content-length");
-        response.insert_header("transfer-encoding", "chunked")?;
+        if let Some(held) = ctx.response.as_mut() {
+            held.status = response.status.as_u16();
+            held.headers = response
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
+                .collect();
+            // The body may end early, so its length cannot be promised.
+            response.remove_header("content-length");
+            response.insert_header("transfer-encoding", "chunked")?;
+        }
+        if let Some(index) = ctx.cors_route
+            && let Some(inspection) = &ctx.inspection
+            && let Some(c) = inspection.snapshot.engine.policy().routes[index.get() - 1]
+                .cors
+                .as_deref()
+        {
+            crate::cors::decorate(c, &s.req_header().headers, response)?;
+        }
         Ok(())
     }
 
@@ -591,6 +617,16 @@ pub fn serve(config: Config) -> Startup<()> {
     let keys = Arc::new(crate::auth::Keys::load(&cfg.jwt)?);
     let governor = Arc::new(crate::limits::Governor::new(cfg.replicas.unwrap_or(1)));
     let connector = Arc::new(pingora::connectors::http::Connector::new(None));
+    let waf = cfg
+        .listeners
+        .iter()
+        .any(|l| l.mode == crate::ListenerMode::Waf);
+    let warn_cors = move |p: &arkgate_engine::CompiledPolicy| {
+        if waf && p.routes.iter().any(|r| r.cors.is_some()) {
+            eprintln!("policy: listeners in waf mode ignore experimental CORS");
+        }
+    };
+    warn_cors(live.get().engine.policy());
     governor.retain(live.get().engine.policy());
     let metrics = Metrics::new()?;
     if let Some(addr) = cfg.store {
@@ -680,6 +716,7 @@ pub fn serve(config: Config) -> Startup<()> {
                         continue;
                     }
                     Ok(true) => {
+                        warn_cors(live.get().engine.policy());
                         governor.retain(live.get().engine.policy());
                         refused = false;
                         eprintln!("policy: {} is active", live.get().version);
