@@ -1,7 +1,7 @@
 // Overview, policy, changes and the audit log. Each returns the nodes of a page.
-import { DRAFT_KEY, action, api, can, clearDraft, el, every, forgetDraft, go, me, problem, resting, say, waiting } from "/app.js";
+import { DRAFT_KEY, account, action, api, can, look, clearDraft, el, every, forgetDraft, go, me, problem, resting, say, waiting } from "/app.js";
 import { spark } from "/charts.js";
-import { empty, facts, head, mono, numbers, panel, plural, row, state, table, when } from "/parts.js";
+import { CHOICES, chosen, choice, empty, facts, head, mono, numbers, panel, plural, row, state, table, when } from "/parts.js";
 import { ask } from "/query.js";
 import { activity, decisionSeries, eventTable, figures, openEvents } from "/traffic.js";
 
@@ -376,6 +376,9 @@ const ACTIONS = {
   reject: "Rejected a change",
   withdraw: "Withdrew a change",
   publish: "Published the first version",
+  "session-end": "Ended a session",
+  "password-change": "Changed the password",
+  "password-change-failed": "Gave a wrong password for a change",
   "publish-failed": "Publication failed",
 };
 
@@ -386,6 +389,91 @@ export async function audit() {
     return row(when(e.time), e.who, ACTIONS[e.action] ?? e.action, el("span", {}, linked ? el("a", { href: `#/changes/${e.target}` }, `Change ${e.target}`) : null, linked && e.detail ? ", " : "", e.detail ?? ""), mono(e.peer ?? "host"));
   });
   return [head("Audit log", "The latest 200 actions in these pages and the API. The full log is the file audit.jsonl in the state directory."), table(["Time", "Who", "Action", "Subject", "From"], rows, "Audit log")];
+}
+
+// Profile: what a person can change about their own account.
+
+export async function profile() {
+  const who = account();
+  const sessions = el("div");
+  const list = async () => {
+    const { sessions: open } = await api("GET", "sessions");
+    const rows = open.map((s) =>
+      row(
+        when(s.created),
+        when(s.seen),
+        mono(s.peer ?? "Unknown"),
+        s.current ? el("span", { class: "soft" }, "This browser") : action("End", async () => (await api("DELETE", `sessions/${s.id}`), say("The session is ended."), list())),
+      ),
+    );
+    sessions.replaceChildren(table(["Signed in", "Last used", "From", ""], rows, "Your sessions"));
+  };
+  await list();
+  const field = (id, label, complete) => {
+    const input = el("input", { id, type: "password", autocomplete: complete, required: true, minlength: complete === "new-password" ? 12 : null, maxlength: 256 });
+    return [input, el("div", { class: "field" }, el("label", { for: id }, label), input)];
+  };
+  const [current, currentField] = field("current", "Current password", "current-password");
+  const [next, nextField] = field("new", "New password", "new-password");
+  const [again, againField] = field("again", "New password again", "new-password");
+  const result = el("div", { role: "alert" });
+  const password = el(
+    "form",
+    {
+      class: "narrow-form",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        result.replaceChildren();
+        if (next.value !== again.value) return result.replaceChildren(problem(new Error("The two new passwords are not the same.")));
+        const button = password.querySelector("button");
+        button.disabled = true;
+        try {
+          await api("POST", "password", { current: current.value, new: next.value });
+          password.reset();
+          say("The password is changed. Your other sessions are ended.");
+          await list();
+        } catch (error) {
+          if (error.status !== 401) result.replaceChildren(problem(error));
+        } finally {
+          button.disabled = false;
+        }
+      },
+    },
+    // Password managers look for the name next to a new password.
+    el("input", { type: "text", autocomplete: "username", value: who.name, hidden: true, readonly: true }),
+    currentField,
+    nextField,
+    againField,
+    el("p", { class: "soft" }, "At least 12 characters. A changed password ends your sessions in other browsers."),
+    result,
+    el("button", { class: "main" }, "Change password"),
+  );
+  const keep = (key, after) => (value) => {
+    try {
+      if (value) localStorage.setItem(CHOICES[key], value);
+      else localStorage.removeItem(CHOICES[key]);
+    } catch {
+      return say("This browser does not keep the choice.");
+    }
+    after(value);
+  };
+  const roles = who.roles.length ? who.roles.join(", ") : "viewer";
+  return [
+    head("Profile", "Your own account. An administrator changes roles on the host with the arkgate account command."),
+    panel("Account", {}, facts([["Name", who.name], ["Roles", roles], ["Signs in with", who.local ? "A password" : "The sign-in provider"]])),
+    who.local ? panel("Password", {}, password) : null,
+    panel("Sessions", { note: "A session ends after 30 minutes without use, and after 12 hours in any case." }, sessions),
+    panel(
+      "This browser",
+      { note: "These choices stay in this browser." },
+      el(
+        "div",
+        { class: "row" },
+        choice("theme", "Look", [["", "As the system"], ["light", "Light"], ["dark", "Dark"]], chosen("theme"), keep("theme", look)),
+        choice("zone", "Times", [["", "Time zone of this browser"], ["utc", "UTC"]], chosen("zone"), keep("zone", () => location.reload())),
+      ),
+    ),
+  ];
 }
 
 // Policy text and differences.

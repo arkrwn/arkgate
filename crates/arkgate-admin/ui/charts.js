@@ -1,8 +1,8 @@
 // Charts as plain SVG. Each has a table with the same numbers.
 import { el } from "/app.js";
-import { calm, compact, count, numbers, percent, row, shape, table } from "/parts.js";
+import { calm, compact, times, count, numbers, percent, row, shape, table } from "/parts.js";
 
-const formats = (options) => new Intl.DateTimeFormat(undefined, { ...options, hour12: false });
+const formats = (options) => times({ ...options, hour12: false });
 const clock = formats({ hour: "2-digit", minute: "2-digit" });
 const second = formats({ hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const dated = formats({ month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });

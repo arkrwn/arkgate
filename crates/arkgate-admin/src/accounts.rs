@@ -12,7 +12,7 @@ use std::{
 };
 
 pub const MIN_PASSWORD: usize = 12;
-const MAX_PASSWORD: usize = 256;
+pub const MAX_PASSWORD: usize = 256;
 
 /// Every account can read. The roles add to that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +140,14 @@ impl Accounts {
         });
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
         self.save(&accounts)
+    }
+
+    /// Replaces the password of an account and keeps its roles. The new
+    /// credential ends every session of the old password.
+    pub fn change_password(&self, name: &str, password: &str) -> Result<Account> {
+        let account = self.find(name)?.ok_or("no such account")?;
+        self.set(name, &account.roles, password)?;
+        Ok(self.find(name)?.ok_or("no such account")?)
     }
 
     pub fn remove(&self, name: &str) -> Result<bool> {
