@@ -32,6 +32,7 @@ class BenchHTTP2Test(unittest.TestCase):
         self.assertTrue(module.HTTP2_ONLY)
         self.assertIsNone(module.RULES)
         self.assertEqual(module.OUT.name, "bench-http2")
+        self.assertEqual(module.WORK.name, "bench-work")
         with mock.patch.object(sys, "argv", ["bench.py"]):
             importlib.reload(self.bench)
 
