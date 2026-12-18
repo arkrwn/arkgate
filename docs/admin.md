@@ -71,6 +71,9 @@ request then stands for several, so that the sums follow the counters of the
 proxies. The page says when numbers are estimates and from how many stored
 requests they come. The log of the proxies is the complete record.
 
+Requests that pass while the admin role does not run are not counted, apart
+from the latest ones that the proxies still hold when it starts again.
+
 - At most 10,000 allowed and 10,000 other requests per hour are kept, and
   about 200 of each after 25 hours
 - Requests are deleted after 31 days. `history-days` in the process file
@@ -118,11 +121,14 @@ cargo build -p arkgate-cli
 node tools/ui-test/ui-test.mjs
 ```
 
-It needs Node 22 or later and a Chrome. Set `CHROME_BIN` if Chrome is not in a
-usual place, or `ARKGATE_BIN` for another binary. A failure keeps a screenshot
-and the console messages under `target/ui-test` and prints the log of every
-process that it started. `.github/workflows/ui.yml` runs it for changes of the
-admin crate.
+It needs Node 22 or later and a Chrome. `node --version` shows what is
+installed. Ubuntu 22.04 and Debian 12 package an older Node, so take a
+current one from [nodejs.org](https://nodejs.org/en/download) there.
+
+Set `CHROME_BIN` if Chrome is not in a usual place, or `ARKGATE_BIN` for
+another binary. A failure keeps a screenshot and the console messages under
+`target/ui-test` and prints the log of every process that it started.
+`.github/workflows/ui.yml` runs it for changes of the admin crate.
 
 ## Process file
 

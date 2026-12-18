@@ -26,6 +26,9 @@ pub struct Metrics {
     reloads: IntCounterVec,
     abandoned: prometheus::IntCounter,
     active: IntGaugeVec,
+    connections: IntGaugeVec,
+    refused: IntCounterVec,
+    head_timeouts: IntCounterVec,
     engine: Histogram,
     total: Histogram,
 }
@@ -50,10 +53,42 @@ impl Metrics {
             "Requests dropped before inspection because the client had closed the connection",
         )?;
         registry.register(Box::new(abandoned.clone()))?;
+        // The admin role sees by this that counters started again from zero.
+        let started = prometheus::IntGauge::new(
+            "process_start_time_seconds",
+            "Start time of the process in seconds since 1970",
+        )?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        started.set(now.map_or(0, |since| since.as_secs() as i64));
+        registry.register(Box::new(started))?;
         let active = IntGaugeVec::new(
             Opts::new("arkgate_policy_info", "Current policy"),
             &["version"],
         )?;
+        let connections = IntGaugeVec::new(
+            Opts::new(
+                "arkgate_downstream_connections",
+                "Downstream connections that are served",
+            ),
+            &["listener"],
+        )?;
+        let refused = IntCounterVec::new(
+            Opts::new(
+                "arkgate_downstream_refused_total",
+                "Connections closed because of the connection limit",
+            ),
+            &["listener"],
+        )?;
+        let head_timeouts = IntCounterVec::new(
+            Opts::new(
+                "arkgate_head_timeout_total",
+                "Request heads that were not complete in time",
+            ),
+            &["listener"],
+        )?;
+        registry.register(Box::new(connections.clone()))?;
+        registry.register(Box::new(refused.clone()))?;
+        registry.register(Box::new(head_timeouts.clone()))?;
         let engine = Histogram::with_opts(
             HistogramOpts::new("arkgate_engine_seconds", "Evaluation time")
                 .buckets(vec![0.00001, 0.0001, 0.001, 0.005, 0.05, 0.5]),
@@ -90,9 +125,24 @@ impl Metrics {
             reloads,
             abandoned,
             active,
+            connections,
+            refused,
+            head_timeouts,
             engine,
             total,
         })
+    }
+    /// One connection opened (1) or closed (-1) on this listener.
+    pub fn connection(&self, listener: &str, delta: i64) {
+        self.connections.with_label_values(&[listener]).add(delta);
+    }
+    /// A connection that the limit turned away.
+    pub fn refused(&self, listener: &str) {
+        self.refused.with_label_values(&[listener]).inc();
+    }
+    /// A request head that did not arrive in time.
+    pub fn head_timeout(&self, listener: &str) {
+        self.head_timeouts.with_label_values(&[listener]).inc();
     }
     /// Keeps an audit line for `/events`. It holds no more than the log does.
     pub fn remember(&self, line: &str, allowed: bool) {

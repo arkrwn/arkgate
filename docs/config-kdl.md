@@ -256,6 +256,24 @@ admissions per sync interval plus concurrent bursts and store delay. This
 estimate does not bound outages. Watch `arkgate_store_up` and
 `arkgate_limit_evictions`. A failed exchange can lose unacknowledged deltas.
 
+### Listener limits
+
+Both settings are properties on a `listener` line of the process file.
+
+```kdl
+listener bind="127.0.0.1:8080" mode="waf" fixed="app" head-timeout=10 max-connections=1024
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `head-timeout` | Seconds until a whole request head must be complete, counted from its first byte. 1 to 60, default 10. A late head gets `408 Request Timeout` when a byte had come, and the connection closes. An idle keep-alive connection keeps its usual wait. |
+| `max-connections` | Most connections served at the same time on this listener. Default 0, no limit. Above it a connection is closed at once. |
+
+`arkgate_downstream_connections` shows the ones that are served per
+listener, `arkgate_downstream_refused_total` the refused ones and
+`arkgate_head_timeout_total` the late heads. See
+[ADR 0029](adr/0029-head-deadline-and-connection-limit.md).
+
 ### Route JWT authentication
 
 Add one entry per protected route to the process file. JSON and TOML use a

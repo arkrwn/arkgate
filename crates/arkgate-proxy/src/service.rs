@@ -272,6 +272,12 @@ impl ProxyHttp for Proxy {
         }
     }
 
+    /// The deadline of the request head ends as soon as the head is parsed.
+    async fn early_request_filter(&self, _: &mut Session, _: &mut Context) -> Result<()> {
+        crate::head::head_done();
+        Ok(())
+    }
+
     async fn request_filter(&self, s: &mut Session, ctx: &mut Context) -> Result<bool> {
         if client_gone(s) {
             self.metrics.abandoned();
@@ -647,7 +653,14 @@ pub fn serve(config: Config) -> Startup<()> {
             server.h2_idle_timeout = Some(Duration::from_secs(u64::from(l.http2_idle_timeout())));
             http.server_options = Some(server);
         }
-        let mut service = Service::new(bind.clone(), http);
+        let app = crate::head::HeadLimit::new(
+            Arc::new(http),
+            bind.clone(),
+            Duration::from_secs(u64::from(l.head_timeout.unwrap_or(10))),
+            l.max_connections.unwrap_or(0) as usize,
+            metrics.clone(),
+        );
+        let mut service = Service::new(bind.clone(), app);
         if let (Some(cert), Some(key)) = (&l.cert, &l.key) {
             let mut tls = TlsSettings::intermediate(cert, key)?;
             tls.check_private_key()?;
