@@ -41,6 +41,12 @@ A walk through:
   for
 - **Policy:** the routes, and each rule with the requests that it acted on in
   the last day
+- **Profile:** opens from your name at the top. Change your own password, see
+  where you are signed in and end those sessions. The look and the time zone
+  of the times are kept in the browser
+
+A new password needs the current one. It ends the sessions of the account in
+other browsers. An account of a sign-in provider has no password here.
 
 ### Period, filters and refresh
 

@@ -670,6 +670,24 @@ async function main() {
       await page.waitFor("the bars again", `!!document.querySelector(".chart svg .bars rect")`);
     });
 
+    await step("the profile changes the look and the password", async () => {
+      await page.js(`document.querySelector(".who .me").click()`);
+      await page.waitFor("the own session", `document.querySelector("main table")?.innerText.includes("This browser")`);
+      await page.js(`(() => { const one = document.getElementById("theme"); one.value = "dark"; one.dispatchEvent(new Event("change")); })()`);
+      assert((await page.js("document.documentElement.dataset.theme")) === "dark", "the look did not change");
+      assert((await page.js(`getComputedStyle(document.body).colorScheme`)) === "dark", "the page is not dark");
+      const next = randomBytes(12).toString("hex");
+      await page.fill("#current", passwords.approver);
+      await page.fill("#new", next);
+      await page.fill("#again", next);
+      await page.js(`document.querySelector("main form").requestSubmit()`);
+      await page.waitFor("the confirmation", `document.getElementById("notice").innerText.includes("The password is changed.")`);
+      // The session of this browser goes on, and the new password signs in.
+      await page.click("Sign out", "button");
+      await signIn(page, "approver", next);
+      await page.waitFor("the pages", `!!document.querySelector("nav a")`);
+    });
+
     await step("no console error and no policy violation", async () => {
       const bad = page.messages.filter((message) => !expected(message));
       assert(bad.length === 0, bad.map(describe).join("\n"));
