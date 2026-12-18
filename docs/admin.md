@@ -118,11 +118,14 @@ cargo build -p arkgate-cli
 node tools/ui-test/ui-test.mjs
 ```
 
-It needs Node 22 or later and a Chrome. Set `CHROME_BIN` if Chrome is not in a
-usual place, or `ARKGATE_BIN` for another binary. A failure keeps a screenshot
-and the console messages under `target/ui-test` and prints the log of every
-process that it started. `.github/workflows/ui.yml` runs it for changes of the
-admin crate.
+It needs Node 22 or later and a Chrome. `node --version` shows what is
+installed. Ubuntu 22.04 and Debian 12 package an older Node, so take a
+current one from [nodejs.org](https://nodejs.org/en/download) there.
+
+Set `CHROME_BIN` if Chrome is not in a usual place, or `ARKGATE_BIN` for
+another binary. A failure keeps a screenshot and the console messages under
+`target/ui-test` and prints the log of every process that it started.
+`.github/workflows/ui.yml` runs it for changes of the admin crate.
 
 ## Process file
 
