@@ -716,6 +716,26 @@ async function main() {
       assert((await page.js(`[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "root").querySelectorAll("button").length`)) === 0, "an admin can change their own account");
     });
 
+    await step("an admin creates, tests and removes a webhook", async () => {
+      const confirm = async (values) => {
+        for (const [selector, value] of Object.entries({ ...values, "#own-password": passwords.root })) await page.fill(selector, value);
+        await page.js(`document.querySelector("dialog form").requestSubmit()`);
+      };
+      await page.click("New webhook", "main button");
+      // A receiver on this machine is refused, so nothing leaves the test.
+      await confirm({ "#hook-name": "chat", "#hook-url": "https://localhost:9/in" });
+      await page.waitFor("the secret", `document.getElementById("secret")?.value.length === 64`);
+      await page.click("Done", "dialog button");
+      const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText.startsWith("chat"))`;
+      await page.waitFor("the webhook", `${line}?.children[1].innerText === "Changes"`);
+      await page.js(`${line}.querySelectorAll("button")[0].click()`);
+      await page.waitFor("the refused delivery", `${line}?.children[2].innerText.includes("Test failed")`, 20_000);
+      assert((await page.js(`document.querySelector("details.more").textContent`)).includes("private address"), "the reason is not shown");
+      await page.js(`${line}.querySelectorAll("button")[3].click()`);
+      await confirm({});
+      await page.waitFor("the webhook to go", `!${line}`);
+    });
+
     await step("a rule is written with the form and read back from the text", async () => {
       await page.click("Sign out", "button");
       await signIn(page, "editor", passwords.editor);

@@ -338,6 +338,7 @@ pub fn serve(config: Config) -> Result<()> {
     )?;
     settings.check_private_key()?;
     fleet.watch(config.proxies.clone(), api.history.clone())?;
+    api.hooks.clone().watch(fleet.clone())?;
     let kind = if certificate.self_signed {
         "self-signed"
     } else {
