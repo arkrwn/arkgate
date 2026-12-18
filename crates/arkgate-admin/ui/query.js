@@ -181,8 +181,11 @@ function filterSheet(old, apply, remove) {
   const op = el("select", { id: "filter-op" });
   const header = el("input", { id: "filter-header", placeholder: "x-app-version", autocapitalize: "none", spellcheck: "false" });
   const headerField = el("div", { class: "field" }, el("label", { for: "filter-header" }, "Name of the header"), header, el("p", { class: "soft" }, "The proxy has to record it, see log_header in its process file."));
-  const value = el("input", { id: "filter-value", list: "filter-known", autocapitalize: "none", autocomplete: "off", spellcheck: "false", value: old ? old.values.join(", ") : "" });
-  const list = el("datalist", { id: "filter-known" });
+  // One value per line, because a value can hold any other character.
+  const value = el("textarea", { id: "filter-value", rows: 3, autocapitalize: "none", autocomplete: "off", spellcheck: "false" });
+  value.value = old ? old.values.join("\n") : "";
+  const list = el("div", { class: "known" });
+  const lines = () => value.value.split("\n").map((one) => one.trim());
   const hint = el("p", { class: "soft" });
   const fill = () => {
     const name = field.value;
@@ -190,9 +193,15 @@ function filterSheet(old, apply, remove) {
     const chosen = op.value || old?.op || "is";
     op.replaceChildren(...usable.map(([key, label]) => el("option", { value: key, selected: key === chosen }, label)));
     headerField.hidden = name !== "header";
-    list.replaceChildren(...(name === "decision" ? Object.entries(DECISION_NAMES) : (known[name] ?? []).map(([one]) => [one])).map(([one, label]) => el("option", { value: one }, label)));
+    const offers = name === "decision" ? Object.entries(DECISION_NAMES) : (known[name] ?? []).slice(0, 6).map(([one]) => [one, valueName(name, one)]);
+    const take = (one) => {
+      value.value = [...new Set([...lines().filter(Boolean), one])].join("\n");
+      value.focus();
+    };
+    list.replaceChildren(...offers.map(([one, label]) => el("button", { type: "button", class: "offer", title: `Add ${label}`, onclick: () => take(one) }, label)));
+    list.hidden = !offers.length;
     hint.textContent = { client: "An address, or a network such as 192.0.2.0/24.", peer: "An address, or a network such as 192.0.2.0/24.", path: "Without the query.", decision: Object.keys(DECISION_NAMES).join(", "), asn: "The number, such as 64500." }[name] ?? "";
-    hint.append(hint.textContent ? " " : "", "Separate several values with commas. Empty finds requests without one.");
+    hint.append(hint.textContent ? " " : "", "One value per line. Empty finds requests without one.");
   };
   field.addEventListener("change", fill);
   fill();
@@ -203,7 +212,7 @@ function filterSheet(old, apply, remove) {
         event.preventDefault();
         const name = field.value === "header" ? HEADER + header.value.trim().toLowerCase() : field.value;
         if (name === HEADER) return header.focus();
-        const values = [...new Set(value.value.split(",").map((one) => one.trim()))];
+        const values = [...new Set(lines())];
         apply({ field: name, op: op.value, values: values.length > 1 ? values.filter(Boolean) : values });
       },
     },
@@ -275,7 +284,7 @@ export function questionBar(page, load, ...more) {
     tick: () => {
       // A long period reads many files and hardly changes in seconds.
       const wait = rate && Math.max(rate, (query.last ?? 0) > 86400 ? 60 : 0);
-      if (!wait || query.to || shut || !resting() || Date.now() - last < wait * 1000) return;
+      if (!wait || query.to || document.querySelector(".sheet") || !resting() || Date.now() - last < wait * 1000) return;
       last = Date.now();
       return run(true);
     },

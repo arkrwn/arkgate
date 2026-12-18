@@ -643,6 +643,12 @@ async function main() {
       await page.js(`document.querySelector("main tbody .toggle").click()`);
       const details = await page.js(`document.querySelector("main tr.more").innerText`);
       assert(details.includes("https://shop.example/start") && !details.includes("private"), `the referer is wrong: ${details}`);
+      // A value with a comma stays one value when the filter is changed.
+      await page.js(`location.hash = "#/events?last=86400&f=" + encodeURIComponent(JSON.stringify(["header:x-app-version", "is_not", "one, two"]))`);
+      await page.waitFor("the filter of the address", `document.querySelector(".pill")?.innerText.includes("one, two")`);
+      await page.js(`document.querySelector(".pill .popover button").click()`);
+      await page.js(`document.querySelector(".sheet form").requestSubmit()`);
+      await page.waitFor("the same filter", rows(`(seen) => seen.length > 1 && !document.querySelector(".sheet") && document.querySelector(".pill").innerText.includes("is not one, two")`));
       await press("main .pill button", "Remove the filter Header");
     });
 
