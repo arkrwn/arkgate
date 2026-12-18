@@ -2,7 +2,7 @@
 // part of the address of the page, after the #, so it never reaches a server
 // log, and a link can be given to a colleague.
 import { api, el, resting } from "/app.js";
-import { icon, moment } from "/parts.js";
+import { UTC, icon, moment, times } from "/parts.js";
 
 export const FIELDS = {
   decision: "Decision",
@@ -137,10 +137,10 @@ function popover(label, build, { kind = "" } = {}) {
 document.addEventListener("pointerdown", (event) => shut && !event.target.closest(".popover") && shut(false));
 document.addEventListener("keydown", (event) => event.key === "Escape" && shut?.());
 
-const exact = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+const exact = times({ month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 const periodLabel = () => (query.last ? lastLabel(...split(query.last)) : `${exact.format(query.from * 1000)} to ${query.to ? exact.format(query.to * 1000) : "now"}`);
 // What a datetime-local field needs: local time without a zone.
-const local = (seconds) => new Date(seconds * 1000 - new Date(seconds * 1000).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+const local = (seconds) => new Date(seconds * 1000 - (UTC ? 0 : new Date(seconds * 1000).getTimezoneOffset() * 60000)).toISOString().slice(0, 16);
 
 function periodSheet(apply) {
   const [amount, unit] = split(query.last ?? 3600);
@@ -161,7 +161,7 @@ function periodSheet(apply) {
     el("form", {
       onsubmit: (event) => {
         event.preventDefault();
-        const [start, end] = [from, to].map((field) => Math.floor(new Date(field.value).getTime() / 1000));
+        const [start, end] = [from, to].map((field) => Math.floor(new Date(field.value + (UTC ? "Z" : "")).getTime() / 1000));
         if (!(start < end)) return (wrong.textContent = "The start has to be before the end.");
         apply({ last: null, from: start, to: end });
       },
