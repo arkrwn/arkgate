@@ -39,6 +39,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0038](0038-alerts-on-request-counts.md) | Alerts count requests in the history and tell the webhooks | Accepted |
 | [0017](0017-crs-gate-closed.md) | The CRS regression gate is closed for the documented subset | Accepted |
 | [0039](0039-optional-clickhouse-analytics.md) | Optional ClickHouse storage for analytics | Accepted |
+| [0040](0040-route-rewrite.md) | Request header and path rewrite on a gateway route | Accepted |
 
 ## Template
 
