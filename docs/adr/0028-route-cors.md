@@ -40,3 +40,8 @@ rose by 0.231, 0.377 and 0.434 ms, while p50 improved. The cause was not
 isolated. The change adds per response header work on enabled routes, and
 c05285e removed a copied CORS policy and a clone of response settings. The
 measurements do not establish unchanged tail latency.
+
+A later A/B benchmark, ten 60 s pairs on one sandbox with a policy that has
+no CORS block, is in [the CORS A/B report](../reports/2026-12-18-cors-ab.md).
+It measured no slowdown outside noise: the median p99 difference was
++0.021 ms against a 0.195 ms spread of the per pair differences.
