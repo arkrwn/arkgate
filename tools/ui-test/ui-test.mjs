@@ -557,6 +557,13 @@ async function main() {
     await step("a viewer sees no action buttons", async () => {
       await signOut(page);
       await signIn(page, "viewer", passwords.viewer);
+      await page.click("Access tokens", "nav a");
+      await page.waitFor("the token page", '!!document.querySelector("#token-name")');
+      await page.fill("#token-name", "report");
+      await page.click("Create token");
+      await page.waitFor("the one-time secret", 'document.querySelector("#token-secret")?.value.length === 64 && document.querySelector("main tbody")?.innerText.includes("report")');
+      await page.click("Revoke");
+      await page.waitFor("revocation", '!document.querySelector("#token-secret") && document.querySelector("main").innerText.includes("No active tokens.")');
       await page.click("Policy", "nav a");
       await page.waitFor("the policy page", `document.body.innerText.includes("Version 1 is active")`);
       const policyControls = await page.js(`[...document.querySelectorAll("main button, main a.button")].map((one) => one.textContent.trim())`);

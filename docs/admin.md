@@ -306,6 +306,27 @@ characters each. Protect the audit log as personal data.
 The audit name binds issuer and subject. See [ADR 0025](adr/0025-oidc-sign-in.md)
 for revocation, key rotation and account separation.
 
+## Access tokens
+
+Sign in with a local account and open **Access tokens**. Choose a name and
+an expiry of 1 to 365 days. Copy the secret once into a secret manager.
+Use it over HTTPS as `Authorization: Bearer <secret>` without cookies.
+Each token allows 60 calls per minute. A restart resets that limit.
+
+Read access includes analytics. Policy checks still need an editor.
+Write also lets an editor propose a change. Tokens cannot decide changes,
+manage accounts, sessions or tokens, or withdraw proposals. Revocation
+and replacing the account password end access on the next request.
+
+With a browser session, list your tokens with `GET /api/v1/tokens`.
+`POST /api/v1/tokens` accepts a name (up to 64 bytes), `expires` in Unix
+seconds and optional `scope` (`read` by default or `write`). The response
+has `id` and `token`. Revoke with `DELETE /api/v1/tokens/{id}`. Browser
+writes require the same origin and CSRF header. Each account can have 16
+active tokens. The list includes the last use since startup in Unix seconds
+(`used`, null if unused). The journal records creation and revocation, plus
+one use per hour and one scope denial per minute at most for each token.
+
 ## Webhooks
 
 A webhook sends a message to another system when something happens: a

@@ -870,3 +870,38 @@ function difference(before, after) {
   flush();
   return el("pre", { class: "code", tabindex: 0 }, rows);
 }
+
+// A secret exists only in the creation response and this page's output.
+export async function tokens() {
+  const title = head("Access tokens", "Give a program access to the admin API. A token can never approve a change.");
+  if (me().startsWith("oidc:")) return [title, el("p", {}, "Sign in with a local account to manage tokens.")];
+  const name = el("input", { id: "token-name", maxlength: 64, autocomplete: "off" });
+  const days = el("input", { id: "token-days", type: "number", min: 1, max: 365, value: 30 });
+  const scope = el("select", { id: "token-scope" }, el("option", { value: "read" }, "Read"), can("editor") && el("option", { value: "write" }, "Write (propose changes)"));
+  const secret = el("div", { role: "status" });
+  const list = el("div");
+  const refresh = async () => {
+    const { tokens } = await api("GET", "tokens");
+    const rows = tokens.map((token) => {
+      const revoke = action("Revoke", async () => {
+        await api("DELETE", "tokens/" + token.id);
+        secret.replaceChildren();
+        await refresh();
+      });
+      return el("tr", {}, [token.name, token.scope, when(token.expires), token.used ? when(token.used) : "Not since startup", revoke].map((v) => el("td", {}, v)));
+    });
+    list.replaceChildren(rows.length ? table(["Name", "Scope", "Expires", "Last used", "Action"], rows, "Access tokens") : el("p", {}, "No active tokens."));
+  };
+  const create = action("Create token", async () => {
+    if (!name.value.trim()) return name.focus();
+    if (!days.value || !days.reportValidity()) return days.focus();
+    const expires = Math.floor(Date.now() / 1000) + Number(days.value) * 86400;
+    const result = await api("POST", "tokens", { name: name.value.trim(), scope: scope.value, expires });
+    secret.replaceChildren(el("p", {}, "Copy this token now. It will not be shown again."), el("input", { id: "token-secret", "aria-label": "New token", readonly: true, autocomplete: "off", value: result.token }), action("Hide", () => secret.replaceChildren()));
+    name.value = "";
+    await refresh();
+  });
+  const field = (label, input) => el("div", { class: "field" }, el("label", { for: input.id }, label), input);
+  await refresh();
+  return [title, panel("New token", {}, field("Name", name), field("Expires in days", days), field("Scope", scope), create, secret), list];
+}
