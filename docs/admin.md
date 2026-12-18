@@ -71,6 +71,9 @@ request then stands for several, so that the sums follow the counters of the
 proxies. The page says when numbers are estimates and from how many stored
 requests they come. The log of the proxies is the complete record.
 
+Requests that pass while the admin role does not run are not counted, apart
+from the latest ones that the proxies still hold when it starts again.
+
 - At most 10,000 allowed and 10,000 other requests per hour are kept, and
   about 200 of each after 25 hours
 - Requests are deleted after 31 days. `history-days` in the process file
