@@ -117,6 +117,22 @@ struct AccountChange {
     new_password: Option<String>,
 }
 
+/// A change of a webhook. `password` is the one of the person who asks.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HookChange {
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    events: Option<Vec<String>>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Check {
@@ -147,6 +163,7 @@ pub struct Api {
     policies: Policies,
     fleet: Fleet,
     pub(crate) history: Arc<History>,
+    pub(crate) hooks: Arc<crate::hooks::Hooks>,
     sign_ins: AtomicUsize,
     oidc_sign_ins: AtomicUsize,
 }
@@ -211,6 +228,11 @@ impl Api {
             journal,
             fleet,
             history,
+            hooks: Arc::new(crate::hooks::Hooks::open(
+                &config.state,
+                config.webhook_private,
+                config.webhook_ca.as_deref(),
+            )?),
             sign_ins: AtomicUsize::new(0),
             oidc_sign_ins: AtomicUsize::new(0),
         })
@@ -282,6 +304,19 @@ impl Api {
                     .collect();
                 Ok(Reply::new(200, json!({ "accounts": accounts })))
             }
+            ("GET", ["webhooks"]) => {
+                caller.needs(Role::Admin, "Only an admin can see the webhooks.")?;
+                Ok(Reply::new(200, self.hooks.list().map_err(failed)?))
+            }
+            ("POST", ["webhooks"]) => self.change_hook(request, &caller, None, "create"),
+            (
+                "POST",
+                [
+                    "webhooks",
+                    id,
+                    action @ ("change" | "secret" | "remove" | "test"),
+                ],
+            ) => self.change_hook(request, &caller, Some(id), action),
             ("POST", ["accounts"]) => self.change_account(request, &caller, None, "create"),
             ("POST", ["accounts", name, action @ ("roles" | "password" | "remove")]) => {
                 self.change_account(request, &caller, Some(name), action)
@@ -500,6 +535,93 @@ impl Api {
             self.attempts.failed(name, peer, now());
         }
         Ok(right)
+    }
+
+    /// An admin creates, changes, tests or removes a webhook. Like a change
+    /// of an account it takes the password of the admin, since a webhook
+    /// sends what happens here to another place.
+    fn change_hook(
+        &self,
+        request: &Request,
+        caller: &Caller,
+        id: Option<&str>,
+        action: &str,
+    ) -> Answer {
+        caller.needs(Role::Admin, "Only an admin can change webhooks.")?;
+        if caller.credential.is_none() {
+            let message = "Only an account with a password of its own can change webhooks.";
+            return Err(Reply::error(403, message));
+        }
+        let given: HookChange = body(request)?;
+        if id.is_some_and(|id| !self.hooks.has(id)) {
+            return Err(Reply::error(404, "Not found."));
+        }
+        let change = crate::hooks::Change {
+            name: given.name,
+            url: given.url,
+            events: given.events,
+            enabled: given.enabled,
+        };
+        let whole = change.name.is_some() && change.url.is_some() && change.events.is_some();
+        let empty = change.name.is_none() && change.url.is_none() && change.events.is_none();
+        let fits = match action {
+            "create" => whole && change.enabled.is_none(),
+            "change" => !empty || change.enabled.is_some(),
+            _ => empty && change.enabled.is_none(),
+        };
+        if !fits {
+            return Err(Reply::error(422, "This change takes other fields."));
+        }
+        let invalid = |message: &str| Reply::error(422, message);
+        self.hooks
+            .check(&change, action == "create")
+            .map_err(invalid)?;
+        let write = |action: &str, target: &str, detail: &str| {
+            self.journal
+                .write(&caller.name, Some(caller.peer), action, target, detail)
+        };
+        // A test message says nothing that the receiver does not get anyway.
+        if action != "test" && !self.proves(caller, &given.password)? {
+            write("webhook-change-failed", id.unwrap_or_default(), "").map_err(failed)?;
+            return Err(Reply::error(403, "Your password is wrong."));
+        }
+        // The address can hold a key of the receiver, so only the name of
+        // the host is written down.
+        let host = |url: &Option<String>| {
+            let uri = url.as_deref().and_then(|u| u.parse::<http::Uri>().ok());
+            uri.and_then(|u| u.host().map(str::to_string))
+                .unwrap_or_default()
+        };
+        match (action, id) {
+            ("create", _) => {
+                let place = host(&change.url);
+                let id = crate::random_hex(8).map_err(failed)?;
+                write("webhook-create", &id, &place).map_err(failed)?;
+                let (id, secret) = self.hooks.create_as(id, change).map_err(failed)?;
+                Ok(Reply::new(201, json!({"id": id, "secret": secret})))
+            }
+            ("change", Some(id)) => {
+                write("webhook-change", id, &host(&change.url)).map_err(failed)?;
+                self.hooks.change(id, change).map_err(failed)?;
+                Ok(Reply::new(200, json!({})))
+            }
+            ("secret", Some(id)) => {
+                write("webhook-secret", id, "").map_err(failed)?;
+                let secret = self.hooks.replace_secret(id).map_err(failed)?;
+                Ok(Reply::new(200, json!({"secret": secret})))
+            }
+            ("remove", Some(id)) => {
+                write("webhook-remove", id, "").map_err(failed)?;
+                self.hooks.remove(id).map_err(failed)?;
+                Ok(Reply::new(200, json!({})))
+            }
+            (_, Some(id)) => {
+                write("webhook-test", id, "").map_err(failed)?;
+                self.hooks.test(id, &caller.name).map_err(failed)?;
+                Ok(Reply::new(202, json!({})))
+            }
+            _ => Err(Reply::error(404, "Not found.")),
+        }
     }
 
     /// An admin creates, changes or removes an account. Each change takes the
@@ -722,7 +844,13 @@ mod tests {
         }
     }
 
-    const ENDPOINTS: [(&str, &str); 24] = [
+    const ENDPOINTS: [(&str, &str); 30] = [
+        ("GET", "webhooks"),
+        ("POST", "webhooks"),
+        ("POST", "webhooks/id/change"),
+        ("POST", "webhooks/id/secret"),
+        ("POST", "webhooks/id/remove"),
+        ("POST", "webhooks/id/test"),
         ("GET", "accounts"),
         ("POST", "accounts"),
         ("POST", "accounts/ben/roles"),
@@ -1123,6 +1251,68 @@ mod tests {
             assert!(log.contains(&format!("\"{action}\"")), "{action}");
         }
         assert!(!log.contains("synthetic-3") && !log.contains("synthetic-4"));
+    }
+
+    #[test]
+    fn an_admin_manages_webhooks_with_their_password() {
+        let admin = admin();
+        admin
+            .api
+            .accounts
+            .set("root", &[Role::Admin], PASSWORD)
+            .unwrap();
+        let (root, ada) = (admin.sign_in("root"), admin.sign_in("ada"));
+        let post = |who: &Person, path: &str, body: Value| admin.send(who, "POST", path, body);
+        let fresh = json!({"password": PASSWORD, "name": "chat", "events": ["change"],
+            "url": "https://hooks.example.com/in/SYNTHETIC_KEY"});
+        assert_eq!(admin.send(&ada, "GET", "webhooks", json!({})).status, 403);
+        assert_eq!(post(&ada, "webhooks", fresh.clone()).status, 403);
+        let mut wrong = fresh.clone();
+        wrong["password"] = json!("not-the-password-1");
+        assert_eq!(post(&root, "webhooks", wrong).status, 403);
+        let mut plain = fresh.clone();
+        plain["url"] = json!("http://hooks.example.com/in");
+        assert_eq!(post(&root, "webhooks", plain).status, 422);
+        let made = post(&root, "webhooks", fresh);
+        assert_eq!(made.status, 201);
+        let (id, secret) = (
+            made.body["id"].as_str().unwrap(),
+            made.body["secret"].as_str().unwrap(),
+        );
+        assert_eq!(secret.len(), 64);
+        let list = admin.send(&root, "GET", "webhooks", json!({})).body;
+        assert_eq!(list["webhooks"][0]["name"], "chat");
+        assert!(!list.to_string().contains(secret));
+        let path = |action: &str| format!("webhooks/{id}/{action}");
+        let off = json!({"password": PASSWORD, "enabled": false});
+        assert_eq!(post(&root, &path("change"), off).status, 200);
+        assert_eq!(
+            post(&root, &path("change"), json!({"password": PASSWORD})).status,
+            422
+        );
+        let next = post(&root, &path("secret"), json!({"password": PASSWORD}));
+        assert_ne!(next.body["secret"], secret);
+        assert_eq!(post(&root, &path("test"), json!({})).status, 202);
+        assert_eq!(post(&ada, &path("test"), json!({})).status, 403);
+        assert_eq!(post(&root, "webhooks/nothing/test", json!({})).status, 404);
+        assert_eq!(post(&root, &path("remove"), json!({})).status, 403);
+        assert_eq!(
+            post(&root, &path("remove"), json!({"password": PASSWORD})).status,
+            200
+        );
+        let log = fs::read_to_string(admin.dir.path().join("admin/audit.jsonl")).unwrap();
+        for action in [
+            "webhook-create",
+            "webhook-change",
+            "webhook-secret",
+            "webhook-test",
+            "webhook-remove",
+        ] {
+            assert!(log.contains(&format!("\"{action}\"")), "{action}");
+        }
+        // The path of the receiver can be a key and stays out of the log.
+        assert!(log.contains("hooks.example.com") && !log.contains("SYNTHETIC_KEY"));
+        assert!(!log.contains(secret));
     }
 
     fn admin_sign_in(admin: &Admin, name: &str, password: &str) -> Person {
