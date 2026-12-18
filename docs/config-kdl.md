@@ -214,6 +214,34 @@ The design document sketched KDL before the model existed. The model is the sour
 | `action ... retry-after=#true` | Not available | Not in the model yet |
 | `test` inside a `route` | `test` at the top level | Tests exercise the whole policy |
 
+## Process listeners
+
+A `listener` in the process file can offer experimental HTTP/2 over TLS. It is
+off by default. Cleartext listeners remain HTTP/1.1 and do not offer h2c.
+
+```kdl
+listener bind="0.0.0.0:8443" mode="waf" fixed="app" cert="/tls/tls.crt" key="/tls/tls.key" ca="/tls/ca.crt" http2=#true http2-max-streams=100 http2-max-resets=20 http2-max-header-bytes=65536 http2-idle-timeout=60
+```
+
+| Property | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `http2` | `#false` | boolean | Offer `h2` and `http/1.1` through ALPN. Requires a certificate and key |
+| `http2-max-streams` | 100 | 1 to 1000 | Concurrent streams initiated by the client |
+| `http2-max-resets` | 20 | 1 to 1000 | Remotely reset streams waiting in the accept queue of one connection |
+| `http2-max-header-bytes` | 65536 | 1024 to 1048576 | Decoded header list size, including per-field overhead |
+| `http2-idle-timeout` | 60 | 1 to 3600 | Seconds with no active stream before the connection closes |
+
+The limit properties are accepted only when `http2=#true`. `http2-max-resets`
+bounds the rapid-reset queue, not the lifetime number of sequentially accepted
+streams. Exceeding it causes `ENHANCE_YOUR_CALM`. The idle timeout is not a
+request head deadline. A per-stream head deadline depends on the integration
+described in [ADR 0034](adr/0034-experimental-http2-to-clients.md).
+
+Host without `:authority` is accepted. Both missing or different values are
+rejected, and strict validation, routing and audit use the same host value.
+Missing, duplicate and misordered pseudo headers are rejected on the wire.
+Connection-specific fields are rejected, while `te: trailers` is accepted.
+
 ## Global limit synchronization
 
 The optional process settings `store "127.0.0.1:6379"` and `replicas 2` select a

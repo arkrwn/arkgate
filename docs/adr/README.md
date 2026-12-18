@@ -32,6 +32,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0030](0030-request-details-in-the-audit-log.md) | Audit records name the request | Accepted |
 | [0031](0031-request-history-of-the-admin-role.md) | The admin role keeps a history of requests | Accepted |
 | [0017](0017-crs-gate-closed.md) | The CRS regression gate is closed for the documented subset | Accepted |
+| [0034](0034-experimental-http2-to-clients.md) | Experimental HTTP/2 to clients | Proposed |
 
 ## Template
 

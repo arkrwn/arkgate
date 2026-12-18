@@ -15,6 +15,12 @@ listener:
   mode: waf
   # Name of the upstream below that a waf listener forwards to.
   fixedUpstream: app
+  # Experimental HTTP/2 over TLS. Off by default. Limits apply only when enabled.
+  http2: false
+  http2MaxStreams: 100
+  http2MaxResets: 20
+  http2MaxHeaderBytes: 65536
+  http2IdleTimeout: 60
 
 # Worker threads of the listener. About one CPU each under full load. Without
 # a number the proxy starts one for each CPU of the node, or of the CPU limit if
