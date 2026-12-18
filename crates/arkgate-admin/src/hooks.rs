@@ -1007,6 +1007,8 @@ mod tests {
         entry(dir.path(), "ada", "propose", "2");
         entry(dir.path(), "ada", "sign-out", "");
         entry(dir.path(), "ada", "account-create", "dan");
+        // An entry is due from its own second on, and that can be a later one.
+        let time = now();
         hooks.tick(&[], time).unwrap();
         let first = got.recv().unwrap();
         assert!(first.starts_with("POST /in?room=1 HTTP/1.1\r\n"));
