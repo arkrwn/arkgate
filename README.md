@@ -35,8 +35,10 @@ a rule in shadow mode, inspect its matches in the audit log, then enforce it.
 
 ### Try it with Docker Compose
 
-You need Docker with Compose, Git and Python 3.9 or later. The first build
-compiles Arkgate and takes some minutes.
+You need Docker with Compose, Git and Python 3.9 or later. Docker has to run
+before you start: `docker info` shows no error then. On a Mac, open Docker
+Desktop or run `colima start`. The first build compiles Arkgate and takes some
+minutes.
 
 ```sh
 git clone https://github.com/arkrwn/arkgate.git
@@ -47,6 +49,10 @@ cd ../..
 python3 testkit/test.py -target 127.0.0.1 -port 18080
 ```
 
+<a href="docs/assets/web-ui.png"><img src="docs/assets/web-ui.png" alt="The overview page of the web UI with synthetic requests: numbers of allowed and blocked requests, a chart of the last hour and the latest blocked requests"></a>
+
+The overview page of the web UI, here with synthetic numbers.
+
 This starts a proxy with the rules of the OWASP Core Rule Set in front of a
 small sample application, and the web UI. Everything listens on loopback only.
 
@@ -55,6 +61,9 @@ small sample application, and the web UI. Everything listens on loopback only.
   browser warns. If port 443 is in use, start with `ARKGATE_ADMIN_PORT=9443`
   in front of `docker compose` and open that port. If port 18080 is in use,
   set `ARKGATE_PORT=18088` and pass `-port 18088` to `testkit/test.py`.
+- **In the web UI:** Events shows each request of the test cases with the
+  reason why it was blocked or allowed. Analytics counts them. Both refresh by
+  themselves and filter by period, path, client, header and more.
 - **Test cases:** the last command sends harmless requests and requests that
   look like attacks, and compares the answers. The steps are below.
 
@@ -140,7 +149,7 @@ Debian 12, Ubuntu 22.04, Rocky Linux 9, Amazon Linux 2023 and Fedora have.
 Alpine has musl in place of glibc, so use the image there.
 
 ```sh
-VERSION=0.1.0-rc.2
+VERSION=0.1.0-rc.3
 ARCH=amd64
 NAME=arkgate-$VERSION-linux-$ARCH
 URL=https://github.com/arkrwn/arkgate/releases/download/v$VERSION
@@ -152,6 +161,40 @@ cd "$NAME"
 ./arkgate --version
 ./arkgate check examples/search.kdl
 ```
+
+Then start it in front of a small application. Both run in the background here:
+
+```sh
+python3 -m http.server 9000 --bind 127.0.0.1 &  # stands in for your application
+./arkgate serve quickstart/arkgate.kdl &
+```
+
+The proxy listens on `127.0.0.1:8080`. [quickstart/policy.kdl](quickstart/policy.kdl)
+lets a request pass and blocks one path:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/       # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/admin  # 403
+```
+
+The archive has no CRS rules, because they are a project of their own. Download
+and import them, then use the policy that has them. The running proxy takes it
+over within seconds:
+
+```sh
+curl -fLO https://github.com/coreruleset/coreruleset/releases/download/v4.25.2/coreruleset-4.25.2-minimal.tar.gz
+echo "a2d4b2a5bb4f397f7e40d4e22d0346350706a5f17c1cfefc09e8b9740e00d87e  coreruleset-4.25.2-minimal.tar.gz" | sha256sum --check
+tar -xzf coreruleset-4.25.2-minimal.tar.gz
+./arkgate import-crs coreruleset-4.25.2/rules/*.conf > quickstart/crs.json
+cp quickstart/policy-crs.kdl quickstart/policy.kdl
+sleep 5
+curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8080/?q=hello'                       # 200
+curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8080/?q=%3Cscript%3Ealert(1)%3C/script%3E'  # 403
+```
+
+[docs/crs.md](docs/crs.md) says what the importer covers and what it skips.
+Stop both processes with `kill %1 %2`. To protect your own application, change
+the address of `upstream` in [quickstart/arkgate.kdl](quickstart/arkgate.kdl).
 
 The image is `ghcr.io/arkrwn/arkgate` with the version as tag. The
 [release guide](docs/release.md#verify) shows how to verify where both come
@@ -253,6 +296,8 @@ limits. Importing a CRS file does not activate it.
   stall of the machine can be enough for that. A fail-open route forwards them
   without inspection instead. Size it for half the held rate and limit
   connections in front of it, because open connections have no limit of their own.
+- **HTTP/2.** Listeners speak HTTP/1.1 only. Browsers fall back to it, gRPC
+  clients do not work. See [#217](https://github.com/arkrwn/arkgate/issues/217).
 - **WebSocket.** The handshake is inspected, the messages after it are not.
   Other protocol upgrades are not forwarded. A route that inspects responses
   forwards no upgrade.
@@ -332,7 +377,7 @@ It contains no code of Coraza or KrakenD.
 
 ## Features
 
-State of the current branch, including unreleased features.
+State of version 0.1.0-rc.3 plus unreleased features on this branch.
 
 - **Ready:** built, documented and meant for use
 - **Tested:** automated tests run it through a real process or container.
@@ -370,7 +415,7 @@ No production traffic has run through any of it yet.
 | KDL, JSON and TOML | One policy model, the same hash in every format, with tests inside the policy | Yes | Yes | | |
 | Reload and recovery | Replaces a policy without a restart and starts from the last good one when the new one is broken | Yes | Yes | | |
 | Signed snapshots | Proxies accept only signed policies, from a shared directory or over HTTPS | Yes | Yes | | |
-| Web UI and admin API | Overview, events, policy editor, versions and audit log, over TLS | Yes | Yes | | |
+| Web UI and admin API | Overview, analytics and events with a history of 31 days and filters, policy editor, versions and audit log, over TLS | Yes | Yes | | |
 | Roles and approval | Editor, approver and viewer. An enforcing change needs a second person | Yes | Yes | | |
 | OpenID Connect | Sign-in for the web UI with PKCE and roles from a claim | Yes | Yes | | |
 | Audit log and metrics | JSON records on stdout and Prometheus metrics | Yes | Yes | | |
@@ -379,6 +424,7 @@ No production traffic has run through any of it yet.
 | Binaries and image | Linux on amd64 and arm64 with build provenance. The first one is the release candidate | Partly | Yes | | |
 | **Planned** | | | | | |
 | Header and path rewrite | Planned [gateway features](https://github.com/arkrwn/arkgate/issues/175) | | | | Yes |
+| HTTP/2 to clients | Needed for gRPC, see [#217](https://github.com/arkrwn/arkgate/issues/217) | | | | Yes |
 | Body transformation | Changes fields of requests and responses by declaration | | | | Yes |
 | Aggregation | One answer from several backends | | | | Yes |
 | Response cache | Never reached by a blocked request | | | | Yes |

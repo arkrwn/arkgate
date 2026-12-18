@@ -91,9 +91,9 @@ function freePort() {
 }
 
 // One HTTP request. With `ca` it is HTTPS and only that certificate is trusted.
-function get(port, path, ca) {
+function get(port, path, ca, headers = {}) {
   return new Promise((resolve, reject) => {
-    const options = { host: "127.0.0.1", port, path, method: "GET", timeout: 3000 };
+    const options = { host: "127.0.0.1", port, path, method: "GET", timeout: 3000, headers };
     if (ca) options.ca = ca;
     const request = (ca ? https : http).request(options, (response) => {
       let body = "";
@@ -387,7 +387,7 @@ async function signIn(page, name, password) {
   await page.fill("#name", name);
   await page.fill("#password", password);
   await page.submit();
-  await page.waitFor(`the page of ${name}`, `!!document.querySelector("header nav")`);
+  await page.waitFor(`the page of ${name}`, `!!document.querySelector("aside nav")`);
 }
 
 async function signOut(page) {
@@ -409,7 +409,7 @@ async function main() {
   const dir = mkdtempSync(join(tmpdir(), "arkgate-ui-"));
   mkdirSync(join(dir, "files"));
   const passwords = Object.fromEntries(
-    ["editor", "editor2", "approver", "viewer"].map((name) => [name, randomBytes(16).toString("hex")]),
+    ["editor", "editor2", "approver", "viewer", "root"].map((name) => [name, randomBytes(16).toString("hex")]),
   );
 
   let upstream = null;
@@ -442,7 +442,7 @@ async function main() {
     ]) {
       writeFileSync(
         join(dir, `proxy-${name}.kdl`),
-        `managed store="store" key="admin/signing.pub"\nstate "state-${name}"\nmetrics "127.0.0.1:${metrics}"\nthreads 1\nlistener bind="127.0.0.1:${port}" mode="waf" fixed="app"\nupstream name="app" address="127.0.0.1:${app}"\n`,
+        `managed store="store" key="admin/signing.pub"\nstate "state-${name}"\nmetrics "127.0.0.1:${metrics}"\nlog_header "x-app-version"\nthreads 1\nlistener bind="127.0.0.1:${port}" mode="waf" fixed="app"\nupstream name="app" address="127.0.0.1:${app}"\n`,
       );
     }
 
@@ -451,6 +451,7 @@ async function main() {
       ["editor2", "editor"],
       ["approver", "approver"],
       ["viewer", "viewer"],
+      ["root", "admin"],
     ]) {
       await account(["account", "admin.kdl", "set", name, "--role", role], passwords[name], dir);
     }
@@ -489,7 +490,7 @@ async function main() {
     await step("the editor signs in", async () => {
       await page.fill("#password", passwords.editor);
       await page.submit();
-      await page.waitFor("the overview", `!!document.querySelector("header nav") && !!document.querySelector("main h1")`);
+      await page.waitFor("the overview", `!!document.querySelector("aside nav") && !!document.querySelector("main h1")`);
     });
 
     await step("the editor proposes a change", async () => {
@@ -590,13 +591,149 @@ async function main() {
       }
     });
 
-    await step("the events show the blocked requests", async () => {
+    // Text that only shows up when the mouse is over it still has a button.
+    const press = (selector, label) =>
+      page.js(`(() => { const one = [...document.querySelectorAll(${JSON.stringify(selector)})].find((one) => (one.getAttribute("aria-label") ?? one.textContent).startsWith(${JSON.stringify(label)})); if (!one) throw new Error("no button " + ${JSON.stringify(label)}); one.click(); })()`);
+    const fill = (id, value) =>
+      page.js(`(() => { const one = document.getElementById(${JSON.stringify(id)}); one.value = ${JSON.stringify(value)}; one.dispatchEvent(new Event("change")); })()`);
+    const rows = (wanted) => `(() => { const seen = [...document.querySelectorAll("main tr.event-row")].map((one) => one.children[2].querySelector(".state").textContent + " " + one.children[5].querySelector(".path").textContent); return (${wanted})(seen); })()`;
+
+    await step("the events show the blocked and the allowed requests", async () => {
       await page.click("Events", "nav a");
-      await page.waitFor(
-        "both proxies in the events",
-        `document.body.innerText.includes("DENY") && document.body.innerText.includes("proxy-a") && document.body.innerText.includes("proxy-b")`,
-        FLEET_WAIT,
-      );
+      await page.waitFor("both proxies", rows(`(seen) => seen.filter((one) => one === "Blocked /deny").length >= 2 && seen.includes("Allowed /")`), FLEET_WAIT);
+      await press("main .chip", "Blocked");
+      await page.waitFor("only blocked requests", rows(`(seen) => seen.length >= 2 && seen.every((one) => one.startsWith("Blocked"))`));
+      await page.js(`document.querySelector("main tbody .toggle").click()`);
+      const details = await page.js(`document.querySelector("main tr.more").innerText`);
+      for (const part of ["the application did not see the request", "/deny", "DENY"]) {
+        assert(details.includes(part), `the details do not say "${part}": ${details}`);
+      }
+      await press("main .chip", "All");
+    });
+
+    await step("filters are added, excluded and kept in the address", async () => {
+      await page.waitFor("all requests", rows(`(seen) => seen.includes("Allowed /")`));
+      await press("main tr.event-row .picks button", "Without Path /deny");
+      await page.waitFor("no request for /deny", rows(`(seen) => seen.length > 0 && !seen.some((one) => one.endsWith("/deny"))`));
+      assert((await page.js(`document.querySelector(".pill").innerText`)).includes("Path is not /deny"), "the filter has no pill");
+      assert((await page.js("location.hash")).includes("is_not"), "the address does not hold the filter");
+      await press("main .pill button", "Remove the filter Path");
+      await press("main .toolbar button", "Add filter");
+      await fill("filter-field", "client");
+      await fill("filter-value", "127.0.0.0/8");
+      await page.js(`document.querySelector(".sheet form").requestSubmit()`);
+      await page.waitFor("the requests of a network", rows(`(seen) => seen.includes("Blocked /deny") && document.querySelector(".pill")?.innerText.includes("127.0.0.0/8")`));
+      await page.js(`[...document.querySelectorAll(".pill button")].find((one) => one.getAttribute("aria-label")?.startsWith("Remove")).click()`);
+    });
+
+    await step("new requests appear while a control has the focus", async () => {
+      await fill("refresh", "5");
+      await page.js(`document.getElementById("refresh").focus()`);
+      await get(aPort, "/seen-later", undefined, { "X-App-Version": "2.1", Referer: "https://shop.example/start?private=1" });
+      await page.waitFor("the new request", rows(`(seen) => seen.includes("Allowed /seen-later")`), FLEET_WAIT);
+    });
+
+    await step("a recorded header and the referer work as filters", async () => {
+      await page.js(`document.activeElement.blur()`);
+      await press("main .toolbar button", "Add filter");
+      await fill("filter-field", "header:x-app-version");
+      await fill("filter-value", "2.1");
+      await page.js(`document.querySelector(".sheet form").requestSubmit()`);
+      await page.waitFor("the request with the header", rows(`(seen) => seen.length === 1 && seen[0] === "Allowed /seen-later"`));
+      await page.js(`document.querySelector("main tbody .toggle").click()`);
+      const details = await page.js(`document.querySelector("main tr.more").innerText`);
+      assert(details.includes("https://shop.example/start") && !details.includes("private"), `the referer is wrong: ${details}`);
+      // A value with a comma stays one value when the filter is changed.
+      await page.js(`location.hash = "#/events?last=86400&f=" + encodeURIComponent(JSON.stringify(["header:x-app-version", "is_not", "one, two"]))`);
+      await page.waitFor("the filter of the address", `document.querySelector(".pill")?.innerText.includes("one, two")`);
+      await page.js(`document.querySelector(".pill .popover button").click()`);
+      await page.js(`document.querySelector(".sheet form").requestSubmit()`);
+      await page.waitFor("the same filter", rows(`(seen) => seen.length > 1 && !document.querySelector(".sheet") && document.querySelector(".pill").innerText.includes("is not one, two")`));
+      await press("main .pill button", "Remove the filter Header");
+    });
+
+    await step("the analytics count, group and filter the requests", async () => {
+      await page.click("Analytics", "nav a");
+      await page.waitFor("the chart", `document.body.innerText.includes("Requests over time") && !!document.querySelector(".chart svg path.line")`, FLEET_WAIT);
+      await page.js(`document.querySelector(".popover .period").click()`);
+      await press(".presets button", "Last 24 hours");
+      await page.waitFor("the numbers of a day", `document.querySelector(".chart .frame svg")?.getAttribute("aria-label").startsWith("Requests per 15 minutes")`);
+      await page.js(`document.querySelector(".popover .period").click()`);
+      await page.js(`document.getElementById("amount").value = "20"; document.getElementById("unit").value = "minute"; document.querySelector(".sheet form").requestSubmit()`);
+      await page.waitFor("the last 20 minutes", `document.querySelector(".period").innerText.includes("Last 20 minutes") && document.querySelector(".chart .frame svg")?.getAttribute("aria-label").startsWith("Requests per 10 seconds")`);
+      await fill("by", "replica");
+      await page.waitFor("both proxies in the legend", `["proxy-a", "proxy-b"].every((name) => document.querySelector(".legend").innerText.includes(name))`);
+      await press("main .segments button", "Attacks");
+      await page.waitFor("the bars", `!!document.querySelector(".chart svg .bars rect")`);
+      await press(".ranked .picks button", "Without Path /deny");
+      await page.waitFor("nothing left", `document.body.innerText.includes("No request matches the filters.")`);
+      await press("main .pill button", "Remove the filter Path");
+      await page.waitFor("the bars again", `!!document.querySelector(".chart svg .bars rect")`);
+    });
+
+    await step("the profile changes the look and the password", async () => {
+      await page.js(`document.querySelector(".who .me").click()`);
+      await page.waitFor("the own session", `document.querySelector("main table")?.innerText.includes("This browser")`);
+      await page.js(`(() => { const one = document.getElementById("theme"); one.value = "dark"; one.dispatchEvent(new Event("change")); })()`);
+      assert((await page.js("document.documentElement.dataset.theme")) === "dark", "the look did not change");
+      assert((await page.js(`getComputedStyle(document.body).colorScheme`)) === "dark", "the page is not dark");
+      const next = randomBytes(12).toString("hex");
+      await page.fill("#current", passwords.approver);
+      await page.fill("#new", next);
+      await page.fill("#again", next);
+      await page.js(`document.querySelector("main form").requestSubmit()`);
+      await page.waitFor("the confirmation", `document.getElementById("notice").innerText.includes("The password is changed.")`);
+      // The session of this browser goes on, and the new password signs in.
+      await page.click("Sign out", "button");
+      await signIn(page, "approver", next);
+      await page.waitFor("the pages", `!!document.querySelector("nav a")`);
+    });
+
+    await step("an admin creates, changes and removes an account", async () => {
+      assert(!(await page.js(`document.querySelector("nav").innerText`)).includes("Settings"), "an approver sees the settings");
+      await page.click("Sign out", "button");
+      await signIn(page, "root", passwords.root);
+      await page.click("Settings", "nav a");
+      await page.waitFor("the accounts", `document.querySelector("main table")?.innerText.includes("editor2")`);
+      const confirm = async (values) => {
+        for (const [selector, value] of Object.entries({ ...values, "#own-password": passwords.root })) await page.fill(selector, value);
+        await page.js(`document.querySelector("dialog form").requestSubmit()`);
+        await page.waitFor("the form to close", `!document.querySelector("dialog")`);
+      };
+      const first = randomBytes(12).toString("hex");
+      await page.click("New account", "main button");
+      await page.js(`document.getElementById("role-editor").click()`);
+      await confirm({ "#new-name": "newcomer", "#set-password": first });
+      const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "newcomer")`;
+      await page.waitFor("the new account", `${line}?.children[1].innerText === "editor"`);
+      await page.js(`${line}.querySelectorAll("button")[0].click()`);
+      await page.js(`document.getElementById("role-editor").click(); document.getElementById("role-approver").click()`);
+      await confirm({});
+      await page.waitFor("the new role", `${line}?.children[1].innerText === "approver"`);
+      await page.js(`${line}.querySelectorAll("button")[2].click()`);
+      await confirm({});
+      await page.waitFor("the account to go", `!${line}`);
+      assert((await page.js(`[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "root").querySelectorAll("button").length`)) === 0, "an admin can change their own account");
+    });
+
+    await step("an admin creates, tests and removes a webhook", async () => {
+      const confirm = async (values) => {
+        for (const [selector, value] of Object.entries({ ...values, "#own-password": passwords.root })) await page.fill(selector, value);
+        await page.js(`document.querySelector("dialog form").requestSubmit()`);
+      };
+      await page.click("New webhook", "main button");
+      // A receiver on this machine is refused, so nothing leaves the test.
+      await confirm({ "#hook-name": "chat", "#hook-url": "https://localhost:9/in" });
+      await page.waitFor("the secret", `document.getElementById("secret")?.value.length === 64`);
+      await page.click("Done", "dialog button");
+      const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText.startsWith("chat"))`;
+      await page.waitFor("the webhook", `${line}?.children[1].innerText === "Changes"`);
+      await page.js(`${line}.querySelectorAll("button")[0].click()`);
+      await page.waitFor("the refused delivery", `${line}?.children[2].innerText.includes("Test failed")`, 20_000);
+      assert((await page.js(`document.querySelector("details.more").textContent`)).includes("private address"), "the reason is not shown");
+      await page.js(`${line}.querySelectorAll("button")[3].click()`);
+      await confirm({});
+      await page.waitFor("the webhook to go", `!${line}`);
     });
 
     await step("no console error and no policy violation", async () => {

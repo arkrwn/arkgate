@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/soak.yml'
       - 'scripts/soak.py'
+      - 'scripts/overload.py'
   workflow_dispatch:
     inputs:
       minutes:
@@ -56,3 +57,34 @@ jobs:
         with:
           name: soak-${{ matrix.machine }}
           path: reports/soak/
+
+  overload:
+    name: Overload test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: coreruleset/coreruleset
+          ref: b9818c3718bc75b99403aed6c4b23773004c5412
+          path: corpus
+          persist-credentials: false
+      - name: Build the binary and the load generator
+        run: |
+          cargo build --release --locked -p arkgate-cli --bins
+          (cd tools/bench && go build -o ../../target/bench .)
+      - name: Send twice the rate that the proxy holds
+        run: |
+          ulimit -n 65536 || true
+          python3 scripts/overload.py corpus 2 1
+      - name: Publish the report
+        if: always()
+        run: cat reports/overload/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: overload
+          path: reports/overload/

@@ -30,6 +30,12 @@ pub fn receive(stream: &mut SslStream<TcpStream>, timeout: Duration) -> Result<V
     parse(Timed(stream, Instant::now() + timeout))
 }
 
+/// The same reader without a connection, for the fuzz targets.
+#[cfg(fuzzing)]
+pub fn parse_bytes(bytes: &[u8]) -> Result<Value> {
+    parse(bytes)
+}
+
 fn line(reader: &mut impl BufRead) -> Result<String> {
     let mut text = String::new();
     reader.read_line(&mut text)?;

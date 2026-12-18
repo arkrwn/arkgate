@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Check Markdown files for banned characters and broken relative links."""
+"""Check Markdown files for banned characters, broken relative links and
+leftovers of a merge conflict."""
 
 import re
 import subprocess
@@ -24,6 +25,8 @@ def check(path: Path) -> list[str]:
         for char, name in BANNED.items():
             if char in line:
                 errors.append(f"{path}:{number}: {name} is not allowed")
+        if line.startswith(("<<<<<<< ", ">>>>>>> ")) or line == "=======":
+            errors.append(f"{path}:{number}: a merge conflict was left in")
         if line.lstrip().startswith("```"):
             in_code = not in_code
             continue

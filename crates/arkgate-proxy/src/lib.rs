@@ -4,6 +4,7 @@ pub mod config;
 mod cors;
 pub mod enforce;
 pub mod geo;
+pub mod head;
 pub mod identity;
 pub mod limits;
 pub mod metrics;
@@ -44,14 +45,39 @@ pub trait Adapter: Send + Sync {
     fn evaluate(&self, request: &RequestView<'_>, now: u64) -> Result<Decision, EngineError>;
 }
 
-/// Only typed addresses and policy metadata cross the audit boundary.
-/// No HTTP headers, URLs, bodies, error strings or response content.
+/// The name of a protocol version, as rules and the audit log write it.
+pub(crate) fn protocol(version: pingora::http::Version) -> &'static str {
+    match version {
+        pingora::http::Version::HTTP_10 => "HTTP/1.0",
+        pingora::http::Version::HTTP_2 => "HTTP/2.0",
+        pingora::http::Version::HTTP_3 => "HTTP/3.0",
+        _ => "HTTP/1.1",
+    }
+}
+
+/// Addresses, policy metadata and the request line without its query cross the
+/// audit boundary. Of the headers only the host name and the user agent do. No
+/// query, body, error string or response content. See ADR 0030.
 #[derive(Clone, Debug, Serialize)]
 pub struct AuditRecord {
     pub timestamp: u64,
     pub request_id: u64,
     pub policy: String,
     pub mode: ListenerMode,
+    pub method: String,
+    pub protocol: &'static str,
+    /// Request details are absent when `log_details` is off.
+    pub host: Option<String>,
+    /// Without the query.
+    pub path: Option<String>,
+    pub user_agent: Option<String>,
+    pub referer: Option<String>,
+    pub origin: Option<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// From the operator's databases, when the process file names them.
+    pub country: Option<String>,
+    pub asn: Option<u32>,
     pub route: Option<String>,
     pub peer: IpAddr,
     pub ingress: Option<String>,

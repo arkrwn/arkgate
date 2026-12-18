@@ -9,6 +9,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - [Experimental CORS](docs/config-kdl.md#experimental-cors) per gateway route, off by default
+- Webhooks. The admin role tells other systems about changes of the policy, the state of the proxies and changes of accounts, with a signature, a queue on disk and new attempts for a day. An admin manages them on the Settings page
+- Accounts can be managed in the web UI. The new role `admin` creates accounts, changes roles, sets passwords and removes accounts on a Settings page, and each change asks for the password of the admin
+- The web UI has a profile page. A person changes their own password there, sees and ends their own sessions, and chooses a light or dark look and UTC for the times
+- `head-timeout` per listener: a deadline for a whole request head, counted from its first byte, with `408 Request Timeout` for a late one. `max-connections` per listener limits the connections served at once. New metrics: `arkgate_downstream_connections`, `arkgate_downstream_refused_total` and `arkgate_head_timeout_total`. See ADR 0029
+- The web UI has an analytics page that counts every request by decision, protection, path, client, host, header and more. It covers any period up to `history-days`, 31 by default, with filters that include or exclude values, and refreshes by itself. The admin role stores the requests for it, see [ADR 0031](docs/adr/0031-request-history-of-the-admin-role.md)
+- Events also show requests that were allowed. They have the same periods and filters as the analytics, and the details say in words what happened, what each reason means and what each rule looks for
+- The proxy has the metric `process_start_time_seconds`. The admin role sees by it that a proxy started again and counts its requests from zero
+- Audit events include Origin and the HTTP or HTTPS Referer without credentials, query or fragment. Operators can select up to eight extra request headers with `log_header`. All require request details to be enabled.
+- Audit records have the method, protocol, host, path without its query and user agent, and the country and network when the operator databases are there. `log_details #false` leaves out host, path and user agent, see [ADR 0030](docs/adr/0030-request-details-in-the-audit-log.md)
+- The policy page lists each rule and rate limit with the requests that it acted on in the last day
+
+### Changed
+
+- New design of the web UI with a navigation at the side, on small screens as a drawer
+- `/events` on the metrics listener also returns the latest 500 allowed requests
+
+## [0.1.0-rc.3] - 2026-12-17
+
+The third release candidate. It is for tests, not for production.
+
+### Added
+
+- The release archive has a process file and two policies in `quickstart`, and the README goes from the download to requests that pass and requests that are blocked, also with the OWASP Core Rule Set. Each build of the archives follows these steps
+
+### Fixed
+
+- A KDL policy with many paths such as `/group/app/-/jobs`, which GitLab uses, was refused as a document with too many hidden blocks. `/-` in strings and comment lines no longer counts
+- An inspection that waited for a worker until its `max-inspect-time` was over could still start when the proxy was very busy. It is now dropped and counts as a timeout
+- A proxy that refuses a changed policy file says so in its log, and it also names each new version that becomes active. Only the metric `arkgate_reload_total` showed it before
 
 ## [0.1.0-rc.2] - 2026-12-17
 

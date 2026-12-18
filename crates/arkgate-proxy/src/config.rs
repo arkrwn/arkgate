@@ -30,6 +30,11 @@ pub struct Config {
     /// is not known in advance and whose port a network policy protects.
     #[serde(default)]
     pub any_metrics_address: bool,
+    /// Include request details in the audit log.
+    #[serde(default = "yes")]
+    pub log_details: bool,
+    #[serde(default)]
+    pub log_headers: Vec<String>,
     pub store: Option<SocketAddr>,
     pub replicas: Option<u32>,
     /// Worker threads of each listener. The default is one per available CPU.
@@ -37,6 +42,10 @@ pub struct Config {
     pub threads: Option<u32>,
     pub listeners: Vec<Listener>,
     pub upstreams: Vec<Upstream>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Where a proxy finds the snapshots that an admin role publishes.
@@ -74,7 +83,7 @@ impl Managed {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Listener {
     pub bind: SocketAddr,
     pub mode: ListenerMode,
@@ -82,6 +91,12 @@ pub struct Listener {
     pub cert: Option<String>,
     pub key: Option<String>,
     pub ca: Option<String>,
+    /// Seconds until a whole request head must be complete. 1 to 60.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_timeout: Option<u32>,
+    /// Most connections served at the same time. Zero is no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -96,6 +111,7 @@ pub struct Upstream {
 fn kdl_config(text: &str) -> Result<Config> {
     use serde_json::{Map, Value};
     let mut object = Map::new();
+    let mut log_headers = Vec::new();
     let mut jwt = Vec::new();
     let mut listeners = Vec::new();
     let mut upstreams = Vec::new();
@@ -114,6 +130,8 @@ fn kdl_config(text: &str) -> Result<Config> {
                 kdl::KdlValue::String(s) => Value::String(s.clone()),
                 kdl::KdlValue::Integer(i)
                     if matches!(name, "replicas" | "threads")
+                        || (name == "listener"
+                            && matches!(key, "head-timeout" | "max-connections"))
                         || (matches!(name, "jwt" | "geo") && key == "max_age") =>
                 {
                     Value::from(u32::try_from(*i)?)
@@ -129,6 +147,9 @@ fn kdl_config(text: &str) -> Result<Config> {
             "geo" | "managed" if !object.contains_key(name) => {
                 object.insert(name.into(), Value::Object(fields));
             }
+            "log_header" if fields.len() == 1 => {
+                log_headers.push(fields.remove("").ok_or("expected log_header name")?);
+            }
             "jwt" => jwt.push(Value::Object(fields)),
             "listener" => listeners.push(Value::Object(fields)),
             "upstream" => upstreams.push(Value::Object(fields)),
@@ -142,7 +163,7 @@ fn kdl_config(text: &str) -> Result<Config> {
                     return Err("repeated replicas or threads".into());
                 }
             }
-            "store" | "metrics" | "any_metrics_address" | "state" | "policy"
+            "store" | "metrics" | "any_metrics_address" | "log_details" | "state" | "policy"
                 if fields.len() == 1 =>
             {
                 let value = fields.remove("").ok_or("expected positional argument")?;
@@ -153,6 +174,7 @@ fn kdl_config(text: &str) -> Result<Config> {
             _ => return Err("invalid process configuration".into()),
         }
     }
+    object.insert("log_headers".into(), Value::Array(log_headers));
     object.insert("jwt".into(), Value::Array(jwt));
     object.insert("listeners".into(), Value::Array(listeners));
     object.insert("upstreams".into(), Value::Array(upstreams));
@@ -205,11 +227,34 @@ impl Config {
     }
 
     pub fn parse(format: Format, text: &str) -> Result<Self> {
-        let cfg: Self = match format {
+        let mut cfg: Self = match format {
             Format::Kdl => kdl_config(text)?,
             Format::Json => serde_json::from_str(text)?,
             Format::Toml => toml::from_str(text)?,
         };
+        if !cfg.log_details && !cfg.log_headers.is_empty() {
+            return Err("log_header requires log_details to be enabled".into());
+        }
+        if cfg.log_headers.len() > 8 {
+            return Err("at most 8 log_header names are allowed".into());
+        }
+        let mut seen = HashSet::new();
+        for name in &mut cfg.log_headers {
+            http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| "invalid log_header name")?;
+            name.make_ascii_lowercase();
+            if matches!(
+                name.as_str(),
+                "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key"
+            ) || ["token", "secret", "password", "session"]
+                .iter()
+                .any(|part| name.contains(part))
+            {
+                return Err(format!("log_header cannot record sensitive header {name}").into());
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(format!("duplicate log_header {name}").into());
+            }
+        }
         if cfg.threads == Some(0) {
             return Err("threads must be positive".into());
         }
@@ -281,6 +326,9 @@ impl Config {
             {
                 return Err("only waf listeners require a fixed application upstream".into());
             }
+            if !(1..=60).contains(&l.head_timeout.unwrap_or(10)) {
+                return Err("head-timeout is 1 to 60 seconds".into());
+            }
         }
         Ok(cfg)
     }
@@ -349,7 +397,12 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
 "#;
     #[test]
     fn formats_agree() {
-        let cfg = Config::parse(Format::Kdl, KDL).unwrap();
+        let cfg = Config::parse(
+            Format::Kdl,
+            &format!("{KDL}log_header \"X-App\"\nlog_header \"X-Version\""),
+        )
+        .unwrap();
+        assert_eq!(cfg.log_headers, ["x-app", "x-version"]);
         assert_eq!(
             cfg,
             Config::parse(Format::Json, &serde_json::to_string(&cfg).unwrap()).unwrap()
@@ -359,6 +412,36 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
             Config::parse(Format::Toml, &toml::to_string(&cfg).unwrap()).unwrap()
         );
     }
+    #[test]
+    fn log_headers_are_bounded_and_exclude_secrets() {
+        let parse = |extra: &str| Config::parse(Format::Kdl, &format!("{KDL}{extra}"));
+        for name in [
+            "bad name",
+            "",
+            "Authorization",
+            "Proxy-Authorization",
+            "Cookie",
+            "Set-Cookie",
+            "X-Api-Key",
+            "X-Auth-Token",
+            "X-CSRF-Token",
+            "X-XSRF-Token",
+            "myTOKEN",
+            "Secret-Id",
+            "X-Password",
+            "Session-ID",
+        ] {
+            assert!(parse(&format!("log_header \"{name}\"")).is_err(), "{name}");
+        }
+        assert!(parse("log_header x\nlog_header X").is_err());
+        assert!(parse("log_details #false\nlog_header x").is_err());
+        let eight = (0..8)
+            .map(|i| format!("log_header x-{i}\n"))
+            .collect::<String>();
+        assert!(parse(&eight).is_ok());
+        assert!(parse(&(eight + "log_header ninth")).is_err());
+    }
+
     #[test]
     fn a_managed_source_replaces_the_policy_file() {
         let text = KDL.replace(
@@ -412,6 +495,18 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
             remote("http://admin:443", "ca=\"c\" token=\"t\""),
         ] {
             assert!(Config::parse(Format::Kdl, &text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_listener_can_limit_its_head_time_and_connections() {
+        let text = "state \"admin\"\npolicy \"policy.kdl\"\nmetrics \"127.0.0.1:9090\"\nlistener bind=\"127.0.0.1:8080\" mode=\"waf\" fixed=\"app\" head-timeout=1 max-connections=8\nupstream name=\"app\" address=\"127.0.0.1:9000\"\n";
+        let config = Config::parse(Format::Kdl, text).unwrap();
+        assert_eq!(config.listeners[0].head_timeout, Some(1));
+        assert_eq!(config.listeners[0].max_connections, Some(8));
+        for bad in ["head-timeout=0", "head-timeout=61"] {
+            let text = text.replace("head-timeout=1", bad);
+            assert!(Config::parse(Format::Kdl, &text).is_err(), "{bad}");
         }
     }
 }

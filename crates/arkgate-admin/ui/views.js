@@ -1,48 +1,27 @@
-// One function per page. Each returns the nodes of the page.
-import { DRAFT_KEY, action, api, can, clearDraft, el, every, forgetDraft, go, me, problem, say, waiting } from "/app.js";
+// Overview, policy, changes and the audit log. Each returns the nodes of a page.
+import { DRAFT_KEY, account, action, api, can, look, clearDraft, el, every, forgetDraft, go, me, problem, resting, say, waiting } from "/app.js";
+import { spark } from "/charts.js";
+import { CHOICES, chosen, choice, empty, facts, head, mono, numbers, panel, plural, row, state, table, when } from "/parts.js";
+import { ask } from "/query.js";
+import { activity, decisionSeries, eventTable, figures, openEvents } from "/traffic.js";
 
-const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-const clock = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
-const minute = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
-const numbers = new Intl.NumberFormat();
-const when = (seconds) => el("time", { class: "nowrap", datetime: new Date(seconds * 1000).toISOString() }, dateTime.format(seconds * 1000));
-const plural = (count, one, many = `${one}s`) => `${numbers.format(count)} ${count === 1 ? one : many}`;
-const state = (kind, text) => el("span", { class: `state ${kind}` }, text);
-const mono = (text) => el("span", { class: "mono" }, text);
-
-function table(columns, rows, caption) {
-  const heads = columns.map((name) => {
-    const number = name.startsWith("#");
-    return el("th", { scope: "col", class: number && "num" }, number ? name.slice(1) : name);
-  });
-  return el(
-    "div",
-    { class: "scroll", tabindex: 0, role: "region", "aria-label": caption },
-    el("table", {}, el("thead", {}, el("tr", {}, heads)), el("tbody", {}, rows)),
-  );
-}
-const row = (...cells) => el("tr", {}, cells.map((cell) => (cell?.tagName === "TD" ? cell : el("td", {}, cell))));
-const count = (value) => el("td", { class: "num" }, numbers.format(value));
-const empty = (title, text) => el("p", { class: "empty" }, el("strong", {}, title), text);
-
-function head(title, text, ...buttons) {
-  return el("div", { class: "head" }, el("div", {}, el("h1", {}, title), text && el("p", {}, text)), buttons.length ? el("div", { class: "row" }, buttons) : null);
-}
+export { events, statistics } from "/traffic.js";
 
 // Overview: is the fleet healthy, does a change wait, what gets blocked.
 
 export async function overview() {
   const view = el("div", { class: "view" });
-  const draw = (data) => {
+  const load = (background) => Promise.all([api("GET", "overview", undefined, background), ask({ last: 3600 }, background), ask({ last: 86400, filters: [{ field: "decision", op: "is_not", values: ["allow"] }], rows: 6 }, background)]);
+  const draw = ([data, hour, { rows }]) => {
     waiting(data.waiting.length);
-    view.replaceChildren(...overviewParts(data));
+    view.replaceChildren(...overviewParts(data, hour, rows));
   };
-  draw(await api("GET", "overview"));
+  draw(await load(false));
   every(async () => {
-    // Do not pull the page away from somebody who is reading the chart.
-    if (view.querySelector(".chart:hover, :focus-visible, details[open]")) return;
+    // Do not pull the page away from somebody who is reading it.
+    if (!resting() || view.querySelector("details[open], tr.more")) return;
     try {
-      draw(await api("GET", "overview", undefined, true));
+      draw(await load(true));
     } catch (error) {
       if (error.status !== 401 && !view.querySelector(".error")) view.prepend(problem(error));
     }
@@ -67,219 +46,27 @@ function replicaState(replica, active) {
   return state("good", "Up to date");
 }
 
-function overviewParts(data) {
+function overviewParts(data, hour, acted) {
   const active = data.active.sequence;
   const parts = [head(fleetSentence(data.replicas, active), [`Version ${active}, "${data.active.summary}", active since `, when(data.active.published), "."])];
   if (data.waiting.length) {
     const links = data.waiting.map((p) => el("a", { href: `#/changes/${p.id}` }, el("strong", {}, p.summary), el("span", { class: "soft" }, `by ${p.author}, `, when(p.created))));
-    parts.push(el("section", {}, el("h2", {}, `${plural(data.waiting.length, "change")} waiting for approval`), el("div", { class: "waiting" }, links)));
+    parts.push(panel(`${plural(data.waiting.length, "change")} waiting for approval`, {}, el("div", { class: "waiting" }, links)));
   }
-  const total = data.points.reduce((sum, p) => sum + p.total, 0);
-  const seen = data.replicas.some((r) => r.seen);
-  const speed = data.inspection_ms === null ? "" : ` 99% of inspections took at most ${numbers.format(data.inspection_ms)} ms.`;
+  parts.push(figures(hour, "overview"));
+  parts.push(panel("Requests in the last hour", { tools: el("a", { href: "#/statistics" }, "Open analytics") }, data.replicas.some((r) => r.seen) ? activity(hour, decisionSeries(hour)) : empty("No proxy has answered yet.", "Check the proxy lines in the admin process file, and the metrics address of each proxy.")));
   parts.push(
-    el(
-      "section",
-      {},
-      el("h2", {}, "How many requests were blocked in the last hour?"),
-      el("p", { class: "lead" }, seen ? `${plural(total, "request")} since this process started watching, at most one hour.${speed}` : "No proxy has answered yet, so there is nothing to draw."),
-      seen ? chart(data.points) : null,
-    ),
-  );
-  const reasons = data.reasons.slice(0, 10).map((r) => row(decision(r.decision), mono(r.reason), r.route, count(r.count)));
-  parts.push(
-    el(
-      "section",
-      {},
-      el("h2", {}, "Why were they blocked?"),
-      reasons.length
-        ? table(["Decision", "Reason", "Route", "#Requests"], reasons, "Reasons")
-        : empty("Nothing was blocked in this period.", "Requests that a rule blocks, or would block in shadow mode, appear here within a few seconds."),
+    panel(
+      "Latest requests that a rule acted on",
+      { tools: acted.length ? el("button", { type: "button", class: "plain", onclick: () => openEvents() }, "Show all events") : null },
+      acted.length ? eventTable(acted, new Set()) : empty("Nothing was blocked yet.", "Requests that a rule blocks, or would block in shadow mode, appear here within a few seconds."),
     ),
   );
   if (data.replicas.length) {
     const rows = data.replicas.map((r) => row(r.name, replicaState(r, active), r.sequence ? `Version ${r.sequence}` : "Unknown", r.seen ? when(r.seen) : "Never"));
-    parts.push(el("section", {}, el("h2", {}, "Proxies"), table(["Proxy", "State", "Policy", "Last answer"], rows, "Proxies")));
+    parts.push(panel("Proxies", {}, table(["Proxy", "State", "Policy", "Last answer"], rows, "Proxies")));
   }
   return parts;
-}
-
-function decision(name) {
-  const known = { block: ["bad", "Blocked"], shadow: ["shadow", "Would block"], allow: ["good", "Allowed"] };
-  return state(...(known[name] ?? ["", name]));
-}
-
-// Columns per minute: blocked at the bottom, shadow on top.
-
-const SVG = "http://www.w3.org/2000/svg";
-function shape(tag, attributes, text) {
-  const node = document.createElementNS(SVG, tag);
-  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
-function steps(top) {
-  const raw = Math.max(top, 4) / 4;
-  const power = 10 ** Math.floor(Math.log10(raw));
-  const step = Math.max(1, [1, 2, 5, 10].find((n) => n * power >= raw) * power);
-  return [0, 1, 2, 3, 4].map((n) => n * step).filter((value, at, all) => at === 0 || all[at - 1] < top);
-}
-
-function chart(points) {
-  const box = el("div", { class: "chart" });
-  const tip = el("div", { class: "tip", hidden: true });
-  const frame = el("div");
-  const byMinute = new Map(points.map((p) => [p.start, p]));
-  const last = Math.floor(Date.now() / 60000) * 60;
-  const slots = Array.from({ length: 60 }, (_, at) => last - (59 - at) * 60);
-  const high = Math.max(0, ...points.map((p) => p.blocked + p.shadow));
-  const sum = (key) => points.reduce((all, p) => all + p[key], 0);
-
-  const draw = (width) => {
-    const height = 220;
-    const ticks = steps(Math.max(high, 1));
-    const top = ticks.at(-1);
-    const left = 14 + numbers.format(top).length * 7;
-    const [floor, ceiling] = [height - 24, 8];
-    const y = (value) => floor - (value / top) * (floor - ceiling);
-    const slot = (width - left) / 60;
-    const bar = Math.min(24, Math.max(2, slot - 2));
-    const svg = shape("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `Per minute in the last hour: ${sum("blocked")} requests blocked, ${sum("shadow")} would have been blocked. The table below has every value.` });
-    for (const tick of ticks) {
-      svg.append(shape("line", { class: "grid", x1: left, x2: width, y1: y(tick), y2: y(tick) }));
-      svg.append(shape("text", { x: left - 8, y: y(tick) + 4, "text-anchor": "end" }, numbers.format(tick)));
-    }
-    const apart = width < 520 ? 20 : 10;
-    slots.forEach((start, at) => {
-      const x = left + at * slot;
-      if (at % apart === 0) svg.append(shape("text", { x, y: height - 5 }, minute.format(start * 1000)));
-      const point = byMinute.get(start);
-      const hit = shape("rect", { class: "hit", x, y: ceiling, width: slot, height: floor - ceiling });
-      hit.addEventListener("pointerenter", () => {
-        hit.classList.add("on");
-        const lines = point
-          ? [`${numbers.format(point.blocked)} blocked`, `${numbers.format(point.shadow)} would have been blocked`, `${numbers.format(point.total)} requests in total`]
-          : ["No data for this minute"];
-        tip.replaceChildren(el("strong", {}, minute.format(start * 1000)), lines.map((line) => el("div", {}, line)).reduce((all, line) => (all.append(line), all), document.createDocumentFragment()));
-        tip.hidden = false;
-        const center = x + slot / 2 + 16;
-        const room = width + 32 - tip.offsetWidth;
-        tip.style.left = `${Math.max(0, center > room ? center - tip.offsetWidth - slot : center + slot)}px`;
-      });
-      hit.addEventListener("pointerleave", () => {
-        hit.classList.remove("on");
-        tip.hidden = true;
-      });
-      svg.append(hit);
-      if (!point) return;
-      const inset = x + (slot - bar) / 2;
-      let base = floor;
-      for (const key of ["blocked", "shadow"]) {
-        if (!point[key]) continue;
-        const gap = base < floor ? 2 : 0;
-        const tall = Math.max(2, floor - y(point[key]) - gap);
-        svg.append(shape("rect", { class: key, x: inset, y: base - gap - tall, width: bar, height: tall, rx: Math.min(2, bar / 2), "pointer-events": "none" }));
-        base -= gap + tall;
-      }
-    });
-    frame.replaceChildren(svg);
-  };
-  let drawn = 0;
-  new ResizeObserver(() => {
-    const width = frame.clientWidth;
-    if (width && width !== drawn) draw((drawn = width));
-  }).observe(frame);
-
-  const rows = points.filter((p) => p.total).reverse().map((p) => row(minute.format(p.start * 1000), count(p.blocked), count(p.shadow), count(p.total)));
-  box.append(
-    el("div", { class: "legend" }, el("span", { class: "key" }, "Blocked"), el("span", { class: "key shadow" }, "Would have been blocked (shadow mode)")),
-    frame,
-    tip,
-    el("details", {}, el("summary", {}, "Show the numbers"), rows.length ? table(["Minute", "#Blocked", "#Shadow", "#All requests"], rows, "Requests per minute") : el("p", { class: "soft" }, "No requests in this period.")),
-  );
-  return box;
-}
-
-// Events.
-
-const filter = { text: "", decision: "" };
-
-export async function events() {
-  let list = (await api("GET", "events")).events;
-  const open = new Set();
-  const body = el("div");
-  const key = (e) => `${e.replica} ${e.timestamp} ${e.request_id}`;
-  const draw = () => {
-    const words = filter.text.toLowerCase().split(/\s+/).filter(Boolean);
-    const kept = list.filter((e) => {
-      const text = [e.route, e.client, e.replica, e.status, ...(e.reasons ?? []), ...(e.shadow_reasons ?? []), ...(e.matched ?? [])].join(" ").toLowerCase();
-      return (!filter.decision || e.decision === filter.decision) && words.every((word) => text.includes(word));
-    });
-    if (!list.length) {
-      body.replaceChildren(empty("No events yet.", "Every request that a proxy blocks, or would block in shadow mode, appears here. Each proxy keeps its latest 500."));
-      return;
-    }
-    if (!kept.length) {
-      body.replaceChildren(empty("No event matches the filter.", `${plural(list.length, "event")} without it.`));
-      return;
-    }
-    const rows = kept.slice(0, 200).flatMap((e) => {
-      const id = key(e);
-      const more = el("tr", { class: "more", hidden: !open.has(id) }, el("td", { colspan: 7 }, eventFacts(e)));
-      const button = el("button", { type: "button", class: "plain", "aria-expanded": String(open.has(id)) }, "Details");
-      button.addEventListener("click", () => {
-        more.hidden = !more.hidden;
-        button.setAttribute("aria-expanded", String(!more.hidden));
-        more.hidden ? open.delete(id) : open.add(id);
-      });
-      const reasons = e.decision === "block" ? e.reasons : e.shadow_reasons;
-      return [row(el("span", { class: "nowrap" }, clock.format(e.timestamp * 1000)), decision(e.decision), mono((reasons?.length ? reasons : e.reasons ?? []).join(", ")), e.route ?? "none", mono(e.client ?? "unknown"), e.replica, button), more];
-    });
-    body.replaceChildren(
-      el("p", { class: "soft" }, kept.length > 200 ? `The latest 200 of ${numbers.format(kept.length)} events.` : plural(kept.length, "event")),
-      table(["Time", "Decision", "Reason", "Route", "Client", "Proxy", ""], rows, "Events"),
-    );
-  };
-  const text = el("input", { id: "text", type: "search", value: filter.text, placeholder: "Route, reason, rule or address", oninput: () => ((filter.text = text.value), draw()) });
-  const select = el(
-    "select",
-    { id: "decision", onchange: () => ((filter.decision = select.value), draw()) },
-    [["", "All"], ["block", "Blocked"], ["shadow", "Would block"]].map(([value, label]) => el("option", { value, selected: filter.decision === value }, label)),
-  );
-  draw();
-  every(async () => {
-    if (body.contains(document.activeElement)) return;
-    try {
-      list = (await api("GET", "events", undefined, true)).events;
-      draw();
-    } catch {
-      // The list on the page stays. The next round tries again.
-    }
-  });
-  return [
-    head("Events", "Requests that were blocked, or would have been blocked by a rule in shadow mode. Events hold no request body, header value or query."),
-    el("div", { class: "filters" }, el("div", {}, el("label", { for: "text" }, "Search"), text), el("div", {}, el("label", { for: "decision" }, "Decision"), select)),
-    body,
-  ];
-}
-
-function facts(pairs) {
-  return el("dl", { class: "facts" }, pairs.filter(([, value]) => value !== undefined && value !== null && value !== "").flatMap(([name, value]) => [el("dt", {}, name), el("dd", {}, value)]));
-}
-
-function eventFacts(e) {
-  return facts([
-    ["Request", String(e.request_id)],
-    ["Status sent", e.status && String(e.status)],
-    ["Rules that matched", (e.matched ?? []).join(", ")],
-    ["Shadow reasons", (e.shadow_reasons ?? []).join(", ")],
-    ["CRS score", e.score ? String(e.score) : null],
-    ["Connected from", e.peer],
-    ["Ingress", e.ingress],
-    ["Policy", e.policy],
-    ["Time", `${numbers.format((e.engine_us ?? 0) / 1000)} ms of inspection, ${numbers.format((e.total_us ?? 0) / 1000)} ms in total`],
-  ]);
 }
 
 // Policy: what runs now, older versions, and the editor.
@@ -321,15 +108,59 @@ window.addEventListener("beforeunload", (event) => {
 export async function policy(parts) {
   if (parts[0] === "edit") return editor();
   if (parts[0] === "version") return version(Number(parts[1]));
-  const [{ version: active, model }, { versions }] = await Promise.all([api("GET", "policy"), api("GET", "versions")]);
+  const [{ version: active, model }, { versions }, day] = await Promise.all([api("GET", "policy"), api("GET", "versions"), ask({ last: 86400, group: "cause", filters: [{ field: "decision", op: "is_not", values: ["allow"] }] })]);
   const edit = can("editor") && el("a", { class: "button main", href: "#/policy/edit" }, currentDraft()?.changed ? "Continue your draft" : "Change the policy");
   const rows = versions.map((v) => row(String(v.sequence), el("a", { href: `#/policy/version/${v.sequence}` }, v.summary), v.author, v.approver ?? "Not needed", when(v.published)));
   return [
     head(`Version ${active.sequence} is active`, [`"${active.summary}", by ${active.author}${active.approver ? `, approved by ${active.approver}` : ""}, `, when(active.published), "."], ...(edit ? [edit] : [])),
-    model ? routes(model) : problem(new Error("The active policy no longer compiles here. Check the files that it refers to.")),
-    el("section", {}, el("h2", {}, "Policy text"), code(active.text)),
-    el("section", {}, el("h2", {}, "Versions"), el("p", { class: "lead" }, "Open a version to see what it changed, or to propose it again."), table(["Version", "Change", "Author", "Approved by", "Active since"], rows, "Versions")),
+    ...(model ? [routes(model), rules(model, day)] : []),
+    model ? null : problem(new Error("The active policy no longer compiles here. Check the files that it refers to.")),
+    panel("Policy text", {}, code(active.text)),
+    panel("Versions", { note: "Open a version to see what it changed, or to propose it again." }, table(["Version", "Change", "Author", "Approved by", "Active since"], rows, "Versions")),
+  ].filter(Boolean);
+}
+
+/** A condition in one line, for people. */
+function condition(c) {
+  const [[kind, value]] = Object.entries(c ?? {});
+  if (kind === "all") return value.map(condition).join(" and ");
+  if (kind === "any") return value.map(condition).join(" or ");
+  if (kind === "not") return `not (${condition(value)})`;
+  const plain = (v) => (Array.isArray(v) ? v.map(plain).join(", ") : v && typeof v === "object" ? Object.entries(v).map(([name, inner]) => `${name} ${plain(inner)}`).join(" ") : String(v));
+  return `${kind} ${plain(value)}`;
+}
+
+function rules(model, day) {
+  const length = (day.last - day.first) / day.step + 1;
+  const course = (reason, route) => {
+    const values = new Array(length).fill(0);
+    for (const g of day.groups) {
+      const [where, why] = (g.name ?? "").split("\n");
+      if (why === reason && (!route || where === route)) g.values.forEach((value, at) => (values[at] += value));
+    }
+    return values;
+  };
+  const kinds = { block: ["bad", "Block"], respond: ["warn", "Answer"], divert: ["decoy", "Decoy"] };
+  const one = (rule, route, text) => {
+    const values = course(rule.action.reason, route);
+    const total = values.reduce((sum, value) => sum + value, 0);
+    return row(
+      el("span", { class: "named" }, el("strong", {}, rule.id), el("small", {}, route ?? "All routes")),
+      el("span", { class: "mono clamp" }, text),
+      rule.mode === "shadow" ? state("shadow", "Shadow") : state(...(kinds[rule.action.kind] ?? ["", rule.action.kind])),
+      mono(rule.action.reason),
+      el("span", { class: "course block" }, spark(values), el("button", { type: "button", class: "plain", "aria-label": `Events with the reason ${rule.action.reason}`, onclick: () => openEvents("reason", rule.action.reason) }, numbers.format(total))),
+    );
+  };
+  const rows = [
+    ...(model.rules ?? []).map((rule) => one(rule, null, condition(rule.when))),
+    ...model.routes.flatMap((r) => [
+      ...(r["rate-limits"] ?? []).map((limit) => one(limit, r.id, `more than ${limit.limit} per ${limit.per}`)),
+      ...(r.rules ?? []).map((rule) => one(rule, r.id, condition(rule.when))),
+    ]),
   ];
+  if (!rows.length) return null;
+  return panel("Rules and rate limits", { note: "With the number of requests that each one acted on in the last 24 hours. Rules with the same reason share a number." }, table(["Rule", "Acts on", "Action", "Reason", "Last 24 hours"], rows, "Rules"));
 }
 
 function routes(model) {
@@ -345,11 +176,9 @@ function routes(model) {
   });
   const shared = model.rules?.length ?? 0;
   const exceptions = model.exceptions?.length ?? 0;
-  return el(
-    "section",
-    {},
-    el("h2", {}, "What protects each route?"),
-    el("p", { class: "lead" }, `${plural(shared, "rule")} for all routes, ${plural(exceptions, "exception")} and ${plural(model.tests?.length ?? 0, "test")}.`),
+  return panel(
+    "Routes",
+    { note: `${plural(shared, "rule")} for all routes, ${plural(exceptions, "exception")} and ${plural(model.tests?.length ?? 0, "test")}.` },
     table(["Route", "Matches", "Upstream", "CRS", "Own rules", "Rate limits", "If inspection fails"], rows, "Routes"),
   );
 }
@@ -381,8 +210,8 @@ async function version(number) {
   return [
     el("a", { href: "#/policy" }, "All versions"),
     head(`Version ${shown.sequence}: ${shown.summary}`, [`By ${shown.author}${shown.approver ? `, approved by ${shown.approver}` : ""}, `, when(shown.published), old ? "." : ". This version is active."], ...(again ? [again] : [])),
-    before ? el("section", {}, el("h2", {}, `Changes since version ${number - 1}`), difference(before.version.text, shown.text)) : null,
-    el("section", {}, el("h2", {}, "Full text"), code(shown.text)),
+    before ? panel(`Changes since version ${number - 1}`, {}, difference(before.version.text, shown.text)) : null,
+    panel("Full text", {}, code(shown.text)),
   ].filter(Boolean);
 }
 
@@ -476,7 +305,7 @@ async function editor() {
     el("div", {}, el("label", { for: "summary" }, "What does this change do?"), summary),
     result,
     el("div", { class: "row" }, propose, check, discard),
-    el("section", {}, el("h2", {}, `Compared with version ${draft.base}`), changes),
+    panel(`Compared with version ${draft.base}`, {}, changes),
   ].filter(Boolean);
 }
 
@@ -507,7 +336,7 @@ async function change(id) {
       ["Decided by", p.decided_by && el("span", {}, `${p.decided_by}, `, when(p.decided))],
       ["Note", p.note],
     ]),
-    el("section", {}, el("h2", {}, "What changes"), difference(base.text, p.text)),
+    panel("What changes", {}, difference(base.text, p.text)),
   ];
   if (p.state !== "pending") return parts;
   if (stale) parts.push(el("p", { class: "hint" }, `Version ${active.sequence} became active after this was written, so it cannot be approved. Its author has to propose it again.`));
@@ -547,6 +376,20 @@ const ACTIONS = {
   reject: "Rejected a change",
   withdraw: "Withdrew a change",
   publish: "Published the first version",
+  "account-create": "Created an account",
+  "account-roles": "Changed the roles of an account",
+  "account-password": "Set the password of an account",
+  "account-remove": "Removed an account",
+  "account-change-failed": "Gave a wrong password for a change of an account",
+  "webhook-create": "Created a webhook",
+  "webhook-change": "Changed a webhook",
+  "webhook-secret": "Replaced the secret of a webhook",
+  "webhook-remove": "Removed a webhook",
+  "webhook-test": "Sent a test message to a webhook",
+  "webhook-change-failed": "Gave a wrong password for a change of a webhook",
+  "session-end": "Ended a session",
+  "password-change": "Changed the password",
+  "password-change-failed": "Gave a wrong password for a change",
   "publish-failed": "Publication failed",
 };
 
@@ -554,9 +397,323 @@ export async function audit() {
   const { entries } = await api("GET", "audit");
   const rows = entries.map((e) => {
     const linked = ["propose", "approve", "reject", "withdraw", "publish-failed"].includes(e.action);
+    const named = (e.action.startsWith("account-") || e.action.startsWith("webhook-")) && e.target;
+    if (named) return row(when(e.time), e.who, ACTIONS[e.action] ?? e.action, el("span", {}, mono(e.target), e.detail ? `, ${e.detail}` : ""), mono(e.peer ?? "host"));
     return row(when(e.time), e.who, ACTIONS[e.action] ?? e.action, el("span", {}, linked ? el("a", { href: `#/changes/${e.target}` }, `Change ${e.target}`) : null, linked && e.detail ? ", " : "", e.detail ?? ""), mono(e.peer ?? "host"));
   });
   return [head("Audit log", "The latest 200 actions in these pages and the API. The full log is the file audit.jsonl in the state directory."), table(["Time", "Who", "Action", "Subject", "From"], rows, "Audit log")];
+}
+
+// Profile: what a person can change about their own account.
+
+export async function profile() {
+  const who = account();
+  const sessions = el("div");
+  const list = async () => {
+    const { sessions: open } = await api("GET", "sessions");
+    const rows = open.map((s) =>
+      row(
+        when(s.created),
+        when(s.seen),
+        mono(s.peer ?? "Unknown"),
+        s.current ? el("span", { class: "soft" }, "This browser") : action("End", async () => (await api("DELETE", `sessions/${s.id}`), say("The session is ended."), list())),
+      ),
+    );
+    sessions.replaceChildren(table(["Signed in", "Last used", "From", ""], rows, "Your sessions"));
+  };
+  await list();
+  const field = (id, label, complete) => {
+    const input = el("input", { id, type: "password", autocomplete: complete, required: true, minlength: complete === "new-password" ? 12 : null, maxlength: 256 });
+    return [input, el("div", { class: "field" }, el("label", { for: id }, label), input)];
+  };
+  const [current, currentField] = field("current", "Current password", "current-password");
+  const [next, nextField] = field("new", "New password", "new-password");
+  const [again, againField] = field("again", "New password again", "new-password");
+  const result = el("div", { role: "alert" });
+  const password = el(
+    "form",
+    {
+      class: "narrow-form",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        result.replaceChildren();
+        if (next.value !== again.value) return result.replaceChildren(problem(new Error("The two new passwords are not the same.")));
+        const button = password.querySelector("button");
+        button.disabled = true;
+        try {
+          await api("POST", "password", { current: current.value, new: next.value });
+          password.reset();
+          say("The password is changed. Your other sessions are ended.");
+          await list();
+        } catch (error) {
+          if (error.status !== 401) result.replaceChildren(problem(error));
+        } finally {
+          button.disabled = false;
+        }
+      },
+    },
+    // Password managers look for the name next to a new password.
+    el("input", { type: "text", autocomplete: "username", value: who.name, hidden: true, readonly: true }),
+    currentField,
+    nextField,
+    againField,
+    el("p", { class: "soft" }, "At least 12 characters. A changed password ends your sessions in other browsers."),
+    result,
+    el("button", { class: "main" }, "Change password"),
+  );
+  const keep = (key, after) => (value) => {
+    try {
+      if (value) localStorage.setItem(CHOICES[key], value);
+      else localStorage.removeItem(CHOICES[key]);
+    } catch {
+      return say("This browser does not keep the choice.");
+    }
+    after(value);
+  };
+  const roles = who.roles.length ? who.roles.join(", ") : "viewer";
+  return [
+    head("Profile", "Your own account. An administrator changes roles on the host with the arkgate account command."),
+    panel("Account", {}, facts([["Name", who.name], ["Roles", roles], ["Signs in with", who.local ? "A password" : "The sign-in provider"]])),
+    who.local ? panel("Password", {}, password) : null,
+    panel("Sessions", { note: "A session ends after 30 minutes without use, and after 12 hours in any case." }, sessions),
+    panel(
+      "This browser",
+      { note: "These choices stay in this browser." },
+      el(
+        "div",
+        { class: "row" },
+        choice("theme", "Look", [["", "As the system"], ["light", "Light"], ["dark", "Dark"]], chosen("theme"), keep("theme", look)),
+        choice("zone", "Times", [["", "Time zone of this browser"], ["utc", "UTC"]], chosen("zone"), keep("zone", () => location.reload())),
+      ),
+    ),
+  ];
+}
+
+// Settings: accounts. Only an admin gets here.
+
+const ROLES = [
+  ["editor", "Editor", "Proposes changes of the policy"],
+  ["approver", "Approver", "Approves or rejects the changes of somebody else"],
+  ["admin", "Admin", "Manages accounts on this page"],
+];
+
+/**
+ * A form over the page. Every change of an account asks for the password of
+ * the person who makes it. `work` gets the values by the id of their field.
+ */
+function confirmed(title, text, fields, label, work, kind = "main") {
+  const own = el("input", { id: "own-password", type: "password", autocomplete: "current-password", required: true, maxlength: 256 });
+  const result = el("div", { role: "alert" });
+  const close = () => (box.close(), box.remove());
+  const form = el(
+    "form",
+    {
+      class: "narrow-form",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        const send = form.querySelector("button");
+        send.disabled = true;
+        result.replaceChildren();
+        const values = { password: own.value };
+        for (const input of form.querySelectorAll("[data-value]")) values[input.dataset.value] = input.value;
+        values.roles = [...form.querySelectorAll("[data-role]")].filter((one) => one.checked).map((one) => one.dataset.role);
+        values.events = [...form.querySelectorAll("[data-event]")].filter((one) => one.checked).map((one) => one.dataset.event);
+        values.enabled = form.querySelector("[data-enabled]")?.checked;
+        try {
+          await work(values);
+          close();
+        } catch (error) {
+          if (error.status === 401) return close();
+          result.replaceChildren(problem(error));
+          send.disabled = false;
+        }
+      },
+    },
+    el("h2", { id: "confirm-title" }, title),
+    // Password managers look for the name that the password belongs to.
+    el("input", { type: "text", autocomplete: "username", value: me(), hidden: true, readonly: true }),
+    text && el("p", { class: "soft" }, text),
+    fields,
+    el("div", { class: "field" }, el("label", { for: "own-password" }, "Your password"), own, el("p", { class: "soft" }, "A change of an account takes your password, so that a session alone is not enough for it.")),
+    result,
+    el("div", { class: "row" }, el("button", { class: kind }, label), el("button", { type: "button", onclick: close }, "Cancel")),
+  );
+  const box = el("dialog", { class: "confirm", "aria-labelledby": "confirm-title" }, form);
+  box.addEventListener("cancel", () => box.remove());
+  document.body.append(box);
+  box.showModal();
+}
+
+const roleBoxes = (held = []) =>
+  el(
+    "fieldset",
+    { class: "checks" },
+    el("legend", {}, "Roles"),
+    ROLES.map(([role, label, text]) => {
+      const box = el("input", { type: "checkbox", id: `role-${role}`, "data-role": role, checked: held.includes(role) });
+      return el("label", { for: `role-${role}` }, box, el("span", {}, label, el("small", {}, text)));
+    }),
+    el("p", { class: "soft" }, "Every account can read. Without a role it does nothing else."),
+  );
+const newPassword = (label) => {
+  const input = el("input", { id: "set-password", "data-value": "new_password", type: "password", autocomplete: "new-password", required: true, minlength: 12, maxlength: 256 });
+  return el("div", { class: "field" }, el("label", { for: "set-password" }, label), input, el("p", { class: "soft" }, "At least 12 characters. Give it to the person on a safe way. They change it in their profile."));
+};
+
+export async function settings() {
+  const body = el("div");
+  const list = async () => {
+    const { accounts } = await api("GET", "accounts");
+    const change = (name, action, text) => async (values) => {
+      const { password, roles, new_password } = values;
+      const fields = { roles: { roles }, password: { new_password }, remove: {} }[action];
+      await api("POST", `accounts/${name}/${action}`, { password, ...fields });
+      say(text);
+      await list();
+    };
+    const rows = accounts.map((a) => {
+      const self = a.name === me();
+      const tools = self
+        ? el("span", { class: "soft" }, "Your account")
+        : el(
+            "div",
+            { class: "row tight" },
+            el("button", { type: "button", onclick: () => confirmed(`Roles of ${a.name}`, "New roles end the sessions of the account.", roleBoxes(a.roles), "Change roles", change(a.name, "roles", `The roles of ${a.name} are changed.`)) }, "Roles"),
+            el("button", { type: "button", onclick: () => confirmed(`Password of ${a.name}`, "A new password ends the sessions of the account.", newPassword("New password"), "Set password", change(a.name, "password", `The password of ${a.name} is set.`)) }, "Password"),
+            el("button", { type: "button", onclick: () => confirmed(`Remove ${a.name}`, "The account cannot sign in any more, and its sessions end. Its entries in the audit log stay.", null, "Remove account", change(a.name, "remove", `The account ${a.name} is removed.`), "danger") }, "Remove"),
+          );
+      return row(mono(a.name), a.roles.length ? a.roles.join(", ") : "viewer", when(a.changed), tools);
+    });
+    body.replaceChildren(table(["Name", "Roles", "Changed", ""], rows, "Accounts"));
+  };
+  await list();
+  const create = () => {
+    const name = el("input", { id: "new-name", "data-value": "name", required: true, maxlength: 64, pattern: "[a-z0-9._\\-]+", autocapitalize: "none", autocomplete: "off", spellcheck: "false" });
+    const fields = [el("div", { class: "field" }, el("label", { for: "new-name" }, "Name"), name, el("p", { class: "soft" }, "Small letters, digits, dot, dash and underscore.")), newPassword("First password"), roleBoxes()];
+    confirmed("New account", null, fields, "Create account", async ({ password, name, roles, new_password }) => {
+      await api("POST", "accounts", { password, name, roles, new_password });
+      say(`The account ${name} is created.`);
+      await list();
+    });
+  };
+  return [
+    head("Settings", "Accounts of the web UI and the API, and the webhooks that tell other systems what happens."),
+    panel("Accounts", { note: "Nobody changes their own account here, so one admin always stays. The first admin comes from the host, with the arkgate account command.", tools: el("button", { type: "button", class: "main", onclick: create }, "New account") }, body),
+    await webhooks(),
+  ];
+}
+
+const KINDS = [
+  ["change", "Changes", "A change is proposed, approved, rejected or withdrawn, and a version is active on every proxy"],
+  ["proxy", "Proxies", "A proxy does not answer, answers again, or refused a new policy"],
+  ["account", "Accounts", "An account or a webhook changes, and wrong passwords repeat"],
+];
+
+/** Shows a secret once. Nothing gives it out a second time. */
+function once(secret) {
+  const field = el("input", { id: "secret", class: "mono", readonly: true, value: secret });
+  const close = () => (box.close(), box.remove());
+  const copy = action("Copy", async () => (await navigator.clipboard.writeText(secret), say("The secret is copied.")));
+  const box = el(
+    "dialog",
+    { class: "confirm", "aria-labelledby": "secret-title" },
+    el(
+      "div",
+      { class: "narrow-form" },
+      el("h2", { id: "secret-title" }, "The secret of the webhook"),
+      el("p", { class: "soft" }, "Give it to the receiver now. It is not shown again. The receiver checks with it that a message is from here."),
+      el("div", { class: "field" }, el("label", { for: "secret" }, "Secret"), field),
+      el("div", { class: "row" }, copy, el("button", { type: "button", class: "main", onclick: close }, "Done")),
+    ),
+  );
+  box.addEventListener("cancel", () => box.remove());
+  document.body.append(box);
+  box.showModal();
+  field.select();
+}
+
+async function webhooks() {
+  const body = el("div");
+  const fields = (hook) => {
+    const text = (id, value, label, hint, more = {}) => {
+      const input = el("input", { id, "data-value": id.slice(5), required: true, value: value ?? "", autocomplete: "off", spellcheck: "false", ...more });
+      return el("div", { class: "field" }, el("label", { for: id }, label), input, hint && el("p", { class: "soft" }, hint));
+    };
+    const kinds = el(
+      "fieldset",
+      { class: "checks" },
+      el("legend", {}, "Tell about"),
+      KINDS.map(([kind, label, hint]) => {
+        const box = el("input", { type: "checkbox", id: `kind-${kind}`, "data-event": kind, checked: hook ? hook.events.includes(kind) : kind === "change" });
+        return el("label", { for: `kind-${kind}` }, box, el("span", {}, label, el("small", {}, hint)));
+      }),
+    );
+    const on = hook && el("label", { class: "checks one", for: "hook-on" }, el("input", { type: "checkbox", id: "hook-on", "data-enabled": true, checked: hook.enabled }), el("span", {}, "Switched on", el("small", {}, "A webhook that is off gets nothing, and what waited for it is dropped")));
+    return [text("hook-name", hook?.name, "Name", null, { maxlength: 64 }), text("hook-url", hook?.url, "Address of the receiver", "Starts with https://. The answer has to be a success, a redirect is not followed.", { type: "url", maxlength: 2048, placeholder: "https://example.com/hooks/arkgate" }), kinds, on];
+  };
+  const list = async () => {
+    const { webhooks: hooks } = await api("GET", "webhooks");
+    if (!hooks.length) return body.replaceChildren(empty("No webhook yet.", " A webhook sends a signed message to a chat, a SIEM or an on-call service when something happens here."));
+    const send = (hook, action, text, after) => async (values) => {
+      const { password, name, url, events, enabled } = values;
+      const more = action === "change" ? { name, url, events, enabled } : {};
+      const answer = await api("POST", `webhooks/${hook.id}/${action}`, { password, ...more });
+      say(text);
+      await list();
+      after?.(answer);
+    };
+    const last = (hook) => {
+      const sent = hook.deliveries?.[0];
+      if (!hook.enabled) return state("", "Off");
+      if (!sent) return el("span", { class: "soft" }, "Nothing sent yet");
+      if (!sent.error) return state("good", `Delivered, ${sent.status}`);
+      if (sent.waits) return state("warn", "Failed, sends again");
+      return state("bad", sent.event === "webhook.test" ? "Test failed" : "Given up");
+    };
+    const rows = hooks.map((hook) => {
+      const host = (() => {
+        try {
+          return new URL(hook.url).host;
+        } catch {
+          return hook.url;
+        }
+      })();
+      const tools = el(
+        "div",
+        { class: "row tight" },
+        action("Test", async () => (await api("POST", `webhooks/${hook.id}/test`, {}), say("A test message is on its way."), setTimeout(() => list().catch(() => {}), 4000))),
+        el("button", { type: "button", onclick: () => confirmed(`Change ${hook.name}`, null, fields(hook), "Change webhook", send(hook, "change", `The webhook ${hook.name} is changed.`)) }, "Change"),
+        el("button", { type: "button", onclick: () => confirmed(`New secret for ${hook.name}`, "The receiver refuses messages until it has the new secret.", null, "Replace secret", send(hook, "secret", "The secret is replaced.", ({ secret }) => once(secret))) }, "Secret"),
+        el("button", { type: "button", onclick: () => confirmed(`Remove ${hook.name}`, "Messages that wait for it are dropped.", null, "Remove webhook", send(hook, "remove", `The webhook ${hook.name} is removed.`), "danger") }, "Remove"),
+      );
+      const kinds = KINDS.filter(([kind]) => hook.events.includes(kind)).map(([, label]) => label).join(", ");
+      return row(el("span", {}, hook.name, el("small", { class: "soft block mono" }, host)), kinds, last(hook), hook.waiting ? numbers.format(hook.waiting) : "", tools);
+    });
+    const sent = hooks
+      .filter((hook) => hook.deliveries?.length)
+      .map((hook) =>
+        el(
+          "details",
+          { class: "more" },
+          el("summary", {}, `Last messages to ${hook.name}`),
+          table(
+            ["Time", "Event", "Answer", "#Tries"],
+            hook.deliveries.map((d) => row(when(d.time), mono(d.event), d.error ? `${d.status ? `${d.status}. ` : ""}${d.error}` : String(d.status), el("td", { class: "num" }, numbers.format(d.tries)))),
+            `Last messages to ${hook.name}`,
+          ),
+        ),
+      );
+    body.replaceChildren(table(["Name", "Tells about", "Last message", "Waiting", ""], rows, "Webhooks"), ...sent);
+  };
+  await list();
+  const create = () =>
+    confirmed("New webhook", null, fields(null), "Create webhook", async ({ password, name, url, events }) => {
+      const { secret } = await api("POST", "webhooks", { password, name, url, events });
+      say(`The webhook ${name} is created.`);
+      await list();
+      once(secret);
+    });
+  return panel("Webhooks", { note: "Each message is signed with the secret of its webhook. A message that fails is sent again for a day.", tools: el("button", { type: "button", class: "main", onclick: create }, "New webhook") }, body);
 }
 
 // Policy text and differences.

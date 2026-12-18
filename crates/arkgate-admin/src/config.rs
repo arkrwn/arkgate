@@ -43,9 +43,23 @@ pub struct Config {
     pub tls: Option<Tls>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc: Option<crate::oidc::Settings>,
+    /// How long the analytics keep requests.
+    #[serde(default = "month")]
+    pub history_days: u16,
+    /// Webhooks may go to private addresses. Without it only addresses of
+    /// the internet are receivers.
+    #[serde(default)]
+    pub webhook_private: bool,
+    /// Extra certificate authorities for the receivers of webhooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_ca: Option<PathBuf>,
     /// The proxies whose status the dashboard shows.
     #[serde(default)]
     pub proxies: Vec<Proxy>,
+}
+
+fn month() -> u16 {
+    31
 }
 
 /// A certificate supplied by the operator.
@@ -97,7 +111,8 @@ fn kdl_config(text: &str) -> Result<Config> {
             let value = match entry.value() {
                 kdl::KdlValue::String(text) => Value::String(text.clone()),
                 kdl::KdlValue::Bool(flag) => Value::Bool(*flag),
-                _ => return Err("expected a string or a boolean".into()),
+                kdl::KdlValue::Integer(number) => Value::from(i64::try_from(*number)?),
+                _ => return Err("expected a string, a whole number or a boolean".into()),
             };
             let key = entry.name().map_or("", |v| v.value());
             if entry.ty().is_some() || fields.insert(key.into(), value).is_some() {
@@ -149,6 +164,7 @@ impl Config {
             .chain(&mut config.initial)
             .chain(&mut config.public_key)
             .chain(&mut config.snapshot_token)
+            .chain(&mut config.webhook_ca)
             .chain(
                 config
                     .oidc
@@ -183,6 +199,9 @@ impl Config {
         {
             return Err("the admin listener needs a loopback or private address".into());
         }
+        if !(1..=366).contains(&config.history_days) {
+            return Err("history-days must be between 1 and 366".into());
+        }
         let mut names = HashSet::new();
         for proxy in &config.proxies {
             if !proxy.is_valid() || !names.insert(&proxy.name) {
@@ -203,6 +222,9 @@ files "policy"
 initial "policy/policy.kdl"
 public-key "trust/signing.pub"
 snapshot-token "token"
+history-days 7
+webhook-private #true
+webhook-ca "trust/hooks.pem"
 bind "127.0.0.1:443"
 name "waf.example.com"
 tls cert="tls.crt" key="tls.key"
@@ -268,6 +290,9 @@ proxy name="pod" find="arkgate-metrics.waf.svc:9090"
             KDL.replace("arkgate-metrics", "http://arkgate"),
             KDL.to_owned() + "proxy name=\"c\"\n",
             KDL.replace(" key=\"tls.key\"", ""),
+            KDL.replace("history-days 7", "history-days 0"),
+            KDL.replace("history-days 7", "history-days 367"),
+            KDL.replace("history-days 7", "history-days \"7\""),
             KDL.to_owned() + "surprise \"x\"\n",
             KDL.to_owned() + "bind \"127.0.0.1:444\"\n",
         ] {

@@ -10,7 +10,10 @@ on:
       - 'about.*'
       - 'deploy/image/**'
       - 'licenses/**'
+      - 'quickstart/**'
+      - 'README.md'
       - 'scripts/check-release.py'
+      - 'scripts/first-run.py'
   workflow_dispatch:
 
 permissions:
@@ -45,6 +48,8 @@ jobs:
             version=$(scripts/check-release.py)
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Test the release notes
+        run: python3 scripts/test_check_release.py
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-deny@0.20.2
@@ -81,7 +86,11 @@ jobs:
         run: |
           mkdir -p "dist/$NAME"
           cp target/release/arkgate LICENSE ATTRIBUTION.md README.md CHANGELOG.md "dist/$NAME/"
-          cp -r examples "dist/$NAME/"
+          # The archive has no docs directory, so links go to the repository.
+          for file in README.md CHANGELOG.md; do
+            scripts/check-release.py --links "$file" "v${{ needs.check.outputs.version }}" > "dist/$NAME/$file"
+          done
+          cp -r examples quickstart "dist/$NAME/"
           cargo about generate --locked --fail about.hbs -o "dist/$NAME/THIRD-PARTY.txt"
           # Code that was ported into the crates is unknown to cargo.
           for file in licenses/*.txt; do
@@ -103,9 +112,30 @@ jobs:
             dist/*.cdx.json
           if-no-files-found: error
 
+  first-run:
+    name: First run from the archive
+    needs: [check, binary]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: amd64
+          path: dist
+      - name: Follow the README in the archive
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          tar -xzf "dist/arkgate-$VERSION-linux-amd64.tar.gz" -C "$RUNNER_TEMP"
+          scripts/first-run.py "$RUNNER_TEMP/arkgate-$VERSION-linux-amd64"
+
   rehearse:
     name: Image without upload
-    if: github.ref_type != 'tag'
     needs: [check, binary]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -149,7 +179,9 @@ jobs:
   publish:
     name: Image and draft release
     if: github.ref_type == 'tag'
-    needs: [check, binary]
+    # Nothing is uploaded before the same files have run as an image and the
+    # steps of the README have worked with the archive.
+    needs: [check, binary, first-run, rehearse]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -185,6 +217,14 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ needs.check.outputs.version }}
             org.opencontainers.image.licenses=Apache-2.0
+      - name: Start the uploaded image for both architectures
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          for arch in amd64 arm64; do
+            test "$(docker run --rm --pull always --platform "linux/$arch" "$IMAGE@$DIGEST" --version)" = "arkgate $VERSION"
+          done
       - name: Attest the files
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

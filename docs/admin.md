@@ -29,6 +29,90 @@ A walk through:
 4. The overview shows both proxies on version 2, and the events show the
    requests as blocked
 
+## What the pages show
+
+- **Overview:** the state of each proxy, the requests of the last hour and the
+  latest ones that a rule acted on
+- **Analytics:** the number of requests by decision, protection, path, client
+  or any other field, with a chart and the most frequent values. The view
+  Attacks leaves out what was allowed
+- **Events:** the single requests behind those numbers, allowed and blocked. A
+  row opens and says what happened, which rules matched and what they look
+  for
+- **Policy:** the routes, and each rule with the requests that it acted on in
+  the last day
+- **Profile:** opens from your name at the top. Change your own password, see
+  where you are signed in and end those sessions. The look and the time zone
+  of the times are kept in the browser
+
+A new password needs the current one. It ends the sessions of the account in
+other browsers. An account of a sign-in provider has no password here.
+
+### Period, filters and refresh
+
+Analytics and Events share one period and one set of filters:
+
+- **Period:** a preset, the last number of minutes, hours, days, weeks or
+  months, or a start and an end. Mark a part of the chart with the pointer to
+  look at that part only
+- **Filters:** decision, path, host, client address or network, method,
+  status, user agent, Referer, Origin, country, network, route, reason, rule,
+  proxy and recorded headers, each with operators such as "is not", "contains"
+  and "starts with". All filters have to match. Several values in one filter
+  are alternatives
+- **Only and without:** a value in a list, in the legend of the chart or in a
+  row of the events has two buttons. Plus shows only this value, minus leaves
+  it out
+- **Refresh:** every 5 seconds to 5 minutes, or off. Periods of more than a
+  day refresh once a minute at most. A period with an end does not refresh
+
+The address of the page holds the question, so a bookmark or a link opens the
+same view. It stands after the `#`, which browsers do not send to servers.
+
+### What is stored
+
+The admin role reads the latest requests of each proxy every 5 seconds and
+stores them in `state/history`. Under load these are a sample. Each stored
+request then stands for several, so that the sums follow the counters of the
+proxies. The page says when numbers are estimates and from how many stored
+requests they come. The log of the proxies is the complete record.
+
+Requests that pass while the admin role does not run are not counted, apart
+from the latest ones that the proxies still hold when it starts again.
+
+- At most 10,000 allowed and 10,000 other requests per hour are kept, and
+  about 200 of each after 25 hours
+- Requests are deleted after 31 days. `history-days` in the process file
+  changes that
+- The history takes 512 MiB at most. The oldest requests go first
+
+The history has client addresses and paths, so treat it as personal data. The
+reasons are in [ADR 0031](adr/0031-request-history-of-the-admin-role.md).
+
+### What an event holds
+
+An event includes the method, host, path without its query, user agent,
+Origin and Referer. Only HTTP and HTTPS referers are recorded, without
+credentials, query or fragment. The body stays out. If paths contain
+personal data or secrets, keep only the method and protocol from these
+request details by adding this line to the proxy process file.
+
+```kdl
+log_details #false
+```
+
+With details enabled, add one `log_header "x-app-version"` line per extra
+request header, up to eight. Use `log_headers = ["x-app-version"]` in TOML,
+the same array under `log_headers` in JSON or `logHeaders` in Helm. Names
+are lowercase in events. Repeated values are joined with a comma and space
+before truncation at 256 bytes. The proxy rejects duplicate names, common
+credential and cookie headers and names containing `token`, `secret`,
+`password` or `session`. Check that the values are safe to log.
+
+The country and the network of a client appear when the proxy has the
+[databases](config-kdl.md) for them. The reasons are in
+[ADR 0030](adr/0030-request-details-in-the-audit-log.md).
+
 ## Browser test
 
 `tools/ui-test/ui-test.mjs` drives these pages in headless Chrome, without
@@ -43,11 +127,14 @@ cargo build -p arkgate-cli
 node tools/ui-test/ui-test.mjs
 ```
 
-It needs Node 22 or later and a Chrome. Set `CHROME_BIN` if Chrome is not in a
-usual place, or `ARKGATE_BIN` for another binary. A failure keeps a screenshot
-and the console messages under `target/ui-test` and prints the log of every
-process that it started. `.github/workflows/ui.yml` runs it for changes of the
-admin crate.
+It needs Node 22 or later and a Chrome. `node --version` shows what is
+installed. Ubuntu 22.04 and Debian 12 package an older Node, so take a
+current one from [nodejs.org](https://nodejs.org/en/download) there.
+
+Set `CHROME_BIN` if Chrome is not in a usual place, or `ARKGATE_BIN` for
+another binary. A failure keeps a screenshot and the console messages under
+`target/ui-test` and prints the log of every process that it started.
+`.github/workflows/ui.yml` runs it for changes of the admin crate.
 
 ## Process file
 
@@ -69,6 +156,9 @@ Paths are relative to the file. JSON and TOML work as well. Start it with
 | `bind` | A loopback or private address |
 | `public-key "trust/signing.pub"` | A copy of the public key for proxies that cannot read `state`. Not allowed inside `store` |
 | `snapshot-token "token"` | File with a token of 32 to 256 visible characters. Lets proxies on other hosts fetch snapshots |
+| `history-days 31` | Days that requests stay in the history, 1 to 366 |
+| `webhook-private #true` | Lets webhooks go to private addresses, for a receiver in the same network |
+| `webhook-ca "trust/hooks.pem"` | Extra certificate authorities for the receivers of webhooks |
 | `any-address #true` | Allows `0.0.0.0` or `[::]`, for a container whose port is published on a private address |
 | `name "waf.example.com"` | An extra name or address in the self-signed certificate. Can be repeated |
 | `tls cert="..." key="..."` | Your own certificate chain and key in PEM form |
@@ -109,7 +199,7 @@ answer. The reasons are in [ADR 0024](adr/0024-snapshots-over-https.md).
 
 The metrics listener of a proxy on another host or in another container
 needs a private address. It has no authentication and its events hold
-client addresses, so let only the admin role and your monitoring reach it.
+client addresses and paths, so let only the admin role and your monitoring reach it.
 A pod does not know its address in advance. There `metrics "0.0.0.0:9090"`
 works together with `any_metrics_address #true`. Protect that port with a
 network policy.
@@ -135,8 +225,8 @@ certificate. A new certificate needs a restart.
 
 ## Accounts
 
-Accounts are managed on the host. The password is one line on standard
-input with at least 12 characters.
+The first accounts are made on the host. The password is one line on
+standard input with at least 12 characters.
 
 ```bash
 arkgate account admin.kdl set ada --role editor < password-file
@@ -153,6 +243,18 @@ sessions.
 | `viewer` | Read everything in the UI |
 | `editor` | Also check a policy and propose a change |
 | `approver` | Also approve or reject a change of somebody else |
+| `admin` | Manage accounts on the Settings page. It neither proposes nor approves |
+
+An account with the role `admin` creates accounts, changes roles, sets a
+password and removes accounts on the **Settings** page. Each of these asks
+for the password of the admin, so a session that somebody else got hold of
+cannot do it. Nobody changes their own account there, and the audit log
+records every change. Give the role to nobody to keep accounts on the host
+only. [ADR 0035](adr/0035-accounts-in-the-web-ui.md) has the reasons.
+
+```bash
+arkgate account admin.kdl set root --role admin < password-file
+```
 
 A local session ends after 30 minutes without use and after 12 hours in any case.
 After five wrong passwords for a name from one address there is a pause
@@ -196,6 +298,47 @@ characters each. Protect the audit log as personal data.
 
 The audit name binds issuer and subject. See [ADR 0025](adr/0025-oidc-sign-in.md)
 for revocation, key rotation and account separation.
+
+## Webhooks
+
+A webhook sends a message to another system when something happens: a
+chat, a SIEM, an on-call service. An account with the role `admin` creates
+one on the **Settings** page with a name, an address that starts with
+`https://`, and the kinds of events.
+
+| Kind | Events |
+| --- | --- |
+| Changes | `change.proposed`, `change.approved`, `change.rejected`, `change.withdrawn`, `change.published`, `change.publish_failed`, and `change.active` when every proxy runs a version |
+| Proxies | `proxy.unreachable` after 30 seconds without an answer, `proxy.back`, `proxy.policy_refused` |
+| Accounts | `account.created`, `account.roles_changed`, `account.password_set`, `account.password_changed`, `account.removed`, `account.sign_in_failing`, and `webhook.created`, `webhook.changed`, `webhook.secret_replaced`, `webhook.removed` |
+
+A message is a `POST` with a JSON body. More fields can come later.
+
+```json
+{"id":"5f0c1d...","time":1797580800,"event":"change.proposed","kind":"change","webhook":"chat","who":"ada","target":"7","detail":"Block the old API"}
+```
+
+The secret is shown once, when the webhook is created. The receiver checks
+each message with it:
+
+1. Read `Arkgate-Signature: t=<seconds>,v1=<hex>`
+2. Compute HMAC-SHA-256 with the secret over `<Arkgate-Id>.<seconds>.<body>`
+   and compare it with `v1` in constant time
+3. Refuse a message whose time is more than five minutes away, and one
+   whose id came before
+
+```bash
+printf '%s.%s.%s' "$ID" "$T" "$BODY" | openssl dgst -sha256 -hmac "$SECRET"
+```
+
+Answer with a status from 200 to 299 within 5 seconds. Anything else is
+sent again with growing pauses for a day, so a message can arrive twice. A
+redirect is not followed. The page shows the last attempts with their
+answers, and **Test** sends a message of the event `webhook.test`.
+
+A receiver with a private address is refused unless the process file has
+`webhook-private #true`. The reasons are in
+[ADR 0036](adr/0036-webhooks.md).
 
 ## Audit log
 

@@ -7,7 +7,7 @@ use std::{
     process::{Child, Command},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -57,7 +57,7 @@ route "api" {
     on-engine-error "fail-closed"
     body content-type="application/json" {
         max-bytes 1024
-        max-inspect-time "1000ms"
+        max-inspect-time "5000ms"
         on-oversize "block" status=413
         on-unparseable "block" status=400
     }
@@ -68,8 +68,26 @@ route "api" {
 }
 "#;
 
+/// A listener on a port that nothing else takes while a test starts a proxy.
+///
+/// A test picks ports, releases them and starts a proxy on them. A port that
+/// the system chose could go to the next test in between, or to a connection
+/// that somebody opens: the tests open thousands, and each one takes a port
+/// of the same range for its own end. The proxy then cannot start, or a test
+/// talks to the proxy of another one. So the ports come from below that
+/// range, each one only once, starting at a place of this process.
 fn bind() -> TcpListener {
-    TcpListener::bind("127.0.0.1:0").unwrap()
+    const FIRST: u16 = 20_000;
+    const COUNT: u16 = 12_000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let own = (std::process::id() % u32::from(COUNT / 100)) as u16 * 100;
+    loop {
+        let port = FIRST + (own + NEXT.fetch_add(1, Ordering::Relaxed)) % COUNT;
+        // Taken by another program: the next one.
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            return listener;
+        }
+    }
 }
 fn eventually(mut ok: impl FnMut() -> bool) {
     let start = Instant::now();
@@ -90,6 +108,10 @@ struct Mock {
 }
 impl Mock {
     fn start() -> Self {
+        Self::slow(Duration::ZERO)
+    }
+
+    fn slow(delay: Duration) -> Self {
         let listener = bind();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -101,23 +123,27 @@ impl Mock {
             task: None,
         };
         mock.task = Some(thread::spawn(move || {
+            // A proxy that gives up a request closes its connection. That
+            // ends this request and never the mock.
             for conn in listener.incoming() {
-                let mut socket = conn.unwrap();
                 if done.load(Ordering::Relaxed) {
                     break;
                 }
+                let Ok(mut socket) = conn else { continue };
                 socket.set_read_timeout(Some(LIMIT)).unwrap();
                 let mut reader = BufReader::new(&socket);
                 let mut raw = String::new();
                 loop {
-                    if reader.read_line(&mut raw).unwrap() == 0 {
-                        break;
-                    }
-                    if raw.ends_with("\r\n\r\n") {
-                        break;
+                    match reader.read_line(&mut raw) {
+                        Ok(count) if count > 0 && !raw.ends_with("\r\n\r\n") => {}
+                        Ok(_) => break,
+                        Err(_) => {
+                            raw.clear();
+                            break;
+                        }
                     }
                 }
-                if raw.is_empty() {
+                if !raw.ends_with("\r\n\r\n") {
                     continue;
                 }
                 let length = raw
@@ -126,15 +152,21 @@ impl Mock {
                     .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
                     .map_or(0, |(_, v)| v.trim().parse::<usize>().unwrap());
                 let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
                 raw.push_str(std::str::from_utf8(&body).unwrap());
+                thread::sleep(delay);
                 let extra = if raw.starts_with("GET /cors ") {
                     "Vary: Accept-Encoding\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Old\r\n"
                 } else {
                     ""
                 };
                 seen.lock().unwrap().push(raw);
-                write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n{extra}Set-Cookie: {MARK}\r\n\r\nok").unwrap();
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n{extra}Set-Cookie: {MARK}\r\n\r\nok"
+                );
             }
         }));
         mock
@@ -179,7 +211,7 @@ fn start(base: &Path, metrics: SocketAddr) -> Process {
             "{}",
             fs::read_to_string(base.join("err")).unwrap()
         );
-        TcpStream::connect(metrics).is_ok()
+        answers(metrics)
     });
     p
 }
@@ -196,7 +228,7 @@ fn request(addr: SocketAddr, id: &str, path: &str, body: &str) -> String {
     send(
         addr,
         &format!(
-            "POST {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nX-Case: {id}\r\nAuthorization: {MARK}\r\nCookie: {MARK}\r\nX-Forwarded-For: 192.0.2.1\r\nCF-Connecting-IP: 192.0.2.1\r\nX-Arkgate-Client-IP: 192.0.2.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nX-Case: {id}\r\nOrigin: https://app.example\r\nReferer: https://user:{MARK}@app.example/docs?q={MARK}#{MARK}\r\nX-App-Version: one\r\nX-App-Version: two\r\nAuthorization: {MARK}\r\nCookie: {MARK}\r\nX-Forwarded-For: 192.0.2.1\r\nCF-Connecting-IP: 192.0.2.1\r\nX-Arkgate-Client-IP: 192.0.2.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         ),
     )
@@ -208,6 +240,36 @@ fn status(resp: &str) -> u16 {
         .parse()
         .unwrap()
 }
+/// Whether a listener answers one request and closes.
+fn served(addr: SocketAddr) -> bool {
+    answer(addr).is_some_and(|response| response.starts_with("HTTP/1.1 200"))
+}
+
+/// Whether a listener answers a request at all. A proxy that only accepts
+/// connections does not serve them yet.
+fn answers(addr: SocketAddr) -> bool {
+    answer(addr).is_some_and(|response| response.starts_with("HTTP/1.1 "))
+}
+
+fn answer(addr: SocketAddr) -> Option<String> {
+    let mut socket = TcpStream::connect(addr).ok()?;
+    // A connection that the limit refused is closed already.
+    socket.set_read_timeout(Some(LIMIT)).ok()?;
+    let request = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+    let mut response = String::new();
+    socket.write_all(request).ok()?;
+    socket.read_to_string(&mut response).ok()?;
+    Some(response)
+}
+
+/// The connections that the proxy serves on a listener at this moment.
+fn open(metrics: SocketAddr, listener: SocketAddr) -> Option<i64> {
+    let name = format!("arkgate_downstream_connections{{listener=\"{listener}\"}} ");
+    let text = scrape(metrics);
+    let line = text.lines().find_map(|line| line.strip_prefix(&name))?;
+    line.trim().parse().ok()
+}
+
 fn scrape(addr: SocketAddr) -> String {
     local(addr, "/metrics")
 }
@@ -235,6 +297,7 @@ fn real_listeners_and_file_lifecycle() {
             r#"policy "policy.kdl"
 state "state"
 metrics "{metrics}"
+log_header "X-App-Version"
 listener bind="{waf}" mode="waf" fixed="app"
 listener bind="{combined}" mode="waf+gateway"
 listener bind="{gateway}" mode="gateway"
@@ -355,7 +418,19 @@ upstream name="trap" address="{}" honeypot=#true
     let events = events.split_once("\r\n\r\n").unwrap().1;
     let events: Vec<serde_json::Value> = serde_json::from_str(events).unwrap();
     assert!(events.iter().any(|e| e["decision"] == "block"));
-    assert!(events.iter().all(|e| e["decision"] != "allow"));
+    // The path is there without its query, also for a request that passed.
+    let of = |decision: &str| events.iter().find(|e| e["decision"] == decision);
+    let allowed = of("allow").unwrap();
+    assert_eq!(allowed["status"], 200);
+    assert!(allowed["path"].as_str().unwrap().starts_with('/'));
+    assert_eq!(allowed["host"], "example.com");
+    assert_eq!(allowed["origin"], "https://app.example");
+    assert_eq!(allowed["referer"], "https://app.example/docs");
+    assert_eq!(
+        allowed["headers"],
+        serde_json::json!({"x-app-version":"one, two"})
+    );
+    assert!(events.iter().all(|e| !e.to_string().contains('?')));
     assert!(events.iter().all(|e| !e.to_string().contains(MARK)));
     let replacement = POLICY.replace("/deny\" }", "/updated\" }");
     thread::scope(|scope| {
@@ -375,6 +450,11 @@ upstream name="trap" address="{}" honeypot=#true
     fs::write(&policy, "invalid SYNTHETIC_CANARY").unwrap();
     eventually(|| scrape(metrics).contains("result=\"failure\""));
     assert_eq!(status(&request(waf, "still-active", "/updated", "")), 403);
+    // The log says it once, not with every try.
+    eventually(|| scrape(metrics).contains("result=\"failure\"} 2"));
+    let log = fs::read_to_string(root.join("err")).unwrap();
+    assert_eq!(log.matches(" is active").count(), 1, "{log}");
+    assert_eq!(log.matches("is refused").count(), 1, "{log}");
     drop(process);
     let restart = start(root, metrics);
     eventually(|| TcpStream::connect(waf).is_ok());
@@ -400,6 +480,436 @@ upstream name="trap" address="{}" honeypot=#true
     }
 }
 
+/// A process with a head deadline on one listener and a connection limit on
+/// another.
+struct Deadlines {
+    _base: tempfile::TempDir,
+    _app: Mock,
+    process: Process,
+    plain: SocketAddr,
+    limited: SocketAddr,
+    metrics: SocketAddr,
+}
+
+fn deadlines() -> Deadlines {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let app = Mock::start();
+    let sockets = [bind(), bind(), bind()];
+    let [plain, limited, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        r#"schema-version 1
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 1024
+        max-inspect-time "5000ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            r#"policy "policy.kdl"
+state "state"
+metrics "{metrics}"
+listener bind="{plain}" mode="waf" fixed="app" head-timeout=1
+listener bind="{limited}" mode="waf" fixed="app" max-connections=1
+upstream name="app" address="{}"
+"#,
+            app.addr
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let process = start(root, metrics);
+    eventually(|| TcpStream::connect(plain).is_ok());
+    // A connection that is only opened and dropped would take the one slot
+    // of the limited listener for a moment, at a time that nobody knows. So
+    // the listener is tried with a whole request, and the test starts when
+    // the proxy says that the slot is free again.
+    eventually(|| served(limited));
+    eventually(|| open(metrics, limited) == Some(0));
+    Deadlines {
+        _base: base,
+        _app: app,
+        process,
+        plain,
+        limited,
+        metrics,
+    }
+}
+
+#[test]
+fn a_slow_head_is_cut_and_a_slow_body_is_not() {
+    let d = deadlines();
+    // One byte per 100 ms: the head cannot finish inside the 1 s deadline.
+    let mut reader = TcpStream::connect(d.plain).unwrap();
+    reader
+        .set_read_timeout(Some(Duration::from_secs(6)))
+        .unwrap();
+    let mut writer = reader.try_clone().unwrap();
+    writer
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Slow: ")
+        .unwrap();
+    let slow = thread::spawn(move || {
+        for _ in 0..60 {
+            if writer.write_all(b"a").is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let mut answer = String::new();
+    reader.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains("408 Request Timeout"), "{answer:?}");
+    slow.join().unwrap();
+
+    // A complete head, then a body that takes longer than the deadline.
+    let mut socket = TcpStream::connect(d.plain).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    socket
+        .write_all(
+            b"POST /input HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: 7\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    for byte in b"{\"a\":1}" {
+        socket.write_all(&[*byte]).unwrap();
+        thread::sleep(Duration::from_millis(300));
+    }
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert_eq!(status(&response), 200, "{response}");
+}
+
+#[test]
+fn pipelining_and_expect_continue_still_work() {
+    let d = deadlines();
+    // Two requests on one kept-alive connection.
+    let mut socket = TcpStream::connect(d.plain).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    let mut reader = BufReader::new(socket.try_clone().unwrap());
+    for path in ["/a", "/b"] {
+        socket
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: example.com\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut response = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(!line.is_empty(), "no answer to {path}: {response}");
+            response.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+        let mut body = [0u8; 2];
+        reader.read_exact(&mut body).unwrap();
+    }
+
+    // Expect: 100-continue, then the body.
+    let mut socket = TcpStream::connect(d.plain).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    socket
+        .write_all(
+            b"POST /input HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: 7\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    let mut reader = BufReader::new(socket.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("100"), "{line:?}");
+    socket.write_all(b"{\"a\":1}").unwrap();
+    let mut rest = String::new();
+    reader.read_to_string(&mut rest).unwrap();
+    assert_eq!(status(&rest), 200, "{rest}");
+}
+
+#[test]
+fn the_connection_limit_refuses_and_an_idle_connection_closes_on_sigterm() {
+    let mut d = deadlines();
+    let first = TcpStream::connect(d.limited).unwrap();
+    eventually(|| open(d.metrics, d.limited) == Some(1));
+    // The first connection waits for its head and holds the only slot.
+    let mut second = TcpStream::connect(d.limited).unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    second
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .unwrap();
+    let mut text = String::new();
+    let _ = second.read_to_string(&mut text);
+    assert!(
+        text.is_empty(),
+        "the second connection was served: {text:?}"
+    );
+    let refused = scrape(d.metrics);
+    assert!(
+        refused.contains("arkgate_downstream_refused_total"),
+        "{refused}"
+    );
+    drop(first);
+    // The slot is free again.
+    eventually(|| {
+        let mut socket = match TcpStream::connect(d.limited) {
+            Ok(socket) => socket,
+            Err(_) => return false,
+        };
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        if socket
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .is_err()
+        {
+            return false;
+        }
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).is_ok() && answer.contains("200")
+    });
+
+    // An idle connection closes when the process is asked to stop.
+    let mut idle = TcpStream::connect(d.plain).unwrap();
+    idle.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let pid = d.process.0.id().to_string();
+    Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    let mut closed = [0u8; 1];
+    let read = idle.read(&mut closed);
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "the idle connection was not closed: {read:?}"
+    );
+    eventually(|| d.process.0.try_wait().is_ok_and(|out| out.is_some()));
+}
+
+/// An upstream that answers an upgrade with 101 and then echoes the bytes.
+struct Upgrade {
+    addr: SocketAddr,
+    done: Arc<AtomicBool>,
+    task: Option<thread::JoinHandle<()>>,
+}
+
+impl Upgrade {
+    fn start() -> Self {
+        let listener = bind();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let mut mock = Self {
+            addr,
+            done,
+            task: None,
+        };
+        mock.task = Some(thread::spawn(move || {
+            for conn in listener.incoming() {
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut socket) = conn else { continue };
+                socket.set_read_timeout(Some(LIMIT)).unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut raw = String::new();
+                while !raw.ends_with("\r\n\r\n") {
+                    if !reader.read_line(&mut raw).is_ok_and(|count| count > 0) {
+                        break;
+                    }
+                }
+                // Pingora 0.9.1 ends an upgraded request when the 101 is there
+                // before it handled the end of the empty request body. A real
+                // server needs longer than that to answer, and so does this one.
+                thread::sleep(Duration::from_millis(100));
+                let switch = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                if !raw.ends_with("\r\n\r\n") || socket.write_all(switch).is_err() {
+                    continue;
+                }
+                let mut buffer = [0u8; 64];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if socket.write_all(&buffer[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+        mock
+    }
+}
+
+impl Drop for Upgrade {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.addr);
+        let _ = self.task.take().unwrap().join();
+    }
+}
+
+const SMALL: &str = r#"schema-version 1
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+"#;
+
+#[test]
+fn an_upgraded_connection_stays_open_past_the_head_deadline() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let app = Upgrade::start();
+    let sockets = [bind(), bind()];
+    let [plain, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(root.join("policy.kdl"), SMALL).unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            r#"policy "policy.kdl"
+state "state"
+metrics "{metrics}"
+listener bind="{plain}" mode="waf" fixed="app" head-timeout=1
+upstream name="app" address="{}"
+"#,
+            app.addr
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    eventually(|| TcpStream::connect(plain).is_ok());
+
+    let mut socket = TcpStream::connect(plain).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    socket
+        .write_all(b"GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        .unwrap();
+    let mut reader = BufReader::new(socket.try_clone().unwrap());
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        head.push_str(&line);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    // Longer than the head deadline, then both directions must still work.
+    thread::sleep(Duration::from_millis(1500));
+    socket.write_all(b"ping").unwrap();
+    let mut echoed = [0u8; 4];
+    reader.read_exact(&mut echoed).unwrap();
+    assert_eq!(&echoed, b"ping");
+}
+
+/// Reads one response from a kept-alive connection.
+fn one_response(reader: &mut BufReader<TcpStream>) {
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(!line.is_empty(), "the connection ended");
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let mut body = [0u8; 2];
+    reader.read_exact(&mut body).unwrap();
+}
+
+#[test]
+fn a_slow_head_of_a_later_request_is_cut() {
+    let d = deadlines();
+    let mut socket = TcpStream::connect(d.plain).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    let mut reader = BufReader::new(socket.try_clone().unwrap());
+    socket
+        .write_all(b"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .unwrap();
+    one_response(&mut reader);
+    // The second request of the connection never completes its head.
+    socket.write_all(b"GET /b HTTP/1.1\r\nHost: exa").unwrap();
+    let started = Instant::now();
+    let mut rest = String::new();
+    let _ = reader.read_to_string(&mut rest);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the slow head stayed open for {:?}",
+        started.elapsed()
+    );
+    assert!(rest.starts_with("HTTP/1.1 408"), "{rest:?}");
+}
+
+#[test]
+fn many_requests_on_one_connection_do_not_add_layers() {
+    let d = deadlines();
+    let socket = TcpStream::connect(d.plain).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    let mut writer = socket.try_clone().unwrap();
+    let mut reader = BufReader::new(socket);
+    let (mut first, mut last) = (Duration::ZERO, Duration::ZERO);
+    for number in 0..20_000 {
+        let begun = Instant::now();
+        writer
+            .write_all(b"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .unwrap();
+        one_response(&mut reader);
+        let took = begun.elapsed();
+        if number < 1_000 {
+            first += took;
+        }
+        if number >= 19_000 {
+            last += took;
+        }
+    }
+    // A layer per request would make the last ones far slower than the first.
+    assert!(
+        last < first * 3 + Duration::from_millis(500),
+        "first 1000 {first:?}, last 1000 {last:?}"
+    );
+}
+
+#[test]
+fn a_kept_alive_connection_keeps_its_slot() {
+    let d = deadlines();
+    let mut first = TcpStream::connect(d.limited).unwrap();
+    first.set_read_timeout(Some(LIMIT)).unwrap();
+    let mut reader = BufReader::new(first.try_clone().unwrap());
+    for round in 0..3 {
+        first
+            .write_all(b"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .unwrap();
+        one_response(&mut reader);
+        let gauge = scrape(d.metrics);
+        assert!(
+            gauge.contains("arkgate_downstream_connections{listener="),
+            "{gauge}"
+        );
+        // The kept-alive connection still holds the only slot.
+        let mut second = TcpStream::connect(d.limited).unwrap();
+        second
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = second.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        let mut text = String::new();
+        let _ = second.read_to_string(&mut text);
+        assert!(
+            text.is_empty(),
+            "round {round}: the second connection was served: {text:?}"
+        );
+    }
+}
 #[test]
 fn cors_keeps_preflights_local_and_respects_enforcement() {
     let dir = tempfile::tempdir().unwrap();

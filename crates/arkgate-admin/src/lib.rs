@@ -9,10 +9,18 @@ pub mod accounts;
 pub mod api;
 pub mod config;
 pub mod fleet;
+pub mod history;
+pub mod hooks;
 pub mod journal;
+#[cfg(not(fuzzing))]
 mod oidc;
+#[cfg(fuzzing)]
+pub mod oidc;
 pub mod policies;
+#[cfg(not(fuzzing))]
 mod provider_http;
+#[cfg(fuzzing)]
+pub mod provider_http;
 pub mod server;
 pub mod sessions;
 pub mod tls;

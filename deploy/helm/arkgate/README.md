@@ -9,6 +9,20 @@ helm lint --strict deploy/helm/arkgate -f deploy/helm/arkgate/ci/test-values.yam
 helm template arkgate deploy/helm/arkgate -f my-values.yaml
 ```
 
+`my-values.yaml` is yours to write. The chart cannot default these three, so a
+minimal one looks like this:
+
+```yaml
+image:
+  repository: ghcr.io/arkrwn/arkgate
+  tag: 0.1.0-rc.3 # the release that you want
+tls:
+  secretName: arkgate-tls
+upstreams:
+  - name: app
+    address: "192.0.2.10:8080"
+```
+
 ## What you must provide
 
 | Value | Meaning |
@@ -33,9 +47,21 @@ The proxies then follow the policy that is approved in the web UI, and
 | `admin.tlsSecretName` | `tls.crt` and `tls.key` for the name `<release>-arkgate-admin.<namespace>.svc`, and `ca.crt` with the authority that signed them. The proxies trust only that authority. Add the name that people use in the browser |
 | `admin.tokenSecretName` | `token` with 32 to 256 visible characters, for example from `openssl rand -hex 32`. The proxies fetch the policy with it |
 
+Your values also need `admin.enabled: true` and the two secret names. Then
+create the namespace and the secrets. `tls.crt` must be valid for the service
+names, and `ca.crt` is the authority of the client certificates for the proxy
+and of the admin certificate for the admin role:
+
+```sh
+kubectl create namespace waf
+kubectl -n waf create secret generic arkgate-tls --from-file=tls.crt --from-file=tls.key --from-file=ca.crt
+kubectl -n waf create secret generic arkgate-admin-tls --from-file=tls.crt --from-file=tls.key --from-file=ca.crt
+kubectl -n waf create secret generic arkgate-admin-token --from-literal=token=$(openssl rand -hex 32)
+```
+
 The signing key is created inside the volume of the admin role and stays
 there. The proxies need its public half, so the first installation has two
-steps:
+steps.
 
 ```sh
 helm install waf deploy/helm/arkgate -n waf -f my-values.yaml --set replicaCount=0

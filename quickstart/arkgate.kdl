@@ -1,0 +1,11 @@
+// A proxy on this machine in front of an application on port 9000.
+// Start it from the directory of the archive:
+//
+//     ./arkgate serve quickstart/arkgate.kdl
+//
+// The listener is on loopback only, and the state stays next to this file.
+state "state"
+policy "policy.kdl"
+metrics "127.0.0.1:9090"
+listener bind="127.0.0.1:8080" mode="waf" fixed="app"
+upstream name="app" address="127.0.0.1:9000"

@@ -1,0 +1,45 @@
+schema-version 1
+
+// Needs crs.json, which arkgate import-crs writes. The README shows how.
+
+// Every request goes to the application, except the paths that this policy
+// blocks. A failure in the inspection blocks the request as well.
+crs "crs.json" {
+    max-bytes 32768
+    max-inspect-time "1000ms"
+    on-incomplete "block" status=400
+}
+
+route "all" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    rule "private-paths" {
+        when {
+            path prefix="/admin"
+        }
+        action "block" status=403 reason="PRIVATE_PATH"
+    }
+}
+
+// The rule set counts a request without a Host header as an attack.
+test "a normal request passes" {
+    request method="GET" path="/" {
+        header "host" "example.com"
+    }
+    expect "allow"
+}
+
+test "the admin path is blocked" {
+    request method="GET" path="/admin" {
+        header "host" "example.com"
+    }
+    expect "block" reason="PRIVATE_PATH"
+}
+
+test "a script in a query is blocked" {
+    request method="GET" path="/?q=%3Cscript%3Ealert(1)%3C/script%3E" {
+        header "host" "example.com"
+    }
+    expect "block" reason="CRS_ANOMALY_SCORE"
+}
