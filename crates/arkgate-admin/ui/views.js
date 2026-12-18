@@ -381,6 +381,12 @@ const ACTIONS = {
   "account-password": "Set the password of an account",
   "account-remove": "Removed an account",
   "account-change-failed": "Gave a wrong password for a change of an account",
+  "webhook-create": "Created a webhook",
+  "webhook-change": "Changed a webhook",
+  "webhook-secret": "Replaced the secret of a webhook",
+  "webhook-remove": "Removed a webhook",
+  "webhook-test": "Sent a test message to a webhook",
+  "webhook-change-failed": "Gave a wrong password for a change of a webhook",
   "session-end": "Ended a session",
   "password-change": "Changed the password",
   "password-change-failed": "Gave a wrong password for a change",
@@ -391,7 +397,7 @@ export async function audit() {
   const { entries } = await api("GET", "audit");
   const rows = entries.map((e) => {
     const linked = ["propose", "approve", "reject", "withdraw", "publish-failed"].includes(e.action);
-    const named = e.action.startsWith("account-") && e.target;
+    const named = (e.action.startsWith("account-") || e.action.startsWith("webhook-")) && e.target;
     if (named) return row(when(e.time), e.who, ACTIONS[e.action] ?? e.action, el("span", {}, mono(e.target), e.detail ? `, ${e.detail}` : ""), mono(e.peer ?? "host"));
     return row(when(e.time), e.who, ACTIONS[e.action] ?? e.action, el("span", {}, linked ? el("a", { href: `#/changes/${e.target}` }, `Change ${e.target}`) : null, linked && e.detail ? ", " : "", e.detail ?? ""), mono(e.peer ?? "host"));
   });
@@ -511,6 +517,8 @@ function confirmed(title, text, fields, label, work, kind = "main") {
         const values = { password: own.value };
         for (const input of form.querySelectorAll("[data-value]")) values[input.dataset.value] = input.value;
         values.roles = [...form.querySelectorAll("[data-role]")].filter((one) => one.checked).map((one) => one.dataset.role);
+        values.events = [...form.querySelectorAll("[data-event]")].filter((one) => one.checked).map((one) => one.dataset.event);
+        values.enabled = form.querySelector("[data-enabled]")?.checked;
         try {
           await work(values);
           close();
@@ -589,9 +597,123 @@ export async function settings() {
     });
   };
   return [
-    head("Settings", "Accounts of the web UI and the API.", el("button", { type: "button", class: "main", onclick: create }, "New account")),
-    panel("Accounts", { note: "Nobody changes their own account here, so one admin always stays. The first admin comes from the host, with the arkgate account command." }, body),
+    head("Settings", "Accounts of the web UI and the API, and the webhooks that tell other systems what happens."),
+    panel("Accounts", { note: "Nobody changes their own account here, so one admin always stays. The first admin comes from the host, with the arkgate account command.", tools: el("button", { type: "button", class: "main", onclick: create }, "New account") }, body),
+    await webhooks(),
   ];
+}
+
+const KINDS = [
+  ["change", "Changes", "A change is proposed, approved, rejected or withdrawn, and a version is active on every proxy"],
+  ["proxy", "Proxies", "A proxy does not answer, answers again, or refused a new policy"],
+  ["account", "Accounts", "An account or a webhook changes, and wrong passwords repeat"],
+];
+
+/** Shows a secret once. Nothing gives it out a second time. */
+function once(secret) {
+  const field = el("input", { id: "secret", class: "mono", readonly: true, value: secret });
+  const close = () => (box.close(), box.remove());
+  const copy = action("Copy", async () => (await navigator.clipboard.writeText(secret), say("The secret is copied.")));
+  const box = el(
+    "dialog",
+    { class: "confirm", "aria-labelledby": "secret-title" },
+    el(
+      "div",
+      { class: "narrow-form" },
+      el("h2", { id: "secret-title" }, "The secret of the webhook"),
+      el("p", { class: "soft" }, "Give it to the receiver now. It is not shown again. The receiver checks with it that a message is from here."),
+      el("div", { class: "field" }, el("label", { for: "secret" }, "Secret"), field),
+      el("div", { class: "row" }, copy, el("button", { type: "button", class: "main", onclick: close }, "Done")),
+    ),
+  );
+  box.addEventListener("cancel", () => box.remove());
+  document.body.append(box);
+  box.showModal();
+  field.select();
+}
+
+async function webhooks() {
+  const body = el("div");
+  const fields = (hook) => {
+    const text = (id, value, label, hint, more = {}) => {
+      const input = el("input", { id, "data-value": id.slice(5), required: true, value: value ?? "", autocomplete: "off", spellcheck: "false", ...more });
+      return el("div", { class: "field" }, el("label", { for: id }, label), input, hint && el("p", { class: "soft" }, hint));
+    };
+    const kinds = el(
+      "fieldset",
+      { class: "checks" },
+      el("legend", {}, "Tell about"),
+      KINDS.map(([kind, label, hint]) => {
+        const box = el("input", { type: "checkbox", id: `kind-${kind}`, "data-event": kind, checked: hook ? hook.events.includes(kind) : kind === "change" });
+        return el("label", { for: `kind-${kind}` }, box, el("span", {}, label, el("small", {}, hint)));
+      }),
+    );
+    const on = hook && el("label", { class: "checks one", for: "hook-on" }, el("input", { type: "checkbox", id: "hook-on", "data-enabled": true, checked: hook.enabled }), el("span", {}, "Switched on", el("small", {}, "A webhook that is off gets nothing, and what waited for it is dropped")));
+    return [text("hook-name", hook?.name, "Name", null, { maxlength: 64 }), text("hook-url", hook?.url, "Address of the receiver", "Starts with https://. The answer has to be a success, a redirect is not followed.", { type: "url", maxlength: 2048, placeholder: "https://example.com/hooks/arkgate" }), kinds, on];
+  };
+  const list = async () => {
+    const { webhooks: hooks } = await api("GET", "webhooks");
+    if (!hooks.length) return body.replaceChildren(empty("No webhook yet.", " A webhook sends a signed message to a chat, a SIEM or an on-call service when something happens here."));
+    const send = (hook, action, text, after) => async (values) => {
+      const { password, name, url, events, enabled } = values;
+      const more = action === "change" ? { name, url, events, enabled } : {};
+      const answer = await api("POST", `webhooks/${hook.id}/${action}`, { password, ...more });
+      say(text);
+      await list();
+      after?.(answer);
+    };
+    const last = (hook) => {
+      const sent = hook.deliveries?.[0];
+      if (!hook.enabled) return state("", "Off");
+      if (!sent) return el("span", { class: "soft" }, "Nothing sent yet");
+      if (!sent.error) return state("good", `Delivered, ${sent.status}`);
+      if (sent.waits) return state("warn", "Failed, sends again");
+      return state("bad", sent.event === "webhook.test" ? "Test failed" : "Given up");
+    };
+    const rows = hooks.map((hook) => {
+      const host = (() => {
+        try {
+          return new URL(hook.url).host;
+        } catch {
+          return hook.url;
+        }
+      })();
+      const tools = el(
+        "div",
+        { class: "row tight" },
+        action("Test", async () => (await api("POST", `webhooks/${hook.id}/test`, {}), say("A test message is on its way."), setTimeout(() => list().catch(() => {}), 4000))),
+        el("button", { type: "button", onclick: () => confirmed(`Change ${hook.name}`, null, fields(hook), "Change webhook", send(hook, "change", `The webhook ${hook.name} is changed.`)) }, "Change"),
+        el("button", { type: "button", onclick: () => confirmed(`New secret for ${hook.name}`, "The receiver refuses messages until it has the new secret.", null, "Replace secret", send(hook, "secret", "The secret is replaced.", ({ secret }) => once(secret))) }, "Secret"),
+        el("button", { type: "button", onclick: () => confirmed(`Remove ${hook.name}`, "Messages that wait for it are dropped.", null, "Remove webhook", send(hook, "remove", `The webhook ${hook.name} is removed.`), "danger") }, "Remove"),
+      );
+      const kinds = KINDS.filter(([kind]) => hook.events.includes(kind)).map(([, label]) => label).join(", ");
+      return row(el("span", {}, hook.name, el("small", { class: "soft block mono" }, host)), kinds, last(hook), hook.waiting ? numbers.format(hook.waiting) : "", tools);
+    });
+    const sent = hooks
+      .filter((hook) => hook.deliveries?.length)
+      .map((hook) =>
+        el(
+          "details",
+          { class: "more" },
+          el("summary", {}, `Last messages to ${hook.name}`),
+          table(
+            ["Time", "Event", "Answer", "#Tries"],
+            hook.deliveries.map((d) => row(when(d.time), mono(d.event), d.error ? `${d.status ? `${d.status}. ` : ""}${d.error}` : String(d.status), el("td", { class: "num" }, numbers.format(d.tries)))),
+            `Last messages to ${hook.name}`,
+          ),
+        ),
+      );
+    body.replaceChildren(table(["Name", "Tells about", "Last message", "Waiting", ""], rows, "Webhooks"), ...sent);
+  };
+  await list();
+  const create = () =>
+    confirmed("New webhook", null, fields(null), "Create webhook", async ({ password, name, url, events }) => {
+      const { secret } = await api("POST", "webhooks", { password, name, url, events });
+      say(`The webhook ${name} is created.`);
+      await list();
+      once(secret);
+    });
+  return panel("Webhooks", { note: "Each message is signed with the secret of its webhook. A message that fails is sent again for a day.", tools: el("button", { type: "button", class: "main", onclick: create }, "New webhook") }, body);
 }
 
 // Policy text and differences.

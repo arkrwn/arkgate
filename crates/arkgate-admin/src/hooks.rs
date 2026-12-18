@@ -428,7 +428,8 @@ impl Hooks {
             let done = result
                 .as_ref()
                 .is_ok_and(|status| (200..300).contains(status));
-            let waits = !done && !old;
+            // A test is sent once. Its sender looks at the answer.
+            let waits = !done && !old && message.event != "webhook.test";
             let queue = &mut inner.stored.queue;
             if let Some(at) = queue.iter().position(|m| m.id == message.id) {
                 if waits {

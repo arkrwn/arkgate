@@ -191,6 +191,10 @@ dialog.confirm .narrow-form { max-width: none; }
 .checks label { display: flex; gap: 0.6rem; align-items: flex-start; font-weight: 500; }
 .checks input { width: 18px; height: 18px; min-height: 0; margin-top: 0.15rem; flex: none; accent-color: var(--accent); }
 .checks small { display: block; color: var(--soft); font-weight: 400; }
+.checks.one { margin: 0; }
+.block { display: block; }
+details.more { margin-top: 0.9rem; }
+details.more summary { cursor: pointer; font-weight: 560; padding: 0.3rem 0; }
 .row.tight { gap: 0.4rem; flex-wrap: nowrap; }
 .row.tight button { min-height: 32px; padding: 0 0.7rem; }
 .narrow-form { max-width: 26rem; display: grid; gap: 0.9rem; }
