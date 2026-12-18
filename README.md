@@ -415,6 +415,7 @@ No production traffic has run through any of it yet.
 | KDL, JSON and TOML | One policy model, the same hash in every format, with tests inside the policy | Yes | Yes | | |
 | Reload and recovery | Replaces a policy without a restart and starts from the last good one when the new one is broken | Yes | Yes | | |
 | Signed snapshots | Proxies accept only signed policies, from a shared directory or over HTTPS | Yes | Yes | | |
+| MCP server | [Read requests and propose policies](docs/admin.md#mcp) over HTTPS | Yes | Yes | | |
 | API page | [Read examples and send requests](docs/admin.md#openapi) in the web UI | Yes | Yes | | |
 | OpenAPI 3.1 | [Admin API description](docs/admin.md#openapi) with examples and errors | Yes | Yes | | |
 | Personal access tokens | [Read or propose changes](docs/admin.md#access-tokens) with expiry and a rate limit | Yes | Yes | | |

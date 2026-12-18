@@ -22,6 +22,11 @@ use std::{
     },
 };
 
+#[path = "mcp.rs"]
+pub(crate) mod mcp;
+#[cfg(fuzzing)]
+pub use mcp::fuzz as fuzz_mcp;
+
 #[path = "tokens.rs"]
 mod tokens;
 #[cfg(fuzzing)]
@@ -600,6 +605,45 @@ mod tests {
         assert_eq!(admin.send(&ada, "GET", "session", json!({})).status, 200);
         assert_eq!(admin.send(&ada, "DELETE", "session", json!({})).status, 200);
         assert_eq!(admin.send(&ada, "GET", "session", json!({})).status, 401);
+    }
+
+    #[test]
+    fn mcp_never_executes_notifications_and_shares_api_permissions() {
+        let a = admin();
+        let ada = a.sign_in("ada");
+        let key = |scope| {
+            a.send(
+                &ada,
+                "POST",
+                "tokens",
+                json!({"scope":scope,"name":"client","expires":now()+600}),
+            )
+            .body["token"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let read = key("read");
+        let write = key("write");
+        let invoke = |key: &str, msg: Value| {
+            let mut r = request("POST", "mcp", msg);
+            r.authorization = Some(format!("Bearer {key}"));
+            r.origin = None;
+            a.api.mcp(r)
+        };
+        let mut call = json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"propose","arguments":{"text":FIRST.replace("fail-closed","fail-open"),"base":1,"summary":"Update"}}});
+        assert_eq!(invoke(&write, call.clone()).status, 202);
+        call["id"] = json!(1);
+        assert_eq!(invoke(&read, call.clone()).body["result"]["isError"], true);
+        assert!(a.api.policies.proposals(100).is_empty());
+        let response = invoke(&write, call.clone());
+        assert_eq!(
+            response.body["result"]["structuredContent"]["data"]["proposal"]["author"],
+            "ada"
+        );
+        call["params"]["name"] = json!("approve");
+        assert_eq!(invoke(&write, call).body["error"]["code"], -32602);
+        assert_eq!(a.published().sequence, 1);
     }
 
     #[test]

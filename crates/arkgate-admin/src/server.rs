@@ -173,7 +173,11 @@ fn respond(
 }
 
 fn send(reply: Reply) -> http::Response<Vec<u8>> {
-    let body = reply.body.to_string().into_bytes();
+    let body = if reply.status == 202 {
+        Vec::new()
+    } else {
+        reply.body.to_string().into_bytes()
+    };
     respond(reply.status, "application/json", reply.cookie, body)
 }
 
@@ -262,7 +266,58 @@ impl ServeHttp for App {
                 });
             }
         }
-        if !path.starts_with("/api/") {
+        let mcp = path == "/mcp";
+        if mcp {
+            let headers = &head.headers;
+            if headers.get_all("origin").iter().count() > 1
+                || headers.get("origin").is_some_and(|o| {
+                    headers
+                        .get("host")
+                        .and_then(|v| v.to_str().ok())
+                        .is_none_or(|h| o.as_bytes() != format!("https://{h}").as_bytes())
+                })
+            {
+                return send(Reply::error(403, "Invalid origin."));
+            }
+            if head.method != http::Method::POST {
+                let mut response = send(Reply::error(405, "Use POST."));
+                response
+                    .headers_mut()
+                    .insert("allow", http::HeaderValue::from_static("POST"));
+                return response;
+            }
+            if headers
+                .get("mcp-protocol-version")
+                .is_some_and(|v| v != crate::api::mcp::VERSION)
+            {
+                return send(Reply::error(400, "Unsupported protocol version."));
+            }
+            let accepts = |mime: &str| {
+                headers
+                    .get_all("accept")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .flat_map(|v| v.split(','))
+                    .any(|v| {
+                        v.split(';')
+                            .next()
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case(mime))
+                    })
+            };
+            if !accepts("application/json") || !accepts("text/event-stream") {
+                return send(Reply::error(
+                    406,
+                    "Accept application/json and text/event-stream.",
+                ));
+            }
+            if !headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.split(';').next() == Some("application/json"))
+            {
+                return send(Reply::error(415, "Send application/json."));
+            }
+        } else if !path.starts_with("/api/") {
             let page = PAGES.iter().find(|(name, _, _)| *name == path);
             return match (head.method.as_str(), page) {
                 ("GET", Some((_, kind, text))) => respond(200, kind, None, text.as_bytes().into()),
@@ -303,7 +358,13 @@ impl ServeHttp for App {
         };
         let api = self.api.clone();
         // Passwords and policies take time on the CPU and files on the disk.
-        let work = tokio::task::spawn_blocking(move || api.handle(&request));
+        let work = tokio::task::spawn_blocking(move || {
+            if mcp {
+                api.mcp(request)
+            } else {
+                api.handle(&request)
+            }
+        });
         send(work.await.unwrap_or_else(|_| {
             Reply::error(
                 500,
