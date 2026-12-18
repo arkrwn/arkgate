@@ -9,9 +9,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `head-timeout` per listener: a deadline for a whole request head, counted from its first byte, with `408 Request Timeout` for a late one. `max-connections` per listener limits the connections served at once. New metrics: `arkgate_downstream_connections`, `arkgate_downstream_refused_total` and `arkgate_head_timeout_total`. See ADR 0029
+- The web UI has an analytics page that counts every request by decision, protection, path, client, host, header and more. It covers any period up to `history-days`, 31 by default, with filters that include or exclude values, and refreshes by itself. The admin role stores the requests for it, see [ADR 0031](docs/adr/0031-request-history-of-the-admin-role.md)
+- Events also show requests that were allowed. They have the same periods and filters as the analytics, and the details say in words what happened, what each reason means and what each rule looks for
+- The proxy has the metric `process_start_time_seconds`. The admin role sees by it that a proxy started again and counts its requests from zero
 - Audit events include Origin and the HTTP or HTTPS Referer without credentials, query or fragment. Operators can select up to eight extra request headers with `log_header`. All require request details to be enabled.
-- The web UI has an analytics page that counts every request of the last hour or day by decision, route, protection or reason, with filters
-- Events also show requests that were allowed. They can be filtered by decision, route, proxy and time, and the details say in words what happened, what each reason means and what each rule looks for
 - Audit records have the method, protocol, host, path without its query and user agent, and the country and network when the operator databases are there. `log_details #false` leaves out host, path and user agent, see [ADR 0030](docs/adr/0030-request-details-in-the-audit-log.md)
 - The policy page lists each rule and rate limit with the requests that it acted on in the last day
 

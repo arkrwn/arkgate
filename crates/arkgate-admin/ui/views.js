@@ -1,8 +1,9 @@
 // Overview, policy, changes and the audit log. Each returns the nodes of a page.
-import { DRAFT_KEY, action, api, can, clearDraft, el, every, forgetDraft, go, me, problem, say, waiting } from "/app.js";
+import { DRAFT_KEY, action, api, can, clearDraft, el, every, forgetDraft, go, me, problem, resting, say, waiting } from "/app.js";
 import { spark } from "/charts.js";
 import { empty, facts, head, mono, numbers, panel, plural, row, state, table, when } from "/parts.js";
-import { activity, eventTable, figures, openEvents } from "/traffic.js";
+import { ask } from "/query.js";
+import { activity, decisionSeries, eventTable, figures, openEvents } from "/traffic.js";
 
 export { events, statistics } from "/traffic.js";
 
@@ -10,15 +11,15 @@ export { events, statistics } from "/traffic.js";
 
 export async function overview() {
   const view = el("div", { class: "view" });
-  const load = (background) => Promise.all([api("GET", "overview", undefined, background), api("GET", "statistics/hour", undefined, background), api("GET", "events", undefined, background)]);
-  const draw = ([data, hour, { events }]) => {
+  const load = (background) => Promise.all([api("GET", "overview", undefined, background), ask({ last: 3600 }, background), ask({ last: 86400, filters: [{ field: "decision", op: "is_not", values: ["allow"] }], rows: 6 }, background)]);
+  const draw = ([data, hour, { rows }]) => {
     waiting(data.waiting.length);
-    view.replaceChildren(...overviewParts(data, hour, events));
+    view.replaceChildren(...overviewParts(data, hour, rows));
   };
   draw(await load(false));
   every(async () => {
     // Do not pull the page away from somebody who is reading it.
-    if (view.querySelector(".chart:hover, :focus-visible, details[open], tr.more")) return;
+    if (!resting() || view.querySelector("details[open], tr.more")) return;
     try {
       draw(await load(true));
     } catch (error) {
@@ -45,7 +46,7 @@ function replicaState(replica, active) {
   return state("good", "Up to date");
 }
 
-function overviewParts(data, hour, list) {
+function overviewParts(data, hour, acted) {
   const active = data.active.sequence;
   const parts = [head(fleetSentence(data.replicas, active), [`Version ${active}, "${data.active.summary}", active since `, when(data.active.published), "."])];
   if (data.waiting.length) {
@@ -53,13 +54,12 @@ function overviewParts(data, hour, list) {
     parts.push(panel(`${plural(data.waiting.length, "change")} waiting for approval`, {}, el("div", { class: "waiting" }, links)));
   }
   parts.push(figures(hour, "overview"));
-  parts.push(panel("Requests in the last hour", { tools: el("a", { href: "#/statistics" }, "Open analytics") }, data.replicas.some((r) => r.seen) ? activity(hour, "decision") : empty("No proxy has answered yet.", "Check the proxy lines in the admin process file, and the metrics address of each proxy.")));
-  const acted = list.filter((e) => e.decision !== "allow");
+  parts.push(panel("Requests in the last hour", { tools: el("a", { href: "#/statistics" }, "Open analytics") }, data.replicas.some((r) => r.seen) ? activity(hour, decisionSeries(hour)) : empty("No proxy has answered yet.", "Check the proxy lines in the admin process file, and the metrics address of each proxy.")));
   parts.push(
     panel(
       "Latest requests that a rule acted on",
-      { tools: acted.length ? el("button", { type: "button", class: "plain", onclick: () => openEvents({}) }, "Show all events") : null },
-      acted.length ? eventTable(acted.slice(0, 6), new Set()) : empty("Nothing was blocked yet.", "Requests that a rule blocks, or would block in shadow mode, appear here within a few seconds."),
+      { tools: acted.length ? el("button", { type: "button", class: "plain", onclick: () => openEvents() }, "Show all events") : null },
+      acted.length ? eventTable(acted, new Set()) : empty("Nothing was blocked yet.", "Requests that a rule blocks, or would block in shadow mode, appear here within a few seconds."),
     ),
   );
   if (data.replicas.length) {
@@ -108,7 +108,7 @@ window.addEventListener("beforeunload", (event) => {
 export async function policy(parts) {
   if (parts[0] === "edit") return editor();
   if (parts[0] === "version") return version(Number(parts[1]));
-  const [{ version: active, model }, { versions }, day] = await Promise.all([api("GET", "policy"), api("GET", "versions"), api("GET", "statistics/day")]);
+  const [{ version: active, model }, { versions }, day] = await Promise.all([api("GET", "policy"), api("GET", "versions"), ask({ last: 86400, group: "cause", filters: [{ field: "decision", op: "is_not", values: ["allow"] }] })]);
   const edit = can("editor") && el("a", { class: "button main", href: "#/policy/edit" }, currentDraft()?.changed ? "Continue your draft" : "Change the policy");
   const rows = versions.map((v) => row(String(v.sequence), el("a", { href: `#/policy/version/${v.sequence}` }, v.summary), v.author, v.approver ?? "Not needed", when(v.published)));
   return [
@@ -134,7 +134,10 @@ function rules(model, day) {
   const length = (day.last - day.first) / day.step + 1;
   const course = (reason, route) => {
     const values = new Array(length).fill(0);
-    for (const step of day.steps) for (const g of step.groups) if (g.reason === reason && (!route || g.route === route)) values[(step.start - day.first) / day.step] += g.count;
+    for (const g of day.groups) {
+      const [where, why] = (g.name ?? "").split("\n");
+      if (why === reason && (!route || where === route)) g.values.forEach((value, at) => (values[at] += value));
+    }
     return values;
   };
   const kinds = { block: ["bad", "Block"], respond: ["warn", "Answer"], divert: ["decoy", "Decoy"] };
@@ -146,7 +149,7 @@ function rules(model, day) {
       el("span", { class: "mono clamp" }, text),
       rule.mode === "shadow" ? state("shadow", "Shadow") : state(...(kinds[rule.action.kind] ?? ["", rule.action.kind])),
       mono(rule.action.reason),
-      el("span", { class: "course block" }, spark(values), el("button", { type: "button", class: "plain", "aria-label": `Events with the reason ${rule.action.reason}`, onclick: () => openEvents({ text: rule.action.reason }) }, numbers.format(total))),
+      el("span", { class: "course block" }, spark(values), el("button", { type: "button", class: "plain", "aria-label": `Events with the reason ${rule.action.reason}`, onclick: () => openEvents("reason", rule.action.reason) }, numbers.format(total))),
     );
   };
   const rows = [

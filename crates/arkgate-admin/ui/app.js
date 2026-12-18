@@ -64,7 +64,7 @@ export async function api(method, path, body, background = false) {
   }
   const answer = await response.json().catch(() => null);
   if (response.ok && answer) {
-    if (method === "GET") fresh();
+    if (method === "GET" || path === "analytics") fresh();
     return answer;
   }
   const error = new ApiError(response.status, answer);
@@ -88,10 +88,31 @@ export function go(path) {
   else location.hash = `#/${path}`;
 }
 
-/** Calls `work` every five seconds while the page is in front. */
-export function every(work) {
-  const timer = setInterval(() => document.hidden || work(), 5000);
-  leave = () => clearInterval(timer);
+let touched = 0;
+for (const kind of ["pointermove", "pointerdown", "keydown", "wheel"]) document.addEventListener(kind, () => (touched = Date.now()), { passive: true });
+/** Nobody moved the pointer or typed just now, so the page may change. */
+export const resting = () => Date.now() - touched > 1500;
+
+/**
+ * Calls `work` every few seconds while the page is in front. A page that
+ * loaded slowly may call this after somebody went on, so the timer ends
+ * itself when `node` of that page is not shown, or no longer.
+ */
+const timers = new Set();
+export function every(work, seconds = 5, node = null) {
+  let shown = false;
+  let waited = 0;
+  const end = () => (clearInterval(timer), timers.delete(timer));
+  const timer = setInterval(() => {
+    if (node && !node.isConnected) return shown || (waited += seconds) > 30 ? end() : null;
+    shown = true;
+    if (!document.hidden) work();
+  }, seconds * 1000);
+  timers.add(timer);
+  leave = () => {
+    for (const one of timers) clearInterval(one);
+    timers.clear();
+  };
 }
 
 export function problem(error) {
@@ -287,7 +308,8 @@ async function route() {
   leave?.();
   leave = null;
   const current = (visit += 1);
-  const parts = location.hash.replace(/^#\/?/, "").split("/");
+  const [where, question] = location.hash.replace(/^#\/?/, "").split(/\?(.*)/s);
+  const parts = where.split("/");
   const page = PAGES.find(([path]) => path === parts[0]) ?? PAGES[0];
   for (const link of document.querySelectorAll("nav a")) {
     if (link.dataset.page === page[0]) link.setAttribute("aria-current", "page");
@@ -300,7 +322,7 @@ async function route() {
   const wait = setTimeout(() => main.replaceChildren(el("p", { class: "soft" }, `Loading ${page[1].toLowerCase()}`)), 250);
   let content;
   try {
-    content = await views[page[0]](parts.slice(1));
+    content = await views[page[0]](parts.slice(1), question);
   } catch (error) {
     if (error.status === 401) return;
     if (!(error instanceof ApiError)) console.error(error);

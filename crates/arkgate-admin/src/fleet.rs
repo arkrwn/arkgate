@@ -1,11 +1,16 @@
 //! What the proxies report about themselves. A background thread reads the
 //! metrics listener of each one. Nothing is ever sent to a proxy.
 
-use crate::{Result, config::Proxy, now};
+use crate::{
+    Result,
+    config::Proxy,
+    history::{Group, History, group},
+    now,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     io::{Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     sync::{Arc, Mutex},
@@ -16,8 +21,6 @@ const EVERY: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ANSWER: u64 = 16 << 20;
 const MINUTES: usize = 60;
-/// Quarters of an hour that the statistics of a day cover.
-const QUARTERS: usize = 96;
 /// Events of each kind, allowed and other, that one answer holds.
 const MAX_EVENTS: usize = 500;
 /// Most replicas that one service name can stand for.
@@ -37,10 +40,7 @@ pub struct Replica {
     pub recovered: bool,
 }
 
-/// Route, reason and decision of a group of requests.
-type Group = (String, String, String);
-
-/// Requests in one step of time, a minute or a quarter of an hour.
+/// Requests in one minute.
 #[derive(Clone, Debug, Default)]
 struct Minute {
     start: u64,
@@ -56,13 +56,14 @@ struct Counters {
     reload_failures: u64,
     version: String,
     recovered: bool,
+    /// When the process started, if the proxy says so.
+    started: Option<u64>,
 }
 
 #[derive(Default)]
 struct Inner {
     members: Vec<Member>,
     minutes: VecDeque<Minute>,
-    quarters: VecDeque<Minute>,
 }
 
 /// One replica and what it last answered.
@@ -71,19 +72,17 @@ struct Member {
     replica: Replica,
     last: Option<Counters>,
     events: Vec<Value>,
+    /// The events were read before, so the next ones are compared with them.
+    read: bool,
+    /// Counted requests per group that no stored event stands for yet.
+    open: BTreeMap<Group, f64>,
 }
 
 impl Minute {
     /// Adds what happened between two readings of one proxy.
     fn add(&mut self, last: &Counters, next: &Counters) {
-        // A counter that went down belongs to a restarted proxy.
-        let since = |new: u64, old: u64| if new >= old { new - old } else { new };
-        for (group, &count) in &next.groups {
-            let old = last.groups.get(group).copied().unwrap_or(0);
-            let delta = since(count, old);
-            if delta > 0 {
-                *self.groups.entry(group.clone()).or_default() += delta;
-            }
+        for (group, delta) in growth(last, next) {
+            *self.groups.entry(group.clone()).or_default() += delta;
         }
         for (slot, &(bound, count)) in next.engine.iter().enumerate() {
             let old = last.engine.get(slot).map_or(0, |v| v.1);
@@ -93,6 +92,20 @@ impl Minute {
             self.engine[slot].1 += since(count, old);
         }
     }
+}
+
+/// A counter that went down belongs to a restarted proxy.
+fn since(new: u64, old: u64) -> u64 {
+    if new >= old { new - old } else { new }
+}
+
+/// Groups with new requests between two readings of one proxy.
+fn growth<'a>(last: &'a Counters, next: &'a Counters) -> impl Iterator<Item = (&'a Group, u64)> {
+    let grown = next.groups.iter().map(|(group, &count)| {
+        let old = last.groups.get(group).copied().unwrap_or(0);
+        (group, since(count, old))
+    });
+    grown.filter(|(_, delta)| *delta > 0)
 }
 
 /// Upper bound in milliseconds of the time that 99% of inspections took.
@@ -129,6 +142,61 @@ impl Member {
         member.replica.name = name;
         member
     }
+
+    /// The events that the last answer did not have, each with the number of
+    /// requests that it stands for. A proxy keeps only its latest events, so
+    /// under load its counters know about more requests than its events.
+    ///
+    /// Every counted request goes to exactly one event: what the counters of
+    /// a group grew by is spread over its new events, and what is left waits
+    /// for the next ones. `stored` says whether an event is in the history.
+    fn fresh(
+        &mut self,
+        events: &[Value],
+        next: &Counters,
+        stored: &dyn Fn(u64, u64) -> bool,
+    ) -> Vec<Value> {
+        let id = |e: &Value| {
+            let number = |key: &str| e[key].as_u64().unwrap_or(0);
+            (number("timestamp"), number("request_id"))
+        };
+        let known: HashSet<_> = self.events.iter().map(id).collect();
+        // The first events after a start are older than the first counters,
+        // so nothing is known about how many requests they stand for.
+        let first = !std::mem::replace(&mut self.read, true);
+        if first {
+            self.open.clear();
+        } else if let Some(last) = &self.last {
+            for (group, delta) in growth(last, next) {
+                *self.open.entry(group.clone()).or_default() += delta as f64;
+            }
+        }
+        let new = events.iter().filter(|e| {
+            let (time, number) = id(e);
+            e.is_object() && !known.contains(&(time, number)) && !(first && stored(time, number))
+        });
+        let mut groups: BTreeMap<Group, Vec<&Value>> = BTreeMap::new();
+        for event in new {
+            groups.entry(group(event)).or_default().push(event);
+        }
+        let mut fresh = Vec::new();
+        for (group, events) in groups {
+            let here = events.len() as f64;
+            // A group that the counters do not have cannot be weighed.
+            let sum = if first || !next.groups.contains_key(&group) {
+                here
+            } else {
+                std::mem::take(self.open.entry(group).or_default()).max(0.0)
+            };
+            for event in events {
+                let mut event = event.clone();
+                event["replica"] = Value::from(self.replica.name.as_str());
+                event["weight"] = Value::from(sum / here);
+                fresh.push(event);
+            }
+        }
+        fresh
+    }
 }
 
 #[derive(Clone)]
@@ -160,22 +228,6 @@ pub struct Overview {
     pub inspection_ms: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct Step {
-    pub start: u64,
-    pub groups: Vec<Row>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Statistics {
-    /// Seconds that each step covers.
-    pub step: u64,
-    pub first: u64,
-    pub last: u64,
-    pub steps: Vec<Step>,
-    pub inspection_ms: Option<f64>,
-}
-
 impl Fleet {
     pub fn new(proxies: &[Proxy]) -> Self {
         let fleet = Self(Arc::default());
@@ -195,7 +247,7 @@ impl Fleet {
         inner.members = names.into_iter().map(keep).collect();
     }
 
-    pub fn watch(&self, proxies: Vec<Proxy>) -> Result<()> {
+    pub fn watch(&self, proxies: Vec<Proxy>, history: Arc<History>) -> Result<()> {
         let fleet = self.clone();
         let mut found = vec![Vec::new(); proxies.len()];
         let run = move || {
@@ -206,6 +258,14 @@ impl Fleet {
                         *targets = now;
                     }
                 }
+                // Two replicas with one name would share their counters.
+                let mut taken = HashSet::new();
+                for (name, addr) in found.iter_mut().flatten() {
+                    if !taken.insert(name.clone()) {
+                        *name = format!("{name} {addr}");
+                        taken.insert(name.clone());
+                    }
+                }
                 let names = proxies.iter().zip(&found).flat_map(|(proxy, targets)| {
                     let missing = targets.is_empty().then(|| proxy.name.clone());
                     missing
@@ -214,13 +274,17 @@ impl Fleet {
                 });
                 fleet.list(names.collect());
                 for (name, addr) in found.iter().flatten() {
+                    // The counters come last and so include every event.
+                    let events = fetch(*addr, "/events")
+                        .ok()
+                        .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok());
                     let answer = fetch(*addr, "/metrics").map(|t| parse(&t)).ok();
-                    let events = answer.as_ref().and_then(|_| {
-                        let text = fetch(*addr, "/events").ok()?;
-                        serde_json::from_str::<Vec<Value>>(&text).ok()
-                    });
-                    fleet.record(name, answer, events, now());
+                    let stored = |time, number| history.has(name, time, number);
+                    let fresh = fleet.record(name, answer, events, &stored, now());
+                    history.add(&fresh, now());
                 }
+                // Old requests also go when no proxy answers.
+                history.add(&[], now());
                 std::thread::sleep(EVERY);
             }
         };
@@ -229,48 +293,73 @@ impl Fleet {
         Ok(())
     }
 
-    fn record(&self, name: &str, answer: Option<Counters>, events: Option<Vec<Value>>, now: u64) {
-        let Ok(mut guard) = self.0.lock() else { return };
+    /// Takes in what a proxy answered and returns the events that are new.
+    fn record(
+        &self,
+        name: &str,
+        answer: Option<Counters>,
+        events: Option<Vec<Value>>,
+        stored: &dyn Fn(u64, u64) -> bool,
+        now: u64,
+    ) -> Vec<Value> {
+        let mut fresh = Vec::new();
+        let Ok(mut guard) = self.0.lock() else {
+            return fresh;
+        };
         let inner = &mut *guard;
         let Some(member) = inner.members.iter_mut().find(|m| m.replica.name == name) else {
-            return;
+            return fresh;
         };
-        if let Some(events) = events {
+        // A proxy that started again counts from zero, also when it has
+        // passed its old numbers by now. Its old events are gone as well.
+        if let (Some(last), Some(next)) = (&member.last, &answer)
+            && next.started.is_some()
+            && next.started != last.started
+        {
+            member.events.clear();
+            member.last = Some(Counters {
+                reload_failures: next.reload_failures,
+                started: next.started,
+                ..Counters::default()
+            });
+        }
+        // Without new counters the events wait for the next reading.
+        if let (Some(events), Some(next)) = (events, &answer) {
+            fresh = member.fresh(&events, next, stored);
             member.events = events;
+        } else if let (Some(last), Some(next)) = (&member.last, &answer) {
+            for (group, delta) in growth(last, next) {
+                *member.open.entry(group.clone()).or_default() += delta as f64;
+            }
         }
         let replica = &mut member.replica;
         replica.up = answer.is_some();
-        let Some(next) = answer else { return };
+        let Some(next) = answer else { return fresh };
         replica.seen = now;
         replica.version = next.version.clone();
         let number = next.version.split('-').next().and_then(|n| n.parse().ok());
         replica.sequence = number.unwrap_or(0);
         replica.recovered = next.recovered;
-        let buckets = [
-            (&mut inner.minutes, 60, MINUTES),
-            (&mut inner.quarters, 900, QUARTERS),
-        ];
         // The first reading only sets the starting point: the counters may
         // cover days before this process started.
-        for (queue, step, keep) in buckets {
-            let start = now - now % step;
-            if queue.back().is_none_or(|m| m.start < start) {
-                queue.push_back(Minute {
-                    start,
-                    ..Minute::default()
-                });
-            }
-            while queue.len() > keep {
-                queue.pop_front();
-            }
-            if let (Some(last), Some(bucket)) = (&member.last, queue.back_mut()) {
-                bucket.add(last, &next);
-            }
+        let start = now - now % 60;
+        if inner.minutes.back().is_none_or(|m| m.start < start) {
+            inner.minutes.push_back(Minute {
+                start,
+                ..Minute::default()
+            });
+        }
+        while inner.minutes.len() > MINUTES {
+            inner.minutes.pop_front();
+        }
+        if let (Some(last), Some(minute)) = (&member.last, inner.minutes.back_mut()) {
+            minute.add(last, &next);
         }
         if let Some(last) = &member.last {
             replica.reload_failing = next.reload_failures > last.reload_failures;
         }
         member.last = Some(next);
+        fresh
     }
 
     pub fn overview(&self, now: u64) -> Overview {
@@ -283,7 +372,9 @@ impl Fleet {
             };
         };
         let first = (now - now % 60).saturating_sub(60 * (MINUTES as u64 - 1));
-        let recent: Vec<&Minute> = inner.minutes.iter().filter(|m| m.start >= first).collect();
+        // A clock that was set back leaves minutes that are still to come.
+        let shown = |m: &&Minute| m.start >= first && m.start <= now;
+        let recent: Vec<&Minute> = inner.minutes.iter().filter(shown).collect();
         let mut groups: BTreeMap<&Group, u64> = BTreeMap::new();
         let mut points = Vec::new();
         for minute in &recent {
@@ -314,32 +405,6 @@ impl Fleet {
             reasons,
             inspection_ms: slowest(recent.into_iter()),
         }
-    }
-
-    /// Every group in every step of the last hour or the last day.
-    pub fn statistics(&self, now: u64, day: bool) -> Statistics {
-        let (step, keep) = if day { (900, QUARTERS) } else { (60, MINUTES) };
-        let last = now - now % step;
-        let mut view = Statistics {
-            step,
-            first: last.saturating_sub(step * (keep as u64 - 1)),
-            last,
-            steps: Vec::new(),
-            inspection_ms: None,
-        };
-        let Ok(inner) = self.0.lock() else {
-            return view;
-        };
-        let all = if day { &inner.quarters } else { &inner.minutes };
-        let recent = || all.iter().filter(|b| b.start >= view.first);
-        let steps = recent().map(|b| Step {
-            start: b.start,
-            groups: rows(b.groups.iter().map(|(group, count)| (group, *count))),
-        });
-        let steps = steps.collect();
-        view.inspection_ms = slowest(recent());
-        view.steps = steps;
-        view
     }
 
     /// The latest events of all proxies, newest first.
@@ -428,6 +493,7 @@ fn parse(text: &str) -> Counters {
                 counters.recovered = true;
             }
             "arkgate_policy_info" if value == 1.0 => counters.version = label("version"),
+            "process_start_time_seconds" => counters.started = Some(value as u64),
             _ => {}
         }
     }
@@ -498,15 +564,33 @@ mod tests {
     fn only_growth_since_the_first_reading_counts() {
         let fleet = fleet(&["a", "b"]);
         let at = 1_000_020;
-        fleet.record("a", Some(metrics(1000, 50, "3-abc")), None, at);
-        fleet.record("b", None, None, at);
+        fleet.record(
+            "a",
+            Some(metrics(1000, 50, "3-abc")),
+            None,
+            &|_, _| false,
+            at,
+        );
+        fleet.record("b", None, None, &|_, _| false, at);
         let view = fleet.overview(at);
         assert_eq!(view.points[0].total, 0);
         assert!(view.replicas[0].up && !view.replicas[1].up);
         assert_eq!(view.replicas[0].sequence, 3);
-        fleet.record("a", Some(metrics(1100, 51, "4-def")), None, at + 5);
+        fleet.record(
+            "a",
+            Some(metrics(1100, 51, "4-def")),
+            None,
+            &|_, _| false,
+            at + 5,
+        );
         // Restarted: the new counters start at zero.
-        fleet.record("a", Some(metrics(10, 2, "4-def")), None, at + 60);
+        fleet.record(
+            "a",
+            Some(metrics(10, 2, "4-def")),
+            None,
+            &|_, _| false,
+            at + 60,
+        );
         let view = fleet.overview(at + 60);
         let seen: Vec<_> = view.points.iter().map(|p| (p.total, p.blocked)).collect();
         assert_eq!(seen, [(101, 1), (12, 2)]);
@@ -521,8 +605,20 @@ mod tests {
     fn events_are_merged_and_named() {
         let fleet = fleet(&["a", "b"]);
         let event = |time: u64| serde_json::json!({"timestamp": time, "request_id": 1});
-        fleet.record("a", None, Some(vec![event(1), event(3)]), 10);
-        fleet.record("b", None, Some(vec![event(2), Value::Null]), 10);
+        fleet.record(
+            "a",
+            Some(metrics(1, 0, "1-a")),
+            Some(vec![event(1), event(3)]),
+            &|_, _| false,
+            10,
+        );
+        fleet.record(
+            "b",
+            Some(metrics(1, 0, "1-a")),
+            Some(vec![event(2), Value::Null]),
+            &|_, _| false,
+            10,
+        );
         let events = fleet.events();
         let order: Vec<_> = events
             .iter()
@@ -537,33 +633,89 @@ mod tests {
         let event = |time: u64, decision: &str| serde_json::json!({"timestamp": time, "request_id": 1, "decision": decision});
         let mut all = vec![event(1, "block")];
         all.extend((2..2000).map(|time| event(time, "allow")));
-        fleet.record("a", None, Some(all), 10);
+        fleet.record(
+            "a",
+            Some(metrics(1, 0, "1-a")),
+            Some(all),
+            &|_, _| false,
+            10,
+        );
         let events = fleet.events();
         assert_eq!(events.len(), MAX_EVENTS + 1);
         assert_eq!(events.last().unwrap()["decision"], "block");
     }
 
     #[test]
-    fn statistics_cover_an_hour_and_a_day() {
+    fn new_events_stand_for_every_counted_request() {
         let fleet = fleet(&["a"]);
-        let at = 900 * 2000;
-        for (after, allow, block) in [(0, 10, 0), (60, 20, 1), (7200, 50, 4)] {
-            let answer = metrics(allow, block, "1-a");
-            fleet.record("a", Some(answer), None, at + after);
-        }
-        let count = |view: &Statistics| -> u64 {
-            let groups = view.steps.iter().flat_map(|s| &s.groups);
-            groups.map(|g| g.count).sum()
+        let event = |id: u64, decision: &str| {
+            let reasons = if decision == "allow" {
+                vec![]
+            } else {
+                vec!["R\"1"]
+            };
+            serde_json::json!({"timestamp": id, "request_id": id, "route": "a",
+                "decision": decision, "reasons": reasons, "shadow_reasons": []})
         };
-        let hour = fleet.statistics(at + 7200, false);
-        assert_eq!((hour.step, hour.last - hour.first), (60, 59 * 60));
-        assert_eq!(count(&hour), 33);
-        let day = fleet.statistics(at + 7200, true);
-        assert_eq!((day.step, day.last - day.first), (900, 95 * 900));
-        assert_eq!(count(&day), 44);
-        assert_eq!(day.steps[0].groups.len(), 2);
-        assert_eq!(count(&fleet.statistics(at + 90_000, true)), 33);
-        assert_eq!(count(&fleet.statistics(at + 200_000, true)), 0);
+        let allowed =
+            |ids: std::ops::Range<u64>| ids.map(|id| event(id, "allow")).collect::<Vec<_>>();
+        let old = |time: u64, _: u64| time <= 40;
+        let read = |allow, block, events| {
+            let answer = Some(metrics(allow, block, "1-a"));
+            fleet.record("a", answer, Some(events), &old, 1000)
+        };
+        let sum = |events: &[Value]| -> f64 {
+            events.iter().map(|e| e["weight"].as_f64().unwrap()).sum()
+        };
+        // What is stored already does not come again after a restart.
+        assert_eq!(read(900, 0, allowed(1..51)).len(), 10);
+        // Quiet: each event is one request.
+        assert_eq!(sum(&read(910, 0, allowed(1..61))), 10.0);
+        // An event that comes before its count takes nothing from the others,
+        // and a count that comes before its event waits for it.
+        assert_eq!(sum(&read(912, 0, allowed(1..64))), 2.0);
+        assert!(read(914, 0, allowed(1..64)).is_empty());
+        assert_eq!(sum(&read(914, 0, allowed(1..65))), 2.0);
+        // Busy: the list turned over completely.
+        let mut events = allowed(1000..1500);
+        events.push(event(9000, "block"));
+        let fresh = read(2914, 1, events.clone());
+        assert_eq!((fresh.len(), sum(&fresh)), (501, 2001.0));
+        assert_eq!(fresh.last().unwrap()["weight"], 1.0);
+        // The proxy had counted 20 requests whose events it gave out later.
+        // They do not count twice.
+        let mut later = allowed(1020..1520);
+        later.push(event(9000, "block"));
+        let fresh = read(2914, 1, later.clone());
+        assert_eq!((fresh.len(), sum(&fresh)), (20, 0.0));
+        // Without the counters nothing is taken in yet.
+        let none = fleet.record("a", None, Some(allowed(2000..2010)), &old, 1000);
+        assert!(none.is_empty());
+        assert_eq!(sum(&read(2924, 1, allowed(2000..2010))), 10.0);
+    }
+
+    #[test]
+    fn a_proxy_that_started_again_counts_from_zero() {
+        let fleet = fleet(&["a"]);
+        let event = |id: u64| {
+            serde_json::json!({"timestamp": id, "request_id": id, "route": "a",
+                "decision": "allow", "reasons": [], "shadow_reasons": []})
+        };
+        let read = |started: u64, allow: u64, ids: std::ops::Range<u64>| {
+            let mut answer = metrics(allow, 0, "1-a");
+            answer.started = Some(started);
+            let events = ids.map(event).collect();
+            let fresh = fleet.record("a", Some(answer), Some(events), &|_, _| false, 1000);
+            fresh
+                .iter()
+                .map(|e| e["weight"].as_f64().unwrap())
+                .sum::<f64>()
+                .round()
+        };
+        read(1, 900, 400..900);
+        // It served 1,200 requests after its restart and before this reading.
+        assert_eq!(read(2, 1200, 5000..5500), 1200.0);
+        assert_eq!(fleet.overview(1000).points[0].total, 1200);
     }
 
     #[test]
@@ -571,15 +723,21 @@ mod tests {
         let fleet = fleet(&["a", "b"]);
         let at = 1_000_020;
         let event = serde_json::json!({"timestamp": 1, "request_id": 1});
-        fleet.record("a", Some(metrics(10, 0, "1-a")), None, at);
-        fleet.record("a", Some(metrics(15, 0, "1-a")), Some(vec![event]), at);
+        fleet.record("a", Some(metrics(10, 0, "1-a")), None, &|_, _| false, at);
+        fleet.record(
+            "a",
+            Some(metrics(15, 0, "1-a")),
+            Some(vec![event]),
+            &|_, _| false,
+            at,
+        );
         fleet.list(vec!["c".into(), "a".into()]);
         let view = fleet.overview(at);
         let names: Vec<_> = view.replicas.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["c", "a"]);
         assert!(!view.replicas[0].up && view.replicas[1].up);
-        fleet.record("a", Some(metrics(16, 0, "1-a")), None, at);
-        fleet.record("b", Some(metrics(99, 0, "1-a")), None, at);
+        fleet.record("a", Some(metrics(16, 0, "1-a")), None, &|_, _| false, at);
+        fleet.record("b", Some(metrics(99, 0, "1-a")), None, &|_, _| false, at);
         fleet.list(vec!["c".into()]);
         assert_eq!(fleet.overview(at).points[0].total, 6);
         assert!(fleet.events().is_empty());

@@ -1,17 +1,11 @@
 // Analytics and events: what the proxies saw and what they did about it.
-import { api, el, every, go, say } from "/app.js";
+import { el, every, problem } from "/app.js";
 import { chart, ranked, split, tile } from "/charts.js";
-import { choice, compact, empty, facts, head, icon, moment, mono, numbers, panel, percent, plural, segments, state, table } from "/parts.js";
+import { choice, compact, empty, facts, head, icon, moment, mono, numbers, panel, percent, plural, segments, state, table, when } from "/parts.js";
+import { DECISION_NAMES, address, ask, filtersWith, nameOf, period, picks, query, questionBar, readAddress, remember, valueName } from "/query.js";
 
-const DECISIONS = {
-  allow: ["allow", "Allowed"],
-  block: ["bad", "Blocked"],
-  shadow: ["shadow", "Would block"],
-  respond: ["warn", "Answered by a rule"],
-  divert: ["decoy", "Sent to the decoy"],
-};
-const DECISION_CHOICES = [["", "All decisions"], ...Object.entries(DECISIONS).map(([value, [, label]]) => [value, label])];
-const decision = (name) => state(...(DECISIONS[name] ?? ["", name]));
+const KINDS = { allow: "allow", block: "bad", shadow: "shadow", respond: "warn", divert: "decoy" };
+const decision = (name) => state(KINDS[name] ?? "", DECISION_NAMES[name] ?? name);
 
 // What the codes mean.
 
@@ -78,38 +72,38 @@ function source(reason) {
   return SOURCES[4];
 }
 
-// Counted requests: an hour in minutes or a day in quarters of an hour.
+// Analytics.
 
-const decisionsOf = (g) => ({ name: g.decision, label: DECISIONS[g.decision]?.[1] ?? g.decision, color: g.decision });
 const GROUPS = {
-  decision: ["Decision", decisionsOf],
-  route: ["Route", (g) => ({ name: g.route || "No route" })],
-  source: ["Protection", (g) => (g.reason === "NONE" ? { name: "No rule matched", color: "other" } : { name: source(g.reason) })],
-  reason: ["Reason", (g) => (g.reason === "NONE" ? { name: "No rule matched", color: "other" } : { name: g.reason })],
+  decision: "Decision",
+  source: "Protection",
+  ...Object.fromEntries(["reason", "rule", "route", "path", "host", "client", "method", "status", "user_agent", "country", "asn", "referer", "origin", "replica"].map((field) => [field, nameOf(field)])),
 };
 const SLOTS = 5;
+const ACTED = { field: "decision", op: "is_not", values: ["allow"] };
 
-/** The groups of `data` as series over time, the largest first. */
-function seriesOf(data, by, fits = () => true) {
-  const length = (data.last - data.first) / data.step + 1;
-  const found = new Map();
-  for (const { start, groups } of data.steps) {
-    for (const g of groups.filter(fits)) {
-      const { name, label = name, color } = GROUPS[by][1](g);
-      const series = found.get(name) ?? { name, label, color, values: new Array(length).fill(0), total: 0 };
-      series.values[(start - data.first) / data.step] += g.count;
-      series.total += g.count;
-      found.set(name, series);
-    }
+const total = (list) => list.reduce((sum, s) => sum + s.total, 0);
+const together = (list) => list[0].values.map((_, at) => list.reduce((sum, s) => sum + s.values[at], 0));
+
+/** The series of an answer with names for people and colors. */
+export function decisionSeries(data) {
+  return Object.keys(DECISION_NAMES).flatMap((name) => data.decisions.filter((s) => s.name === name).map((s) => ({ ...s, label: DECISION_NAMES[name], color: name })));
+}
+function groupSeries(data, by) {
+  if (by === "decision") return decisionSeries(data);
+  let all = data.groups.map((s) => ({ ...s, label: s.name === null ? "Other" : valueName(by, s.name) }));
+  if (by === "source") {
+    const parts = Map.groupBy(all, (s) => (s.name === null ? "Other" : s.name === "" ? "No rule matched" : source(s.name)));
+    all = [...parts].map(([name, list]) => ({ name, label: name, total: total(list), values: together(list) })).sort((a, b) => b.total - a.total);
   }
-  if (by === "decision") return Object.keys(DECISIONS).map((name) => found.get(name)).filter(Boolean);
-  const sorted = [...found.values()].sort((a, b) => b.total - a.total);
-  const named = sorted.filter((s) => !s.color).slice(0, SLOTS);
+  const plain = (s) => s.name === null || s.name === "" || s.name === "No rule matched";
+  const named = all.filter((s) => !plain(s)).slice(0, SLOTS);
   // The color belongs to the name, so a filter does not repaint the rest.
   for (const s of named) s.color = slotOf(by, s.name, named);
-  const rest = sorted.filter((s) => !s.color);
-  if (rest.length) named.push({ name: "Other", label: "Other", color: "other", total: rest.reduce((all, s) => all + s.total, 0), values: rest[0].values.map((_, at) => rest.reduce((all, s) => all + s.values[at], 0)) });
-  return [...named, ...sorted.filter((s) => s.color === "other")];
+  const nothing = all.filter((s) => s.name !== null && plain(s)).map((s) => ({ ...s, label: s.label === "nothing" ? "Not set" : s.label, color: "other" }));
+  const rest = all.filter((s) => !named.includes(s) && !(s.name !== null && plain(s)));
+  if (rest.length) named.push({ name: null, label: "Other", color: "other", total: total(rest), values: together(rest) });
+  return [...named, ...nothing];
 }
 const slots = new Map();
 function slotOf(by, name, present) {
@@ -119,226 +113,200 @@ function slotOf(by, name, present) {
   return slots.get(key(name));
 }
 
-export function activity(data, by, { fits, kind = "lines" } = {}) {
-  const series = seriesOf(data, by, fits);
+const UNITS = [[86400, "day"], [3600, "hour"], [60, "minute"], [1, "second"]];
+function stepName(step) {
+  const [size, name] = UNITS.find(([seconds]) => step % seconds === 0);
+  return step === size ? name : `${step / size} ${name}s`;
+}
+export function activity(data, series, { kind = "lines", extra, zoom } = {}) {
   if (!series.length) return empty("No requests in this period.", "Send a request through a proxy. It is counted here within a few seconds.");
-  const per = data.step === 60 ? "minute" : "15 minutes";
-  return chart({ name: `Requests per ${per}`, first: data.first, step: data.step, series, kind });
+  return chart({ name: `Requests per ${stepName(data.step)}`, first: data.first, step: data.step, series, kind, extra, zoom });
 }
 
 /** The main numbers of a period, each with its course. */
-export function figures(data, id, fits) {
-  const series = seriesOf(data, "decision", fits);
+export function figures(data, id) {
+  const series = decisionSeries(data);
   const length = (data.last - data.first) / data.step + 1;
   const of = (name) => series.find((s) => s.name === name) ?? { total: 0, values: new Array(length).fill(0) };
-  const all = { total: series.reduce((sum, s) => sum + s.total, 0), values: Array.from({ length }, (_, at) => series.reduce((sum, s) => sum + s.values[at], 0)) };
-  const one = (name, label) => tile({ id: `${id} ${name}`, label, value: of(name).total, note: percent(of(name).total, all.total), values: of(name).values, color: name });
+  const all = total(series);
+  const one = (name, label) => tile({ id: `${id} ${name}`, label, value: of(name).total, note: percent(of(name).total, all), values: of(name).values, color: name });
   return el(
     "div",
     { class: "tiles" },
-    tile({ id: `${id} total`, label: "All requests", value: all.total, values: all.values, color: "total" }),
+    tile({ id: `${id} total`, label: "All requests", value: all, values: series.length ? together(series) : of("allow").values, color: "total" }),
     one("allow", "Allowed"),
     one("block", "Blocked"),
     one("shadow", "Would block"),
-    tile({ label: "Inspection time", value: data.inspection_ms === null ? "No data" : `≤ ${numbers.format(data.inspection_ms)} ms`, note: data.inspection_ms === null ? null : "for 99% of all requests", color: "total" }),
+    tile({ label: "Inspection time", value: data.inspection_ms === null ? "No data" : `${numbers.format(Math.round(data.inspection_ms * 100) / 100)} ms`, note: data.inspection_ms === null ? null : "or less for 99% of requests", color: "total" }),
   );
 }
 
-// A value that is chosen stays in the list, also when no row has it now.
-const choices = (all, values, chosen) => [["", all], ...[...new Set([...values, chosen].filter(Boolean))].sort().map((value) => [value, value])];
-const top = (values, limit = 10) => {
-  const sums = new Map();
-  for (const value of values) if (value) sums.set(value, (sums.get(value) ?? 0) + 1);
-  return [...sums].sort((a, b) => b[1] - a[1]).slice(0, limit);
-};
+const chosen = { tab: "traffic", by: "decision", split: "source", more: false };
 
-const chosen = { tab: "traffic", range: "hour", by: "decision", split: "source", route: "", decision: "", reason: "", more: false };
-
-export async function statistics() {
-  const load = (background) => Promise.all([api("GET", `statistics/${chosen.range}`, undefined, background), api("GET", "events", undefined, background)]);
-  let [data, { events: list }] = await load(false);
-  const bar = el("div", { class: "toolbar" });
+export async function statistics(_, link) {
+  readAddress(link);
+  let data;
   const body = el("div", { class: "view" });
+  const load = async (background) => {
+    const attacks = chosen.tab === "attacks";
+    const by = attacks ? chosen.split : chosen.by;
+    const question = { ...period(), filters: filtersWith(...(attacks ? [ACTED] : [])), group: by === "source" ? "reason" : by };
+    try {
+      data = await ask(question, background);
+    } catch (error) {
+      // The numbers of an old question must not stand under a new one.
+      if (error.status !== 401 && !background) body.replaceChildren(problem(error));
+      return;
+    }
+    remember(data.top);
+    if (!background || !body.querySelector("details[open]")) draw();
+  };
   const set = (key) => (value) => {
     chosen[key] = value;
-    draw();
+    tabs.querySelectorAll("button").forEach((one) => one.setAttribute("aria-pressed", String(one.textContent.toLowerCase() === chosen.tab)));
+    if (key === "more") draw();
+    else bar.changed();
   };
-  const again = async () => {
-    [data, { events: list }] = await load(true);
-    draw();
-  };
+  const tabs = segments("View", [["traffic", "Traffic"], ["attacks", "Attacks"]], chosen.tab, set("tab"));
+  const bar = questionBar("statistics", load, tabs);
   const draw = () => {
-    const groups = data.steps.flatMap((step) => step.groups);
-    const focus = document.activeElement;
-    const [id, text] = [focus?.id, focus?.textContent];
-    bar.replaceChildren(
-      segments("View", [["traffic", "Traffic"], ["attacks", "Attacks"]], chosen.tab, set("tab")),
-      segments("Period", [["hour", "Last hour"], ["day", "Last 24 hours"]], chosen.range, (value) => {
-        chosen.range = value;
-        again().catch((error) => error.status !== 401 && say(error.message));
-      }),
-      choice("route", "Route", choices("All routes", groups.map((g) => g.route), chosen.route), chosen.route, set("route")),
-      choice("decision", "Decision", DECISION_CHOICES, chosen.decision, set("decision")),
-      choice("reason", "Reason", choices("All reasons", groups.map((g) => g.reason).filter((name) => name !== "NONE"), chosen.reason), chosen.reason, set("reason")),
-    );
-    body.replaceChildren(...analytics(data, list, set));
-    // The controls are new nodes. Keyboard focus goes to the same control.
-    if (focus && !focus.isConnected) {
-      const same = id ? document.getElementById(id) : [...bar.querySelectorAll("button"), ...body.querySelectorAll("button")].find((one) => one.textContent === text);
-      same?.focus({ preventScroll: true });
-    }
+    // New nodes replace the old ones, so keyboard focus and places in lists go along.
+    const focus = body.contains(document.activeElement) ? document.activeElement : null;
+    const mark = focus && (focus.id || focus.getAttribute("aria-label") || focus.textContent);
+    const places = [...body.querySelectorAll(".ranked ol")].map((list) => list.scrollTop);
+    body.replaceChildren(...analytics(data, set, bar.changed));
+    body.querySelectorAll(".ranked ol").forEach((list, at) => (list.scrollTop = places[at] ?? 0));
+    if (mark) [...body.querySelectorAll("button, select")].find((one) => [one.id, one.getAttribute("aria-label"), one.textContent].includes(mark))?.focus({ preventScroll: true });
   };
-  draw();
-  every(async () => {
-    if (body.querySelector(".chart:hover, :focus-visible, details[open]") || bar.contains(document.activeElement)) return;
-    try {
-      await again();
-    } catch {
-      // The numbers on the page stay. The next round tries again.
-    }
-  });
-  return [head("Analytics", "Every request that the proxies counted, also the allowed ones. The counts live in the memory of the admin role and start again when it restarts."), bar, body];
+  await load(false);
+  every(bar.tick, 1, body);
+  return [head("Analytics", "Every request that the proxies counted, also the allowed ones."), bar.bar, bar.pills, body];
 }
 
-function analytics(data, list, set) {
-  const matches = (g) => (!chosen.route || g.route === chosen.route) && (!chosen.decision || g.decision === chosen.decision) && (!chosen.reason || g.reason === chosen.reason);
-  const attacks = chosen.tab === "attacks";
-  const fits = (g) => matches(g) && (!attacks || g.decision !== "allow");
-  const groups = data.steps.flatMap((step) => step.groups).filter(fits);
-  if (!groups.length) {
-    if (chosen.route || chosen.decision || chosen.reason) return [empty("No request matches the filter.", "Choose another period or remove a filter.")];
-    return [attacks ? empty("No rule acted in this period.", "Requests that a rule blocks, or would block in shadow mode, are counted here.") : empty("No requests in this period.", "Send a request through a proxy. It is counted here within a few seconds.")];
+/** How good the numbers are, in one sentence. */
+function basis(data) {
+  const parts = [data.stored === data.total ? `${plural(data.total, "request")}, each one stored.` : `About ${plural(data.total, "request")}, estimated from a sample of ${numbers.format(data.stored)}. Rare values can be missing.`];
+  if (data.oldest && data.oldest > data.from + data.step) parts.push(" The oldest stored request is from ", when(data.oldest), ".");
+  return el("p", { class: "soft basis" }, parts);
+}
+
+function analytics(data, set, changed) {
+  if (!data.stored) {
+    const text = data.oldest === null ? "Send a request through a proxy. It is counted here within a few seconds." : query.filters.length ? "Choose another period or remove a filter." : chosen.tab === "attacks" ? "Requests that a rule blocks, or would block in shadow mode, are counted here." : "Choose a longer period.";
+    return [empty(query.filters.length ? "No request matches the filters." : chosen.tab === "attacks" ? "No rule acted in this period." : "No requests in this period.", text)];
   }
+  const attacks = chosen.tab === "attacks";
   const axis = attacks ? "split" : "by";
   const by = chosen[axis];
-  const group = choice("by", "Group by", Object.entries(GROUPS).map(([key, [label]]) => [key, label]), by, set(axis));
+  const headers = Object.keys(data.top).filter((name) => name.startsWith("header:"));
+  const group = choice("by", "Group by", [...Object.entries(GROUPS), ...headers.map((name) => [name, nameOf(name)])], by, set(axis));
+  const zoom = (from, to) => {
+    Object.assign(query, { last: null, from, to: Math.min(to, data.to) });
+    changed();
+  };
+  const buttons = (field) => (value) => picks(field, value, changed);
+  const extra = by === "source" ? undefined : (s) => (s.name === null ? null : picks(by, s.name, changed));
+  const series = groupSeries(data, by);
+  const note = "Mark a part of the chart with the pointer to look at that time only.";
   const parts = [];
-  if (attacks) {
-    parts.push(panel("Requests that a rule acted on", { tools: group }, activity(data, by, { fits, kind: "bars" })));
-    if (by !== "source") parts.push(panel("What recognized them", {}, split("Requests by protection", seriesOf(data, "source", fits))));
-  } else {
-    parts.push(figures(data, "analytics", matches));
-    parts.push(panel("Requests over time", { tools: group }, activity(data, by, { fits })));
-    if (by !== "decision") parts.push(panel("What happened to them", {}, split("Requests by decision", seriesOf(data, "decision", fits))));
-  }
-  const ranks = (key, open) => seriesTotals(groups, key).map(([name, amount]) => [name, amount, key === "reason" ? explain(name) : null]);
+  if (attacks) parts.push(panel("Requests that a rule acted on", { tools: group, note }, activity(data, series, { kind: "bars", extra, zoom })));
+  else parts.push(figures(data, "analytics"), panel("Requests over time", { tools: group, note }, activity(data, series, { extra, zoom })));
+  if (by !== "decision") parts.push(panel("What happened to them", {}, split("Requests by decision", decisionSeries(data), (s) => picks("decision", s.name, changed))));
+  const list = (field, meaning) => ranked(`${nameOf(field)}`, (data.top[field] ?? []).slice(0, 15).map(([value, amount]) => [value, amount, meaning?.(value), valueName(field, value)]), buttons(field));
+  const first = [list("path"), list("client"), list("host"), attacks ? list("rule", ruleMeaning) : list("user_agent"), list("route"), list("reason", explain)];
+  const more = [list("status"), list("method"), attacks ? list("user_agent") : list("rule", ruleMeaning), list("country"), list("asn"), list("referer"), list("origin"), list("protocol"), list("replica"), ...headers.map((name) => list(name))];
   parts.push(
-    el("section", { class: "panel grid" },
-      ranked("Routes", ranks("route"), (route) => openEvents({ route })),
-      ranked("Reasons", ranks("reason"), (reason) => openEvents({ text: reason }))),
+    el("div", { class: "title row" }, el("h2", {}, "Most frequent values"), el("a", { href: `#/events?${address()}` }, "Show these requests")),
+    el("section", { class: "panel grid" }, first, chosen.more ? more : []),
+    el("button", { type: "button", class: "more-button", onclick: () => set("more")(!chosen.more) }, chosen.more ? "Show fewer lists" : "Show more lists"),
+    basis(data),
   );
-
-  // Addresses, hosts and paths are not counters. They come from the events.
-  const since = Date.now() / 1000 - (chosen.range === "day" ? 86400 : 3600);
-  const kept = list.filter((e) => e.timestamp >= since && (attacks ? e.decision !== "allow" : e.decision === "allow") && matches({ route: e.route ?? "", decision: e.decision, reason: reasonsOf(e)[0] ?? "NONE" }));
-  if (kept.length) {
-    const search = (text) => openEvents({ text, decision: attacks ? "" : "allow" });
-    const lists = [
-      ranked("Client addresses", top(kept.map((e) => e.client)), search),
-      ranked("Hosts", top(kept.map((e) => e.host)), search),
-      ranked("Paths", top(kept.map((e) => e.path)), search),
-      attacks ? ranked("Rules", top(kept.flatMap((e) => e.matched ?? [])).map(([id, amount]) => [id, amount, ruleMeaning(id)]), search) : ranked("User agents", top(kept.map((e) => e.user_agent)), search),
-    ];
-    if (chosen.more) {
-      lists.push(ranked("Methods", top(kept.map((e) => e.method)), search), ranked("Status codes", top(kept.map((e) => e.status && String(e.status))), search));
-      lists.push(attacks ? ranked("User agents", top(kept.map((e) => e.user_agent)), search) : ranked("Protocols", top(kept.map((e) => e.protocol)), search));
-      lists.push(ranked("Countries and networks", top(kept.flatMap((e) => [e.country, e.asn && `AS${e.asn}`])), search));
-    }
-    parts.push(
-      el("div", { class: "title" }, el("h2", {}, attacks ? "Where do they come from?" : "Who sends normal traffic?"),
-        el("p", { class: "soft" }, `From the latest ${plural(kept.length, "request")} of this kind in the period. Each proxy keeps 500, so under heavy traffic this is a sample.`)),
-      el("section", { class: "panel grid" }, lists),
-      el("button", { type: "button", class: "more-button", onclick: () => set("more")(!chosen.more) }, chosen.more ? "Show fewer lists" : "Show more lists"),
-    );
-  }
   return parts;
-}
-
-function seriesTotals(groups, key) {
-  const sums = new Map();
-  for (const g of groups) {
-    const name = g[key];
-    if (name && name !== "NONE") sums.set(name, (sums.get(name) ?? 0) + g.count);
-  }
-  return [...sums].sort((a, b) => b[1] - a[1]).slice(0, 10);
 }
 
 // Events.
 
-const NO_FILTER = { text: "", decision: "", route: "", proxy: "", minutes: "" };
-const filter = { ...NO_FILTER };
-export function openEvents(set) {
-  Object.assign(filter, NO_FILTER, set);
-  go("events");
+/** Opens the events with one filter, or with none. */
+export function openEvents(field, value) {
+  Object.assign(query, { last: 86400, from: null, to: null, filters: field ? [{ field, op: "is", values: [value] }] : [ACTED] });
+  location.hash = `#/events?${address()}`;
 }
 
 const key = (e) => `${e.replica} ${e.timestamp} ${e.request_id}`;
-const words = (e) => [e.method, e.host, e.path, e.protocol, e.user_agent, e.country, e.asn && `AS${e.asn}`, e.route, e.client, e.replica, e.status, e.request_id, ...(e.reasons ?? []), ...(e.shadow_reasons ?? []), ...(e.matched ?? []).flatMap((id) => [id, ruleMeaning(id)])].join(" ").toLowerCase();
+const PAGE = 100;
 
-export async function events() {
-  let list = (await api("GET", "events")).events;
+export async function events(_, link) {
+  readAddress(link);
+  let data;
+  let rows = PAGE;
   const open = new Set();
-  const bar = el("div", { class: "toolbar" });
   const sums = el("div", { class: "chips" });
   const body = el("div");
-  const set = (name) => (value) => {
-    filter[name] = value;
-    draw();
+  const load = async (background) => {
+    if (!background) rows = PAGE;
+    return fetchRows(background);
   };
-  const draw = () => {
-    const wanted = filter.text.toLowerCase().split(/\s+/).filter(Boolean);
-    const since = filter.minutes ? Date.now() / 1000 - filter.minutes * 60 : 0;
-    const others = list.filter((e) => {
-      if ((filter.route && e.route !== filter.route) || (filter.proxy && e.replica !== filter.proxy) || e.timestamp < since) return false;
-      const text = words(e);
-      return wanted.every((word) => text.includes(word));
-    });
-    const kept = others.filter((e) => !filter.decision || e.decision === filter.decision);
-    sums.replaceChildren(
-      ...DECISION_CHOICES.map(([value, label]) => {
-        const amount = value ? others.filter((e) => e.decision === value).length : others.length;
-        return amount || value === filter.decision ? el("button", { type: "button", class: `chip ${value || "total"}`, "aria-pressed": String(filter.decision === value), onclick: () => (set("decision")(value), sums.querySelector("[aria-pressed=true]")?.focus()) }, value ? label : "All", el("b", {}, compact(amount))) : null;
-      }).filter(Boolean),
-    );
-    if (!list.length) body.replaceChildren(empty("No events yet.", "Send a request through a proxy. It appears here within a few seconds, whether it is allowed or blocked."));
-    else if (!kept.length) body.replaceChildren(empty("No event matches the filter.", `${plural(list.length, "event")} without it.`));
-    else body.replaceChildren(panel(kept.length > 200 ? `The latest 200 of ${numbers.format(kept.length)} events` : plural(kept.length, "event"), {}, eventTable(kept.slice(0, 200), open)));
-  };
-  const text = el("input", { id: "text", type: "search", value: filter.text, placeholder: "Path, address, rule, user agent", oninput: () => ((filter.text = text.value), draw()) });
-  const controls = () =>
-    bar.replaceChildren(
-      el("div", { class: "choice search" }, el("label", { for: "text" }, "Search"), icon("search"), text),
-      choice("route", "Route", choices("All routes", list.map((e) => e.route), filter.route), filter.route, set("route")),
-      choice("proxy", "Proxy", choices("All proxies", list.map((e) => e.replica), filter.proxy), filter.proxy, set("proxy")),
-      choice("minutes", "Period", [["", "All kept events"], ["5", "Last 5 minutes"], ["15", "Last 15 minutes"], ["60", "Last hour"], ["1440", "Last 24 hours"]], filter.minutes, set("minutes")),
-      el("button", { type: "button", onclick: () => (Object.assign(filter, NO_FILTER), (text.value = ""), controls(), draw()) }, "Clear filters"),
-    );
-  controls();
-  draw();
-  every(async () => {
-    if (body.contains(document.activeElement) || sums.contains(document.activeElement)) return;
+  const fetchRows = async (background) => {
     try {
-      list = (await api("GET", "events", undefined, true)).events;
-      if (!bar.contains(document.activeElement)) controls();
-      draw();
-    } catch {
-      // The list on the page stays. The next round tries again.
+      data = await ask({ ...period(), filters: filtersWith(), rows }, background);
+    } catch (error) {
+      if (error.status !== 401 && !background) body.replaceChildren(problem(error));
+      return;
     }
-  });
-  return [head("Events", "The latest requests of each proxy: 500 that a rule acted on and 500 that were allowed. Arkgate does not record queries, bodies, cookies or tokens."), bar, sums, body];
+    remember(data.top);
+    if (!background || !String(getSelection())) draw();
+  };
+  const bar = questionBar("events", load);
+  const draw = () => {
+    const only = query.filters.find((f) => f.field === "decision" && f.op === "is" && f.values.length === 1)?.values[0];
+    const without = () => (query.filters = query.filters.filter((f) => !(f.field === "decision" && f.op === "is")));
+    sums.replaceChildren(
+      el("button", { type: "button", class: "chip total", "aria-pressed": String(!only), onclick: () => (without(), bar.changed()) }, "All", only ? null : el("b", {}, compact(data.total))),
+      ...decisionSeries(data).map((s) => el("button", { type: "button", class: `chip ${s.name}`, "aria-pressed": String(only === s.name), onclick: () => (without(), query.filters.push({ field: "decision", op: "is", values: [s.name] }), bar.changed()) }, s.label, el("b", {}, compact(s.total)))),
+    );
+    if (!data.stored) {
+      const filtered = query.filters.length > 0;
+      body.replaceChildren(empty(filtered ? "No event matches the filters." : "No events in this period.", filtered ? "Choose another period or remove a filter." : "Send a request through a proxy. It appears here within a few seconds, whether it is allowed or blocked."));
+      return;
+    }
+    const more = data.rows.length < data.stored && rows < 1000;
+    const title = data.rows.length < data.stored ? `The latest ${numbers.format(data.rows.length)} requests` : plural(data.rows.length, "request");
+    body.replaceChildren(
+      panel(title, {}, eventTable(data.rows, open, bar.changed)),
+      more ? el("button", { type: "button", class: "more-button", onclick: () => ((rows = Math.min(1000, rows * 3)), fetchRows(false)) }, "Show older requests") : "",
+      basis(data),
+    );
+  };
+  await load(false);
+  every(bar.tick, 1, body);
+  return [head("Events", "Single requests with the reason why they were blocked or allowed. Arkgate does not record queries, bodies, cookies or tokens."), bar.bar, bar.pills, sums, body];
 }
 
-/** Rows that open. `open` keeps the keys of those that are. */
-export function eventTable(list, open) {
+/**
+ * Rows that open. `open` keeps the keys of those that are. With `changed`
+ * each value has buttons that filter.
+ */
+export function eventTable(list, open, changed) {
+  const cell = (field, value, node) => (changed && value !== null && value !== undefined ? el("span", { class: "pickable" }, node, picks(field, String(value), changed)) : node);
   const rows = list.flatMap((e) => {
     const id = key(e);
     const button = el("button", { type: "button", class: "toggle", "aria-label": "Details", "aria-expanded": "false" }, icon("chevron"));
-    const line = el("tr", { class: `event-row ${e.decision}` }, [button, moment(e.timestamp), el("span", { class: "verdict" }, decision(e.decision), reasonsOf(e).length ? el("small", { class: "mono" }, reasonsOf(e).join(", ")) : null), el("span", { class: "method" }, e.method || "None"), el("span", { class: "mono clip" }, e.host ?? "Not recorded"), el("span", { class: "mono clip path" }, e.path ?? "Not recorded"), e.status ? String(e.status) : "None", mono(e.client ?? "Unknown")].map((cell) => el("td", {}, cell)));
+    const why = reasonsOf(e);
+    const line = el("tr", { class: `event-row ${e.decision}` }, [
+      button,
+      moment(e.timestamp),
+      el("span", { class: "verdict" }, cell("decision", e.decision, decision(e.decision)), why.length ? el("small", { class: "mono" }, why.join(", ")) : null),
+      cell("method", e.method, el("span", { class: "method" }, e.method || "None")),
+      cell("host", e.host, el("span", { class: "mono clip" }, e.host ?? "Not recorded")),
+      cell("path", e.path, el("span", { class: "mono clip path" }, e.path ?? "Not recorded")),
+      cell("status", e.status || null, e.status ? String(e.status) : "None"),
+      cell("client", e.client, mono(e.client ?? "Unknown")),
+    ].map((one) => el("td", {}, one)));
     let more = null;
     const turn = (on) => {
       button.setAttribute("aria-expanded", String(on));
       more?.remove();
-      more = on ? el("tr", { class: "more" }, el("td", { colspan: 8 }, details(e))) : null;
+      more = on ? el("tr", { class: "more" }, el("td", { colspan: 8 }, details(e, cell))) : null;
       if (more) line.after(more);
       on ? open.add(id) : open.delete(id);
     };
@@ -364,9 +332,9 @@ function story(e) {
   return `Inspected and passed to the application ${route}, answered${status}. ${e.matched?.length ? "Single rules matched, but not enough to block it." : "No rule matched."}`;
 }
 
-function details(e) {
+function details(e, cell) {
   const reasons = [...new Set([...(e.reasons ?? []), ...(e.shadow_reasons ?? [])])];
-  const list = (names, meaning) => el("ul", { class: "meanings" }, names.map((name) => el("li", {}, mono(name), el("span", {}, meaning(name)))));
+  const list = (field, names, meaning) => el("ul", { class: "meanings" }, names.map((name) => el("li", {}, cell(field, name, mono(name)), el("span", {}, meaning(name)))));
   const none = (text) => el("span", { class: "soft" }, text);
   const client = e.client === e.peer || !e.peer ? (e.client ?? "Unknown") : `${e.client}, connected through ${e.peer}`;
   const ms = (us) => `${numbers.format((us ?? 0) / 1000)} ms`;
@@ -375,28 +343,33 @@ function details(e) {
     { class: "event" },
     el("p", { class: "story" }, story(e)),
     el("div", {}, el("h3", {}, "Decision"), facts([
-      ["Why", reasons.length ? list(reasons, explain) : none("No rule acted")],
-      ["Rules that matched", e.matched?.length ? list(e.matched, ruleMeaning) : none("None")],
+      ["Why", reasons.length ? list("reason", reasons, explain) : none("No rule acted")],
+      ["Rules that matched", e.matched?.length ? list("rule", e.matched, ruleMeaning) : none("None")],
       ["CRS score", e.score === null || e.score === undefined ? none("The Core Rule Set did not run") : `${e.score}. Each rule adds points by severity, and the policy sets the limit.`],
-      ["Route", e.route ?? none("None")],
+      ["Route", e.route ? cell("route", e.route, e.route) : none("None")],
       ["Policy", mono(e.policy)],
       ["Duration", `${ms(e.total_us)} in total, of that ${ms(e.engine_us)} of inspection`],
     ])),
     el("div", {}, el("h3", {}, "Request"), facts([
-      ["Method", e.method],
-      ["Host", e.host ? mono(e.host) : none("Not recorded")],
-      ["Path", e.path ? mono(e.path) : none("Not recorded")],
-      ["Protocol", e.protocol],
-      ["User agent", e.user_agent ? mono(e.user_agent) : none("None")],
-      ["Client", mono(client)],
-      ["Country", e.country ?? none("Needs a country database")],
-      ["Network", e.asn ? `AS${e.asn}` : none("Needs an ASN database")],
+      ["Method", cell("method", e.method, e.method)],
+      ["Host", e.host ? cell("host", e.host, mono(e.host)) : none("Not recorded")],
+      ["Path", e.path ? cell("path", e.path, mono(e.path)) : none("Not recorded")],
+      ["Protocol", cell("protocol", e.protocol, e.protocol)],
+      ["User agent", e.user_agent ? cell("user_agent", e.user_agent, mono(e.user_agent)) : none("None")],
+      ["Referer", e.referer ? cell("referer", e.referer, mono(e.referer)) : null],
+      ["Origin", e.origin ? cell("origin", e.origin, mono(e.origin)) : null],
+      ...Object.entries(e.headers ?? {}).map(([name, value]) => [`Header ${name}`, cell(`header:${name}`, value, mono(value))]),
+      ["Client", cell("client", e.client, mono(client))],
+      ["Country", e.country ? cell("country", e.country, e.country) : none("Needs a country database")],
+      ["Network", e.asn ? cell("asn", e.asn, `AS${e.asn}`) : none("Needs an ASN database")],
       ["Client header", e.identity_discarded ? "Not used, because it could not be trusted" : null],
       ["Ingress", e.ingress],
-      ["In the log", mono(`request_id ${e.request_id}, ${e.replica}`)],
+      ["Proxy", cell("replica", e.replica, e.replica)],
+      ["In the log", mono(`request_id ${e.request_id}`)],
+      ["Stands for", e.weight > 1.5 ? `About ${plural(Math.round(e.weight), "request")} like this one, because only a sample is stored` : null],
     ])),
     el("div", { class: "row" },
-      el("button", { type: "button", onclick: () => openEvents({ text: e.client }) }, "Events of this client"),
-      e.path ? el("button", { type: "button", onclick: () => openEvents({ text: e.path }) }, "Events on this path") : null),
+      el("button", { type: "button", onclick: () => openEvents("client", e.client) }, "Events of this client"),
+      e.path ? el("button", { type: "button", onclick: () => openEvents("path", e.path) }, "Events on this path") : null),
   );
 }

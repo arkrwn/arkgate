@@ -53,6 +53,14 @@ impl Metrics {
             "Requests dropped before inspection because the client had closed the connection",
         )?;
         registry.register(Box::new(abandoned.clone()))?;
+        // The admin role sees by this that counters started again from zero.
+        let started = prometheus::IntGauge::new(
+            "process_start_time_seconds",
+            "Start time of the process in seconds since 1970",
+        )?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        started.set(now.map_or(0, |since| since.as_secs() as i64));
+        registry.register(Box::new(started))?;
         let active = IntGaugeVec::new(
             Opts::new("arkgate_policy_info", "Current policy"),
             &["version"],
