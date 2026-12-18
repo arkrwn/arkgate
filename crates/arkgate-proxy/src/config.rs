@@ -83,7 +83,7 @@ impl Managed {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Listener {
     pub bind: SocketAddr,
     pub mode: ListenerMode,
@@ -91,6 +91,12 @@ pub struct Listener {
     pub cert: Option<String>,
     pub key: Option<String>,
     pub ca: Option<String>,
+    /// Seconds until a whole request head must be complete. 1 to 60.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_timeout: Option<u32>,
+    /// Most connections served at the same time. Zero is no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -124,6 +130,8 @@ fn kdl_config(text: &str) -> Result<Config> {
                 kdl::KdlValue::String(s) => Value::String(s.clone()),
                 kdl::KdlValue::Integer(i)
                     if matches!(name, "replicas" | "threads")
+                        || (name == "listener"
+                            && matches!(key, "head-timeout" | "max-connections"))
                         || (matches!(name, "jwt" | "geo") && key == "max_age") =>
                 {
                     Value::from(u32::try_from(*i)?)
@@ -318,6 +326,9 @@ impl Config {
             {
                 return Err("only waf listeners require a fixed application upstream".into());
             }
+            if !(1..=60).contains(&l.head_timeout.unwrap_or(10)) {
+                return Err("head-timeout is 1 to 60 seconds".into());
+            }
         }
         Ok(cfg)
     }
@@ -484,6 +495,18 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
             remote("http://admin:443", "ca=\"c\" token=\"t\""),
         ] {
             assert!(Config::parse(Format::Kdl, &text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_listener_can_limit_its_head_time_and_connections() {
+        let text = "state \"admin\"\npolicy \"policy.kdl\"\nmetrics \"127.0.0.1:9090\"\nlistener bind=\"127.0.0.1:8080\" mode=\"waf\" fixed=\"app\" head-timeout=1 max-connections=8\nupstream name=\"app\" address=\"127.0.0.1:9000\"\n";
+        let config = Config::parse(Format::Kdl, text).unwrap();
+        assert_eq!(config.listeners[0].head_timeout, Some(1));
+        assert_eq!(config.listeners[0].max_connections, Some(8));
+        for bad in ["head-timeout=0", "head-timeout=61"] {
+            let text = text.replace("head-timeout=1", bad);
+            assert!(Config::parse(Format::Kdl, &text).is_err(), "{bad}");
         }
     }
 }
