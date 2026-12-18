@@ -8,11 +8,11 @@ use serde_json::Value;
 use std::{
     borrow::Cow,
     cmp::Reverse,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, BufWriter, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     net::IpAddr,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -82,7 +82,7 @@ impl Seen {
     }
     fn weight(&self) -> f64 {
         self.weight
-            .filter(|w| w.is_finite() && *w > 0.0)
+            .filter(|w| w.is_finite() && *w >= 0.0)
             .unwrap_or(1.0)
     }
     fn allowed(&self) -> bool {
@@ -203,7 +203,7 @@ const UNRANKED: [Field; 4] = [Field::Cause, Field::Score, Field::Duration, Field
 impl Field {
     fn parse(name: &str) -> Option<Self> {
         if let Some(header) = name.strip_prefix("header:") {
-            let valid = !header.is_empty() && header.len() <= 64;
+            let valid = !header.is_empty() && header.len() <= 256;
             return valid.then(|| Self::Header(header.to_ascii_lowercase()));
         }
         let found = FIELDS.iter().find(|(known, _)| *known == name);
@@ -483,8 +483,9 @@ fn step(seconds: u64) -> u64 {
 struct Files {
     /// Lines per hour and kind, for the hours that were written to.
     lines: HashMap<(u64, bool), usize>,
-    /// Time of the newest stored event of each replica.
-    newest: HashMap<String, u64>,
+    /// The second of the newest stored event of each replica, and the
+    /// request numbers of that second.
+    newest: HashMap<String, (u64, HashSet<u64>)>,
     /// The hour of the last cleaning.
     cleaned: u64,
     failing: bool,
@@ -496,25 +497,42 @@ pub struct History {
     files: Mutex<Files>,
     /// One search at a time, each may read every file.
     search: Mutex<()>,
-    /// Newest event on disk when this process started.
-    before: u64,
 }
 
 fn parse(line: &str) -> Option<Seen> {
     serde_json::from_str(line).ok()
 }
 
-/// Reads whole lines. The writer may be in the middle of the last one, and
-/// then it does not parse.
-fn lines(path: &Path) -> Result<impl Iterator<Item = String> + use<>> {
+/// The whole lines of a file. A line that is not text is left out, and so is
+/// a last line that the writer has not finished.
+fn lines(path: &Path) -> Result<Vec<String>> {
     let file = match File::open(path) {
-        Ok(file) => Some(BufReader::with_capacity(1 << 16, file)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(file) => BufReader::with_capacity(1 << 16, file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
-    Ok(file
-        .into_iter()
-        .flat_map(|f| f.lines().map_while(|l| l.ok())))
+    let mut all = Vec::new();
+    for line in file.split(b'\n') {
+        all.extend(String::from_utf8(line?).ok());
+    }
+    Ok(all)
+}
+
+/// Whether new lines can follow directly. A write that stopped in the middle
+/// leaves a line without its end.
+fn complete(path: &Path) -> Result<bool> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    if file.metadata()?.len() == 0 {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    Ok(last[0] == b'\n')
 }
 
 /// Keeps about `wanted` of the lines of one kind and gives them the weight of
@@ -533,6 +551,10 @@ fn thin(all: Vec<String>, wanted: usize) -> Vec<String> {
     for mut group in groups.into_values() {
         group.sort_by_key(|entry| entry.0);
         let sum: f64 = group.iter().map(|entry| entry.1).sum();
+        // Lines that stand for no request have no share to keep.
+        if sum <= 0.0 {
+            continue;
+        }
         let room = (group.len() * wanted).div_ceil(total).max(1);
         let each = sum / room as f64;
         // A line with twice the weight has twice the chance to stay.
@@ -555,22 +577,45 @@ fn thin(all: Vec<String>, wanted: usize) -> Vec<String> {
     kept.into_iter().map(|entry| entry.1).collect()
 }
 
+/// Remembers an event as the newest of its replica, if it is.
+fn note(newest: &mut HashMap<String, (u64, HashSet<u64>)>, event: &Value) {
+    let (Some(replica), Some(time)) = (event["replica"].as_str(), event["timestamp"].as_u64())
+    else {
+        return;
+    };
+    let number = event["request_id"].as_u64().unwrap_or(0);
+    let entry = newest.entry(replica.into()).or_default();
+    if time > entry.0 {
+        *entry = (time, HashSet::new());
+    }
+    if time == entry.0 {
+        entry.1.insert(number);
+    }
+}
+
 impl History {
     pub fn open(state: &Path, days: u64) -> Result<Self> {
         let directory = state.join("history");
         fs::create_dir_all(&directory)?;
-        let mut history = Self {
+        // Paths and addresses of clients are in here.
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+        let history = Self {
             directory,
             days,
             files: Mutex::default(),
             search: Mutex::default(),
-            before: 0,
         };
-        if let Some(hour) = history.hours()?.first() {
-            let all = lines(&history.path(*hour))?;
-            let times = all.filter_map(|l| parse(&l)).map(|s| s.timestamp);
-            history.before = times.max().unwrap_or(*hour);
+        // What was stored before this start must not be stored again. Events
+        // of the same second are next to the end of an hour at most.
+        let mut newest = HashMap::new();
+        for hour in history.hours()?.iter().take(2) {
+            for line in lines(&history.path(*hour))? {
+                if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                    note(&mut newest, &event);
+                }
+            }
         }
+        history.files.lock().map_err(|_| "a history failed")?.newest = newest;
         Ok(history)
     }
 
@@ -590,11 +635,16 @@ impl History {
         Ok(hours)
     }
 
-    /// Time of the newest stored event of a replica.
-    pub fn newest(&self, replica: &str) -> u64 {
-        let files = self.files.lock();
-        let known = files.ok().and_then(|f| f.newest.get(replica).copied());
-        known.unwrap_or(self.before)
+    /// Whether an event of a replica is stored, as far as that can be known
+    /// from the time of its newest stored event.
+    pub fn has(&self, replica: &str, time: u64, number: u64) -> bool {
+        let Ok(files) = self.files.lock() else {
+            return false;
+        };
+        let known = files.newest.get(replica);
+        known.is_some_and(|(newest, numbers)| {
+            time < *newest || (time == *newest && numbers.contains(&number))
+        })
     }
 
     /// Stores events that have their weight and replica. A disk that is full
@@ -622,10 +672,7 @@ impl History {
             if time > now + HOUR || time + self.days * 24 * HOUR < now {
                 continue;
             }
-            if let Some(replica) = event["replica"].as_str() {
-                let newest = files.newest.entry(replica.into()).or_default();
-                *newest = time.max(*newest);
-            }
+            note(&mut files.newest, event);
             let line = (event["decision"] == "allow", event.to_string());
             hours.entry(time - time % HOUR).or_default().push(line);
         }
@@ -633,13 +680,17 @@ impl History {
             let path = self.path(hour);
             if !files.lines.contains_key(&(hour, true)) {
                 let mut counts = [0, 0];
-                for seen in lines(&path)?.filter_map(|l| parse(&l)) {
+                for seen in lines(&path)?.iter().filter_map(|l| parse(l)) {
                     counts[usize::from(seen.allowed())] += 1;
                 }
                 files.lines.insert((hour, false), counts[0]);
                 files.lines.insert((hour, true), counts[1]);
             }
+            // A line that a failed write cut off must not swallow the next one.
             let mut text = String::new();
+            if !complete(&path)? {
+                text.push('\n');
+            }
             for (allowed, line) in &new {
                 text.push_str(line);
                 text.push('\n');
@@ -704,7 +755,8 @@ impl History {
         let mut bytes = 0;
         for hour in self.hours()? {
             let path = self.path(hour);
-            if hour + HOUR + self.days * 24 * HOUR < now || bytes > MAX_BYTES {
+            let expired = hour + HOUR + self.days * 24 * HOUR < now;
+            if expired || bytes + fs::metadata(&path)?.len() > MAX_BYTES {
                 fs::remove_file(path)?;
                 continue;
             }
@@ -819,7 +871,8 @@ impl History {
             latest.append(&mut found);
         }
         if let Some(hour) = oldest {
-            let times = lines(&self.path(hour))?.filter_map(|l| parse(&l));
+            let all = lines(&self.path(hour))?;
+            let times = all.iter().filter_map(|l| parse(l));
             oldest = times.map(|s| s.timestamp).min().or(oldest);
         }
         let names = ranked.iter().map(|(name, _)| (*name).to_owned());
@@ -1033,7 +1086,8 @@ mod tests {
         // A day later less detail is left, after a restart too.
         let later = now + 2 * 86_400;
         let history = History::open(dir.path(), 31).unwrap();
-        assert_eq!(history.newest("a"), start + 3599);
+        assert!(history.has("a", start + 3598, 7) && !history.has("a", start + 3600, 7));
+        assert!(!history.has("b", start, 7));
         history.add(&[event(later, "/new", "allow")], later);
         let query = serde_json::from_value(json!({"last": 3 * 86_400})).unwrap();
         let view = history.search(&query, later).unwrap().unwrap();
@@ -1077,5 +1131,40 @@ mod tests {
         let mut file = OpenOptions::new().append(true).open(path).unwrap();
         file.write_all(b"{\"timestamp\": 1\n\xff\xfe").unwrap();
         assert_eq!(ask(&history, json!({"last": 3600})).total, 1);
+        // What follows a line that is no text, or that was cut off, counts.
+        drop(file);
+        history.add(&[event(NOW - 1, "/b", "allow")], NOW);
+        assert_eq!(ask(&history, json!({"last": 3600})).total, 2);
+    }
+
+    #[test]
+    fn a_restart_neither_repeats_nor_loses_requests() {
+        let (dir, history) = history();
+        let other = |time: u64, number: u64| {
+            let mut event = event(time, "/", "allow");
+            event["replica"] = json!("b");
+            event["request_id"] = json!(number);
+            event
+        };
+        history.add(&[other(NOW - 9, 1), other(NOW - 9, 2)], NOW);
+        history.add(&[event(NOW - 2, "/", "allow")], NOW);
+        let history = History::open(dir.path(), 31).unwrap();
+        // The newest request of another proxy says nothing about this one.
+        assert!(history.has("b", NOW - 9, 2) && history.has("b", NOW - 10, 3));
+        assert!(!history.has("b", NOW - 9, 3) && !history.has("b", NOW - 5, 1));
+    }
+
+    #[test]
+    fn old_requests_go_without_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path(), 1).unwrap();
+        history.add(&[event(NOW, "/", "allow")], NOW);
+        let history = History::open(dir.path(), 1).unwrap();
+        history.add(&[], NOW + 3 * 86_400);
+        assert!(history.hours().unwrap().is_empty());
+        let mode = fs::metadata(dir.path().join("history"))
+            .unwrap()
+            .permissions();
+        assert_eq!(mode.mode() & 0o777, 0o700);
     }
 }
