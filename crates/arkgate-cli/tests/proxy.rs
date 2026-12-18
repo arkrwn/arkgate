@@ -1143,12 +1143,11 @@ upstream name="trap" address="{}" honeypot=#true
         assert!(!raw.contains("origin:"), "{raw}");
         assert!(raw.contains("host: changed.example"), "{raw}");
     }
-    let audit = fs::read_to_string(root.join("out")).unwrap();
-    assert!(
-        audit.contains("\"origin\":\"https://app.example\""),
-        "{audit}"
-    );
-    assert!(audit.contains("\"host\":\"example.com\""), "{audit}");
+    eventually(|| {
+        let audit = fs::read_to_string(root.join("out")).unwrap_or_default();
+        audit.contains("\"origin\":\"https://app.example\"")
+            && audit.contains("\"host\":\"example.com\"")
+    });
 
     let blocked = send(
         combined,
