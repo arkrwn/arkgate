@@ -673,6 +673,26 @@ mod tests {
     }
 
     #[test]
+    fn worker_returns_initialization_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let invalid = Settings {
+            url: "https://clickhouse.example".into(),
+            user: "analytics".into(),
+            password_file: dir.path().join("secret"),
+            ca: None,
+        };
+        assert!(Worker::start(invalid, Queue::new()).is_err());
+
+        let missing = Settings {
+            url: "http://127.0.0.1:8123".into(),
+            user: "analytics".into(),
+            password_file: dir.path().join("missing"),
+            ca: None,
+        };
+        assert!(Worker::start(missing, Queue::new()).is_err());
+    }
+
+    #[test]
     fn api_starts_a_worker_only_when_clickhouse_is_configured() {
         let dir = tempfile::tempdir().unwrap();
         let mock = Mock::start(vec![200]);
