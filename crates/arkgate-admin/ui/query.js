@@ -1,7 +1,8 @@
 // The question that analytics and events share: a period and filters. It is
 // part of the address of the page, after the #, so it never reaches a server
 // log, and a link can be given to a colleague.
-import { api, el, resting } from "/app.js";
+import { api, can, el, go, resting } from "/app.js";
+import { fromFilters, handOver } from "/builder.js";
 import { UTC, icon, moment, times } from "/parts.js";
 
 export const FIELDS = {
@@ -271,6 +272,7 @@ export function questionBar(page, load, ...more) {
         return el("span", { class: "pill" }, popover(el("span", {}, text), (close) => filterSheet(f, (next) => (close(false), query.filters.splice(at, 1, next), changed()), () => (close(false), without()))), el("button", { type: "button", class: "quiet", "aria-label": `Remove the filter ${nameOf(f.field)}`, onclick: without }, icon("close")));
       }),
       query.filters.length > 1 ? el("button", { type: "button", class: "plain", onclick: () => ((query.filters = []), changed()) }, "Clear filters") : "",
+      can("editor") && query.filters.length ? el("button", { type: "button", class: "plain", onclick: () => (handOver(fromFilters(query.filters, nameOf)), go("policy/edit")) }, "Make a rule from these filters") : "",
     );
     pills.hidden = !query.filters.length;
   };
