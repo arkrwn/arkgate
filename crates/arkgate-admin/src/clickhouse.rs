@@ -595,6 +595,24 @@ mod tests {
     }
 
     #[test]
+    fn retry_keeps_the_original_batch_when_the_queue_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Mock::start(vec![500, 200]);
+        let queue = Queue::new();
+        queue.push(serde_json::json!({"id": 1})).unwrap();
+        let writer = Writer::new(settings(mock.addr, dir.path()), queue.clone()).unwrap();
+
+        assert!(writer.flush().is_err());
+        queue.push(serde_json::json!({"id": 2})).unwrap();
+        assert!(writer.flush().unwrap());
+
+        let requests = mock.requests();
+        assert_eq!(requests[0], requests[1]);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.batch()[0]["id"], 2);
+    }
+
+    #[test]
     fn response_headers_have_a_bound() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
