@@ -332,7 +332,11 @@ pub fn serve(config: Config) -> Result<()> {
         certificate.key.to_str().ok_or("invalid TLS path")?,
     )?;
     settings.check_private_key()?;
-    fleet.watch(config.proxies.clone(), api.history.clone())?;
+    fleet.watch(
+        config.proxies.clone(),
+        api.history.clone(),
+        api.clickhouse_queue(),
+    )?;
     let kind = if certificate.self_signed {
         "self-signed"
     } else {

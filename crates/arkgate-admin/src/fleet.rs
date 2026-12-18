@@ -228,6 +228,14 @@ pub struct Overview {
     pub inspection_ms: Option<f64>,
 }
 
+fn push_clickhouse(queue: &Option<crate::clickhouse::Queue>, events: &[Value]) {
+    if let Some(queue) = queue {
+        for event in events {
+            let _ = queue.push(event.clone());
+        }
+    }
+}
+
 impl Fleet {
     pub fn new(proxies: &[Proxy]) -> Self {
         let fleet = Self(Arc::default());
@@ -247,7 +255,12 @@ impl Fleet {
         inner.members = names.into_iter().map(keep).collect();
     }
 
-    pub fn watch(&self, proxies: Vec<Proxy>, history: Arc<History>) -> Result<()> {
+    pub fn watch(
+        &self,
+        proxies: Vec<Proxy>,
+        history: Arc<History>,
+        clickhouse: Option<crate::clickhouse::Queue>,
+    ) -> Result<()> {
         let fleet = self.clone();
         let mut found = vec![Vec::new(); proxies.len()];
         let run = move || {
@@ -282,6 +295,7 @@ impl Fleet {
                     let stored = |time, number| history.has(name, time, number);
                     let fresh = fleet.record(name, answer, events, &stored, now());
                     history.add(&fresh, now());
+                    push_clickhouse(&clickhouse, &fresh);
                 }
                 // Old requests also go when no proxy answers.
                 history.add(&[], now());
@@ -558,6 +572,29 @@ mod tests {
             find: None,
         };
         Fleet::new(&names.iter().map(proxy).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn clickhouse_receives_the_same_weighted_fresh_events() {
+        let fleet = fleet(&["a"]);
+        let fresh = fleet.record(
+            "a",
+            Some(metrics(10, 0, "1-a")),
+            Some(vec![serde_json::json!({
+                "timestamp": 1,
+                "request_id": 1,
+                "decision": "allow",
+                "reasons": [],
+                "shadow_reasons": []
+            })]),
+            &|_, _| false,
+            10,
+        );
+        let queue = crate::clickhouse::Queue::new();
+        push_clickhouse(&Some(queue.clone()), &fresh);
+        assert_eq!(queue.batch(), fresh);
+        assert!(queue.batch()[0]["weight"].is_number());
+        assert_eq!(queue.batch()[0]["replica"], "a");
     }
 
     #[test]
