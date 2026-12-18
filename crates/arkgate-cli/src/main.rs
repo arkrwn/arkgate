@@ -65,7 +65,8 @@ enum AccountAction {
     /// one line on standard input.
     Set {
         name: String,
-        /// viewer, editor or approver. Every account can read.
+        /// viewer, editor, approver or admin. Every account can read, and an
+        /// admin manages accounts in the web UI.
         #[arg(long = "role", required = true)]
         roles: Vec<Role>,
     },

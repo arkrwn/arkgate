@@ -23,10 +23,36 @@ fn response(example: &Value) -> Value {
             fields[name] = match value {
                 Value::Array(_) => json!({"type":"array"}),
                 Value::Object(_) => json!({"type":"object"}),
+                Value::Bool(_) => json!({"type":"boolean"}),
                 Value::String(_) => json!({"type":"string"}),
                 Value::Number(_) => json!({"type":"integer"}),
                 _ => json!({}),
             };
+            match name.as_str() {
+                "rows" | "events" => {
+                    fields[name] =
+                        json!({"type":"array","items":{"$ref":"#/components/schemas/Event"}})
+                }
+                "groups" | "decisions" => {
+                    fields[name] =
+                        json!({"type":"array","items":{"$ref":"#/components/schemas/Series"}})
+                }
+                "proposal" => fields[name] = json!({"$ref":"#/components/schemas/Proposal"}),
+                "proposals" => {
+                    fields[name] =
+                        json!({"type":"array","items":{"$ref":"#/components/schemas/Proposal"}})
+                }
+                "total" => {
+                    fields[name]["description"] =
+                        json!("Estimated request count including sample weights.")
+                }
+                "stored" => {
+                    fields[name]["description"] =
+                        json!("Matching stored records before the rows limit.")
+                }
+                "sampled" => fields[name]["description"] = json!("True when total exceeds stored."),
+                _ => (),
+            }
             if matches!(
                 name.as_str(),
                 "active" | "model" | "oldest" | "inspection_ms"
@@ -38,6 +64,41 @@ fn response(example: &Value) -> Value {
     json!({"description":"Success","content":{"application/json":{"schema":object(fields,&required),"example":example}}})
 }
 
+fn schemas() -> Value {
+    let s = json!({"type":"string"});
+    let n = json!({"type":"integer","minimum":0});
+    let optional = json!({"type":["string","null"]});
+    let nullable = json!({"type":["integer","null"]});
+    let strings = json!({"type":"array","items":s});
+    let event = object(
+        json!({
+            "timestamp":n,"request_id":n,"replica":s,"weight":{"type":"number","exclusiveMinimum":0},
+            "policy":s,"mode":s,"method":s,"protocol":s,"host":optional,"path":optional,
+            "user_agent":optional,"origin":optional,"referer":optional,
+            "headers":{"type":"object","additionalProperties":s},"country":optional,"asn":nullable,
+            "route":optional,"peer":s,"ingress":optional,"client":s,"identity_discarded":{"type":"boolean"},
+            "decision":s,"reasons":strings,"shadow_reasons":strings,"matched":strings,"score":nullable,
+            "engine_us":n,"total_us":n,"status":n
+        }),
+        &["timestamp", "request_id", "replica", "decision"],
+    );
+    let proposal = object(
+        json!({
+            "id":n,"author":s,"created":n,"summary":s,"base":n,"hash":s,
+            "state":{"type":"string","enum":["pending","approved","rejected","withdrawn"]},
+            "decided_by":optional,"decided":nullable,"note":s,"text":s
+        }),
+        &[
+            "id", "author", "created", "summary", "base", "hash", "state",
+        ],
+    );
+    let series = object(
+        json!({"name":optional,"total":n,"values":{"type":"array","items":n}}),
+        &["name", "total", "values"],
+    );
+    json!({"Event":event,"Proposal":proposal,"Series":series})
+}
+
 pub fn document() -> Value {
     let mut doc = json!({
         "openapi":"3.1.0",
@@ -47,7 +108,7 @@ pub fn document() -> Value {
             "session":{"type":"apiKey","in":"cookie","name":super::api::COOKIE},
             "csrf":{"type":"apiKey","in":"header","name":"X-Arkgate-Token"},
             "token":{"type":"http","scheme":"bearer"}
-        },"responses":{}},
+        },"responses":{},"schemas":schemas()},
         "paths":{}
     });
     for (code, message) in [
@@ -86,10 +147,10 @@ pub fn document() -> Value {
         if path == "/session" && method == "post" {
             security = json!([]);
         }
-        let code = if method == "post" && matches!(path, "/proposals" | "/tokens") {
-            "201"
-        } else {
-            "200"
+        let code = match (method, path) {
+            ("post", "/proposals" | "/tokens" | "/webhooks" | "/alerts") => "201",
+            ("post", "/webhooks/{id}/test") => "202",
+            _ => "200",
         };
         let mut op =
             json!({"summary":summary,"security":security,"responses":{(code):response(&example)}});
@@ -98,13 +159,19 @@ pub fn document() -> Value {
         ] {
             op["responses"][err] = json!({"$ref":format!("#/components/responses/{err}")});
         }
+        let text = ["/tokens/", "/sessions/", "/webhooks/", "/alerts/"]
+            .iter()
+            .any(|start| path.starts_with(start));
         if path.contains("{id}") {
-            let schema = if path.starts_with("/tokens/") {
-                json!({"type":"string"})
+            let (schema, example) = if text {
+                (json!({"type":"string"}), json!("abcd"))
             } else {
-                json!({"type":"integer","minimum":1})
+                (json!({"type":"integer","minimum":1}), json!(1))
             };
-            op["parameters"] = json!([{"name":"id","in":"path","required":true,"schema":schema,"example":if path.starts_with("/tokens/"){json!("abcd")}else{json!(1)}}]);
+            op["parameters"] = json!([{"name":"id","in":"path","required":true,"schema":schema,"example":example}]);
+        }
+        if path.contains("{name}") {
+            op["parameters"] = json!([{"name":"name","in":"path","required":true,"schema":{"type":"string"},"example":"ben"}]);
         }
         if !body.is_null() {
             op["requestBody"] = body;
@@ -139,7 +206,7 @@ pub fn document() -> Value {
             &["name", "password"],
             json!({"name":"alex","password":"example"}),
         ),
-        session.clone(),
+        session,
     );
     add(
         "get",
@@ -147,7 +214,7 @@ pub fn document() -> Value {
         "Read your session and CSRF token",
         false,
         Value::Null,
-        session,
+        json!({"name":"alex","roles":["editor"],"csrf":"example","local":true}),
     );
     add(
         "delete",
@@ -185,6 +252,199 @@ pub fn document() -> Value {
         Value::Null,
         json!({}),
     );
+    let filter = object(
+        json!({"field":s,"op":{"enum":["is","is_not","contains","not_contains","starts_with","not_starts_with","at_least","at_most"]},"values":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"string","maxLength":512}}}),
+        &["field", "op", "values"],
+    );
+    let secret = json!({"type":"string","format":"password","description":"Your own password. A session alone is not enough for this change."});
+    let roles = json!({"type":"array","items":{"type":"string","enum":["viewer","editor","approver","admin"]}});
+    let events =
+        json!({"type":"array","items":{"type":"string","enum":["change","proxy","account"]}});
+    add(
+        "get",
+        "/sessions",
+        "List your open sessions",
+        false,
+        Value::Null,
+        json!({"sessions":[{"id":"0123456789abcdef","peer":"192.0.2.1","created":1800000000,"seen":1800000100,"current":true}]}),
+    );
+    add(
+        "delete",
+        "/sessions/{id}",
+        "End one of your sessions",
+        false,
+        Value::Null,
+        json!({}),
+    );
+    add(
+        "post",
+        "/password",
+        "Change your own password. Your other sessions and your access tokens end.",
+        false,
+        request(
+            json!({"current":{"type":"string","format":"password"},"new":{"type":"string","format":"password"}}),
+            &["current", "new"],
+            json!({"current":"example","new":"another example"}),
+        ),
+        json!({}),
+    );
+    add(
+        "get",
+        "/accounts",
+        "List the local accounts as an admin",
+        false,
+        Value::Null,
+        json!({"accounts":[{"name":"ben","roles":["editor"],"changed":1800000000}]}),
+    );
+    add(
+        "post",
+        "/accounts",
+        "Create a local account as an admin",
+        false,
+        request(
+            json!({"password":secret,"name":s,"roles":roles,"new_password":{"type":"string","format":"password"}}),
+            &["password", "name", "roles", "new_password"],
+            json!({"password":"example","name":"ben","roles":["editor"],"new_password":"another example"}),
+        ),
+        json!({}),
+    );
+    add(
+        "post",
+        "/accounts/{name}/roles",
+        "Set the roles of another account as an admin",
+        false,
+        request(
+            json!({"password":secret,"roles":roles}),
+            &["password", "roles"],
+            json!({"password":"example","roles":["approver"]}),
+        ),
+        json!({}),
+    );
+    add(
+        "post",
+        "/accounts/{name}/password",
+        "Set the password of another account as an admin. Its sessions end.",
+        false,
+        request(
+            json!({"password":secret,"new_password":{"type":"string","format":"password"}}),
+            &["password", "new_password"],
+            json!({"password":"example","new_password":"another example"}),
+        ),
+        json!({}),
+    );
+    add(
+        "post",
+        "/accounts/{name}/remove",
+        "Remove another account as an admin",
+        false,
+        request(
+            json!({"password":secret}),
+            &["password"],
+            json!({"password":"example"}),
+        ),
+        json!({}),
+    );
+    add(
+        "get",
+        "/webhooks",
+        "List the webhooks with their last deliveries and the alerts as an admin",
+        false,
+        Value::Null,
+        json!({"webhooks":[],"alerts":[],"private":false}),
+    );
+    add(
+        "post",
+        "/webhooks",
+        "Create a webhook as an admin. Copy the secret once.",
+        false,
+        request(
+            json!({"password":secret,"name":s,"url":{"type":"string","format":"uri"},"events":events,"enabled":{"type":"boolean"}}),
+            &["password", "name", "url", "events"],
+            json!({"password":"example","name":"chat","url":"https://hooks.example/in","events":["change"]}),
+        ),
+        json!({"id":"abcd","secret":"example"}),
+    );
+    add(
+        "post",
+        "/webhooks/{id}/change",
+        "Change the name, address, events or state of a webhook as an admin",
+        false,
+        request(
+            json!({"password":secret,"name":s,"url":{"type":"string","format":"uri"},"events":events,"enabled":{"type":"boolean"}}),
+            &["password"],
+            json!({"password":"example","enabled":false}),
+        ),
+        json!({}),
+    );
+    add(
+        "post",
+        "/webhooks/{id}/secret",
+        "Replace the secret of a webhook as an admin. Copy the new one once.",
+        false,
+        request(
+            json!({"password":secret}),
+            &["password"],
+            json!({"password":"example"}),
+        ),
+        json!({"secret":"example"}),
+    );
+    add(
+        "post",
+        "/webhooks/{id}/remove",
+        "Remove a webhook as an admin",
+        false,
+        request(
+            json!({"password":secret}),
+            &["password"],
+            json!({"password":"example"}),
+        ),
+        json!({}),
+    );
+    add(
+        "post",
+        "/webhooks/{id}/test",
+        "Queue a message of the event webhook.test as an admin",
+        false,
+        request(json!({}), &[], json!({})),
+        json!({}),
+    );
+    let alert = json!({"password":secret,"name":s,"filters":{"type":"array","maxItems":20,"items":filter},"limit":{"type":"integer","minimum":1},"minutes":{"type":"integer","minimum":1,"maximum":60},"enabled":{"type":"boolean"}});
+    add(
+        "post",
+        "/alerts",
+        "Create an alert on the number of requests that match filters, as an admin",
+        false,
+        request(
+            alert.clone(),
+            &["password", "name", "filters", "limit", "minutes"],
+            json!({"password":"example","name":"admin area","filters":[{"field":"path","op":"starts_with","values":["/admin"]}],"limit":100,"minutes":5}),
+        ),
+        json!({"id":"abcd"}),
+    );
+    add(
+        "post",
+        "/alerts/{id}/change",
+        "Change the name, filters, limit, period or state of an alert as an admin",
+        false,
+        request(
+            alert,
+            &["password"],
+            json!({"password":"example","limit":200}),
+        ),
+        json!({}),
+    );
+    add(
+        "post",
+        "/alerts/{id}/remove",
+        "Remove an alert as an admin",
+        false,
+        request(
+            json!({"password":secret}),
+            &["password"],
+            json!({"password":"example"}),
+        ),
+        json!({}),
+    );
     add(
         "get",
         "/overview",
@@ -201,10 +461,6 @@ pub fn document() -> Value {
         Value::Null,
         json!({"events":[]}),
     );
-    let filter = object(
-        json!({"field":s,"op":{"enum":["is","is_not","contains","not_contains","starts_with","not_starts_with","at_least","at_most"]},"values":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"string","maxLength":512}}}),
-        &["field", "op", "values"],
-    );
     add(
         "post",
         "/analytics",
@@ -215,7 +471,7 @@ pub fn document() -> Value {
             &[],
             json!({"last":3600,"rows":20}),
         ),
-        json!({"step":30,"first":0,"last":3570,"from":0,"to":3600,"total":0,"stored":0,"oldest":null,"decisions":[],"groups":[],"top":{},"inspection_ms":null,"rows":[]}),
+        json!({"step":30,"first":0,"last":3570,"from":0,"to":3600,"total":0,"stored":0,"sampled":false,"oldest":null,"decisions":[],"groups":[],"top":{},"inspection_ms":null,"rows":[]}),
     );
     add(
         "get",
@@ -326,8 +582,14 @@ pub fn check(request: &crate::api::Request, reply: &crate::api::Reply) {
     static DOC: LazyLock<Value> = LazyLock::new(document);
     let path = request.path.trim_start_matches("/api/v1");
     let mut parts: Vec<_> = path.split('/').collect();
-    if matches!(parts.get(1), Some(&"versions" | &"proposals" | &"tokens")) && parts.len() > 2 {
-        parts[2] = "{id}";
+    if parts.len() > 2 {
+        match parts[1] {
+            "versions" | "proposals" | "tokens" | "sessions" | "webhooks" | "alerts" => {
+                parts[2] = "{id}"
+            }
+            "accounts" => parts[2] = "{name}",
+            _ => (),
+        }
     }
     let op = &DOC["paths"][parts.join("/")][request.method.to_lowercase()];
     if op.is_null() {
@@ -340,17 +602,44 @@ pub fn check(request: &crate::api::Request, reply: &crate::api::Reply) {
         answer = DOC.pointer(&reference[1..]).unwrap();
     }
     let schema = &answer["content"]["application/json"]["schema"];
-    for key in schema["required"].as_array().expect("undocumented status") {
-        let name = key.as_str().unwrap();
-        let value = reply
-            .body
-            .get(name)
-            .unwrap_or_else(|| panic!("{path} lacks {name}"));
-        let kind = &schema["properties"][name]["type"];
+    validate(&DOC, schema, &reply.body, path);
+}
+
+#[cfg(test)]
+fn validate(doc: &Value, schema: &Value, value: &Value, path: &str) {
+    if let Some(reference) = schema["$ref"].as_str() {
+        return validate(doc, doc.pointer(&reference[1..]).unwrap(), value, path);
+    }
+    if let Some(keys) = schema["required"].as_array() {
+        for key in keys {
+            let name = key.as_str().unwrap();
+            assert!(value.get(name).is_some(), "{path} lacks {name}");
+        }
+    }
+    if let Some(map) = value.as_object() {
+        for (field, v) in map {
+            if let Some(property) = schema["properties"]
+                .get(field)
+                .or_else(|| schema.get("additionalProperties"))
+            {
+                validate(doc, property, v, field);
+            }
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        for item in value.as_array().unwrap() {
+            validate(doc, items, item, path);
+        }
+    }
+    if let Some(choices) = schema["enum"].as_array() {
+        assert!(choices.contains(value), "{path}");
+    }
+    if let Some(kind) = schema.get("type") {
         let fits = |k: &Value| match k.as_str().unwrap() {
             "array" => value.is_array(),
             "object" => value.is_object(),
             "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
             "integer" => value.is_u64(),
             "number" => value.is_number(),
             "null" => value.is_null(),
@@ -359,7 +648,7 @@ pub fn check(request: &crate::api::Request, reply: &crate::api::Reply) {
         assert!(
             kind.as_array()
                 .map_or_else(|| fits(kind), |types| types.iter().any(fits)),
-            "{path} {name}"
+            "{path}"
         );
     }
 }
@@ -383,25 +672,38 @@ mod tests {
             .split_once("_ => Err(")
             .unwrap()
             .0;
-        for line in router
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with("(\""))
-        {
-            let (methods, pattern) = line.split_once(", [").expect("router pattern");
-            let parts = pattern.split_once(']').unwrap().0.split(", ");
-            let path = parts
-                .map(|p| {
-                    if p.starts_with('"') {
-                        p.trim_matches('"')
-                    } else {
-                        "{id}"
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("/");
-            for method in methods[1..].split(" | ") {
-                routes.insert((method.trim_matches('"').to_lowercase(), format!("/{path}")));
+        // Ignore layout: rustfmt wraps longer alternatives across lines.
+        let compact: String = router.split_whitespace().collect();
+        for pattern in compact.split("]").filter_map(|prefix| {
+            let (methods, parts) = prefix.rsplit_once(",[")?;
+            let (_, methods) = methods.rsplit_once("(\"")?;
+            Some((methods, parts))
+        }) {
+            let (methods, rest) = pattern;
+            let mut paths = vec![String::new()];
+            for part in rest.trim_end_matches(',').split(',') {
+                let choices: Vec<_> = if let Some((_, options)) = part.split_once("@(") {
+                    options
+                        .trim_end_matches(')')
+                        .split('|')
+                        .map(|v| v.trim_matches('"'))
+                        .collect()
+                } else if part.starts_with('"') {
+                    vec![part.trim_matches('"')]
+                } else if part == "name" {
+                    vec!["{name}"]
+                } else {
+                    vec!["{id}"]
+                };
+                paths = paths
+                    .iter()
+                    .flat_map(|base| choices.iter().map(move |choice| format!("{base}/{choice}")))
+                    .collect();
+            }
+            for method in methods.split('|') {
+                for path in &paths {
+                    routes.insert((method.trim_matches('"').to_lowercase(), path.clone()));
+                }
             }
         }
         let doc = document();
