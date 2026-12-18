@@ -91,12 +91,42 @@ pub struct Listener {
     pub cert: Option<String>,
     pub key: Option<String>,
     pub ca: Option<String>,
+    /// Offer HTTP/2 and HTTP/1.1 through ALPN. Experimental and off by default.
+    #[serde(default)]
+    pub http2: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_max_streams: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_max_resets: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_max_header_bytes: Option<u32>,
+    /// Seconds while no HTTP/2 stream is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_idle_timeout: Option<u32>,
     /// Seconds until a whole request head must be complete. 1 to 60.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_timeout: Option<u32>,
     /// Most connections served at the same time. Zero is no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_connections: Option<u32>,
+}
+
+impl Listener {
+    pub fn http2_max_streams(&self) -> u32 {
+        self.http2_max_streams.unwrap_or(100)
+    }
+
+    pub fn http2_max_resets(&self) -> u32 {
+        self.http2_max_resets.unwrap_or(20)
+    }
+
+    pub fn http2_max_header_bytes(&self) -> u32 {
+        self.http2_max_header_bytes.unwrap_or(65536)
+    }
+
+    pub fn http2_idle_timeout(&self) -> u32 {
+        self.http2_idle_timeout.unwrap_or(60)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -131,7 +161,8 @@ fn kdl_config(text: &str) -> Result<Config> {
                 kdl::KdlValue::Integer(i)
                     if matches!(name, "replicas" | "threads")
                         || (name == "listener"
-                            && matches!(key, "head-timeout" | "max-connections"))
+                            && (key.starts_with("http2-")
+                                || matches!(key, "head-timeout" | "max-connections")))
                         || (matches!(name, "jwt" | "geo") && key == "max_age") =>
                 {
                     Value::from(u32::try_from(*i)?)
@@ -311,6 +342,28 @@ impl Config {
                 return Err("invalid listener address".into());
             }
             let tls = l.cert.is_some();
+            let h2_limits = [
+                l.http2_max_streams,
+                l.http2_max_resets,
+                l.http2_max_header_bytes,
+                l.http2_idle_timeout,
+            ]
+            .into_iter()
+            .any(|value| value.is_some());
+            if l.http2 && !tls {
+                return Err("HTTP/2 requires a TLS listener".into());
+            }
+            if !l.http2 && h2_limits {
+                return Err("HTTP/2 limits require http2=#true".into());
+            }
+            if l.http2
+                && (!(1..=1000).contains(&l.http2_max_streams())
+                    || !(1..=1000).contains(&l.http2_max_resets())
+                    || !(1024..=1048576).contains(&l.http2_max_header_bytes())
+                    || !(1..=3600).contains(&l.http2_idle_timeout()))
+            {
+                return Err("invalid HTTP/2 limit".into());
+            }
             if tls != l.key.is_some()
                 || (!tls && l.ca.is_some())
                 || (!private(l.bind.ip()) && l.ca.is_none())
@@ -440,6 +493,89 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
             .collect::<String>();
         assert!(parse(&eight).is_ok());
         assert!(parse(&(eight + "log_header ninth")).is_err());
+    }
+
+    #[test]
+    fn http2_settings_are_opt_in_and_round_trip() {
+        let default = Config::parse(Format::Kdl, KDL).unwrap();
+        let listener = &default.listeners[0];
+        assert!(!listener.http2);
+        assert_eq!(listener.http2_max_streams(), 100);
+        assert_eq!(listener.http2_max_resets(), 20);
+        assert_eq!(listener.http2_max_header_bytes(), 65536);
+        assert_eq!(listener.http2_idle_timeout(), 60);
+
+        let text = KDL.replace(
+            "fixed=\"app\"",
+            "fixed=\"app\" cert=\"cert.pem\" key=\"key.pem\" http2=#true http2-max-streams=7 http2-max-resets=8 http2-max-header-bytes=2048 http2-idle-timeout=9",
+        );
+        let cfg = Config::parse(Format::Kdl, &text).unwrap();
+        let listener = &cfg.listeners[0];
+        assert!(listener.http2);
+        assert_eq!(listener.http2_max_streams(), 7);
+        assert_eq!(listener.http2_max_resets(), 8);
+        assert_eq!(listener.http2_max_header_bytes(), 2048);
+        assert_eq!(listener.http2_idle_timeout(), 9);
+        assert_eq!(
+            cfg,
+            Config::parse(Format::Json, &serde_json::to_string(&cfg).unwrap()).unwrap()
+        );
+        assert_eq!(
+            cfg,
+            Config::parse(Format::Toml, &toml::to_string(&cfg).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn http2_settings_require_tls_and_bounded_values() {
+        let parse = |extra: &str| {
+            Config::parse(
+                Format::Kdl,
+                &KDL.replace("fixed=\"app\"", &format!("fixed=\"app\" {extra}")),
+            )
+        };
+        assert!(parse("http2=#true").is_err());
+        for setting in [
+            "http2-max-streams=1",
+            "http2-max-resets=1",
+            "http2-max-header-bytes=1024",
+            "http2-idle-timeout=1",
+        ] {
+            assert!(
+                parse(&format!("cert=\"cert.pem\" key=\"key.pem\" {setting}")).is_err(),
+                "{setting}"
+            );
+        }
+        for setting in [
+            "http2-max-streams=0",
+            "http2-max-streams=1001",
+            "http2-max-resets=0",
+            "http2-max-resets=1001",
+            "http2-max-header-bytes=1023",
+            "http2-max-header-bytes=1048577",
+            "http2-idle-timeout=0",
+            "http2-idle-timeout=3601",
+        ] {
+            assert!(
+                parse(&format!(
+                    "cert=\"cert.pem\" key=\"key.pem\" http2=#true {setting}"
+                ))
+                .is_err(),
+                "{setting}"
+            );
+        }
+        for setting in [
+            "http2-max-streams=1 http2-max-resets=1 http2-max-header-bytes=1024 http2-idle-timeout=1",
+            "http2-max-streams=1000 http2-max-resets=1000 http2-max-header-bytes=1048576 http2-idle-timeout=3600",
+        ] {
+            assert!(
+                parse(&format!(
+                    "cert=\"cert.pem\" key=\"key.pem\" http2=#true {setting}"
+                ))
+                .is_ok(),
+                "{setting}"
+            );
+        }
     }
 
     #[test]

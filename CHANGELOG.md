@@ -9,6 +9,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - Experimental request rewrite per route: set or remove request headers, change Host explicitly, and strip or prepend an upstream path prefix. The WAF, JWT check and route selection see the original request, and the audit record keeps it. See ADR 0040
+- Experimental HTTP/2 can be enabled per TLS listener with ALPN and bounds on streams, pending resets, header size and idle time, see [ADR 0034](docs/adr/0034-experimental-http2-to-clients.md)
+- HTTP/2 request heads have independent deadlines. An incomplete head receives GOAWAY with `ENHANCE_YOUR_CALM` before the connection closes, and `arkgate_head_timeout_total` counts it
+- Experimental request header rewrite per route: set or remove request headers and change Host explicitly. The WAF, JWT check and route selection see the original request, and the audit record keeps it. See ADR 0040
 - The Settings page shows what the process file of the admin role says, for an admin. A file with a secret shows its path only
 - [Experimental CORS](docs/config-kdl.md#experimental-cors) per gateway route, off by default
 - The admin role offers [MCP tools](docs/admin.md#mcp) for reading and proposing changes over HTTPS
