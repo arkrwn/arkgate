@@ -20,3 +20,14 @@ estimate, a soak test, or evidence that one protocol is faster in production.
 | http2 | 200 | 800 | 0 | 200.20 | 0.89 | 1.35 | 1.43 | 22 | 0.0 |
 | http2 | 500 | 2000 | 0 | 500.18 | 0.86 | 1.34 | 1.42 | 22 | 0.0 |
 | http1 | 500 | 2000 | 0 | 500.14 | 0.78 | 1.26 | 1.33 | 22 | 0.0 |
+
+## Limits of this report
+
+- The column "CPU s" is not a measurement. It comes from `ps`, which counts
+  whole seconds, and each run here is four seconds at a low rate, so it reads
+  zero in every row
+- Each row is one run of four seconds at 200 or 500 requests per second. That
+  shows that both protocols answer, and it is too short to compare them
+- The runs were made at the commit named above. The limit on the client
+  preface, the checks on the write path and the rule for GOAWAY came after it
+  and are not measured here

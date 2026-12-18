@@ -10,6 +10,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Experimental HTTP/2 can be enabled per TLS listener with ALPN and bounds on streams, pending resets, header size and idle time, see [ADR 0034](docs/adr/0034-experimental-http2-to-clients.md)
 - HTTP/2 request heads have independent deadlines. An incomplete head receives GOAWAY with `ENHANCE_YOUR_CALM` before the connection closes, and `arkgate_head_timeout_total` counts it
+- The Settings page shows what the process file of the admin role says, for an admin. A file with a secret shows its path only
+- [Experimental CORS](docs/config-kdl.md#experimental-cors) per gateway route, off by default
+- The admin role offers [MCP tools](docs/admin.md#mcp) for reading and proposing changes over HTTPS
+- The API page shows the OpenAPI examples and sends requests with the current session
+- The admin API serves its OpenAPI 3.1 description at `/api/v1/openapi.json`
+- Local accounts can issue and revoke scoped [access tokens](docs/admin.md#access-tokens) for the admin API
+- Alerts on traffic. An admin makes an alert from the filters of Analytics with a limit and a period. The admin role counts the matching requests twice a minute and tells the webhooks of the new kind `alert` when the count reaches the limit and when it is under it again
 - A form for rules in the policy editor of the web UI. It builds conditions from field, comparison and value with all, one of and not, writes the rule into the policy text, reads existing rules back, starts from the filters of Analytics, and counts the stored requests that match
 - Webhooks. The admin role tells other systems about changes of the policy, the state of the proxies and changes of accounts, with a signature, a queue on disk and new attempts for a day. An admin manages them on the Settings page
 - Accounts can be managed in the web UI. The new role `admin` creates accounts, changes roles, sets passwords and removes accounts on a Settings page, and each change asks for the password of the admin

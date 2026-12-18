@@ -41,7 +41,8 @@ Strict validation, routing and audit call the same `request_host` helper. Host
 without `:authority` is accepted under RFC 9113 section 8.3.1. Both missing or
 different values are rejected. The h2 crate rejects missing, duplicate and
 misordered pseudo headers on the wire and drops `:scheme` when no authority
-exists, so Arkgate validates the scheme when that value is representable.
+exists, so Arkgate validates the scheme when that value is representable. The
+only scheme it accepts is `https`, since HTTP/2 is offered over TLS only.
 Connection-specific fields are rejected, and `te` is accepted only as
 `trailers`.
 
@@ -52,6 +53,32 @@ sends GOAWAY with `ENHANCE_YOUR_CALM` and closes the connection, and increments
 Sibling responses that already completed are unaffected. Streams still running
 are cut because HTTP/2 permits no other frame during an incomplete header
 block. New connections are not affected. No code is copied from the PR branch.
+
+The same time limit applies to the start of the connection. Pingora waits for
+the 24 bytes of the client preface without a limit, so a client that completes
+TLS and then stays silent would keep its connection and its place under
+`max-connections` for ever. Arkgate closes such a connection after
+`head-timeout` and counts it in `arkgate_head_timeout_total`. After the preface
+the idle timeout applies.
+
+The deadlines are checked when the connection is read and when it is written.
+The HTTP/2 code stops reading while it cannot write, so a client that reads
+nothing could otherwise keep a late head alive.
+
+GOAWAY is best effort. Arkgate writes it itself, next to the HTTP/2 code, and
+only when no frame to the client is half written. Otherwise the connection is
+closed without it. Before the preface nothing is written.
+
+Three things differ from HTTP/1 and are accepted for an experimental feature:
+
+- A stream that Pingora or the h2 crate refuses on the wire, such as a control
+  byte in `:path` or two different content lengths, gets RST_STREAM before
+  Arkgate sees it. It has no audit record, no `400` and no metric of Arkgate.
+  Counting it needs a change in Pingora
+- `max-connections` counts connections. One HTTP/2 connection carries up to
+  `http2-max-streams` requests at the same time, so the most requests in work
+  is the product of the two
+- A late head ends the whole connection, not one request
 
 ## Alternatives
 

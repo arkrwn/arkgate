@@ -115,7 +115,20 @@ struct H2 {
     started: Instant,
     streams: HashMap<u32, Arc<Clock>>,
     deadlines: BTreeMap<(Instant, u32), ()>,
-    continuation: Option<u32>,
+    /// Until when the client has to send its preface. Pingora waits for it
+    /// without a limit, and a silent client would keep its place for ever.
+    opening: Option<Instant>,
+    /// Where the frames to the client stand, so that nothing is written
+    /// into the middle of one.
+    out_head: usize,
+    out_length: usize,
+}
+
+/// What is late on a connection.
+#[derive(Debug, PartialEq)]
+enum Late {
+    Preface,
+    Head(u32),
 }
 
 impl H2 {
@@ -132,12 +145,40 @@ impl H2 {
             started: Instant::now(),
             streams: HashMap::new(),
             deadlines: BTreeMap::new(),
-            continuation: None,
+            opening: Some(Instant::now() + head),
+            out_head: 0,
+            out_length: 0,
         }
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        self.deadlines.first_key_value().map(|(key, _)| key.0)
+        let head = self.deadlines.first_key_value().map(|(key, _)| key.0);
+        match (self.opening, head) {
+            (Some(opening), Some(head)) => Some(opening.min(head)),
+            (opening, head) => opening.or(head),
+        }
+    }
+
+    /// Follows the frames that go to the client.
+    fn wrote(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.out_head < 9 {
+                if self.out_head < 3 {
+                    self.out_length = (self.out_length << 8) | usize::from(byte);
+                }
+                self.out_head += 1;
+            } else {
+                self.out_length -= 1;
+            }
+            if self.out_head == 9 && self.out_length == 0 {
+                self.out_head = 0;
+            }
+        }
+    }
+
+    /// No frame to the client is half written.
+    fn between_frames(&self) -> bool {
+        self.out_head == 0
     }
 
     fn start_clock(&mut self, stream: u32) {
@@ -160,19 +201,11 @@ impl H2 {
                 .unwrap_or_else(Instant::now);
             self.deadlines.remove(&(start + self.head, stream));
         }
-        if self.continuation == Some(stream) {
-            self.continuation = None;
-        }
     }
 
     fn start_frame(&mut self) {
         match self.kind {
-            0x1 => {
-                self.start_clock(self.stream);
-                if self.flags & 0x4 == 0 {
-                    self.continuation = Some(self.stream);
-                }
-            }
+            0x1 => self.start_clock(self.stream),
             0x3 => self.finish_clock(self.stream),
             _ => {}
         }
@@ -190,6 +223,9 @@ impl H2 {
         for &byte in bytes {
             if self.preface < 24 {
                 self.preface += 1;
+                if self.preface == 24 {
+                    self.opening = None;
+                }
                 continue;
             }
             if self.header_read == 0 {
@@ -224,14 +260,18 @@ impl H2 {
         }
     }
 
-    fn expired(&mut self, now: Instant) -> Option<u32> {
+    fn expired(&mut self, now: Instant) -> Option<Late> {
+        if self.opening.is_some_and(|opening| opening <= now) {
+            self.opening = None;
+            return Some(Late::Preface);
+        }
         let (key, _) = self.deadlines.first_key_value()?;
         if key.0 > now {
             return None;
         }
         let ((_, stream), _) = self.deadlines.pop_first()?;
         self.streams.remove(&stream);
-        Some(stream)
+        Some(Late::Head(stream))
     }
 }
 
@@ -260,6 +300,8 @@ struct Timed {
     /// deadline must not cut an upgraded or streaming connection.
     wrote: bool,
     h2: Option<H2>,
+    /// A head of this HTTP/2 connection was late, and the connection ends.
+    late: bool,
     metrics: Metrics,
     listener: String,
 }
@@ -280,6 +322,39 @@ impl Timed {
         if let Some(timer) = self.timer.as_mut() {
             let _ = timer.as_mut().poll(cx);
         }
+    }
+
+    /// True when the preface or a head of this HTTP/2 connection is late.
+    /// Reading and writing both ask, since the HTTP/2 code stops reading
+    /// while it cannot write, and a client that reads nothing must not keep
+    /// a late head alive that way.
+    fn h2_late(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.late || self.h2.is_none() {
+            return self.late;
+        }
+        self.reset_h2_timer(cx);
+        let due = self
+            .timer
+            .as_mut()
+            .is_some_and(|timer| timer.as_mut().poll(cx).is_ready());
+        let Some(late) = self
+            .h2
+            .as_mut()
+            .filter(|_| due)
+            .and_then(|h2| h2.expired(Instant::now()))
+        else {
+            return false;
+        };
+        self.late = true;
+        self.metrics.head_timeout(&self.listener);
+        // Best effort. Before the preface there is no HTTP/2 to speak yet,
+        // and inside a frame the bytes would be read as its content.
+        if let Late::Head(stream) = late
+            && self.h2.as_ref().is_some_and(H2::between_frames)
+        {
+            write_h2_goaway(&mut self.inner, cx, stream);
+        }
+        true
     }
 }
 
@@ -323,18 +398,8 @@ impl AsyncRead for Timed {
         let this = self.as_mut().get_mut();
         let before = buf.filled().len();
         if this.h2.is_some() {
-            this.reset_h2_timer(cx);
-            let ready = this
-                .timer
-                .as_mut()
-                .is_some_and(|timer| timer.as_mut().poll(cx).is_ready());
-            if ready {
-                let expired = this.h2.as_mut().and_then(|h2| h2.expired(Instant::now()));
-                if let Some(stream) = expired {
-                    this.metrics.head_timeout(&this.listener);
-                    write_h2_goaway(&mut this.inner, cx, stream);
-                    return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
-                }
+            if this.h2_late(cx) {
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
             }
         } else if !this.clock.finished()
             && !this.wrote
@@ -386,17 +451,27 @@ impl AsyncWrite for Timed {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
+        if this.h2_late(cx) {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
         let result = Pin::new(&mut this.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(count)) = &result
             && *count > 0
         {
             this.wrote = true;
+            if let Some(h2) = this.h2.as_mut() {
+                h2.wrote(&buf[..*count]);
+            }
         }
         result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.as_mut().get_mut().inner).poll_flush(cx)
+        let this = self.as_mut().get_mut();
+        if this.h2_late(cx) {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -539,6 +614,7 @@ impl<A: HttpServerApp + Send + Sync + 'static> ServerApp for HeadLimit<A> {
             answered: false,
             wrote: false,
             h2,
+            late: false,
             metrics: self.metrics.clone(),
             listener: self.listener.clone(),
         };
@@ -582,5 +658,157 @@ impl<A: HttpServerApp + Send + Sync + 'static> ServerApp for HeadLimit<A> {
 
     async fn cleanup(&self) {
         self.inner.http_cleanup().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    const HEAD: Duration = Duration::from_millis(80);
+
+    /// The stream of a proxy with HTTP/2, and the side of the client. The
+    /// client side takes `room` bytes before a write has to wait.
+    fn pair(room: usize) -> (Timed, DuplexStream, Metrics) {
+        let (ours, theirs) = tokio::io::duplex(room);
+        let metrics = Metrics::new().unwrap();
+        let timed = Timed {
+            inner: Box::new(ours),
+            clock: Arc::new(Clock::new(HEAD)),
+            timer: None,
+            timer_deadline: None,
+            answered: false,
+            wrote: false,
+            h2: Some(H2::new(HEAD)),
+            late: false,
+            metrics: metrics.clone(),
+            listener: "test".into(),
+        };
+        (timed, theirs, metrics)
+    }
+
+    fn late(metrics: &Metrics) -> bool {
+        let text = String::from_utf8(metrics.render().unwrap()).unwrap();
+        text.contains("arkgate_head_timeout_total{listener=\"test\"} 1")
+    }
+
+    #[tokio::test]
+    async fn a_client_that_sends_no_preface_is_late() {
+        for sent in [&b""[..], &PREFACE[..10]] {
+            let (mut timed, mut client, metrics) = pair(1024);
+            client.write_all(sent).await.unwrap();
+            let started = Instant::now();
+            let mut buf = [0u8; 64];
+            let error = loop {
+                match timed.read(&mut buf).await {
+                    Ok(_) => continue,
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(started.elapsed() >= HEAD);
+            assert!(late(&metrics));
+            // Nothing is written to a client that does not speak HTTP/2 yet.
+            drop(timed);
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_complete_preface_ends_the_first_deadline() {
+        let (mut timed, mut client, metrics) = pair(1024);
+        client.write_all(PREFACE).await.unwrap();
+        let mut buf = [0u8; 64];
+        assert_eq!(timed.read(&mut buf).await.unwrap(), PREFACE.len());
+        let wait = tokio::time::timeout(HEAD * 3, timed.read(&mut buf)).await;
+        assert!(wait.is_err(), "the connection is only idle now");
+        assert!(!late(&metrics));
+    }
+
+    #[tokio::test]
+    async fn a_late_head_ends_a_connection_that_only_writes() {
+        // The client takes eight bytes and reads nothing after that, so the
+        // proxy cannot write and the HTTP/2 code stops reading.
+        let (mut timed, mut client, metrics) = pair(8);
+        // The room is as small in the other direction, so the client
+        // writes while the proxy reads.
+        let sending = tokio::spawn(async move {
+            client.write_all(PREFACE).await.unwrap();
+            // The start of a HEADERS frame of stream 1 without its end.
+            let head = [0, 0, 32, 0x1, 0x4, 0, 0, 0, 1, 0x82];
+            client.write_all(&head).await.unwrap();
+            client
+        });
+        let mut buf = [0u8; 64];
+        let mut read = 0;
+        while read < PREFACE.len() + 10 {
+            read += timed.read(&mut buf).await.unwrap();
+        }
+        let mut client = sending.await.unwrap();
+        // A DATA frame of 64 bytes for another stream: its head and a part.
+        let frame = [0, 0, 64, 0x0, 0, 0, 0, 0, 3];
+        timed.write_all(&frame[..8]).await.unwrap();
+        tokio::time::sleep(HEAD * 2).await;
+        let written = poll_fn(|cx| Pin::new(&mut timed).poll_write(cx, &frame[8..])).await;
+        assert_eq!(written.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let flushed = poll_fn(|cx| Pin::new(&mut timed).poll_flush(cx)).await;
+        assert_eq!(flushed.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(late(&metrics));
+        // Inside a frame no GOAWAY is written: the client gets the eight
+        // bytes of the frame and nothing else.
+        drop(timed);
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, frame[..8]);
+    }
+
+    #[tokio::test]
+    async fn a_late_head_gets_goaway_between_frames() {
+        let (mut timed, mut client, _) = pair(1024);
+        client.write_all(PREFACE).await.unwrap();
+        client
+            .write_all(&[0, 0, 32, 0x1, 0x4, 0, 0, 0, 1, 0x82])
+            .await
+            .unwrap();
+        // A complete frame went to the client before: empty SETTINGS.
+        timed
+            .write_all(&[0, 0, 0, 0x4, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let error = loop {
+            match timed.read(&mut buf).await {
+                Ok(_) => continue,
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(timed);
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        // GOAWAY, last stream 0, ENHANCE_YOUR_CALM.
+        assert_eq!(
+            rest[9..],
+            [0, 0, 8, 0x7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11]
+        );
+    }
+
+    #[test]
+    fn frames_to_the_client_are_followed() {
+        let mut h2 = H2::new(HEAD);
+        assert!(h2.between_frames());
+        h2.wrote(&[0, 0, 2, 0x0, 0, 0, 0]);
+        assert!(!h2.between_frames());
+        h2.wrote(&[0, 1, 7]);
+        assert!(!h2.between_frames());
+        h2.wrote(&[7, 0, 0, 0]);
+        assert!(!h2.between_frames(), "the next frame started");
+        h2.wrote(&[0x4, 0, 0, 0, 0, 0]);
+        assert!(h2.between_frames());
     }
 }

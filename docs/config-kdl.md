@@ -71,6 +71,55 @@ route "auth-login" {
 - `max-depth`, `max-keys` and `schema` are optional. The default key budget is 1024 across all nested objects, including objects in arrays.
 - For `application/x-www-form-urlencoded`, decoded fields form an object of strings. Use JSON pointers for field matches. Duplicate decoded names, empty names, invalid encoding and key budget violations follow `on-unparseable`. Compressed request bodies on inspected routes return 415.
 
+### Experimental CORS
+
+CORS is off by default. It can change or disappear in any release.
+Add one `cors` block to a route on a `gateway` or `waf+gateway` listener.
+A `waf` listener ignores it and logs a warning at startup and policy reload.
+
+```kdl
+route "orders" {
+    match path-prefix="/orders" { methods "OPTIONS" "GET" "POST" }
+    upstream "orders"
+    on-engine-error "fail-closed"
+    cors credentials=#true max-age=600 {
+        origins "https://app.example" "https://admin.example:8444"
+        methods "GET" "POST"
+        headers "authorization" "content-type"
+        expose "x-request-id"
+    }
+}
+```
+
+JSON and TOML use the same [cors object](../examples/schemas/cors.json)
+with arrays for the four lists. Each list allows up to 32 items of 255
+bytes each. The compiler also checks the following rules.
+
+- `origins` and `methods` are required and nonempty. List exact HTTP or HTTPS
+  origins with lowercase scheme and host. Omit the path, trailing slash and
+  default port. The literal `null` is invalid. A single `"*"` allows every
+  origin only when credentials are off.
+- `headers` lists allowed request header names. `expose` lists response
+  header names visible to scripts. Both default to empty. Use explicit
+  names. Header names ignore case. Methods compile to uppercase.
+- `credentials` defaults to false. `max-age` is the preflight cache lifetime
+  in seconds, from 0 (the default) through 86400.
+
+Route selection stays the same. A method filter must include OPTIONS.
+Only OPTIONS with both Origin and Access-Control-Request-Method on an
+enabled route skips JWT verification. The proxy handles it locally after
+strict HTTP checks, applicable WAF rules and rate limits. A matching
+origin, method and set of requested headers gets 204. A mismatch gets 403.
+Other OPTIONS requests keep normal authentication.
+
+CORS controls what browsers can read. It is not access control. Ordinary
+requests with an unlisted origin still reach the upstream if allowed.
+The proxy replaces upstream Access-Control-* fields and preserves existing
+Vary fields. Exact lists add Vary: Origin even when Origin is absent or
+unmatched. Preflights also vary by requested method and headers.
+Local WAF blocks, authentication failures and rate limits have no CORS
+grant, so browsers may report a CORS error instead of exposing the status.
+
 ## Rule
 
 ```kdl
@@ -237,8 +286,15 @@ streams. Exceeding it causes `ENHANCE_YOUR_CALM`. The idle timeout is not a
 request head deadline. `head-timeout` starts independently for each HTTP/2
 stream. An incomplete head receives GOAWAY with `ENHANCE_YOUR_CALM` before the
 connection closes. Responses that already completed and new connections are
-unaffected, while streams still running are cut. See
-[ADR 0034](adr/0034-experimental-http2-to-clients.md).
+unaffected, while streams still running are cut. The GOAWAY is best effort.
+A client that completes TLS and sends no HTTP/2 preface within `head-timeout`
+is closed too. See [ADR 0034](adr/0034-experimental-http2-to-clients.md).
+
+`max-connections` counts connections, also with HTTP/2. One connection carries
+up to `http2-max-streams` requests at the same time, so plan with the product
+of the two. Only `https` is accepted as `:scheme`. A stream that is refused on
+the wire before Arkgate sees it, such as one with a control byte in `:path`,
+is reset without an audit record.
 
 Host without `:authority` is accepted. Both missing or different values are
 rejected, and strict validation, routing and audit use the same host value.
@@ -280,7 +336,7 @@ listener, `arkgate_downstream_refused_total` the refused ones and
 ### Route JWT authentication
 
 Add one entry per protected route to the process file. JSON and TOML use a
-`jwt` array. Authentication applies to matched routes in all listener modes.
+`jwt` array. Authentication applies to matched routes in all listener modes except for locally answered [CORS preflights](#experimental-cors).
 
 ```kdl
 jwt route="orders" issuer="https://id.example" audience="api" jwks="keys.json" algorithm="RS256" max_age=600

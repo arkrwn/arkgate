@@ -33,6 +33,36 @@ pub async fn apply(
         .collect();
     a.matched = d.matched;
     a.score = d.score;
+    // The same route and request that determined the JWT exception also
+    // determine the local answer. Neither the app nor a decoy may receive it.
+    if s.req_header().method == http::Method::OPTIONS
+        && let Some(c) = policy
+            .routes
+            .iter()
+            .find(|r| Some(&r.id) == a.route.as_ref())
+            .and_then(|r| r.cors.as_deref())
+        && crate::cors::preflight(s.req_header(), listener.mode, true)
+    {
+        match d.action {
+            Action::Allow => {
+                let response = crate::cors::answer(c, &s.req_header().headers)?;
+                a.status = response.status.as_u16();
+                if a.status == 204 {
+                    a.decision = "respond";
+                } else {
+                    a.reasons.push("CORS_DENIED".into());
+                }
+                s.write_response_header(Box::new(response), true).await?;
+                return Ok(None);
+            }
+            Action::Divert { .. } => {
+                a.reasons.push("DIVERT_FALLBACK_BLOCK".into());
+                s.respond_error(403).await?;
+                return Ok(None);
+            }
+            _ => {}
+        }
+    }
     let (status, body) = match d.action {
         Action::Block { status } => (status, String::new()),
         Action::Respond { status, body } => {

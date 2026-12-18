@@ -106,8 +106,9 @@ pub fn validate(req: &RequestHeader, raw: &[u8]) -> Option<Target> {
         }
     } else {
         h2_path(req.raw_path())?;
-        if (req.uri.authority().is_some()
-            && !matches!(req.uri.scheme_str(), Some("http" | "https")))
+        // HTTP/2 is only offered over TLS, so the scheme is `https`. Without
+        // an authority the HTTP/2 code keeps no scheme to look at.
+        if (req.uri.authority().is_some() && req.uri.scheme_str() != Some("https"))
             || [
                 "connection",
                 "http2-settings",
@@ -174,7 +175,8 @@ mod tests {
         host_only.insert_header("host", "example.com").unwrap();
         assert!(validate(&host_only, b"").is_some());
         assert!(validate(&h2("https://example.com/valid"), b"").is_some());
-        assert!(validate(&h2("http://example.com/valid"), b"").is_some());
+        // HTTP/2 is offered over TLS only.
+        assert!(validate(&h2("http://example.com/valid"), b"").is_none());
         assert!(validate(&h2("ftp://example.com/valid"), b"").is_none());
         assert!(validate(&h2("//example.com/valid"), b"").is_none());
     }

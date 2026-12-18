@@ -22,6 +22,16 @@ use std::{
     },
 };
 
+#[path = "mcp.rs"]
+pub(crate) mod mcp;
+#[cfg(fuzzing)]
+pub use mcp::fuzz as fuzz_mcp;
+
+#[path = "tokens.rs"]
+mod tokens;
+#[cfg(fuzzing)]
+pub use tokens::fuzz as fuzz_token;
+
 pub const COOKIE: &str = "__Host-arkgate";
 
 /// Password checks at one time. Each one takes 64 MiB and a fifth of a second.
@@ -37,6 +47,7 @@ pub struct Request {
     pub origin: Option<String>,
     pub content_type: String,
     pub cookie: String,
+    pub authorization: Option<String>,
     pub csrf: String,
     /// The page refreshes itself and nobody touched it.
     pub background: bool,
@@ -133,6 +144,23 @@ struct HookChange {
     enabled: Option<bool>,
 }
 
+/// A change of an alert. `password` is the one of the person who asks.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlertBody {
+    password: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    filters: Option<Value>,
+    #[serde(default)]
+    limit: Option<u64>,
+    #[serde(default)]
+    minutes: Option<u64>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Check {
@@ -154,9 +182,61 @@ struct Decision {
     note: String,
 }
 
+/// The settings of the process as the Settings page shows them. A file with
+/// a secret appears with its path, never with what it holds.
+fn process(config: &Config) -> Value {
+    let path = |path: &std::path::Path| path.display().to_string();
+    let mut all = vec![
+        ("state", path(&config.state)),
+        ("store", path(&config.store)),
+        ("files", path(&config.files)),
+        ("bind", config.bind.to_string()),
+        ("history-days", config.history_days.to_string()),
+        ("webhook-private", config.webhook_private.to_string()),
+    ];
+    let mut add = |name: &'static str, value: Option<String>| all.extend(value.map(|v| (name, v)));
+    add("initial", config.initial.as_deref().map(path));
+    add("public-key", config.public_key.as_deref().map(path));
+    add("snapshot-token", config.snapshot_token.as_deref().map(path));
+    add("any-address", config.any_address.then(|| "true".into()));
+    add(
+        "name",
+        (!config.names.is_empty()).then(|| config.names.join(", ")),
+    );
+    let own = config.tls.as_ref().map(|tls| path(&tls.cert));
+    add(
+        "tls",
+        Some(own.unwrap_or_else(|| "Self-signed, kept in the state directory".into())),
+    );
+    add("webhook-ca", config.webhook_ca.as_deref().map(path));
+    if let Some(oidc) = &config.oidc {
+        add("oidc issuer", Some(oidc.issuer.clone()));
+        add("oidc client-id", Some(oidc.client_id.clone()));
+        add("oidc redirect", Some(oidc.redirect.clone()));
+        add("oidc claim", Some(oidc.claim.clone()));
+        add("oidc secret", Some(path(&oidc.secret)));
+    }
+    for proxy in &config.proxies {
+        let place = proxy.metrics.map(|addr| addr.to_string());
+        add(
+            "proxy",
+            Some(format!(
+                "{} at {}",
+                proxy.name,
+                place.or(proxy.find.clone()).unwrap_or_default()
+            )),
+        );
+    }
+    all.sort_by_key(|(name, _)| *name);
+    all.iter()
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect()
+}
+
 pub struct Api {
     pub(crate) oidc: Option<crate::oidc::Provider>,
     accounts: Accounts,
+    tokens: tokens::Tokens,
     sessions: Sessions,
     attempts: Attempts,
     journal: Journal,
@@ -164,6 +244,8 @@ pub struct Api {
     fleet: Fleet,
     pub(crate) history: Arc<History>,
     pub(crate) hooks: Arc<crate::hooks::Hooks>,
+    /// What the process file says, without the content of any secret.
+    process: Value,
     sign_ins: AtomicUsize,
     oidc_sign_ins: AtomicUsize,
 }
@@ -221,6 +303,7 @@ impl Api {
                 .clone()
                 .map(crate::oidc::Provider::open)
                 .transpose()?,
+            tokens: tokens::Tokens::open(&config.state)?,
             accounts: Accounts::open(&config.state),
             sessions: Sessions::default(),
             attempts: Attempts::default(),
@@ -228,6 +311,7 @@ impl Api {
             journal,
             fleet,
             history,
+            process: process(config),
             hooks: Arc::new(crate::hooks::Hooks::open(
                 &config.state,
                 config.webhook_private,
@@ -248,31 +332,42 @@ impl Api {
     }
 
     pub fn handle(&self, request: &Request) -> Reply {
-        self.route(request).unwrap_or_else(|refused| refused)
+        let reply = self.route(request).unwrap_or_else(|refused| refused);
+        #[cfg(test)]
+        crate::openapi::check(request, &reply);
+        reply
     }
 
     fn route(&self, request: &Request) -> Answer {
         let Some(peer) = request.peer else {
             return Err(Reply::error(400, "The client address is not known."));
         };
-        let writes = request.method != "GET";
-        // A page of another site cannot make a browser send this header
-        // with our name in it.
-        if writes && request.origin.as_deref() != Some(&format!("https://{}", request.host)) {
-            return Err(Reply::error(403, "The request came from another site."));
-        }
-        let path = request.path.as_str();
-        if (request.method.as_str(), path) == ("POST", "/api/v1/session") {
-            return self.sign_in(request, peer);
-        }
-        // Everything below needs a session, also a path that does not exist.
-        let caller = self.caller(request, peer)?;
-        if writes && !same(&request.csrf, &caller.csrf) {
-            return Err(Reply::error(403, "The request token is missing or old."));
-        }
-        let rest = path.strip_prefix("/api/v1/").unwrap_or("");
+        let rest = request.path.strip_prefix("/api/v1/").unwrap_or("");
         let parts: Vec<&str> = rest.split('/').collect();
+        let caller = if let Some(header) = &request.authorization {
+            self.access(header, peer, &request.method, &parts)?
+        } else {
+            let writes = request.method != "GET";
+            // A page of another site cannot make a browser send this header
+            // with our name in it.
+            if writes && request.origin.as_deref() != Some(&format!("https://{}", request.host)) {
+                return Err(Reply::error(403, "The request came from another site."));
+            }
+            let path = request.path.as_str();
+            if (request.method.as_str(), path) == ("POST", "/api/v1/session") {
+                return self.sign_in(request, peer);
+            }
+            // Everything below needs a session, also a path that does not exist.
+            let caller = self.caller(request, peer)?;
+            if writes && !same(&request.csrf, &caller.csrf) {
+                return Err(Reply::error(403, "The request token is missing or old."));
+            }
+            caller
+        };
         match (request.method.as_str(), parts.as_slice()) {
+            ("GET", ["openapi.json"]) => Ok(Reply::new(200, crate::openapi::document())),
+            ("GET" | "POST", ["tokens"]) => self.manage(&caller, request, None),
+            ("DELETE", ["tokens", id]) => self.manage(&caller, request, Some(id)),
             ("GET", ["session"]) => Ok(Reply::new(
                 200,
                 json!({"name":caller.name,"roles":caller.roles,"csrf":caller.csrf,
@@ -295,6 +390,10 @@ impl Api {
                 Ok(Reply::new(200, json!({})))
             }
             ("POST", ["password"]) => self.change_password(request, &caller),
+            ("GET", ["settings"]) => {
+                caller.needs(Role::Admin, "Only an admin can see the settings.")?;
+                Ok(Reply::new(200, json!({ "settings": self.process })))
+            }
             ("GET", ["accounts"]) => {
                 caller.needs(Role::Admin, "Only an admin can see the accounts.")?;
                 let accounts = self.accounts.list().map_err(failed)?;
@@ -307,6 +406,10 @@ impl Api {
             ("GET", ["webhooks"]) => {
                 caller.needs(Role::Admin, "Only an admin can see the webhooks.")?;
                 Ok(Reply::new(200, self.hooks.list().map_err(failed)?))
+            }
+            ("POST", ["alerts"]) => self.change_alert(request, &caller, None, "create"),
+            ("POST", ["alerts", id, action @ ("change" | "remove")]) => {
+                self.change_alert(request, &caller, Some(id), action)
             }
             ("POST", ["webhooks"]) => self.change_hook(request, &caller, None, "create"),
             (
@@ -345,8 +448,10 @@ impl Api {
                 let query: Query = body(request)?;
                 let found = self.history.search(&query, now());
                 let view = found.map_err(|mistake| Reply::error(422, &mistake))?;
-                let view = serde_json::to_value(view.map_err(failed)?);
-                Ok(Reply::new(200, view.map_err(failed)?))
+                let answer = view.map_err(failed)?;
+                let mut view = serde_json::to_value(&answer).map_err(failed)?;
+                view["sampled"] = json!(answer.total > answer.stored);
+                Ok(Reply::new(200, view))
             }
             ("GET", ["policy"]) => {
                 let version = self.policies.active()?;
@@ -535,6 +640,81 @@ impl Api {
             self.attempts.failed(name, peer, now());
         }
         Ok(right)
+    }
+
+    /// An admin creates, changes or removes an alert. The webhooks that ask
+    /// for alerts get its messages.
+    fn change_alert(
+        &self,
+        request: &Request,
+        caller: &Caller,
+        id: Option<&str>,
+        action: &str,
+    ) -> Answer {
+        caller.needs(Role::Admin, "Only an admin can change alerts.")?;
+        if caller.credential.is_none() {
+            let message = "Only an account with a password of its own can change alerts.";
+            return Err(Reply::error(403, message));
+        }
+        let given: AlertBody = body(request)?;
+        if id.is_some_and(|id| !self.hooks.has_alert(id)) {
+            return Err(Reply::error(404, "Not found."));
+        }
+        let change = crate::hooks::AlertChange {
+            name: given.name,
+            filters: given.filters,
+            limit: given.limit,
+            minutes: given.minutes,
+            enabled: given.enabled,
+        };
+        let parts = [
+            change.name.is_some(),
+            change.filters.is_some(),
+            change.limit.is_some(),
+            change.minutes.is_some(),
+        ];
+        let fits = match action {
+            "create" => parts == [true; 4] && change.enabled.is_none(),
+            "change" => parts.contains(&true) || change.enabled.is_some(),
+            _ => parts == [false; 4] && change.enabled.is_none(),
+        };
+        if !fits {
+            return Err(Reply::error(422, "This change takes other fields."));
+        }
+        let checked = self
+            .hooks
+            .check_alert(&change, action == "create", &self.history);
+        checked.map_err(|message| Reply::error(422, &message))?;
+        let write = |action: &str, target: &str, detail: &str| {
+            self.journal
+                .write(&caller.name, Some(caller.peer), action, target, detail)
+        };
+        if !self.proves(caller, &given.password)? {
+            write("alert-change-failed", id.unwrap_or_default(), "").map_err(failed)?;
+            return Err(Reply::error(403, "Your password is wrong."));
+        }
+        let name = change.name.clone().unwrap_or_default();
+        match (action, id) {
+            ("create", _) => {
+                let id = crate::random_hex(8).map_err(failed)?;
+                write("alert-create", &id, &name).map_err(failed)?;
+                self.hooks
+                    .create_alert(id.clone(), change)
+                    .map_err(failed)?;
+                Ok(Reply::new(201, json!({ "id": id })))
+            }
+            ("change", Some(id)) => {
+                write("alert-change", id, &name).map_err(failed)?;
+                self.hooks.change_alert(id, change).map_err(failed)?;
+                Ok(Reply::new(200, json!({})))
+            }
+            (_, Some(id)) => {
+                write("alert-remove", id, "").map_err(failed)?;
+                self.hooks.remove_alert(id).map_err(failed)?;
+                Ok(Reply::new(200, json!({})))
+            }
+            _ => Err(Reply::error(404, "Not found.")),
+        }
     }
 
     /// An admin creates, changes, tests or removes a webhook. Like a change
@@ -844,7 +1024,15 @@ mod tests {
         }
     }
 
-    const ENDPOINTS: [(&str, &str); 30] = [
+    const ENDPOINTS: [(&str, &str); 38] = [
+        ("GET", "settings"),
+        ("GET", "openapi.json"),
+        ("GET", "tokens"),
+        ("POST", "tokens"),
+        ("DELETE", "tokens/id"),
+        ("POST", "alerts"),
+        ("POST", "alerts/id/change"),
+        ("POST", "alerts/id/remove"),
         ("GET", "webhooks"),
         ("POST", "webhooks"),
         ("POST", "webhooks/id/change"),
@@ -878,6 +1066,26 @@ mod tests {
     ];
 
     #[test]
+    fn an_admin_reads_the_settings_without_any_secret() {
+        let admin = admin();
+        let set = admin.api.accounts.set("root", &[Role::Admin], PASSWORD);
+        set.unwrap();
+        let (root, ada) = (admin.sign_in("root"), admin.sign_in("ada"));
+        assert_eq!(admin.send(&ada, "GET", "settings", json!({})).status, 403);
+        let reply = admin.send(&root, "GET", "settings", json!({}));
+        assert_eq!(reply.status, 200);
+        let all = reply.body["settings"].as_array().unwrap();
+        let value = |name: &str| {
+            let one = all.iter().find(|one| one["name"] == name);
+            one.map(|one| one["value"].as_str().unwrap().to_string())
+        };
+        assert_eq!(value("history-days").as_deref(), Some("31"));
+        assert!(value("state").unwrap().starts_with('/'));
+        assert!(value("tls").unwrap().starts_with("Self-signed"));
+        assert!(!reply.body.to_string().contains(PASSWORD));
+    }
+
+    #[test]
     fn every_endpoint_needs_a_session_and_every_write_its_token() {
         let admin = admin();
         let ada = admin.sign_in("ada");
@@ -896,10 +1104,217 @@ mod tests {
                 }
             }
         }
+        let spec = admin.send(&ada, "GET", "openapi.json", json!({}));
+        assert_eq!(spec.body["openapi"], "3.1.0");
         // None of these attempts ended the session.
         assert_eq!(admin.send(&ada, "GET", "session", json!({})).status, 200);
         assert_eq!(admin.send(&ada, "DELETE", "session", json!({})).status, 200);
         assert_eq!(admin.send(&ada, "GET", "session", json!({})).status, 401);
+    }
+
+    #[test]
+    fn mcp_never_executes_notifications_and_shares_api_permissions() {
+        let a = admin();
+        let ada = a.sign_in("ada");
+        let key = |scope| {
+            a.send(
+                &ada,
+                "POST",
+                "tokens",
+                json!({"scope":scope,"name":"client","expires":now()+600}),
+            )
+            .body["token"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let read = key("read");
+        let write = key("write");
+        let invoke = |key: &str, msg: Value| {
+            let mut r = request("POST", "mcp", msg);
+            r.authorization = Some(format!("Bearer {key}"));
+            r.origin = None;
+            a.api.mcp(r)
+        };
+        let mut call = json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"propose","arguments":{"text":FIRST.replace("fail-closed","fail-open"),"base":1,"summary":"Update"}}});
+        assert_eq!(invoke(&write, call.clone()).status, 202);
+        call["id"] = json!(1);
+        assert_eq!(invoke(&read, call.clone()).body["result"]["isError"], true);
+        assert!(a.api.policies.proposals(100).is_empty());
+        let response = invoke(&write, call.clone());
+        assert_eq!(
+            response.body["result"]["structuredContent"]["data"]["proposal"]["author"],
+            "ada"
+        );
+        call["params"]["name"] = json!("approve");
+        assert_eq!(invoke(&write, call).body["error"]["code"], -32602);
+        assert_eq!(a.published().sequence, 1);
+    }
+
+    #[test]
+    fn a_viewer_reads_events_but_cannot_propose_or_check() {
+        let a = admin();
+        let cleo = a.sign_in("cleo");
+        let key = a
+            .send(
+                &cleo,
+                "POST",
+                "tokens",
+                json!({"scope":"write","name":"client","expires":now()+600}),
+            )
+            .body["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let call = |id, name: &str, arguments: Value| {
+            let mut r = request(
+                "POST",
+                "mcp",
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                    "params":{"name":name,"arguments":arguments}}),
+            );
+            r.authorization = Some(format!("Bearer {key}"));
+            r.origin = None;
+            a.api.mcp(r)
+        };
+        // The viewer role may read everything.
+        let events = call(1, "events", json!({}));
+        assert_eq!(events.body["result"]["isError"], false, "{}", events.body);
+        assert!(events.body["result"]["structuredContent"]["data"]["events"].is_array());
+        // Proposing and checking a policy need the editor role, also over MCP.
+        let next = FIRST.replace("fail-closed", "fail-open");
+        for (id, name, arguments) in [
+            (
+                2,
+                "propose",
+                json!({"base":1,"summary":"Update","text":&next}),
+            ),
+            (3, "policy_check", json!({"text":&next})),
+        ] {
+            let reply = call(id, name, arguments);
+            assert_eq!(reply.body["result"]["isError"], true, "{name}");
+            let error = reply.body["result"]["structuredContent"]["data"]["error"]
+                .as_str()
+                .unwrap();
+            assert!(error.contains("editor"), "{name}: {error}");
+        }
+        assert!(a.api.policies.proposals(100).is_empty());
+        assert_eq!(a.propose(&cleo, 1, &next).status, 403);
+        assert_eq!(
+            a.send(&cleo, "POST", "policy/check", json!({"text":next}))
+                .status,
+            403
+        );
+        assert_eq!(a.send(&cleo, "GET", "events", json!({})).status, 200);
+    }
+
+    #[test]
+    fn usage_is_sampled_and_old_credentials_are_pruned() {
+        let a = admin();
+        let issue = |who: &Person| {
+            a.send(
+                who,
+                "POST",
+                "tokens",
+                json!({"name":"client","expires":now()+600}),
+            )
+            .body
+        };
+        let ada = a.sign_in("ada");
+        let first = issue(&ada);
+        let mut req = request("GET", "overview", json!({}));
+        req.authorization = Some(format!("Bearer {}", first["token"].as_str().unwrap()));
+        for _ in 0..50 {
+            assert_eq!(a.api.handle(&req).status, 200);
+        }
+        let list = a.send(&ada, "GET", "tokens", json!({})).body;
+        assert!(list["tokens"][0]["used"].is_u64());
+        req.path = "/api/v1/tokens".into();
+        for _ in 0..2 {
+            assert_eq!(a.api.handle(&req).status, 403);
+        }
+        let log = a.api.journal.latest(100).unwrap();
+        for action in ["token-use", "token-denied"] {
+            assert_eq!(log.iter().filter(|e| e.action == action).count(), 1);
+        }
+        a.api.accounts.remove("ada").unwrap();
+        issue(&a.sign_in("ben"));
+        let file = fs::read_to_string(a.dir.path().join("admin/tokens.json")).unwrap();
+        assert!(!file.contains(first["id"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn personal_access_is_scoped_audited_and_revocable() {
+        let a = admin();
+        let ada = a.sign_in("ada");
+        let ben = a.sign_in("ben");
+        let issue = |grant| a.send(&ada, "POST", "tokens", grant);
+        let expiry = now() + 3600;
+        assert_eq!(issue(json!({"name":"expired","expires":now()})).status, 422);
+        let read = issue(json!({"name":"report","expires":expiry})).body;
+        let key = read["token"].as_str().unwrap();
+        let use_key = |api: &Api, secret: &str, method, path, body| {
+            let mut r = request(method, path, body);
+            r.origin = None;
+            r.authorization = Some(format!("Bearer {secret}"));
+            api.handle(&r).status
+        };
+        let again = Api::open(&config(a.dir.path()), Fleet::new(&[])).unwrap();
+        assert_eq!(use_key(&again, key, "GET", "policy", json!({})), 200);
+        assert_eq!(
+            use_key(&a.api, key, "POST", "analytics", json!({"last":60})),
+            200
+        );
+        assert_eq!(use_key(&a.api, key, "POST", "proposals", json!({})), 403);
+        let write = issue(json!({"name":"ci","scope":"write","expires":expiry})).body;
+        let writer = write["token"].as_str().unwrap();
+        let proposal =
+            json!({"base":1,"summary":"Change","text":FIRST.replace("fail-closed","fail-open")});
+        assert_eq!(use_key(&a.api, writer, "POST", "proposals", proposal), 201);
+        for path in [
+            "proposals/1/approve",
+            "proposals/1/reject",
+            "tokens",
+            "session",
+            "password",
+        ] {
+            assert_eq!(use_key(&a.api, writer, "POST", path, json!({})), 403);
+        }
+        for (method, path) in [
+            ("GET", "accounts"),
+            ("POST", "accounts"),
+            ("POST", "accounts/x/roles"),
+            ("GET", "sessions"),
+            ("DELETE", "sessions/id"),
+            ("GET", "tokens"),
+            ("DELETE", "tokens/id"),
+        ] {
+            assert_eq!(use_key(&a.api, writer, method, path, json!({})), 403);
+        }
+        let list = a.send(&ada, "GET", "tokens", json!({})).body;
+        assert_eq!(list["tokens"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            a.send(&ben, "GET", "tokens", json!({})).body["tokens"],
+            json!([])
+        );
+        let path = format!("tokens/{}", read["id"].as_str().unwrap());
+        assert_eq!(a.send(&ben, "DELETE", &path, json!({})).status, 404);
+        assert_eq!(a.send(&ada, "DELETE", &path, json!({})).status, 200);
+        assert_eq!(use_key(&a.api, key, "GET", "policy", json!({})), 401);
+        let state = a.dir.path().join("admin");
+        let log = fs::read_to_string(state.join("audit.jsonl")).unwrap();
+        for action in ["token-use", "token-create", "token-denied", "token-revoke"] {
+            assert!(log.contains(action));
+        }
+        for text in [
+            log,
+            list.to_string(),
+            fs::read_to_string(state.join("tokens.json")).unwrap(),
+        ] {
+            assert!(!text.contains(writer) && !text.contains(key));
+        }
+        a.api.accounts.remove("ada").unwrap();
+        assert_eq!(use_key(&a.api, writer, "GET", "policy", json!({})), 401);
     }
 
     #[test]
@@ -1310,6 +1725,35 @@ mod tests {
         ] {
             assert!(log.contains(&format!("\"{action}\"")), "{action}");
         }
+        // An alert has filters of the analytics, a limit and a period.
+        let alert = json!({"password": PASSWORD, "name": "admin area", "limit": 3, "minutes": 5,
+            "filters": [{"field": "path", "op": "starts_with", "values": ["/admin"]}]});
+        assert_eq!(post(&ada, "alerts", alert.clone()).status, 403);
+        for (key, value) in [
+            ("minutes", json!(61)),
+            ("limit", json!(0)),
+            (
+                "filters",
+                json!([{"field": "nothing", "op": "is", "values": ["x"]}]),
+            ),
+        ] {
+            let mut bad = alert.clone();
+            bad[key] = value;
+            assert_eq!(post(&root, "alerts", bad).status, 422, "{key}");
+        }
+        let made = post(&root, "alerts", alert);
+        assert_eq!(made.status, 201);
+        let list = admin.send(&root, "GET", "webhooks", json!({})).body;
+        assert_eq!(list["alerts"][0]["name"], "admin area");
+        let path = format!("alerts/{}/", made.body["id"].as_str().unwrap());
+        let more = json!({"password": PASSWORD, "limit": 9});
+        assert_eq!(post(&root, &format!("{path}change"), more).status, 200);
+        let gone = json!({"password": PASSWORD});
+        assert_eq!(
+            post(&root, &format!("{path}remove"), gone.clone()).status,
+            200
+        );
+        assert_eq!(post(&root, &format!("{path}remove"), gone).status, 404);
         // The path of the receiver can be a key and stays out of the log.
         assert!(log.contains("hooks.example.com") && !log.contains("SYNTHETIC_KEY"));
         assert!(!log.contains(secret));

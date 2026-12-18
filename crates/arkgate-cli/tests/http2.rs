@@ -401,6 +401,17 @@ async fn malformed_pseudo_headers_and_authorities_are_rejected_on_wire() {
         ],
     )
     .await;
+    // The listener speaks TLS, so no other scheme is true.
+    assert_rejected(
+        fixture.addr,
+        &[
+            (":method", "GET"),
+            (":scheme", "http"),
+            (":authority", &authority),
+            (":path", "/safe"),
+        ],
+    )
+    .await;
     assert_rejected(
         fixture.addr,
         &[
@@ -598,6 +609,33 @@ async fn rapid_reset_is_bounded_per_connection() {
     let mut healthy = RawClient::connect(fixture.addr).await;
     healthy.request(&get(&authority, "/safe")).await;
     assert_eq!(healthy.read_event().await, Event::Status(200));
+}
+
+#[test]
+fn a_client_without_a_preface_is_cut_and_frees_its_place() {
+    let fixture = start("http2=#true head-timeout=1 max-connections=1");
+    for sent in [&b""[..], &b"PRI * HTTP/2.0\r\n"[..]] {
+        let before = fixture.head_timeouts();
+        let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
+        tls.set_verify(SslVerifyMode::NONE);
+        tls.set_alpn_protos(b"\x02h2").unwrap();
+        let stream = TcpStream::connect(fixture.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut stream = tls.build().connect("localhost", stream).unwrap();
+        stream.write_all(sent).unwrap();
+        let started = Instant::now();
+        // The end of the connection ends this read. A connection that stays
+        // open ends it only after the four seconds.
+        let _ = stream.read_to_end(&mut Vec::new());
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(900), "{took:?}");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        eventually(|| fixture.head_timeouts() == before + 1);
+    }
+    // The only place of the listener is free again.
+    assert_eq!(http1_status(&fixture, "/safe"), 200);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
