@@ -409,7 +409,7 @@ async function main() {
   const dir = mkdtempSync(join(tmpdir(), "arkgate-ui-"));
   mkdirSync(join(dir, "files"));
   const passwords = Object.fromEntries(
-    ["editor", "editor2", "approver", "viewer"].map((name) => [name, randomBytes(16).toString("hex")]),
+    ["editor", "editor2", "approver", "viewer", "root"].map((name) => [name, randomBytes(16).toString("hex")]),
   );
 
   let upstream = null;
@@ -451,6 +451,7 @@ async function main() {
       ["editor2", "editor"],
       ["approver", "approver"],
       ["viewer", "viewer"],
+      ["root", "admin"],
     ]) {
       await account(["account", "admin.kdl", "set", name, "--role", role], passwords[name], dir);
     }
@@ -686,6 +687,33 @@ async function main() {
       await page.click("Sign out", "button");
       await signIn(page, "approver", next);
       await page.waitFor("the pages", `!!document.querySelector("nav a")`);
+    });
+
+    await step("an admin creates, changes and removes an account", async () => {
+      assert(!(await page.js(`document.querySelector("nav").innerText`)).includes("Settings"), "an approver sees the settings");
+      await page.click("Sign out", "button");
+      await signIn(page, "root", passwords.root);
+      await page.click("Settings", "nav a");
+      await page.waitFor("the accounts", `document.querySelector("main table")?.innerText.includes("editor2")`);
+      const confirm = async (values) => {
+        for (const [selector, value] of Object.entries({ ...values, "#own-password": passwords.root })) await page.fill(selector, value);
+        await page.js(`document.querySelector("dialog form").requestSubmit()`);
+        await page.waitFor("the form to close", `!document.querySelector("dialog")`);
+      };
+      const first = randomBytes(12).toString("hex");
+      await page.click("New account", "main button");
+      await page.js(`document.getElementById("role-editor").click()`);
+      await confirm({ "#new-name": "newcomer", "#set-password": first });
+      const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "newcomer")`;
+      await page.waitFor("the new account", `${line}?.children[1].innerText === "editor"`);
+      await page.js(`${line}.querySelectorAll("button")[0].click()`);
+      await page.js(`document.getElementById("role-editor").click(); document.getElementById("role-approver").click()`);
+      await confirm({});
+      await page.waitFor("the new role", `${line}?.children[1].innerText === "approver"`);
+      await page.js(`${line}.querySelectorAll("button")[2].click()`);
+      await confirm({});
+      await page.waitFor("the account to go", `!${line}`);
+      assert((await page.js(`[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "root").querySelectorAll("button").length`)) === 0, "an admin can change their own account");
     });
 
     await step("no console error and no policy violation", async () => {

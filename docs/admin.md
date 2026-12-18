@@ -223,8 +223,8 @@ certificate. A new certificate needs a restart.
 
 ## Accounts
 
-Accounts are managed on the host. The password is one line on standard
-input with at least 12 characters.
+The first accounts are made on the host. The password is one line on
+standard input with at least 12 characters.
 
 ```bash
 arkgate account admin.kdl set ada --role editor < password-file
@@ -241,6 +241,18 @@ sessions.
 | `viewer` | Read everything in the UI |
 | `editor` | Also check a policy and propose a change |
 | `approver` | Also approve or reject a change of somebody else |
+| `admin` | Manage accounts on the Settings page. It neither proposes nor approves |
+
+An account with the role `admin` creates accounts, changes roles, sets a
+password and removes accounts on the **Settings** page. Each of these asks
+for the password of the admin, so a session that somebody else got hold of
+cannot do it. Nobody changes their own account there, and the audit log
+records every change. Give the role to nobody to keep accounts on the host
+only. [ADR 0035](adr/0035-accounts-in-the-web-ui.md) has the reasons.
+
+```bash
+arkgate account admin.kdl set root --role admin < password-file
+```
 
 A local session ends after 30 minutes without use and after 12 hours in any case.
 After five wrong passwords for a name from one address there is a pause
