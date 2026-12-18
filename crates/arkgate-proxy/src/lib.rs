@@ -3,6 +3,7 @@ pub mod auth;
 pub mod config;
 pub mod enforce;
 pub mod geo;
+pub mod head;
 pub mod identity;
 pub mod limits;
 pub mod metrics;
