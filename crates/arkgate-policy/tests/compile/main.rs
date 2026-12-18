@@ -1007,6 +1007,8 @@ fn path_rewrite_rejections_are_reported() {
         "api".to_string(),
         "/a/../b".to_string(),
         "/a\nb".to_string(),
+        "/api/".to_string(),
+        "/".to_string(),
         long,
     ] {
         let mut p = policy();

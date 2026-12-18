@@ -138,7 +138,7 @@ rewrite {
 - The rewrite runs after identity resolution, so those headers keep the value Arkgate decided on.
 - Values are stored in plain text in the policy. Every viewer of the web UI, the version history, a proposal and the snapshot sent to proxies sees them. Do not put credentials or other secrets in a rewrite.
 - `path` strips an exact prefix and then prepends another. The query string is not changed. The result goes through the same strict path checks as a path from the client, and it is refused when it leaves the prepended prefix or does not start with the stripped one.
-- Each path prefix starts with `/`, has no `..` segment and no control characters, and is at most 1024 bytes.
+- Each path prefix starts with `/`, has no `..` segment and no control characters, and is at most 1024 bytes. The prefix to strip does not end with `/`. A path that has the prefix only as the start of a longer segment, such as `/apix` for `/api`, is answered with `500`, so match the route on the same prefix.
 - At most 16 header changes, a name of 255 bytes, a value of 1024 bytes, and 8 KiB of values in total.
 
 ## Rule

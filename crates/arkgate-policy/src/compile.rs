@@ -695,7 +695,14 @@ impl Compiler<'_> {
                     strip_prefix: r
                         .strip_prefix
                         .as_ref()
-                        .map(|prefix| self.path_prefix(prefix, &field)),
+                        .map(|prefix| {
+                            // The rest of the path has to start with the
+                            // slash that such a prefix would take away.
+                            if prefix.ends_with('/') {
+                                self.error(&field, "a path prefix to strip does not end with `/`");
+                            }
+                            self.path_prefix(prefix, &field)
+                        }),
                     prepend_prefix: r
                         .prepend_prefix
                         .as_ref()
