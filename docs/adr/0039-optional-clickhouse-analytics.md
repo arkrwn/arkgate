@@ -6,14 +6,15 @@
 ## Context
 
 ADR 0031 keeps a sampled, weighted history in files. It is sufficient for a
-small installation and remains the default. A fleet that needs every audit
-record can outgrow the sample, but requiring a database for every installation
-would add cost and another failure mode.
+small installation and remains the default. A fleet can outgrow the sample,
+but requiring a database for every installation would add cost and another
+failure mode.
 
-Issue 221 asks for optional full-detail storage without putting a network
-service on the request path. The proxies already expose recent audit events and
-counters. The admin role reads them every five seconds and assigns their
-weights in `fleet.rs`.
+Issue 221 asks for optional storage without putting a network service on the
+request path. The proxies already expose recent audit events and counters. The
+admin role reads them every five seconds and assigns their weights in
+`fleet.rs`. ClickHouse receives that same weighted sample, not every audit
+record.
 
 ## Decision
 
@@ -26,6 +27,12 @@ batches through the ClickHouse HTTP interface, not the native protocol. A
 background thread owned by the admin role reads the same fresh events as the
 file history and inserts them with `JSONEachRow`. The proxy never waits for
 ClickHouse, and the admin request path never waits for an insert.
+
+The source remains the latest weighted events pulled from each proxy every five
+seconds. ClickHouse does not apply the file history's 10,000-events-per-hour
+cap or its thinning after 25 hours, so old values can remain visible longer.
+It does not make the sample complete. Proxies sending every event is not
+implemented.
 
 The first implementation reuses the blocking OpenSSL HTTP client and bounded
 response reader in `arkgate-admin`, so no new direct dependency is needed.
@@ -102,14 +109,21 @@ CREATE TABLE arkgate_requests (
     ingested_at DateTime64(3) DEFAULT now()
 ) ENGINE = MergeTree
 PARTITION BY toYYYYMMDD(timestamp)
-ORDER BY (replica, timestamp, request_id)
-TTL timestamp + INTERVAL 31 DAY;
+ORDER BY (timestamp, replica, request_id)
+TTL timestamp + INTERVAL 31 DAY
+SETTINGS non_replicated_deduplication_window = 100;
 ```
 
 The TTL interval is generated from `history-days`, 31 by default and 366 at
 most. Changing `history-days` requires the operator to alter the table TTL and
 restarts the admin role. File retention follows the same setting. `ingested_at`
 supports delay measurements and is not used to extend retention.
+
+A batch is serialized once and its SHA-256 digest becomes
+`insert_deduplication_token`. A retry sends the identical bytes and token, so
+ClickHouse can deduplicate it inside the configured 100-block window. A new
+batch gets a new token. This is not an exactly-once guarantee outside that
+window or across every ClickHouse deployment.
 
 Analytics uses parameterized queries over an allowlist of the existing fields,
 with the current role checks, row limits, and time limits. Viewers never supply
@@ -146,8 +160,11 @@ viewers, new audit fields, or a replacement for the file history.
 ## Consequences
 
 - Current installations see no new process, dependency, or required migration.
-- Large installations can retain full detail while accepting a bounded loss
-  during an outage, with the loss counted rather than hidden.
+- Large installations can retain the same weighted sample for longer while
+  accepting a bounded loss during an outage, with the loss counted rather than
+  hidden. The sample is not represented as every audit record.
 - The admin role has one more background thread and a bounded queue to monitor.
+- Proxies sending every event is not implemented. Rare values can be missing
+  from the weighted source sample, just as they can from the file history.
 - Operators own the schema migration, TLS, credential file, and ClickHouse
   capacity. Analytics can be degraded and incomplete during an outage.
