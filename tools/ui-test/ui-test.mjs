@@ -736,6 +736,31 @@ async function main() {
       await page.waitFor("the webhook to go", `!${line}`);
     });
 
+    await step("a rule is written with the form and read back from the text", async () => {
+      await page.click("Sign out", "button");
+      await signIn(page, "editor", passwords.editor);
+      await page.waitFor("the pages", `!!document.querySelector("nav a")`);
+      await page.js(`location.hash = "#/statistics?last=3600&f=" + encodeURIComponent(JSON.stringify(["path", "starts_with", "/admin"])) + "&f=" + encodeURIComponent(JSON.stringify(["decision", "is", "block"]))`);
+      await page.waitFor("the filters", `document.querySelectorAll(".filters-on .pill").length === 2`);
+      await page.click("Make a rule from these filters", "main button");
+      await page.waitFor("the form with the filter", `document.querySelector("dialog .condition input.wide")?.value === "/admin"`);
+      assert((await page.js(`document.getElementById("notice").innerText`)).includes("Left out: Decision"), "what was left out is not said");
+      await page.fill("#rule-id", "from-the-form");
+      await page.fill("#rule-reason", "FROM_THE_FORM");
+      await page.click("Count matching requests", "dialog button");
+      await page.waitFor("the count", `/About [\\d,.]+ of [\\d,.]+ requests/.test(document.querySelector("dialog").innerText)`);
+      await page.js(`document.querySelector("dialog form").requestSubmit()`);
+      await page.waitFor("the checked draft", `document.querySelector("main").innerText.includes("The policy compiles")`);
+      const text = await page.js(`document.getElementById("policy-text").value`);
+      assert(text.includes('rule "from-the-form" mode="shadow" {') && text.includes('path prefix="/admin"') && text.includes('action "block" status=403 reason="FROM_THE_FORM"'), "the rule is not in the text");
+      const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "from-the-form")`;
+      await page.waitFor("the rule in the list", `!!${line}`);
+      await page.js(`${line}.querySelector("button").click()`);
+      await page.waitFor("the rule in the form", `document.querySelector("dialog .condition input.wide")?.value === "/admin" && document.getElementById("rule-reason").value === "FROM_THE_FORM"`);
+      await page.click("Cancel", "dialog button");
+      await page.click("Discard draft", "main button");
+    });
+
     await step("no console error and no policy violation", async () => {
       const bad = page.messages.filter((message) => !expected(message));
       assert(bad.length === 0, bad.map(describe).join("\n"));

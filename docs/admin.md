@@ -41,6 +41,13 @@ A walk through:
   for
 - **Policy:** the routes, and each rule with the requests that it acted on in
   the last day
+- **Change the policy:** next to the text there is a form for one rule:
+  conditions from a field, a comparison and a value, joined with all, one of
+  and not, and the action. The form writes the rule into the text, reads an
+  existing rule back from it, and counts how many requests of the last 24
+  hours its conditions match, where the history can answer that. On Analytics
+  and Events, **Make a rule from these filters** opens it with the filters
+  as conditions. What gets proposed and approved is always the text
 - **Profile:** opens from your name at the top. Change your own password, see
   where you are signed in and end those sessions. The look and the time zone
   of the times are kept in the browser
