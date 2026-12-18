@@ -1080,6 +1080,10 @@ rule "deny" {
     when { path exact="/deny" }
     action "block" status=403 reason="DENY"
 }
+rule "deny-ok" {
+    when { path exact="/ok/deny" }
+    action "block" status=403 reason="DENY_OK"
+}
 rule "trap" {
     when { path exact="/trap" }
     action "divert" to="trap" strip-credentials=#true reason="DECOY"
@@ -1099,6 +1103,7 @@ route "app" {
         request-header "X-Removed" remove=#true
         request-header "Origin" remove=#true
         host "changed.example"
+        path strip-prefix="/ok" prepend-prefix="/inner"
     }
 }
 "#,
@@ -1142,16 +1147,18 @@ upstream name="trap" address="{}" honeypot=#true
         assert!(!raw.contains("x-removed:"), "{raw}");
         assert!(!raw.contains("origin:"), "{raw}");
         assert!(raw.contains("host: changed.example"), "{raw}");
+        assert!(raw.starts_with("get /inner http/1.1"), "{raw}");
     }
     eventually(|| {
         let audit = fs::read_to_string(root.join("out")).unwrap_or_default();
         audit.contains("\"origin\":\"https://app.example\"")
             && audit.contains("\"host\":\"example.com\"")
+            && audit.contains("\"path\":\"/ok\"")
     });
 
     let blocked = send(
         combined,
-        "GET /deny HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+        "GET /ok/deny HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(status(&blocked), 403, "{blocked}");
     assert!(
@@ -1159,7 +1166,7 @@ upstream name="trap" address="{}" honeypot=#true
             .lock()
             .unwrap()
             .iter()
-            .any(|raw| raw.starts_with("GET /deny"))
+            .any(|raw| raw.starts_with("GET /inner/deny"))
     );
 
     let diverted = send(

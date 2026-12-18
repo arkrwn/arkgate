@@ -298,6 +298,16 @@ fn write_rewrite(rewrite: &Rewrite) -> KdlNode {
     if let Some(host) = &rewrite.host {
         push_child(&mut node, leaf("host", text(host)));
     }
+    if rewrite.strip_prefix.is_some() || rewrite.prepend_prefix.is_some() {
+        let mut child = KdlNode::new("path");
+        if let Some(prefix) = &rewrite.strip_prefix {
+            prop_text(&mut child, "strip-prefix", prefix);
+        }
+        if let Some(prefix) = &rewrite.prepend_prefix {
+            prop_text(&mut child, "prepend-prefix", prefix);
+        }
+        push_child(&mut node, child);
+    }
     node
 }
 
@@ -1041,6 +1051,7 @@ impl Reader<'_> {
         self.entries(node, 0, 0, &[])?;
         let mut request_headers = Vec::new();
         let mut host = None;
+        let (mut strip_prefix, mut prepend_prefix) = (None, None);
         for child in self.children(node)? {
             match child.name().value() {
                 "request-header" => {
@@ -1064,12 +1075,28 @@ impl Reader<'_> {
                     let value = self.single_string(child)?;
                     self.set_once(&mut host, child, value)?;
                 }
+                "path" => {
+                    let entries = self.entries(child, 0, 0, &["strip-prefix", "prepend-prefix"])?;
+                    self.no_children(child)?;
+                    if entries.props.is_empty() {
+                        return self
+                            .at_node(child, "`path` needs `strip-prefix` or `prepend-prefix`");
+                    }
+                    for (key, entry) in &entries.props {
+                        match *key {
+                            "strip-prefix" => strip_prefix = Some(self.string(entry)?),
+                            _ => prepend_prefix = Some(self.string(entry)?),
+                        }
+                    }
+                }
                 _ => return self.unknown(child, "rewrite"),
             }
         }
         Ok(Rewrite {
             request_headers,
             host,
+            strip_prefix,
+            prepend_prefix,
         })
     }
 
