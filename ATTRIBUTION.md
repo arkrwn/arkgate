@@ -55,9 +55,11 @@ everything in the binary in `THIRD-PARTY.txt`, and a list of all components.
 ## Development
 
 [tempfile](https://github.com/Stebalien/tempfile) (MIT or Apache-2.0) serves
-the tests, [libfuzzer-sys](https://github.com/rust-fuzz/libfuzzer) the fuzz
-targets, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) and
-[cargo-about](https://github.com/EmbarkStudios/cargo-about) check and collect
+the tests. [h2](https://github.com/hyperium/h2) (MIT) and
+[tokio-openssl](https://github.com/tokio-rs/tokio-openssl) (MIT or Apache-2.0)
+drive the HTTP/2 wire tests. [libfuzzer-sys](https://github.com/rust-fuzz/libfuzzer)
+serves the fuzz targets, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny)
+and [cargo-about](https://github.com/EmbarkStudios/cargo-about) check and collect
 the licenses. The Compose files start [Valkey](https://github.com/valkey-io/valkey).
 
 Is something missing or wrong? Please
