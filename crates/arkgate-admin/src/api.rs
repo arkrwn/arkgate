@@ -147,6 +147,7 @@ pub struct Api {
     policies: Policies,
     fleet: Fleet,
     pub(crate) history: Arc<History>,
+    clickhouse: Option<crate::clickhouse::Queue>,
     sign_ins: AtomicUsize,
     oidc_sign_ins: AtomicUsize,
 }
@@ -198,6 +199,10 @@ impl Api {
         std::fs::create_dir_all(&config.state)?;
         let history = Arc::new(History::open(&config.state, config.history_days.into())?);
         let journal = Journal::open(&config.state)?;
+        let clickhouse = config
+            .clickhouse
+            .as_ref()
+            .map(|_| crate::clickhouse::Queue::new());
         Ok(Self {
             oidc: config
                 .oidc
@@ -211,6 +216,7 @@ impl Api {
             journal,
             fleet,
             history,
+            clickhouse,
             sign_ins: AtomicUsize::new(0),
             oidc_sign_ins: AtomicUsize::new(0),
         })
@@ -301,6 +307,9 @@ impl Api {
                 view["active"] = json!(active.first());
                 let waiting = self.policies.proposals(0);
                 view["waiting"] = json!(waiting);
+                if let Some(queue) = &self.clickhouse {
+                    view["clickhouse_dropped_total"] = json!(queue.dropped());
+                }
                 Ok(Reply::new(200, view))
             }
             ("GET", ["events"]) => Ok(Reply::new(200, json!({ "events": self.fleet.events() }))),

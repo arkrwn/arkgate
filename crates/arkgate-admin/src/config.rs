@@ -43,6 +43,9 @@ pub struct Config {
     pub tls: Option<Tls>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc: Option<crate::oidc::Settings>,
+    /// Optional weighted audit batches through the ClickHouse HTTP interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clickhouse: Option<crate::clickhouse::Settings>,
     /// How long the analytics keep requests.
     #[serde(default = "month")]
     pub history_days: u16,
@@ -114,7 +117,7 @@ fn kdl_config(text: &str) -> Result<Config> {
         }
         match name {
             "proxy" => proxies.push(Value::Object(fields)),
-            "tls" | "oidc" if !object.contains_key(name) => {
+            "tls" | "oidc" | "clickhouse" if !object.contains_key(name) => {
                 object.insert(name.into(), Value::Object(fields));
             }
             _ if fields.len() == 1 => {
@@ -167,6 +170,12 @@ impl Config {
         {
             *path = base.join(&*path);
         }
+        if let Some(clickhouse) = &mut config.clickhouse {
+            clickhouse.password_file = base.join(&clickhouse.password_file);
+            if let Some(ca) = &mut clickhouse.ca {
+                *ca = base.join(&*ca);
+            }
+        }
         Ok(config)
     }
 
@@ -199,6 +208,9 @@ impl Config {
             if !proxy.is_valid() || !names.insert(&proxy.name) {
                 return Err("invalid or repeated proxy".into());
             }
+        }
+        if let Some(clickhouse) = &config.clickhouse {
+            clickhouse.validate()?;
         }
         Ok(config)
     }
