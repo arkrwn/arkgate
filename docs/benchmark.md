@@ -43,9 +43,9 @@ the workflow does and run `python3 scripts/bench.py <CRS checkout>`.
 
 ## HTTP/2 comparison
 
-The [bounded HTTP/1.1 and HTTP/2 report](benchmark-http2-d10ff7c.md) compares
+The [bounded HTTP/1.1 and HTTP/2 report](benchmark-http2-f2a9e04.md) compares
 identical T0 listeners in an external sandbox. Its
-[raw JSON](benchmark-http2-d10ff7c/) records the negotiated protocol of every
+[raw JSON](benchmark-http2-f2a9e04/) records the negotiated protocol of every
 answer. The short shared-machine run is not a sizing estimate or a claim that
 one protocol is faster in production.
 

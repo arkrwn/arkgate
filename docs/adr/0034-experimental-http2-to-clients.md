@@ -68,7 +68,7 @@ block. New connections are not affected. No code is copied from the PR branch.
 - Operators can expose HTTP/2 only after reviewing the experimental limits and
   the connection closure caused by an incomplete head.
 - HTTPS requests still fall back to HTTP/1.1 when the client does not offer h2.
-- [The bounded benchmark](../benchmark-http2-d10ff7c.md) and its raw
+- [The bounded benchmark](../benchmark-http2-f2a9e04.md) and its raw
   JSON record the environment and limitations. No throughput or latency claim
   is made without that report.
 
