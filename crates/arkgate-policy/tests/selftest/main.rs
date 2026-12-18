@@ -87,6 +87,7 @@ fn policy() -> Policy {
                 action: action(ActionKind::Block, Some(422), None, "ES_FORBIDDEN_KEY"),
             }],
             rate_limits: Vec::new(),
+            cors: None,
             crs: None,
             crs_off: false,
         }],

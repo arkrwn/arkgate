@@ -64,6 +64,7 @@ fn route(id: &str) -> Route {
         body: Some(body()),
         rules: Vec::new(),
         rate_limits: Vec::new(),
+        cors: None,
         crs: None,
         crs_off: false,
     }
@@ -817,4 +818,66 @@ fn crs_default_applies_to_routes_without_their_own_setting() {
     p.crs = Some("crs-report.json".into());
     p.crs_default.as_mut().unwrap().max_bytes = 0;
     assert_problem(&p, "crs-default.max-bytes", "must be positive");
+}
+
+#[test]
+fn cors_round_trips_and_rejects_ambiguous_configuration() {
+    use arkgate_config::{
+        Format,
+        formats::{parse, serialize},
+    };
+    let text = r#"schema-version 1
+route "web" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    cors credentials=#true max-age=600 {
+        origins "https://app.example" "http://[::1]:8080"
+        methods "GET" "POST"
+        headers "Authorization"
+        expose "X-Id"
+    }
+}
+"#;
+    let p = parse(Format::Kdl, text).unwrap();
+    let hash = |policy: &Policy| policy_hash(&compile(policy, &fixtures()).unwrap()).unwrap();
+    for f in [Format::Kdl, Format::Toml, Format::Json] {
+        let other = parse(f, &serialize(f, &p).unwrap()).unwrap();
+        assert_eq!(other, p);
+        assert_eq!(hash(&p), hash(&other));
+    }
+    for origin in [
+        "*",
+        "null",
+        "file://app",
+        "https://A",
+        "https://a:443",
+        "https://a:01",
+        "http://user@a",
+        "http://a/path",
+        "https://a?x",
+        "http://a#x",
+        "https://*.example",
+        "https://a:65536",
+        "http://[bad]",
+    ] {
+        let mut bad = p.clone();
+        bad.routes[0].cors.as_mut().unwrap().origins = vec![origin.into()];
+        assert!(!problems(&bad).is_empty(), "{origin}");
+    }
+    let mut bad = p.clone();
+    bad.routes[0].matcher.methods = vec!["GET".into()];
+    assert_problem(&bad, "", "OPTIONS");
+    for change in ["max-age=86401", "headers", "expose", "methods", "origins"] {
+        let mut bad = p.clone();
+        let c = bad.routes[0].cors.as_mut().unwrap();
+        match change {
+            "headers" => c.headers = vec!["bad name".into()],
+            "expose" => c.expose = vec!["x".repeat(256)],
+            "methods" => c.methods.clear(),
+            "origins" => c.origins = vec!["https://app.example".into(); 33],
+            _ => c.max_age = 86401,
+        }
+        assert!(!problems(&bad).is_empty());
+    }
 }
