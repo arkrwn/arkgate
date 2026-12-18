@@ -2,6 +2,7 @@
 import { DRAFT_KEY, account, action, api, can, look, clearDraft, el, every, forgetDraft, go, me, problem, resting, say, waiting } from "/app.js";
 import { spark } from "/charts.js";
 import { CHOICES, chosen, choice, empty, facts, head, mono, numbers, panel, plural, row, state, table, when } from "/parts.js";
+import { blocks, handedOver, openBuilder, place } from "/builder.js";
 import { ask } from "/query.js";
 import { activity, decisionSeries, eventTable, figures, openEvents } from "/traffic.js";
 
@@ -266,10 +267,42 @@ async function editor() {
       failed(error);
     }
   };
+  // The form for one rule. It works on the text, which stays what is proposed.
+  const rules = el("div");
+  const build = (model, rule, route, start) =>
+    openBuilder({ model, rule, route, start, done: (made, home, replaces) => {
+      area.value = place(area.value, made, home, replaces);
+      area.dispatchEvent(new Event("input"));
+      check.click();
+    } });
+  const listRules = (model) => {
+    const all = [...(model.rules ?? []).map((rule) => [rule, ""]), ...(model.routes ?? []).flatMap((route) => (route.rules ?? []).map((rule) => [rule, route.id]))];
+    // A rule that comes from somewhere else than this text has no place in it.
+    const here = new Set(blocks(draft.text).filter((one) => one.node === "rule").map((one) => one.name));
+    const rows = all.filter(([rule]) => here.has(rule.id)).map(([rule, route]) =>
+      row(mono(rule.id), route ? `Route ${route}` : "Every request", rule.mode === "shadow" ? state("shadow", "Records only") : state("bad", "Acts"), el("button", { type: "button", onclick: () => build(model, rule, route) }, "Change")));
+    rules.replaceChildren(rows.length ? table(["Rule", "Applies to", "Mode", ""], rows, "Rules of this draft") : el("p", { class: "soft" }, "This draft has no rule yet."));
+  };
+  const checked = async () => (await api("POST", "policy/check", { text: draft.text })).model;
   const check = action("Check", run(async () => {
-    const { model } = await api("POST", "policy/check", { text: draft.text });
+    const model = await checked();
+    listRules(model);
     result.replaceChildren(el("p", { class: "hint" }, state("good", `The policy compiles and ${plural(model.tests?.length ?? 0, "test")} passed.`)));
   }));
+  // The form needs the routes and rules of the draft, so the draft has to compile.
+  const fresh = (start) => run(async () => {
+    const model = await checked();
+    result.replaceChildren();
+    listRules(model);
+    build(model, null, "", start);
+  })();
+  const newRule = el("button", { type: "button", class: "main", onclick: () => fresh() }, "New rule");
+  checked().then(listRules, () => rules.replaceChildren(el("p", { class: "soft" }, "The rules appear here when the draft compiles.")));
+  const start = handedOver();
+  if (start) {
+    setTimeout(() => fresh(start.when), 0);
+    if (start.left.length) say(`Left out: ${start.left.join(", ")}. A rule cannot ask for them.`);
+  }
   const propose = action("Propose change", run(async () => {
     if (!draft.summary.trim()) {
       result.replaceChildren(problem(new Error("Say in one line what the change does, so the approver knows what to look for.")));
@@ -301,6 +334,7 @@ async function editor() {
           el("button", { type: "button", class: "plain", onclick: () => (Object.assign(draft, { base: active.sequence, from: active.text, changed: true }), saveDraft(), go("policy/edit")) }, `Continue on version ${active.sequence}`),
         )
       : null,
+    panel("Rules", { note: "Write a rule with a form in place of text. The form changes the text below, and the text is what gets proposed.", tools: newRule }, rules),
     el("div", { class: "editor" }, gutter, area),
     el("div", {}, el("label", { for: "summary" }, "What does this change do?"), summary),
     result,
