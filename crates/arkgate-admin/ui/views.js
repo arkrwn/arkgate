@@ -376,6 +376,11 @@ const ACTIONS = {
   reject: "Rejected a change",
   withdraw: "Withdrew a change",
   publish: "Published the first version",
+  "account-create": "Created an account",
+  "account-roles": "Changed the roles of an account",
+  "account-password": "Set the password of an account",
+  "account-remove": "Removed an account",
+  "account-change-failed": "Gave a wrong password for a change of an account",
   "session-end": "Ended a session",
   "password-change": "Changed the password",
   "password-change-failed": "Gave a wrong password for a change",
@@ -386,6 +391,8 @@ export async function audit() {
   const { entries } = await api("GET", "audit");
   const rows = entries.map((e) => {
     const linked = ["propose", "approve", "reject", "withdraw", "publish-failed"].includes(e.action);
+    const named = e.action.startsWith("account-") && e.target;
+    if (named) return row(when(e.time), e.who, ACTIONS[e.action] ?? e.action, el("span", {}, mono(e.target), e.detail ? `, ${e.detail}` : ""), mono(e.peer ?? "host"));
     return row(when(e.time), e.who, ACTIONS[e.action] ?? e.action, el("span", {}, linked ? el("a", { href: `#/changes/${e.target}` }, `Change ${e.target}`) : null, linked && e.detail ? ", " : "", e.detail ?? ""), mono(e.peer ?? "host"));
   });
   return [head("Audit log", "The latest 200 actions in these pages and the API. The full log is the file audit.jsonl in the state directory."), table(["Time", "Who", "Action", "Subject", "From"], rows, "Audit log")];
@@ -473,6 +480,117 @@ export async function profile() {
         choice("zone", "Times", [["", "Time zone of this browser"], ["utc", "UTC"]], chosen("zone"), keep("zone", () => location.reload())),
       ),
     ),
+  ];
+}
+
+// Settings: accounts. Only an admin gets here.
+
+const ROLES = [
+  ["editor", "Editor", "Proposes changes of the policy"],
+  ["approver", "Approver", "Approves or rejects the changes of somebody else"],
+  ["admin", "Admin", "Manages accounts on this page"],
+];
+
+/**
+ * A form over the page. Every change of an account asks for the password of
+ * the person who makes it. `work` gets the values by the id of their field.
+ */
+function confirmed(title, text, fields, label, work, kind = "main") {
+  const own = el("input", { id: "own-password", type: "password", autocomplete: "current-password", required: true, maxlength: 256 });
+  const result = el("div", { role: "alert" });
+  const close = () => (box.close(), box.remove());
+  const form = el(
+    "form",
+    {
+      class: "narrow-form",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        const send = form.querySelector("button");
+        send.disabled = true;
+        result.replaceChildren();
+        const values = { password: own.value };
+        for (const input of form.querySelectorAll("[data-value]")) values[input.dataset.value] = input.value;
+        values.roles = [...form.querySelectorAll("[data-role]")].filter((one) => one.checked).map((one) => one.dataset.role);
+        try {
+          await work(values);
+          close();
+        } catch (error) {
+          if (error.status === 401) return close();
+          result.replaceChildren(problem(error));
+          send.disabled = false;
+        }
+      },
+    },
+    el("h2", { id: "confirm-title" }, title),
+    // Password managers look for the name that the password belongs to.
+    el("input", { type: "text", autocomplete: "username", value: me(), hidden: true, readonly: true }),
+    text && el("p", { class: "soft" }, text),
+    fields,
+    el("div", { class: "field" }, el("label", { for: "own-password" }, "Your password"), own, el("p", { class: "soft" }, "A change of an account takes your password, so that a session alone is not enough for it.")),
+    result,
+    el("div", { class: "row" }, el("button", { class: kind }, label), el("button", { type: "button", onclick: close }, "Cancel")),
+  );
+  const box = el("dialog", { class: "confirm", "aria-labelledby": "confirm-title" }, form);
+  box.addEventListener("cancel", () => box.remove());
+  document.body.append(box);
+  box.showModal();
+}
+
+const roleBoxes = (held = []) =>
+  el(
+    "fieldset",
+    { class: "checks" },
+    el("legend", {}, "Roles"),
+    ROLES.map(([role, label, text]) => {
+      const box = el("input", { type: "checkbox", id: `role-${role}`, "data-role": role, checked: held.includes(role) });
+      return el("label", { for: `role-${role}` }, box, el("span", {}, label, el("small", {}, text)));
+    }),
+    el("p", { class: "soft" }, "Every account can read. Without a role it does nothing else."),
+  );
+const newPassword = (label) => {
+  const input = el("input", { id: "set-password", "data-value": "new_password", type: "password", autocomplete: "new-password", required: true, minlength: 12, maxlength: 256 });
+  return el("div", { class: "field" }, el("label", { for: "set-password" }, label), input, el("p", { class: "soft" }, "At least 12 characters. Give it to the person on a safe way. They change it in their profile."));
+};
+
+export async function settings() {
+  const body = el("div");
+  const list = async () => {
+    const { accounts } = await api("GET", "accounts");
+    const change = (name, action, text) => async (values) => {
+      const { password, roles, new_password } = values;
+      const fields = { roles: { roles }, password: { new_password }, remove: {} }[action];
+      await api("POST", `accounts/${name}/${action}`, { password, ...fields });
+      say(text);
+      await list();
+    };
+    const rows = accounts.map((a) => {
+      const self = a.name === me();
+      const tools = self
+        ? el("span", { class: "soft" }, "Your account")
+        : el(
+            "div",
+            { class: "row tight" },
+            el("button", { type: "button", onclick: () => confirmed(`Roles of ${a.name}`, "New roles end the sessions of the account.", roleBoxes(a.roles), "Change roles", change(a.name, "roles", `The roles of ${a.name} are changed.`)) }, "Roles"),
+            el("button", { type: "button", onclick: () => confirmed(`Password of ${a.name}`, "A new password ends the sessions of the account.", newPassword("New password"), "Set password", change(a.name, "password", `The password of ${a.name} is set.`)) }, "Password"),
+            el("button", { type: "button", onclick: () => confirmed(`Remove ${a.name}`, "The account cannot sign in any more, and its sessions end. Its entries in the audit log stay.", null, "Remove account", change(a.name, "remove", `The account ${a.name} is removed.`), "danger") }, "Remove"),
+          );
+      return row(mono(a.name), a.roles.length ? a.roles.join(", ") : "viewer", when(a.changed), tools);
+    });
+    body.replaceChildren(table(["Name", "Roles", "Changed", ""], rows, "Accounts"));
+  };
+  await list();
+  const create = () => {
+    const name = el("input", { id: "new-name", "data-value": "name", required: true, maxlength: 64, pattern: "[a-z0-9._\\-]+", autocapitalize: "none", autocomplete: "off", spellcheck: "false" });
+    const fields = [el("div", { class: "field" }, el("label", { for: "new-name" }, "Name"), name, el("p", { class: "soft" }, "Small letters, digits, dot, dash and underscore.")), newPassword("First password"), roleBoxes()];
+    confirmed("New account", null, fields, "Create account", async ({ password, name, roles, new_password }) => {
+      await api("POST", "accounts", { password, name, roles, new_password });
+      say(`The account ${name} is created.`);
+      await list();
+    });
+  };
+  return [
+    head("Settings", "Accounts of the web UI and the API.", el("button", { type: "button", class: "main", onclick: create }, "New account")),
+    panel("Accounts", { note: "Nobody changes their own account here, so one admin always stays. The first admin comes from the host, with the arkgate account command." }, body),
   ];
 }
 
