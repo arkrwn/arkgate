@@ -227,9 +227,7 @@ impl Api {
     }
 
     pub(crate) fn clickhouse_queue(&self) -> Option<crate::clickhouse::Queue> {
-        self.clickhouse
-            .as_ref()
-            .map(|(_, queue)| queue.clone())
+        self.clickhouse.as_ref().map(|(_, queue)| queue.clone())
     }
 
     /// The number of the active version.
