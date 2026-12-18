@@ -3,7 +3,7 @@ import { DRAFT_KEY, account, action, api, can, look, clearDraft, el, every, forg
 import { spark } from "/charts.js";
 import { CHOICES, chosen, choice, empty, facts, head, mono, numbers, panel, plural, row, state, table, when } from "/parts.js";
 import { blocks, handedOver, openBuilder, place } from "/builder.js";
-import { ask } from "/query.js";
+import { ask, filterText, keptForAlert } from "/query.js";
 import { activity, decisionSeries, eventTable, figures, openEvents } from "/traffic.js";
 
 export { events, statistics } from "/traffic.js";
@@ -549,7 +549,7 @@ function confirmed(title, text, fields, label, work, kind = "main") {
         send.disabled = true;
         result.replaceChildren();
         const values = { password: own.value };
-        for (const input of form.querySelectorAll("[data-value]")) values[input.dataset.value] = input.value;
+        for (const input of form.querySelectorAll("[data-value]")) values[input.dataset.value] = input.type === "number" ? Number(input.value) : input.value;
         values.roles = [...form.querySelectorAll("[data-role]")].filter((one) => one.checked).map((one) => one.dataset.role);
         values.events = [...form.querySelectorAll("[data-event]")].filter((one) => one.checked).map((one) => one.dataset.event);
         values.enabled = form.querySelector("[data-enabled]")?.checked;
@@ -568,7 +568,7 @@ function confirmed(title, text, fields, label, work, kind = "main") {
     el("input", { type: "text", autocomplete: "username", value: me(), hidden: true, readonly: true }),
     text && el("p", { class: "soft" }, text),
     fields,
-    el("div", { class: "field" }, el("label", { for: "own-password" }, "Your password"), own, el("p", { class: "soft" }, "A change of an account takes your password, so that a session alone is not enough for it.")),
+    el("div", { class: "field" }, el("label", { for: "own-password" }, "Your password"), own, el("p", { class: "soft" }, "A change here takes your password, so that a session alone is not enough for it.")),
     result,
     el("div", { class: "row" }, el("button", { class: kind }, label), el("button", { type: "button", onclick: close }, "Cancel")),
   );
@@ -631,16 +631,18 @@ export async function settings() {
     });
   };
   return [
-    head("Settings", "Accounts of the web UI and the API, and the webhooks that tell other systems what happens."),
+    head("Settings", "Accounts of the web UI and the API, the webhooks that tell other systems what happens, and the alerts on traffic."),
     panel("Accounts", { note: "Nobody changes their own account here, so one admin always stays. The first admin comes from the host, with the arkgate account command.", tools: el("button", { type: "button", class: "main", onclick: create }, "New account") }, body),
     await webhooks(),
+    await alerts(),
   ];
 }
 
 const KINDS = [
   ["change", "Changes", "A change is proposed, approved, rejected or withdrawn, and a version is active on every proxy"],
   ["proxy", "Proxies", "A proxy does not answer, answers again, or refused a new policy"],
-  ["account", "Accounts", "An account or a webhook changes, and wrong passwords repeat"],
+  ["account", "Accounts", "An account, a webhook or an alert changes, and wrong passwords repeat"],
+  ["alert", "Alerts", "The requests that an alert counts reach its limit, and fall under it again"],
 ];
 
 /** Shows a secret once. Nothing gives it out a second time. */
@@ -748,6 +750,62 @@ async function webhooks() {
       once(secret);
     });
   return panel("Webhooks", { note: "Each message is signed with the secret of its webhook. A message that fails is sent again for a day.", tools: el("button", { type: "button", class: "main", onclick: create }, "New webhook") }, body);
+}
+
+/** Alerts count the requests that match filters and tell the webhooks. */
+async function alerts() {
+  const body = el("div");
+  const watched = (filters) => (filters.length ? el("ul", { class: "watches" }, filters.map((f) => el("li", {}, filterText(f)))) : "All requests");
+  const fields = (alert, filters) => {
+    const number = (id, value, label, hint, more) => {
+      const input = el("input", { id, "data-value": id.slice(6), type: "number", inputmode: "numeric", required: true, min: 1, step: 1, value, ...more });
+      return el("div", { class: "field" }, el("label", { for: id }, label), input, el("p", { class: "soft" }, hint));
+    };
+    const name = el("input", { id: "alert-name", "data-value": "name", required: true, maxlength: 64, value: alert?.name ?? "", autocomplete: "off" });
+    const on = alert && el("label", { class: "checks one", for: "alert-on" }, el("input", { type: "checkbox", id: "alert-on", "data-enabled": true, checked: alert.enabled }), el("span", {}, "On", el("small", {}, "An alert that is off counts nothing and tells nothing.")));
+    return [
+      el("div", { class: "field" }, el("label", { for: "alert-name" }, "Name"), name),
+      el("div", { class: "field" }, el("span", { class: "label" }, "Counts"), watched(filters), !alert && el("p", { class: "soft" }, "To count other requests, set filters in Analytics and choose Alert on these filters.")),
+      el("div", { class: "pair" }, number("alert-limit", alert?.limit ?? 100, "Requests", "The alert starts at this many."), number("alert-minutes", alert?.minutes ?? 5, "In minutes", "1 to 60.", { max: 60 })),
+      on,
+    ];
+  };
+  const list = async () => {
+    const { alerts: all, webhooks: hooks } = await api("GET", "webhooks");
+    if (!all.length) return body.replaceChildren(empty("No alert yet.", " An alert tells the webhooks when many requests match, for example blocked requests on one path."));
+    const send = (alert, action, text) => async ({ password, name, limit, minutes, enabled }) => {
+      await api("POST", `alerts/${alert.id}/${action}`, { password, ...(action === "change" ? { name, limit, minutes, enabled } : {}) });
+      say(text);
+      await list();
+    };
+    const now = (alert) => {
+      if (!alert.enabled) return state("", "Off");
+      if (alert.count == null) return el("span", { class: "soft" }, "Not counted yet");
+      return state(alert.firing ? "bad" : "good", `${alert.firing ? "Over the limit" : "Under the limit"}, ${numbers.format(alert.count)}`);
+    };
+    const rows = all.map((alert) => {
+      const tools = el(
+        "div",
+        { class: "row tight" },
+        el("button", { type: "button", onclick: () => confirmed(`Change ${alert.name}`, null, fields(alert, alert.filters), "Change alert", send(alert, "change", `The alert ${alert.name} is changed.`)) }, "Change"),
+        el("button", { type: "button", onclick: () => confirmed(`Remove ${alert.name}`, "It tells nothing any more.", null, "Remove alert", send(alert, "remove", `The alert ${alert.name} is removed.`), "danger") }, "Remove"),
+      );
+      return row(alert.name, watched(alert.filters), `${numbers.format(alert.limit)} in ${plural(alert.minutes, "minute")}`, now(alert), tools);
+    });
+    const deaf = !hooks.some((hook) => hook.enabled && hook.events.includes("alert"));
+    body.replaceChildren(table(["Name", "Counts", "Limit", "Now", ""], rows, "Alerts"), deaf && el("p", { class: "soft after-table" }, "No webhook tells about alerts yet. Turn on Alerts in a webhook above."));
+  };
+  await list();
+  const create = (filters) =>
+    confirmed("New alert", null, fields(null, filters), "Create alert", async ({ password, name, limit, minutes }) => {
+      await api("POST", "alerts", { password, name, filters, limit, minutes });
+      say(`The alert ${name} is created.`);
+      await list();
+    });
+  const kept = keptForAlert();
+  // After the page is drawn, so that the dialog lies over it.
+  if (kept) setTimeout(() => create(kept));
+  return panel("Alerts", { note: "The requests of the last minutes are counted twice a minute. A message goes out when the count reaches the limit, and one when it is under it again.", tools: el("button", { type: "button", class: "main", onclick: () => create([]) }, "New alert") }, body);
 }
 
 // Policy text and differences.

@@ -743,6 +743,23 @@ async function main() {
       await page.waitFor("the webhook to go", `!${line}`);
     });
 
+    await step("an admin makes an alert from the filters of Analytics", async () => {
+      await page.js(`location.hash = "#/statistics?last=3600&f=" + encodeURIComponent(JSON.stringify(["decision", "is", "block"]))`);
+      await page.waitFor("the filter", `document.querySelector(".pill")?.innerText.includes("Blocked")`);
+      await page.click("Alert on these filters", "main button");
+      await page.waitFor("the new alert", `location.hash === "#/settings" && document.querySelector("dialog #alert-name")`);
+      assert((await page.js(`document.querySelector("dialog .watches").innerText`)).includes("Decision is Blocked"), "the filters are not taken over");
+      for (const [selector, value] of Object.entries({ "#alert-name": "blocked", "#alert-limit": "3", "#alert-minutes": "10", "#own-password": passwords.root })) await page.fill(selector, value);
+      await page.js(`document.querySelector("dialog form").requestSubmit()`);
+      const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "blocked")`;
+      await page.waitFor("the alert", `${line}?.children[2].innerText === "3 in 10 minutes" && ${line}.children[1].innerText.includes("Decision is Blocked")`);
+      assert((await page.js(`document.querySelector("main").innerText`)).includes("No webhook tells about alerts yet"), "nothing says that no webhook listens");
+      await page.js(`${line}.querySelectorAll("button")[1].click()`);
+      await page.fill("#own-password", passwords.root);
+      await page.js(`document.querySelector("dialog form").requestSubmit()`);
+      await page.waitFor("the alert to go", `!${line}`);
+    });
+
     await step("a rule is written with the form and read back from the text", async () => {
       await page.click("Sign out", "button");
       await signIn(page, "editor", passwords.editor);
