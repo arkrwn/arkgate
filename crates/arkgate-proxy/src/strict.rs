@@ -86,6 +86,17 @@ fn connection(req: &RequestHeader) -> Option<()> {
     Some(())
 }
 
+fn h2_path(raw: &[u8]) -> Option<()> {
+    (raw.starts_with(b"/") || raw == b"*").then_some(())
+}
+
+pub fn request_host(req: &RequestHeader) -> Option<&str> {
+    match req.headers.get("host") {
+        Some(host) => host.to_str().ok(),
+        None => req.uri.authority().map(Authority::as_str),
+    }
+}
+
 pub fn validate(req: &RequestHeader, raw: &[u8]) -> Option<Target> {
     connection(req)?;
     if req.version != Version::HTTP_2 {
@@ -93,8 +104,28 @@ pub fn validate(req: &RequestHeader, raw: &[u8]) -> Option<Target> {
         if req.uri.authority().is_some() || req.uri.scheme().is_some() {
             return None;
         }
-    } else if req.headers.contains_key("transfer-encoding") {
-        return None;
+    } else {
+        h2_path(req.raw_path())?;
+        if (req.uri.authority().is_some()
+            && !matches!(req.uri.scheme_str(), Some("http" | "https")))
+            || [
+                "connection",
+                "http2-settings",
+                "keep-alive",
+                "proxy-connection",
+                "transfer-encoding",
+                "upgrade",
+            ]
+            .into_iter()
+            .any(|name| req.headers.contains_key(name))
+            || req
+                .headers
+                .get_all("te")
+                .iter()
+                .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"trailers"))
+        {
+            return None;
+        }
     }
     for name in [
         "host",
@@ -111,10 +142,7 @@ pub fn validate(req: &RequestHeader, raw: &[u8]) -> Option<Target> {
         return None;
     }
     let authority = req.uri.authority().map(Authority::as_str);
-    let host = match req.headers.get("host") {
-        Some(h) => h.to_str().ok()?,
-        None => authority?,
-    };
+    let host = request_host(req)?;
     if host.contains('@') || authority.is_some_and(|a| !a.eq_ignore_ascii_case(host)) {
         return None;
     }
@@ -132,6 +160,83 @@ pub fn validate(req: &RequestHeader, raw: &[u8]) -> Option<Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn h2(uri: &str) -> RequestHeader {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.set_version(Version::HTTP_2);
+        req.set_uri(uri.parse().unwrap());
+        req
+    }
+
+    #[test]
+    fn h2_rejects_an_invalid_scheme_when_present() {
+        let mut host_only = h2("/valid");
+        host_only.insert_header("host", "example.com").unwrap();
+        assert!(validate(&host_only, b"").is_some());
+        assert!(validate(&h2("https://example.com/valid"), b"").is_some());
+        assert!(validate(&h2("http://example.com/valid"), b"").is_some());
+        assert!(validate(&h2("ftp://example.com/valid"), b"").is_none());
+        assert!(validate(&h2("//example.com/valid"), b"").is_none());
+    }
+
+    #[test]
+    fn h2_path_is_origin_or_asterisk_form() {
+        for valid in [b"/".as_slice(), b"/valid?x=1", b"*"] {
+            assert!(h2_path(valid).is_some(), "{:?}", valid);
+        }
+        for invalid in [
+            b"".as_slice(),
+            b"example.com",
+            b"http://example.com/",
+            b"relative",
+        ] {
+            assert!(h2_path(invalid).is_none(), "{:?}", invalid);
+        }
+    }
+
+    #[test]
+    fn h2_rejects_connection_specific_fields() {
+        for name in [
+            "connection",
+            "http2-settings",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+        ] {
+            let mut req = h2("https://example.com/valid");
+            req.insert_header(name, "value").unwrap();
+            assert!(validate(&req, b"").is_none(), "{name}");
+        }
+        for (value, accepted) in [
+            ("trailers", true),
+            ("gzip", false),
+            ("trailers, gzip", false),
+        ] {
+            let mut req = h2("https://example.com/valid");
+            req.insert_header("te", value).unwrap();
+            assert_eq!(validate(&req, b"").is_some(), accepted, "{value}");
+        }
+    }
+
+    #[test]
+    fn h2_authority_is_present_and_unambiguous() {
+        assert!(validate(&h2("https://example.com/valid"), b"").is_some());
+
+        let mut host_only = h2("/valid");
+        assert!(validate(&host_only, b"").is_none());
+        host_only.insert_header("host", "example.com").unwrap();
+        assert!(validate(&host_only, b"").is_some());
+
+        let mut mismatch = h2("https://example.com/valid");
+        mismatch.insert_header("host", "other.example").unwrap();
+        assert!(validate(&mismatch, b"").is_none());
+        mismatch.insert_header("host", "EXAMPLE.COM").unwrap();
+        assert!(validate(&mismatch, b"").is_some());
+        mismatch.append_header("host", "example.com").unwrap();
+        assert!(validate(&mismatch, b"").is_none());
+    }
+
     #[test]
     fn wire_framing_precedes_header_cleanup() {
         for field in [
