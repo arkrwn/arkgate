@@ -29,6 +29,7 @@ jobs:
       - name: Drive the web UI in headless Chrome
         run: |
           node --version
+          node tools/ui-test/builder-test.mjs
           node tools/ui-test/ui-test.mjs
       - name: Keep the screenshot and the console messages
         if: failure()

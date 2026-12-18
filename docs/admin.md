@@ -41,6 +41,19 @@ A walk through:
   for
 - **Policy:** the routes, and each rule with the requests that it acted on in
   the last day
+- **Change the policy:** next to the text there is a form for one rule:
+  conditions from a field, a comparison and a value, joined with all, one of
+  and not, and the action. The form writes the rule into the text, reads an
+  existing rule back from it, and counts how many requests of the last 24
+  hours its conditions match, where the history can answer that. On Analytics
+  and Events, **Make a rule from these filters** opens it with the filters
+  as conditions. What gets proposed and approved is always the text
+- **Profile:** opens from your name at the top. Change your own password, see
+  where you are signed in and end those sessions. The look and the time zone
+  of the times are kept in the browser
+
+A new password needs the current one. It ends the sessions of the account in
+other browsers. An account of a sign-in provider has no password here.
 
 ### Period, filters and refresh
 
@@ -151,6 +164,8 @@ Paths are relative to the file. JSON and TOML work as well. Start it with
 | `public-key "trust/signing.pub"` | A copy of the public key for proxies that cannot read `state`. Not allowed inside `store` |
 | `snapshot-token "token"` | File with a token of 32 to 256 visible characters. Lets proxies on other hosts fetch snapshots |
 | `history-days 31` | Days that requests stay in the history, 1 to 366 |
+| `webhook-private #true` | Lets webhooks go to private addresses, for a receiver in the same network |
+| `webhook-ca "trust/hooks.pem"` | Extra certificate authorities for the receivers of webhooks |
 | `any-address #true` | Allows `0.0.0.0` or `[::]`, for a container whose port is published on a private address |
 | `name "waf.example.com"` | An extra name or address in the self-signed certificate. Can be repeated |
 | `tls cert="..." key="..."` | Your own certificate chain and key in PEM form |
@@ -217,8 +232,8 @@ certificate. A new certificate needs a restart.
 
 ## Accounts
 
-Accounts are managed on the host. The password is one line on standard
-input with at least 12 characters.
+The first accounts are made on the host. The password is one line on
+standard input with at least 12 characters.
 
 ```bash
 arkgate account admin.kdl set ada --role editor < password-file
@@ -235,6 +250,18 @@ sessions.
 | `viewer` | Read everything in the UI |
 | `editor` | Also check a policy and propose a change |
 | `approver` | Also approve or reject a change of somebody else |
+| `admin` | Manage accounts on the Settings page. It neither proposes nor approves |
+
+An account with the role `admin` creates accounts, changes roles, sets a
+password and removes accounts on the **Settings** page. Each of these asks
+for the password of the admin, so a session that somebody else got hold of
+cannot do it. Nobody changes their own account there, and the audit log
+records every change. Give the role to nobody to keep accounts on the host
+only. [ADR 0035](adr/0035-accounts-in-the-web-ui.md) has the reasons.
+
+```bash
+arkgate account admin.kdl set root --role admin < password-file
+```
 
 A local session ends after 30 minutes without use and after 12 hours in any case.
 After five wrong passwords for a name from one address there is a pause
@@ -284,7 +311,8 @@ for revocation, key rotation and account separation.
 Open **API** to choose an operation, inspect its JSON examples and errors,
 or download the description. **Send request** uses your current session
 and roles. Changes take effect just as they do on the other pages. For
-sign-in, sign-out and access tokens use their dedicated controls.
+sign-in, sign-out, access tokens and every operation that takes a
+password, use their own pages. The API page never asks for a password.
 
 Get the OpenAPI 3.1 description at `GET /api/v1/openapi.json` with a
 session or a read token. It describes the JSON endpoints, examples and
@@ -313,6 +341,72 @@ writes require the same origin and CSRF header. Each account can have 16
 active tokens. The list includes the last use since startup in Unix seconds
 (`used`, null if unused). The journal records creation and revocation, plus
 one use per hour and one scope denial per minute at most for each token.
+
+## Webhooks
+
+A webhook sends a message to another system when something happens: a
+chat, a SIEM, an on-call service. An account with the role `admin` creates
+one on the **Settings** page with a name, an address that starts with
+`https://`, and the kinds of events.
+
+| Kind | Events |
+| --- | --- |
+| Changes | `change.proposed`, `change.approved`, `change.rejected`, `change.withdrawn`, `change.published`, `change.publish_failed`, and `change.active` when every proxy runs a version |
+| Proxies | `proxy.unreachable` after 30 seconds without an answer, `proxy.back`, `proxy.policy_refused` |
+| Accounts | `account.created`, `account.roles_changed`, `account.password_set`, `account.password_changed`, `account.removed`, `account.sign_in_failing`, and `webhook.created`, `webhook.changed`, `webhook.secret_replaced`, `webhook.removed`, `alert.created`, `alert.changed`, `alert.removed` |
+| Alerts | `alert.fired` and `alert.ended`, see [Alerts](#alerts) |
+
+A message is a `POST` with a JSON body. More fields can come later.
+
+```json
+{"id":"5f0c1d...","time":1797580800,"event":"change.proposed","kind":"change","webhook":"chat","who":"ada","target":"7","detail":"Block the old API"}
+```
+
+The secret is shown once, when the webhook is created. The receiver checks
+each message with it:
+
+1. Read `Arkgate-Signature: t=<seconds>,v1=<hex>`
+2. Compute HMAC-SHA-256 with the secret over `<Arkgate-Id>.<seconds>.<body>`
+   and compare it with `v1` in constant time
+3. Refuse a message whose time is more than five minutes away, and one
+   whose id came before
+
+```bash
+printf '%s.%s.%s' "$ID" "$T" "$BODY" | openssl dgst -sha256 -hmac "$SECRET"
+```
+
+Answer with a status from 200 to 299 within 5 seconds. Anything else is
+sent again with growing pauses for a day, so a message can arrive twice. A
+redirect is not followed. The page shows the last attempts with their
+answers, and **Test** sends a message of the event `webhook.test`.
+
+A receiver with a private address is refused unless the process file has
+`webhook-private #true`. The reasons are in
+[ADR 0036](adr/0036-webhooks.md).
+
+## Alerts
+
+An alert counts requests and tells the webhooks when there are many. An
+admin makes one in **Analytics**: set the filters that show the traffic,
+for example blocked requests on `/login`, and choose **Alert on these
+filters**. **New alert** on the Settings page makes one that counts all
+requests.
+
+An alert has a limit and a period of 1 to 60 minutes. Twice a minute the
+admin role counts the requests of the period that match. When the count
+reaches the limit, webhooks of the kind Alerts get `alert.fired`. When it
+is under the limit again, they get `alert.ended`. Nothing is sent in
+between.
+
+```json
+{"id":"9b2e4a...","time":1797580800,"event":"alert.fired","kind":"alert","webhook":"chat","target":"blocked logins","detail":"130 requests in 5 minutes. That reached the limit of 100.","count":130,"limit":100,"minutes":5}
+```
+
+The count is the one that Analytics shows, so under load it is an estimate
+from a sample, and it follows the traffic by about half a minute. Requests
+that pass while the admin role does not run are not counted. At most 16
+alerts exist. The reasons are in
+[ADR 0038](adr/0038-alerts-on-request-counts.md).
 
 ## Audit log
 
