@@ -8,7 +8,7 @@ use std::{
     fs,
     net::IpAddr,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -37,10 +37,18 @@ struct Token {
     hash: String,
     grant: Grant,
     #[serde(skip)]
-    window: Option<(Instant, u32)>,
+    usage: Arc<Mutex<Usage>>,
 }
 
-impl Token {
+#[derive(Default)]
+struct Usage {
+    window: Option<(Instant, u32)>,
+    used: Option<u64>,
+    logged: Option<Instant>,
+    denied: Option<Instant>,
+}
+
+impl Usage {
     fn admit(&mut self, at: Instant) -> bool {
         let (start, count) = self.window.get_or_insert((at, 0));
         if at.duration_since(*start) >= Duration::from_secs(60) {
@@ -58,6 +66,7 @@ impl Token {
 pub(super) struct Tokens {
     path: PathBuf,
     entries: Mutex<Vec<Token>>,
+    writer: Mutex<()>,
 }
 
 fn digest(secret: &str) -> String {
@@ -83,6 +92,7 @@ impl Tokens {
         Ok(Self {
             path,
             entries: Mutex::new(entries),
+            writer: Mutex::new(()),
         })
     }
     fn lock(&self) -> std::result::Result<std::sync::MutexGuard<'_, Vec<Token>>, Reply> {
@@ -102,12 +112,20 @@ impl Api {
     ) -> std::result::Result<Caller<'static>, Reply> {
         let invalid = || Reply::error(401, "Invalid or expired access token.");
         let hash = digest(bearer(header).ok_or_else(invalid)?);
-        let mut list = self.tokens.lock()?;
-        let item = list
-            .iter_mut()
+        let item = self
+            .tokens
+            .lock()?
+            .iter()
             .find(|t| t.hash == hash && t.grant.expires > now())
+            .cloned()
             .ok_or_else(invalid)?;
-        if !item.admit(Instant::now()) {
+        // Only other requests using this token can wait for its journal sync.
+        let mut usage = item
+            .usage
+            .lock()
+            .map_err(|_| failed("token usage unavailable"))?;
+        let at = Instant::now();
+        if !usage.admit(at) {
             return Err(Reply::error(429, "Access token rate limit reached."));
         }
         let account = self
@@ -129,23 +147,21 @@ impl Api {
             ("POST", ["proposals"]) => item.grant.scope == Scope::Write,
             _ => false,
         };
-        let action = if permitted {
-            "token-use"
+        let (last, interval, action, detail) = if permitted {
+            (&mut usage.logged, 3600, "token-use", path[0])
         } else {
-            "token-denied"
+            (&mut usage.denied, 60, "token-denied", "scope")
         };
-        self.journal
-            .write(
-                &item.owner,
-                Some(peer),
-                action,
-                &item.id,
-                if permitted { path[0] } else { "scope" },
-            )
-            .map_err(failed)?;
+        if last.is_none_or(|then| at.duration_since(then).as_secs() >= interval) {
+            self.journal
+                .write(&item.owner, Some(peer), action, &item.id, detail)
+                .map_err(failed)?;
+            *last = Some(at);
+        }
         if !permitted {
             return Err(Reply::error(403, "Outside the access token scope."));
         }
+        usage.used = Some(now());
         Ok(Caller {
             name: account.name,
             roles: account.roles,
@@ -165,22 +181,47 @@ impl Api {
         let Some(credential) = &caller.credential else {
             return Err(Reply::error(403, "Access tokens require a local account."));
         };
-        let mut list = self.tokens.lock()?;
         let mine = |t: &Token| t.owner == caller.name && &t.credential == credential;
         let time = now();
-        let mut next = list.clone();
-        next.retain(|t| t.grant.expires > time);
+        if req.method == "GET" {
+            let entries = self.tokens.lock()?.clone();
+            let mut tokens = Vec::new();
+            for t in entries.iter().filter(|t| mine(t) && t.grant.expires > time) {
+                let used = t
+                    .usage
+                    .lock()
+                    .map_err(|_| failed("token usage unavailable"))?
+                    .used;
+                tokens.push(
+                    json!({"id":t.id, "name":t.grant.name, "scope":t.grant.scope,
+                    "expires":t.grant.expires, "used":used}),
+                );
+            }
+            return Ok(Reply::new(200, json!({"tokens":tokens})));
+        }
+        // Serialize durable updates without holding the lookup lock during I/O.
+        let _writer = self
+            .tokens
+            .writer
+            .lock()
+            .map_err(|_| failed("token writer unavailable"))?;
+        let accounts = self.accounts.list().map_err(failed)?;
+        let current = |owner: &str, key: &str| {
+            accounts
+                .iter()
+                .any(|a| a.name == owner && a.credential == key)
+        };
+        if !current(&caller.name, credential) {
+            return Err(Reply::error(401, "Sign in again."));
+        }
+        let mut next = self.tokens.lock()?.clone();
+        next.retain(|t| t.grant.expires > time && current(&t.owner, &t.credential));
         let log = |action, id: &str| {
             self.journal
                 .write(&caller.name, Some(caller.peer), action, id, "")
                 .map_err(failed)
         };
-        let reply = if req.method == "GET" {
-            let tokens: Vec<_> = next.iter().filter(|t| mine(t)).map(|t| {
-                json!({"id":t.id, "name":t.grant.name, "scope":t.grant.scope, "expires":t.grant.expires})
-            }).collect();
-            return Ok(Reply::new(200, json!({"tokens":tokens})));
-        } else if let Some(id) = id {
+        let reply = if let Some(id) = id {
             let at = next
                 .iter()
                 .position(|t| mine(t) && t.id == id)
@@ -214,7 +255,7 @@ impl Api {
                 credential: credential.clone(),
                 hash: digest(&key),
                 grant,
-                window: None,
+                usage: Default::default(),
             });
             reply
         };
@@ -224,7 +265,7 @@ impl Api {
             0o600,
         )
         .map_err(failed)?;
-        *list = next;
+        *self.tokens.lock()? = next;
         Ok(reply)
     }
 }
@@ -239,11 +280,7 @@ pub fn fuzz(data: &[u8]) {
 
 #[test]
 fn limit_resets_after_one_minute() {
-    let mut t: Token = serde_json::from_value(json!({
-        "id":"a", "hash":"", "owner":"a", "credential":"",
-        "grant":{"name":"report", "expires":1}
-    }))
-    .unwrap();
+    let mut t = Usage::default();
     let at = Instant::now();
     for _ in 0..60 {
         assert!(t.admit(at));
