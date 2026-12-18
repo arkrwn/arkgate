@@ -735,6 +735,12 @@ async function main() {
       assert((await page.js(`[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "root").querySelectorAll("button").length`)) === 0, "an admin can change their own account");
     });
 
+    await step("the settings show the process file without a secret", async () => {
+      const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "history-days")`;
+      await page.waitFor("the settings of the process", `${line}?.children[1].innerText === "31"`);
+      assert(!(await page.js(`document.querySelector("main").textContent`)).includes(passwords.root));
+    });
+
     await step("an admin creates, tests and removes a webhook", async () => {
       const confirm = async (values) => {
         for (const [selector, value] of Object.entries({ ...values, "#own-password": passwords.root })) await page.fill(selector, value);
