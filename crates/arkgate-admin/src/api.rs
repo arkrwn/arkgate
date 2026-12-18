@@ -328,6 +328,7 @@ impl Api {
             journal,
             fleet,
             history,
+            process: process(config),
             clickhouse,
             hooks: Arc::new(crate::hooks::Hooks::open(
                 &config.state,
