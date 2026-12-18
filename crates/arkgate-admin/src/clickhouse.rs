@@ -44,7 +44,7 @@ impl Settings {
             .filter(|host| !host.is_empty())
             .ok_or("clickhouse URL needs a host")?;
         let loopback = host.eq_ignore_ascii_case("localhost")
-            || host
+            || literal(host)
                 .parse::<IpAddr>()
                 .is_ok_and(|address| address.is_loopback());
         match uri.scheme_str() {
@@ -75,6 +75,14 @@ impl Settings {
         }
         Ok(value.to_owned())
     }
+}
+
+/// The host of a URL without the brackets of an IPv6 address.
+fn literal(host: &str) -> &str {
+    let inner = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'));
+    inner.unwrap_or(host)
 }
 
 #[derive(Default)]
@@ -225,7 +233,14 @@ pub struct Writer {
 
 impl Writer {
     pub fn new(settings: Settings, queue: Queue) -> Result<Self> {
-        settings.validate()?;
+        // Both files are read again for each batch, so that a new secret
+        // needs no restart. Reading them here finds a wrong path at start.
+        settings.password()?;
+        if let Some(ca) = &settings.ca
+            && X509::stack_from_pem(&fs::read(ca)?)?.is_empty()
+        {
+            return Err("the ClickHouse CA file has no certificate".into());
+        }
         Ok(Self {
             settings,
             queue,
@@ -272,15 +287,17 @@ impl Writer {
             } else {
                 8123
             });
-        let address = (host, port)
+        let secure = uri.scheme_str() == Some("https");
+        let address = (literal(host), port)
             .to_socket_addrs()?
-            .next()
-            .ok_or("ClickHouse address did not resolve")?;
+            // A name can point somewhere else than its text says.
+            .find(|address| secure || address.ip().is_loopback())
+            .ok_or("ClickHouse address did not resolve to a usable address")?;
         let timeout = Duration::from_secs(5);
         let socket = TcpStream::connect_timeout(&address, timeout)?;
         socket.set_read_timeout(Some(timeout))?;
         socket.set_write_timeout(Some(timeout))?;
-        let mut stream = if uri.scheme_str() == Some("https") {
+        let mut stream = if secure {
             let mut connector = SslConnector::builder(SslMethod::tls())?;
             let mut store = X509StoreBuilder::new()?;
             for cert in X509::stack_from_pem(&fs::read(
@@ -292,7 +309,7 @@ impl Writer {
                 store.add_cert(cert)?;
             }
             connector.set_cert_store(store.build());
-            Stream::Tls(connector.build().connect(host, socket)?)
+            Stream::Tls(connector.build().connect(literal(host), socket)?)
         } else {
             Stream::Plain(socket)
         };
@@ -386,11 +403,12 @@ pub struct Worker {
 
 impl Worker {
     pub fn start(settings: Settings, queue: Queue) -> Result<Self> {
+        // Settings that cannot work stop the start, not the thread.
+        let writer = Writer::new(settings, queue)?;
         let (stop, stopped) = mpsc::channel();
         let task = thread::Builder::new()
             .name("clickhouse-writer".into())
             .spawn(move || {
-                let writer = Writer::new(settings, queue).unwrap();
                 let mut delay = Duration::from_secs(1);
                 while stopped.try_recv().is_err() {
                     match writer.flush() {
@@ -670,6 +688,20 @@ mod tests {
         let socket = TcpStream::connect(addr).unwrap();
         assert!(receive(&mut Stream::Plain(socket)).is_err());
         task.join().unwrap();
+    }
+
+    #[test]
+    fn an_ipv6_loopback_address_is_accepted_in_brackets() {
+        let settings = |url: &str| Settings {
+            url: url.into(),
+            user: "analytics".into(),
+            password_file: "secret".into(),
+            ca: None,
+        };
+        assert!(settings("http://[::1]:8123").validate().is_ok());
+        assert!(settings("http://[2001:db8::1]:8123").validate().is_err());
+        assert_eq!(literal("[::1]"), "::1");
+        assert_eq!(literal("localhost"), "localhost");
     }
 
     #[test]

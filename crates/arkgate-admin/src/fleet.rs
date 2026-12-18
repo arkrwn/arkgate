@@ -376,6 +376,14 @@ impl Fleet {
         fresh
     }
 
+    /// What each proxy said last.
+    pub fn replicas(&self) -> Vec<Replica> {
+        let Ok(inner) = self.0.lock() else {
+            return Vec::new();
+        };
+        inner.members.iter().map(|m| m.replica.clone()).collect()
+    }
+
     pub fn overview(&self, now: u64) -> Overview {
         let Ok(inner) = self.0.lock() else {
             return Overview {

@@ -49,6 +49,13 @@ pub struct Config {
     /// How long the analytics keep requests.
     #[serde(default = "month")]
     pub history_days: u16,
+    /// Webhooks may go to private addresses. Without it only addresses of
+    /// the internet are receivers.
+    #[serde(default)]
+    pub webhook_private: bool,
+    /// Extra certificate authorities for the receivers of webhooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_ca: Option<PathBuf>,
     /// The proxies whose status the dashboard shows.
     #[serde(default)]
     pub proxies: Vec<Proxy>,
@@ -160,6 +167,7 @@ impl Config {
             .chain(&mut config.initial)
             .chain(&mut config.public_key)
             .chain(&mut config.snapshot_token)
+            .chain(&mut config.webhook_ca)
             .chain(
                 config
                     .oidc
@@ -227,6 +235,8 @@ initial "policy/policy.kdl"
 public-key "trust/signing.pub"
 snapshot-token "token"
 history-days 7
+webhook-private #true
+webhook-ca "trust/hooks.pem"
 bind "127.0.0.1:443"
 name "waf.example.com"
 tls cert="tls.crt" key="tls.key"
