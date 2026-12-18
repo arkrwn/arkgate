@@ -277,6 +277,8 @@ async function editor() {
       check.click();
     } });
   const listRules = (model) => {
+    // The answer can come after the draft was discarded.
+    if (!draft) return;
     const all = [...(model.rules ?? []).map((rule) => [rule, ""]), ...(model.routes ?? []).flatMap((route) => (route.rules ?? []).map((rule) => [rule, route.id]))];
     // A rule that comes from somewhere else than this text has no place in it.
     const here = new Set(blocks(draft.text).filter((one) => one.node === "rule").map((one) => one.name));
