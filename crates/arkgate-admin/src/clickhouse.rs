@@ -79,9 +79,10 @@ impl Settings {
 
 #[derive(Default)]
 struct State {
-    events: VecDeque<(Value, usize)>,
+    events: VecDeque<(u64, Value, usize)>,
     bytes: usize,
     dropped: u64,
+    next_id: u64,
 }
 
 #[derive(Clone)]
@@ -128,37 +129,59 @@ impl Queue {
         while !state.events.is_empty()
             && (state.events.len() >= self.max_events || state.bytes + bytes > self.max_bytes)
         {
-            let (_, old) = state.events.pop_front().unwrap();
+            let (_, _, old) = state.events.pop_front().unwrap();
             state.bytes = state.bytes.saturating_sub(old);
             state.dropped += 1;
         }
+        state.next_id += 1;
+        let id = state.next_id;
         state.bytes += bytes;
-        state.events.push_back((event, bytes));
+        state.events.push_back((id, event, bytes));
         Ok(())
     }
 
-    pub fn batch(&self) -> Vec<Value> {
+    pub fn batch_with_ids(&self) -> (Vec<u64>, Vec<Value>) {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let mut bytes = 0;
+        let mut ids = Vec::new();
         let mut events = Vec::new();
-        for (event, length) in state.events.iter().take(100) {
-            if bytes + length > self.max_bytes {
+        for (id, event, length) in state.events.iter().take(100) {
+            if bytes + length > self.max_bytes.min(1 << 20) {
                 break;
             }
             bytes += length;
+            ids.push(*id);
             events.push(event.clone());
         }
-        events
+        (ids, events)
+    }
+
+    pub fn batch(&self) -> Vec<Value> {
+        self.batch_with_ids().1
     }
 
     pub fn acknowledge(&self, count: usize) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         for _ in 0..count {
-            let Some((_, bytes)) = state.events.pop_front() else {
+            let Some((_, _, bytes)) = state.events.pop_front() else {
                 break;
             };
             state.bytes = state.bytes.saturating_sub(bytes);
         }
+    }
+
+    pub fn acknowledge_ids(&self, ids: &[u64]) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut removed = 0;
+        state.events.retain(|(id, _, bytes)| {
+            if ids.contains(id) {
+                removed += *bytes;
+                false
+            } else {
+                true
+            }
+        });
+        state.bytes = state.bytes.saturating_sub(removed);
     }
 
     pub fn len(&self) -> usize {
@@ -188,30 +211,50 @@ impl Queue {
     }
 }
 
+struct Pending {
+    ids: Vec<u64>,
+    body: Vec<u8>,
+    token: String,
+}
+
 pub struct Writer {
     settings: Settings,
     queue: Queue,
+    pending: Mutex<Option<Pending>>,
 }
 
 impl Writer {
     pub fn new(settings: Settings, queue: Queue) -> Result<Self> {
         settings.validate()?;
-        Ok(Self { settings, queue })
+        Ok(Self {
+            settings,
+            queue,
+            pending: Mutex::new(None),
+        })
     }
 
     pub fn flush(&self) -> Result<bool> {
-        let events = self.queue.batch();
-        if events.is_empty() {
-            return Ok(false);
+        let mut pending = self.pending.lock().unwrap_or_else(|error| error.into_inner());
+        if pending.is_none() {
+            let (ids, events) = self.queue.batch_with_ids();
+            if events.is_empty() {
+                return Ok(false);
+            }
+            let mut body = Vec::new();
+            for event in &events {
+                serde_json::to_writer(&mut body, event)?;
+                body.push(b'\n');
+            }
+            let token = crate::hex(&sha256(&body));
+            *pending = Some(Pending { ids, body, token });
         }
-        let mut body = Vec::new();
-        for event in &events {
-            serde_json::to_writer(&mut body, event)?;
-            body.push(b'\n');
+        {
+            let current = pending.as_ref().unwrap();
+            self.insert(&current.body, &current.token)?;
         }
-        let token = crate::hex(&sha256(&body));
-        self.insert(&body, &token)?;
-        self.queue.acknowledge(events.len());
+        let ids = std::mem::take(&mut pending.as_mut().unwrap().ids);
+        self.queue.acknowledge_ids(&ids);
+        *pending = None;
         Ok(true)
     }
 
