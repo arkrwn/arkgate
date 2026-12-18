@@ -7,6 +7,7 @@
 
 pub mod accounts;
 pub mod api;
+pub mod clickhouse;
 pub mod config;
 pub mod fleet;
 pub mod history;
