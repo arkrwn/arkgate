@@ -23,6 +23,7 @@ use pingora::{
     server::ShutdownWatch,
 };
 use std::{
+    collections::{BTreeMap, HashMap},
     fmt, io,
     pin::Pin,
     sync::{
@@ -73,6 +74,14 @@ impl Clock {
         }
     }
 
+    fn at(start: Instant, head: Duration) -> Self {
+        Self {
+            start: Mutex::new(Some(start)),
+            head,
+            done: AtomicBool::new(false),
+        }
+    }
+
     fn done(&self) {
         self.done.store(true, Ordering::Relaxed);
     }
@@ -85,6 +94,140 @@ impl Clock {
     fn saw(&self) -> Instant {
         let mut start = self.start.lock().unwrap_or_else(|error| error.into_inner());
         *start.get_or_insert_with(Instant::now) + self.head
+    }
+}
+
+/// Tracks request heads in the HTTP/2 frames of one connection. Normal frames
+/// pass through unchanged. Only their boundaries and stream IDs are inspected.
+struct H2 {
+    head: Duration,
+    preface: usize,
+    header: [u8; 9],
+    header_read: usize,
+    remaining: usize,
+    kind: u8,
+    flags: u8,
+    stream: u32,
+    started: Instant,
+    streams: HashMap<u32, Arc<Clock>>,
+    deadlines: BTreeMap<(Instant, u32), ()>,
+    continuation: Option<u32>,
+}
+
+impl H2 {
+    fn new(head: Duration) -> Self {
+        Self {
+            head,
+            preface: 0,
+            header: [0; 9],
+            header_read: 0,
+            remaining: 0,
+            kind: 0,
+            flags: 0,
+            stream: 0,
+            started: Instant::now(),
+            streams: HashMap::new(),
+            deadlines: BTreeMap::new(),
+            continuation: None,
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.deadlines.first_key_value().map(|(key, _)| key.0)
+    }
+
+    fn start_clock(&mut self, stream: u32) {
+        if self.streams.contains_key(&stream) {
+            return;
+        }
+        let clock = Arc::new(Clock::at(self.started, self.head));
+        self.deadlines
+            .insert((self.started + self.head, stream), ());
+        self.streams.insert(stream, clock);
+    }
+
+    fn finish_clock(&mut self, stream: u32) {
+        if let Some(clock) = self.streams.remove(&stream) {
+            clock.done();
+            let start = clock
+                .start
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .unwrap_or_else(Instant::now);
+            self.deadlines.remove(&(start + self.head, stream));
+        }
+        if self.continuation == Some(stream) {
+            self.continuation = None;
+        }
+    }
+
+    fn start_frame(&mut self) {
+        match self.kind {
+            0x1 => {
+                self.start_clock(self.stream);
+                if self.flags & 0x4 == 0 {
+                    self.continuation = Some(self.stream);
+                }
+            }
+            0x3 => self.finish_clock(self.stream),
+            _ => {}
+        }
+    }
+
+    fn end_frame(&mut self) {
+        if matches!(self.kind, 0x1 | 0x9) && self.flags & 0x4 != 0 {
+            self.finish_clock(self.stream);
+        }
+        self.header_read = 0;
+        self.remaining = 0;
+    }
+
+    fn read(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.preface < 24 {
+                self.preface += 1;
+                continue;
+            }
+            if self.header_read == 0 {
+                self.started = Instant::now();
+            }
+            if self.header_read < 9 {
+                self.header[self.header_read] = byte;
+                self.header_read += 1;
+                if self.header_read == 9 {
+                    self.remaining = (usize::from(self.header[0]) << 16)
+                        | (usize::from(self.header[1]) << 8)
+                        | usize::from(self.header[2]);
+                    self.kind = self.header[3];
+                    self.flags = self.header[4];
+                    self.stream = u32::from_be_bytes([
+                        self.header[5] & 0x7f,
+                        self.header[6],
+                        self.header[7],
+                        self.header[8],
+                    ]);
+                    self.start_frame();
+                    if self.remaining == 0 {
+                        self.end_frame();
+                    }
+                }
+                continue;
+            }
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.end_frame();
+            }
+        }
+    }
+
+    fn expired(&mut self, now: Instant) -> Option<u32> {
+        let (key, _) = self.deadlines.first_key_value()?;
+        if key.0 > now {
+            return None;
+        }
+        let ((_, stream), _) = self.deadlines.pop_first()?;
+        self.streams.remove(&stream);
+        Some(stream)
     }
 }
 
@@ -107,16 +250,64 @@ struct Timed {
     inner: Box<dyn IO>,
     clock: Arc<Clock>,
     timer: Option<Pin<Box<Sleep>>>,
+    timer_deadline: Option<Instant>,
     answered: bool,
     /// Something was written to the client, so the head was parsed and the
     /// deadline must not cut an upgraded or streaming connection.
     wrote: bool,
+    h2: Option<H2>,
+    metrics: Metrics,
+    listener: String,
 }
 
 impl fmt::Debug for Timed {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("Timed")
     }
+}
+
+impl Timed {
+    fn reset_h2_timer(&mut self, cx: &mut Context<'_>) {
+        let deadline = self.h2.as_ref().and_then(H2::next_deadline);
+        if deadline != self.timer_deadline {
+            self.timer_deadline = deadline;
+            self.timer = deadline.map(|at| Box::pin(sleep_until(at.into())));
+        }
+        if let Some(timer) = self.timer.as_mut() {
+            let _ = timer.as_mut().poll(cx);
+        }
+    }
+}
+
+fn write_h2_goaway(inner: &mut Box<dyn IO>, cx: &mut Context<'_>, stream: u32) {
+    let last = stream.saturating_sub(1);
+    let frame = [
+        0,
+        0,
+        8,
+        0x7,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ((last >> 24) & 0xff) as u8,
+        ((last >> 16) & 0xff) as u8,
+        ((last >> 8) & 0xff) as u8,
+        (last & 0xff) as u8,
+        0,
+        0,
+        0,
+        11,
+    ];
+    let mut written = 0;
+    while written < frame.len() {
+        match Pin::new(&mut *inner).poll_write(cx, &frame[written..]) {
+            Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) | Poll::Pending => break,
+            Poll::Ready(Ok(count)) => written += count,
+        }
+    }
+    let _ = Pin::new(&mut *inner).poll_flush(cx);
 }
 
 impl AsyncRead for Timed {
@@ -126,7 +317,22 @@ impl AsyncRead for Timed {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
-        if !this.clock.finished()
+        let before = buf.filled().len();
+        if this.h2.is_some() {
+            this.reset_h2_timer(cx);
+            let ready = this
+                .timer
+                .as_mut()
+                .is_some_and(|timer| timer.as_mut().poll(cx).is_ready());
+            if ready {
+                let expired = this.h2.as_mut().and_then(|h2| h2.expired(Instant::now()));
+                if let Some(stream) = expired {
+                    this.metrics.head_timeout(&this.listener);
+                    write_h2_goaway(&mut this.inner, cx, stream);
+                    return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+                }
+            }
+        } else if !this.clock.finished()
             && !this.wrote
             && let Some(timer) = this.timer.as_mut()
             && timer.as_mut().poll(cx).is_ready()
@@ -146,11 +352,15 @@ impl AsyncRead for Timed {
             }
             return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
         }
-        let before = buf.filled().len();
         let result = Pin::new(&mut this.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = &result {
             let filled = buf.filled();
-            if filled.len() > before && !this.clock.finished() {
+            if this.h2.is_some() {
+                if filled.len() > before {
+                    this.h2.as_mut().unwrap().read(&filled[before..]);
+                }
+                this.reset_h2_timer(cx);
+            } else if filled.len() > before && !this.clock.finished() {
                 // No copy: the clock only needs to know that a byte came.
                 let deadline = this.clock.saw();
                 if this.timer.is_none() {
@@ -308,17 +518,23 @@ impl<A: ServerApp + Send + Sync + 'static> ServerApp for HeadLimit<A> {
         // One wrapper for the whole connection. Pingora returns the stream
         // after every request of a kept-alive connection, so the requests are
         // driven here in a loop, each with its own clock.
+        let h2 = matches!(stream.selected_alpn_proto(), Some(ALPN::H2)).then(|| H2::new(self.head));
         let mut timed = Timed {
             inner: stream,
             clock: Arc::new(Clock::new(self.head)),
             timer: None,
+            timer_deadline: None,
             answered: false,
             wrote: false,
+            h2,
+            metrics: self.metrics.clone(),
+            listener: self.listener.clone(),
         };
         loop {
             let clock = Arc::new(Clock::new(self.head));
             timed.clock = clock.clone();
             timed.timer = None;
+            timed.timer_deadline = None;
             timed.answered = false;
             timed.wrote = false;
             let served = CLOCK

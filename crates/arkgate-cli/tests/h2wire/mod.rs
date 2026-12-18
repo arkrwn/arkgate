@@ -97,9 +97,24 @@ impl RawClient {
             .await
             .unwrap();
         write_frame(&mut stream, 0x4, 0, 0, &[]).await;
-        Self {
+        let mut client = Self {
             stream,
             next_stream: 1,
+        };
+        client.acknowledge_settings().await;
+        client
+    }
+
+    async fn acknowledge_settings(&mut self) {
+        let mut head = [0u8; 9];
+        self.stream.read_exact(&mut head).await.unwrap();
+        let length =
+            (usize::from(head[0]) << 16) | (usize::from(head[1]) << 8) | usize::from(head[2]);
+        let mut payload = vec![0u8; length];
+        self.stream.read_exact(&mut payload).await.unwrap();
+        assert_eq!(head[3], 0x4, "expected the server SETTINGS frame");
+        if head[4] & 0x1 == 0 {
+            write_frame(&mut self.stream, 0x4, 0x1, 0, &[]).await;
         }
     }
 
@@ -109,6 +124,29 @@ impl RawClient {
         let block = encode_headers(fields);
         write_frame(&mut self.stream, 0x1, 0x5, stream, &block).await;
         stream
+    }
+
+    pub async fn begin_head(&mut self, fields: &[(&str, &str)], missing: usize) -> u32 {
+        let stream = self.next_stream;
+        self.next_stream += 2;
+        let block = encode_headers(fields);
+        write_frame_len(
+            &mut self.stream,
+            0x1,
+            0,
+            stream,
+            &block,
+            block.len() + missing,
+        )
+        .await;
+        stream
+    }
+
+    pub async fn write_byte(&mut self, byte: u8) -> bool {
+        if self.stream.write_all(&[byte]).await.is_err() {
+            return false;
+        }
+        self.stream.flush().await.is_ok()
     }
 
     pub async fn reset(&mut self, stream: u32, reason: u32) {
@@ -158,7 +196,17 @@ impl RawClient {
 }
 
 async fn write_frame(stream: &mut TlsStream, kind: u8, flags: u8, id: u32, payload: &[u8]) {
-    let length = payload.len();
+    write_frame_len(stream, kind, flags, id, payload, payload.len()).await;
+}
+
+async fn write_frame_len(
+    stream: &mut TlsStream,
+    kind: u8,
+    flags: u8,
+    id: u32,
+    payload: &[u8],
+    length: usize,
+) {
     assert!(length <= 0x00ff_ffff);
     let head = [
         ((length >> 16) & 0xff) as u8,

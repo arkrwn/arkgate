@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - Experimental HTTP/2 can be enabled per TLS listener with ALPN and bounds on streams, pending resets, header size and idle time, see [ADR 0034](docs/adr/0034-experimental-http2-to-clients.md)
+- HTTP/2 request heads have independent deadlines. An incomplete head receives GOAWAY with `ENHANCE_YOUR_CALM` before the connection closes, and `arkgate_head_timeout_total` counts it
 - `head-timeout` per listener: a deadline for a whole request head, counted from its first byte, with `408 Request Timeout` for a late one. `max-connections` per listener limits the connections served at once. New metrics: `arkgate_downstream_connections`, `arkgate_downstream_refused_total` and `arkgate_head_timeout_total`. See ADR 0029
 - The web UI has an analytics page that counts every request by decision, protection, path, client, host, header and more. It covers any period up to `history-days`, 31 by default, with filters that include or exclude values, and refreshes by itself. The admin role stores the requests for it, see [ADR 0031](docs/adr/0031-request-history-of-the-admin-role.md)
 - Events also show requests that were allowed. They have the same periods and filters as the analytics, and the details say in words what happened, what each reason means and what each rule looks for

@@ -300,8 +300,10 @@ limits. Importing a CRS file does not activate it.
   `http2=#true` to offer `h2` and `http/1.1` through ALPN, with bounds on
   concurrent streams, pending resets, header size and idle time. Cleartext
   listeners remain HTTP/1.1. See [ADR 0034](docs/adr/0034-experimental-http2-to-clients.md)
-  and [listener settings](docs/config-kdl.md#process-listeners). The per-stream
-  request head deadline is still being integrated.
+  and [listener settings](docs/config-kdl.md#process-listeners). Each stream
+  has its own head deadline. An incomplete head receives GOAWAY with
+  `ENHANCE_YOUR_CALM` before the connection closes, while new connections and
+  responses that already completed are unaffected.
 - **WebSocket.** The handshake is inspected, the messages after it are not.
   Other protocol upgrades are not forwarded. A route that inspects responses
   forwards no upgrade.

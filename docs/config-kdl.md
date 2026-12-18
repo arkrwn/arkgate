@@ -234,8 +234,11 @@ listener bind="0.0.0.0:8443" mode="waf" fixed="app" cert="/tls/tls.crt" key="/tl
 The limit properties are accepted only when `http2=#true`. `http2-max-resets`
 bounds the rapid-reset queue, not the lifetime number of sequentially accepted
 streams. Exceeding it causes `ENHANCE_YOUR_CALM`. The idle timeout is not a
-request head deadline. A per-stream head deadline depends on the integration
-described in [ADR 0034](adr/0034-experimental-http2-to-clients.md).
+request head deadline. `head-timeout` starts independently for each HTTP/2
+stream. An incomplete head receives GOAWAY with `ENHANCE_YOUR_CALM` before the
+connection closes. Responses that already completed and new connections are
+unaffected, while streams still running are cut. See
+[ADR 0034](adr/0034-experimental-http2-to-clients.md).
 
 Host without `:authority` is accepted. Both missing or different values are
 rejected, and strict validation, routing and audit use the same host value.
@@ -266,7 +269,7 @@ listener bind="127.0.0.1:8080" mode="waf" fixed="app" head-timeout=10 max-connec
 
 | Setting | Meaning |
 | --- | --- |
-| `head-timeout` | Seconds until a whole request head must be complete, counted from its first byte. 1 to 60, default 10. A late head gets `408 Request Timeout` when a byte had come, and the connection closes. An idle keep-alive connection keeps its usual wait. |
+| `head-timeout` | Seconds until a whole request head must be complete, counted from its first byte. 1 to 60, default 10. A late HTTP/1 head gets `408 Request Timeout` when a byte had come. An incomplete HTTP/2 head gets GOAWAY with `ENHANCE_YOUR_CALM`. The connection closes in both cases. An idle keep-alive connection keeps its usual wait. |
 | `max-connections` | Most connections served at the same time on this listener. Default 0, no limit. Above it a connection is closed at once. |
 
 `arkgate_downstream_connections` shows the ones that are served per

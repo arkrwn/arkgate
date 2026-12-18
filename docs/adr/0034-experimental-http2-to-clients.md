@@ -12,8 +12,8 @@ HTTP/1 text, and a client can open and reset streams rapidly.
 
 Pingora 0.9.1 provides HTTP/2 through `HttpProxy`, ALPN through `TlsSettings`,
 and bounded server options through `H2Options` and `HttpServerOptions`. PR #215
-and ADR 0029 add an HTTP/1 request head deadline, but that work is not yet in
-`main` and explicitly does not cover HTTP/2 streams.
+and ADR 0029 added an HTTP/1 request head deadline in 98dd9ab. This record
+extends that wrapper to HTTP/2 streams.
 
 ## Decision
 
@@ -45,9 +45,13 @@ exists, so Arkgate validates the scheme when that value is representable.
 Connection-specific fields are rejected, and `te` is accepted only as
 `trailers`.
 
-A request head deadline must apply independently to each HTTP/2 stream. This
-requires the merged `head.rs` from PR #215 and is not claimed by this record
-until that integration and its tests land. No code is copied from the PR branch.
+The merged `head.rs` also tracks each HTTP/2 request head independently. A
+clock starts with the first byte of HEADERS and ends with END_HEADERS. Expiry
+sends GOAWAY with `ENHANCE_YOUR_CALM` and closes the connection, and increments
+`arkgate_head_timeout_total`. An incomplete head does not get a 408 response.
+Sibling responses that already completed are unaffected. Streams still running
+are cut because HTTP/2 permits no other frame during an incomplete header
+block. New connections are not affected. No code is copied from the PR branch.
 
 ## Alternatives
 
@@ -62,7 +66,7 @@ until that integration and its tests land. No code is copied from the PR branch.
 
 - Existing configurations keep their current HTTP/1.1 behavior.
 - Operators can expose HTTP/2 only after reviewing the experimental limits and
-  the open head-deadline integration.
+  the connection closure caused by an incomplete head.
 - HTTPS requests still fall back to HTTP/1.1 when the client does not offer h2.
 - [The bounded benchmark](../benchmark-http2-d10ff7c.md) and its raw
   JSON record the environment and limitations. No throughput or latency claim
@@ -73,6 +77,8 @@ until that integration and its tests land. No code is copied from the PR branch.
 Real TLS loopback tests cover default-off and opt-in ALPN, HTTP/1.1 fallback,
 concurrent streams, rapid resets, header size, idle close, malformed pseudo
 headers, forbidden connection fields, Host-only requests, and independent
-decisions and audit records on one connection. Configuration tests cover all
-three formats and every range. Helm rendering and Compose process files are
-checked with HTTP/2 off by default.
+decisions and audit records on one connection. Head deadline tests cover a
+new clock per stream, an accepted sibling, a fragmented head, GOAWAY with
+`ENHANCE_YOUR_CALM`, one additional timeout metric, and a healthy new
+connection. Configuration tests cover all three formats and every range. Helm
+rendering and Compose process files are checked with HTTP/2 off by default.

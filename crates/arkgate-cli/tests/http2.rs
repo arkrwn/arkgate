@@ -139,6 +139,7 @@ struct Fixture {
     mock: Mock,
     dir: tempfile::TempDir,
     addr: SocketAddr,
+    metrics: SocketAddr,
 }
 
 impl Fixture {
@@ -152,6 +153,22 @@ impl Fixture {
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect()
+    }
+
+    fn head_timeouts(&self) -> u64 {
+        let mut stream = TcpStream::connect(self.metrics).unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(
+            stream,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        let prefix = format!("arkgate_head_timeout_total{{listener=\"{}\"}}", self.addr);
+        text.lines()
+            .find(|line| line.starts_with(&prefix))
+            .map_or(0, |line| line.rsplit(' ').next().unwrap().parse().unwrap())
     }
 }
 
@@ -223,6 +240,7 @@ fn start(settings: &str) -> Fixture {
         mock,
         dir,
         addr,
+        metrics,
     }
 }
 
@@ -589,4 +607,76 @@ async fn idle_connection_closes() {
     let started = Instant::now();
     assert_eq!(client.read_event().await, Event::Closed);
     assert!(started.elapsed() >= Duration::from_millis(900));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_deadline_preserves_a_sibling_that_was_already_accepted() {
+    let fixture = start("http2=#true head-timeout=1");
+    let authority = format!("localhost:{}", fixture.addr.port());
+    let mut client = RawClient::connect(fixture.addr).await;
+    client.request(&get(&authority, "/slow")).await;
+    let started = Instant::now();
+    client.begin_head(&get(&authority, "/safe"), 16).await;
+
+    assert_eq!(client.read_event().await, Event::Status(200));
+    assert_eq!(client.read_event().await, Event::GoAway(11));
+    assert!(started.elapsed() >= Duration::from_millis(900));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_deadline_restarts_for_each_stream() {
+    let fixture = start("http2=#true head-timeout=1");
+    let authority = format!("localhost:{}", fixture.addr.port());
+    let mut client = RawClient::connect(fixture.addr).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    client.request(&get(&authority, "/safe")).await;
+    assert_eq!(client.read_event().await, Event::Status(200));
+
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let started = Instant::now();
+    client.begin_head(&get(&authority, "/safe"), 16).await;
+    assert_eq!(client.read_event().await, Event::GoAway(11));
+    assert!(started.elapsed() >= Duration::from_millis(900));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_deadline_goes_away_and_the_next_connection_is_healthy() {
+    let fixture = start("http2=#true head-timeout=1");
+    let authority = format!("localhost:{}", fixture.addr.port());
+    let before = fixture.head_timeouts();
+    let mut client = RawClient::connect(fixture.addr).await;
+    client.begin_head(&get(&authority, "/safe"), 0).await;
+    assert_eq!(client.read_event().await, Event::GoAway(11));
+    assert_eq!(client.read_event().await, Event::Closed);
+    assert_eq!(fixture.head_timeouts(), before + 1);
+
+    let mut healthy = RawClient::connect(fixture.addr).await;
+    healthy.request(&get(&authority, "/safe")).await;
+    assert_eq!(healthy.read_event().await, Event::Status(200));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_deadline_handles_a_fragmented_head() {
+    let fixture = start("http2=#true head-timeout=1");
+    let authority = format!("localhost:{}", fixture.addr.port());
+    let mut client = RawClient::connect(fixture.addr).await;
+    let started = Instant::now();
+    client.begin_head(&get(&authority, "/safe"), 64).await;
+    for byte in 0..64 {
+        if !client.write_byte(byte).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(client.read_event().await, Event::GoAway(11));
+    assert!(started.elapsed() >= Duration::from_millis(900));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_head_allows_a_slow_response() {
+    let fixture = start("http2=#true head-timeout=1");
+    let mut client = Client::connect(fixture.addr).await;
+    let started = Instant::now();
+    assert_eq!(client.status("/slow", &[]).await, 200);
+    assert!(started.elapsed() >= Duration::from_millis(250));
 }
