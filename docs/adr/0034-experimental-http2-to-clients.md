@@ -1,6 +1,6 @@
 # 0034. Experimental HTTP/2 to clients
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-18
 
 ## Context

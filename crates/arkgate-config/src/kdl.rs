@@ -263,6 +263,9 @@ fn write_route(route: &Route) -> KdlNode {
     if let Some(body) = &route.body {
         push_child(&mut node, write_body(body));
     }
+    if let Some(rewrite) = &route.rewrite {
+        push_child(&mut node, write_rewrite(rewrite));
+    }
     if let Some(crs) = &route.crs {
         let mut child = KdlNode::new("crs");
         write_crs(&mut child, crs);
@@ -275,6 +278,25 @@ fn write_route(route: &Route) -> KdlNode {
     }
     for limit in &route.rate_limits {
         push_child(&mut node, write_rate_limit(limit));
+    }
+    node
+}
+
+fn write_rewrite(rewrite: &Rewrite) -> KdlNode {
+    let mut node = KdlNode::new("rewrite");
+    for header in &rewrite.request_headers {
+        let mut child = KdlNode::new("request-header");
+        child.push(text(&header.name));
+        if let Some(value) = &header.set {
+            prop_text(&mut child, "set", value);
+        }
+        if header.remove {
+            prop(&mut child, "remove", KdlValue::Bool(true));
+        }
+        push_child(&mut node, child);
+    }
+    if let Some(host) = &rewrite.host {
+        push_child(&mut node, leaf("host", text(host)));
     }
     node
 }
@@ -940,6 +962,7 @@ impl Reader<'_> {
         let (mut rules, mut rate_limits) = (Vec::new(), Vec::new());
         let mut cors = None;
         let mut crs = None;
+        let mut rewrite = None;
         for child in self.children(node)? {
             match child.name().value() {
                 "cors" => {
@@ -992,6 +1015,10 @@ impl Reader<'_> {
                 }
                 "rule" => rules.push(self.rule(child)?),
                 "rate-limit" => rate_limits.push(self.rate_limit(child)?),
+                "rewrite" => {
+                    let value = self.rewrite(child)?;
+                    self.set_once(&mut rewrite, child, value)?;
+                }
                 _ => return self.unknown(child, "route"),
             }
         }
@@ -1006,6 +1033,43 @@ impl Reader<'_> {
             cors,
             crs_off: matches!(crs, Some(None)),
             crs: crs.flatten(),
+            rewrite,
+        })
+    }
+
+    fn rewrite(&self, node: &KdlNode) -> Res<Rewrite> {
+        self.entries(node, 0, 0, &[])?;
+        let mut request_headers = Vec::new();
+        let mut host = None;
+        for child in self.children(node)? {
+            match child.name().value() {
+                "request-header" => {
+                    let entries = self.entries(child, 1, 1, &["set", "remove"])?;
+                    self.no_children(child)?;
+                    let name = self.string(entries.args[0])?;
+                    let (mut set, mut remove) = (None, None);
+                    for (key, entry) in &entries.props {
+                        match *key {
+                            "set" => set = Some(self.string(entry)?),
+                            _ => remove = Some(self.boolean(entry)?),
+                        }
+                    }
+                    request_headers.push(HeaderEdit {
+                        name,
+                        set,
+                        remove: remove.unwrap_or(false),
+                    });
+                }
+                "host" => {
+                    let value = self.single_string(child)?;
+                    self.set_once(&mut host, child, value)?;
+                }
+                _ => return self.unknown(child, "rewrite"),
+            }
+        }
+        Ok(Rewrite {
+            request_headers,
+            host,
         })
     }
 

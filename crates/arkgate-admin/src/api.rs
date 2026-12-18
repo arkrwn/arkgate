@@ -216,6 +216,14 @@ fn process(config: &Config) -> Value {
         add("oidc claim", Some(oidc.claim.clone()));
         add("oidc secret", Some(path(&oidc.secret)));
     }
+    if let Some(clickhouse) = &config.clickhouse {
+        add("clickhouse url", Some(clickhouse.url.clone()));
+        add("clickhouse user", Some(clickhouse.user.clone()));
+        add(
+            "clickhouse password-file",
+            Some(path(&clickhouse.password_file)),
+        );
+    }
     for proxy in &config.proxies {
         let place = proxy.metrics.map(|addr| addr.to_string());
         add(
@@ -243,6 +251,7 @@ pub struct Api {
     policies: Policies,
     fleet: Fleet,
     pub(crate) history: Arc<History>,
+    clickhouse: Option<crate::clickhouse::Queue>,
     pub(crate) hooks: Arc<crate::hooks::Hooks>,
     /// What the process file says, without the content of any secret.
     process: Value,
@@ -297,6 +306,10 @@ impl Api {
         std::fs::create_dir_all(&config.state)?;
         let history = Arc::new(History::open(&config.state, config.history_days.into())?);
         let journal = Journal::open(&config.state)?;
+        let clickhouse = config
+            .clickhouse
+            .as_ref()
+            .map(|_| crate::clickhouse::Queue::new());
         Ok(Self {
             oidc: config
                 .oidc
@@ -311,6 +324,7 @@ impl Api {
             journal,
             fleet,
             history,
+            clickhouse,
             process: process(config),
             hooks: Arc::new(crate::hooks::Hooks::open(
                 &config.state,
@@ -439,6 +453,9 @@ impl Api {
                 view["active"] = json!(active.first());
                 let waiting = self.policies.proposals(0);
                 view["waiting"] = json!(waiting);
+                if let Some(queue) = &self.clickhouse {
+                    view["clickhouse_dropped_total"] = json!(queue.dropped());
+                }
                 Ok(Reply::new(200, view))
             }
             ("GET", ["events"]) => Ok(Reply::new(200, json!({ "events": self.fleet.events() }))),

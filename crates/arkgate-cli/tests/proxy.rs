@@ -1065,3 +1065,111 @@ route "app" {{
     assert!(unchanged.contains("access-control-expose-headers: x-old"));
     assert_eq!(warnings(), 2);
 }
+#[test]
+fn rewrite_changes_only_the_upstream_copy() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let app = Mock::start();
+    let trap = Mock::start();
+    let sockets = [bind(), bind()];
+    let [combined, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        r#"schema-version 1
+rule "deny" {
+    when { path exact="/deny" }
+    action "block" status=403 reason="DENY"
+}
+rule "trap" {
+    when { path exact="/trap" }
+    action "divert" to="trap" strip-credentials=#true reason="DECOY"
+}
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    cors credentials=#true max-age=600 {
+        origins "https://app.example"
+        methods "GET"
+        headers "origin"
+        expose "X-Id"
+    }
+    rewrite {
+        request-header "X-Added" set="yes"
+        request-header "X-Removed" remove=#true
+        request-header "Origin" remove=#true
+        host "changed.example"
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            r#"policy "policy.kdl"
+state "state"
+metrics "{metrics}"
+listener bind="{combined}" mode="waf+gateway"
+upstream name="app" address="{}"
+upstream name="trap" address="{}" honeypot=#true
+"#,
+            app.addr, trap.addr
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+
+    let response = send(
+        combined,
+        "GET /ok HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nOrigin: https://app.example\r\nX-Removed: secret\r\n\r\n",
+    );
+    assert_eq!(status(&response), 200, "{response}");
+    // Removing Origin on the way to the upstream must not disable CORS: the
+    // response decoration reads the request of the downstream session.
+    let lower = response.to_ascii_lowercase();
+    assert!(
+        lower.contains("access-control-allow-origin: https://app.example"),
+        "{response}"
+    );
+    assert!(lower.contains("vary: origin"), "{response}");
+    {
+        let seen = app.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let raw = seen[0].to_lowercase();
+        assert!(raw.contains("x-added: yes"), "{raw}");
+        assert!(!raw.contains("x-removed:"), "{raw}");
+        assert!(!raw.contains("origin:"), "{raw}");
+        assert!(raw.contains("host: changed.example"), "{raw}");
+    }
+    eventually(|| {
+        let audit = fs::read_to_string(root.join("out")).unwrap_or_default();
+        audit.contains("\"origin\":\"https://app.example\"")
+            && audit.contains("\"host\":\"example.com\"")
+    });
+
+    let blocked = send(
+        combined,
+        "GET /deny HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status(&blocked), 403, "{blocked}");
+    assert!(
+        !app.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|raw| raw.starts_with("GET /deny"))
+    );
+
+    let diverted = send(
+        combined,
+        "GET /trap HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status(&diverted), 200, "{diverted}");
+    let decoys = trap.seen.lock().unwrap();
+    assert_eq!(decoys.len(), 1);
+    let raw = decoys[0].to_lowercase();
+    assert!(raw.contains("host: honeypot.invalid"), "{raw}");
+    assert!(!raw.contains("x-added:"), "{raw}");
+}

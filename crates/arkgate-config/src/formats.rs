@@ -205,6 +205,21 @@ pub(crate) mod tests {
                 cors: None,
                 crs: None,
                 crs_off: false,
+                rewrite: Some(Rewrite {
+                    request_headers: vec![
+                        HeaderEdit {
+                            name: "X-Forwarded-User".into(),
+                            set: Some("gateway".into()),
+                            remove: false,
+                        },
+                        HeaderEdit {
+                            name: "X-Client-Secret".into(),
+                            set: None,
+                            remove: true,
+                        },
+                    ],
+                    host: Some("api.internal".into()),
+                }),
             }],
             rules: vec![Rule {
                 id: "admin-geo-ua".into(),

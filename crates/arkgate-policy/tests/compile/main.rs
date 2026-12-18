@@ -67,6 +67,7 @@ fn route(id: &str) -> Route {
         cors: None,
         crs: None,
         crs_off: false,
+        rewrite: None,
     }
 }
 
@@ -818,6 +819,103 @@ fn crs_default_applies_to_routes_without_their_own_setting() {
     p.crs = Some("crs-report.json".into());
     p.crs_default.as_mut().unwrap().max_bytes = 0;
     assert_problem(&p, "crs-default.max-bytes", "must be positive");
+}
+
+fn header(name: &str, set: Option<&str>, remove: bool) -> HeaderEdit {
+    HeaderEdit {
+        name: name.into(),
+        set: set.map(str::to_owned),
+        remove,
+    }
+}
+
+#[test]
+fn rewrite_rejections_are_reported() {
+    let value = |len: usize| "a".repeat(len);
+    let cases: Vec<(Rewrite, &str)> = vec![
+        (
+            Rewrite {
+                request_headers: vec![header("Host", Some("x"), false)],
+                host: None,
+            },
+            "cannot be rewritten",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![
+                    header("X-A", Some("1"), false),
+                    header("x-a", Some("2"), false),
+                ],
+                host: None,
+            },
+            "appears more than once",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![header("X-A", Some("1"), true)],
+                host: None,
+            },
+            "exactly one",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![header("X-A", None, false)],
+                host: None,
+            },
+            "exactly one",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![header("X-A", Some(&value(1025)), false)],
+                host: None,
+            },
+            "1024",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![header("X-A", Some("a\nb"), false)],
+                host: None,
+            },
+            "control",
+        ),
+        (
+            Rewrite {
+                request_headers: (0..17)
+                    .map(|i| header(&format!("X-{i}"), Some("v"), false))
+                    .collect(),
+                host: None,
+            },
+            "at most 16",
+        ),
+        (
+            Rewrite {
+                request_headers: (0..9)
+                    .map(|i| header(&format!("X-{i}"), Some(&value(1024)), false))
+                    .collect(),
+                host: None,
+            },
+            "8 KiB",
+        ),
+        (
+            Rewrite {
+                request_headers: Vec::new(),
+                host: Some("bad host".into()),
+            },
+            "invalid host",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![header("X-Forwarded-For", Some("1.2.3.4"), false)],
+                host: None,
+            },
+            "cannot be rewritten",
+        ),
+    ];
+    for (rewrite, fragment) in cases {
+        let mut p = policy();
+        p.routes[0].rewrite = Some(rewrite);
+        assert_problem(&p, "routes[search].rewrite", fragment);
+    }
 }
 
 #[test]
