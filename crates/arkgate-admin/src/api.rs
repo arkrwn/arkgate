@@ -647,6 +647,63 @@ mod tests {
     }
 
     #[test]
+    fn a_viewer_reads_events_but_cannot_propose_or_check() {
+        let a = admin();
+        let cleo = a.sign_in("cleo");
+        let key = a
+            .send(
+                &cleo,
+                "POST",
+                "tokens",
+                json!({"scope":"write","name":"client","expires":now()+600}),
+            )
+            .body["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let call = |id, name: &str, arguments: Value| {
+            let mut r = request(
+                "POST",
+                "mcp",
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                    "params":{"name":name,"arguments":arguments}}),
+            );
+            r.authorization = Some(format!("Bearer {key}"));
+            r.origin = None;
+            a.api.mcp(r)
+        };
+        // The viewer role may read everything.
+        let events = call(1, "events", json!({}));
+        assert_eq!(events.body["result"]["isError"], false, "{}", events.body);
+        assert!(events.body["result"]["structuredContent"]["data"]["events"].is_array());
+        // Proposing and checking a policy need the editor role, also over MCP.
+        let next = FIRST.replace("fail-closed", "fail-open");
+        for (id, name, arguments) in [
+            (
+                2,
+                "propose",
+                json!({"base":1,"summary":"Update","text":&next}),
+            ),
+            (3, "policy_check", json!({"text":&next})),
+        ] {
+            let reply = call(id, name, arguments);
+            assert_eq!(reply.body["result"]["isError"], true, "{name}");
+            let error = reply.body["result"]["structuredContent"]["data"]["error"]
+                .as_str()
+                .unwrap();
+            assert!(error.contains("editor"), "{name}: {error}");
+        }
+        assert!(a.api.policies.proposals(100).is_empty());
+        assert_eq!(a.propose(&cleo, 1, &next).status, 403);
+        assert_eq!(
+            a.send(&cleo, "POST", "policy/check", json!({"text":next}))
+                .status,
+            403
+        );
+        assert_eq!(a.send(&cleo, "GET", "events", json!({})).status, 200);
+    }
+
+    #[test]
     fn usage_is_sampled_and_old_credentials_are_pruned() {
         let a = admin();
         let issue = |who: &Person| {
