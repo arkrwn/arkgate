@@ -11,9 +11,11 @@ use crate::{
 use arkgate_state::remote::Remote;
 use openssl::ssl::SslVerifyMode;
 use pingora::{
+    apps::HttpServerOptions,
     listeners::tls::TlsSettings,
     prelude::*,
-    proxy::{FailToProxy, ProxyWarnLogContext, http_proxy_service_with_name},
+    protocols::http::v2::server::default_h2_options,
+    proxy::{FailToProxy, HttpProxy, ProxyWarnLogContext},
     server::{ExecutionPhase, Server},
     services::listening::Service,
 };
@@ -633,10 +635,25 @@ pub fn serve(config: Config) -> Startup<()> {
             open: open.clone(),
         };
         let bind = l.bind.to_string();
-        let mut service = http_proxy_service_with_name(&server.configuration, proxy, &bind);
+        let mut http = HttpProxy::new(proxy, server.configuration.clone());
+        http.handle_init_modules();
+        if l.http2 {
+            let mut options = default_h2_options();
+            options.max_concurrent_streams(l.http2_max_streams());
+            options.max_pending_accept_reset_streams(l.http2_max_resets() as usize);
+            options.max_header_list_size(l.http2_max_header_bytes());
+            http.h2_options = Some(options);
+            let mut server = HttpServerOptions::default();
+            server.h2_idle_timeout = Some(Duration::from_secs(u64::from(l.http2_idle_timeout())));
+            http.server_options = Some(server);
+        }
+        let mut service = Service::new(bind.clone(), http);
         if let (Some(cert), Some(key)) = (&l.cert, &l.key) {
             let mut tls = TlsSettings::intermediate(cert, key)?;
             tls.check_private_key()?;
+            if l.http2 {
+                tls.enable_h2();
+            }
             if let Some(ca) = &l.ca {
                 tls.set_ca_file(ca)?;
                 tls.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
