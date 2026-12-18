@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - Experimental request header rewrite per route: set or remove request headers and change Host explicitly. The WAF, JWT check and route selection see the original request, and the audit record keeps it. See ADR 0040
+- The Settings page shows what the process file of the admin role says, for an admin. A file with a secret shows its path only
 - [Experimental CORS](docs/config-kdl.md#experimental-cors) per gateway route, off by default
 - The admin role offers [MCP tools](docs/admin.md#mcp) for reading and proposing changes over HTTPS
 - The API page shows the OpenAPI examples and sends requests with the current session

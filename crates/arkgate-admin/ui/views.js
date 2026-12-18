@@ -634,11 +634,19 @@ export async function settings() {
     });
   };
   return [
-    head("Settings", "Accounts of the web UI and the API, the webhooks that tell other systems what happens, and the alerts on traffic."),
+    head("Settings", "Accounts of the web UI and the API, the webhooks that tell other systems what happens, the alerts on traffic, and what the process file says."),
     panel("Accounts", { note: "Nobody changes their own account here, so one admin always stays. The first admin comes from the host, with the arkgate account command.", tools: el("button", { type: "button", class: "main", onclick: create }, "New account") }, body),
     await webhooks(),
     await alerts(),
+    await processSettings(),
   ];
+}
+
+async function processSettings() {
+  const { settings } = await api("GET", "settings");
+  const rows = settings.map((one) => row(mono(one.name), one.value));
+  return panel("Process", { note: "What the admin role needs to start comes from its file on the host and is read at start. Change it there and start the process again. A file with a secret shows its path only." },
+    table(["Setting", "Value"], rows, "Settings of the process file"));
 }
 
 const KINDS = [
