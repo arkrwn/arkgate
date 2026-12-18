@@ -5,6 +5,7 @@ import { empty, facts, head, mono, numbers, panel, plural, row, state, table, wh
 import { ask } from "/query.js";
 import { activity, decisionSeries, eventTable, figures, openEvents } from "/traffic.js";
 
+export { reference } from "/api.js";
 export { events, statistics } from "/traffic.js";
 
 // Overview: is the fleet healthy, does a change wait, what gets blocked.

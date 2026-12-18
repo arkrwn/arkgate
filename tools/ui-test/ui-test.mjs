@@ -556,6 +556,14 @@ async function main() {
     await step("a viewer sees no action buttons", async () => {
       await signOut(page);
       await signIn(page, "viewer", passwords.viewer);
+      await page.click("API", "nav a");
+      await page.waitFor("OpenAPI operations", '!!document.querySelector("#operation")');
+      await page.click("Send request");
+      await page.waitFor("the overview response", 'document.querySelector("#response")?.textContent.includes("replicas")');
+      await page.js('const op = document.querySelector("#operation"); op.value = "POST /analytics"; op.dispatchEvent(new Event("change")); true');
+      await page.fill("#request-json", '{"last":60}');
+      await page.click("Send request");
+      await page.waitFor("the analytics response", 'document.querySelector("#response")?.textContent.includes("stored")');
       await page.click("Access tokens", "nav a");
       await page.waitFor("the token page", '!!document.querySelector("#token-name")');
       await page.fill("#token-name", "report");
