@@ -71,6 +71,24 @@ pub const MAX_SCHEMA_BYTES: u64 = 1 << 20;
 /// Deepest nesting accepted inside a schema file.
 pub const MAX_SCHEMA_DEPTH: usize = 32;
 
+/// Headers that a route rewrite must not change.
+fn forbidden_header(name: &str) -> bool {
+    name.starts_with(':')
+        || matches!(
+            name,
+            "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+                | "host"
+        )
+}
+
 /// Validates a policy and compiles it to the engine representation.
 ///
 /// `base_dir` is the directory that relative schema paths resolve against.
@@ -80,6 +98,28 @@ pub fn compile(policy: &m::Policy, base_dir: &Path) -> Result<CompiledPolicy, Po
         base_dir,
         diagnostics: Vec::new(),
         crs_default: None,
+        reserved: [
+            "x-forwarded-for",
+            "forwarded",
+            "x-real-ip",
+            "true-client-ip",
+            "cf-connecting-ip",
+            "cf-connecting-ipv6",
+            "x-client-ip",
+            "x-arkgate-client-ip",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(
+            policy
+                .trust
+                .iter()
+                .filter_map(|ingress| match &ingress.client_ip {
+                    m::ClientIpSource::Header(name) => Some(name.to_ascii_lowercase()),
+                    m::ClientIpSource::ForwardedFor { .. } => None,
+                }),
+        )
+        .collect(),
     };
     let compiled = c.policy(policy);
     if c.diagnostics.is_empty() {
@@ -161,6 +201,8 @@ struct Compiler<'a> {
     diagnostics: Vec<Diagnostic>,
     /// The CRS setting of routes that do not set their own.
     crs_default: Option<ir::CrsRoute>,
+    /// Headers that Arkgate writes itself, so a rewrite must not set them.
+    reserved: HashSet<String>,
 }
 
 /// What a condition may refer to in its position.
@@ -580,6 +622,62 @@ impl Compiler<'_> {
                 None if route.crs_off => None,
                 None => self.crs_default.clone(),
             },
+            rewrite: route.rewrite.as_ref().map(|r| {
+                let field = format!("{location}.rewrite");
+                let mut headers = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                let mut total = 0usize;
+                for edit in &r.request_headers {
+                    let name = self.header_name(&edit.name, &field);
+                    if !seen.insert(name.clone()) {
+                        self.error(&field, format!("header `{name}` appears more than once"));
+                    }
+                    if forbidden_header(&name) || self.reserved.contains(&name) {
+                        self.error(&field, format!("header `{name}` cannot be rewritten"));
+                    }
+                    match (&edit.set, edit.remove) {
+                        (Some(value), false) => {
+                            if value.len() > 1024 || value.chars().any(char::is_control) {
+                                self.error(
+                                    &field,
+                                    "a header value is at most 1024 bytes and has no control characters",
+                                );
+                            }
+                            total += value.len();
+                            headers.push(ir::HeaderEdit::Set {
+                                name,
+                                value: value.clone(),
+                            });
+                        }
+                        (None, true) => headers.push(ir::HeaderEdit::Remove { name }),
+                        _ => self.error(
+                            &field,
+                            "a request header needs exactly one of `set` or `remove`",
+                        ),
+                    }
+                }
+                if headers.len() > 16 {
+                    self.error(&field, "at most 16 request headers");
+                }
+                if total > 8192 {
+                    self.error(&field, "at most 8 KiB of header values");
+                }
+                let host = r.host.as_ref().map(|host| {
+                    if host.is_empty()
+                        || host.len() > 255
+                        || host
+                            .chars()
+                            .any(|c| c.is_control() || c.is_whitespace() || c == '/')
+                    {
+                        self.error(&field, "invalid host");
+                    }
+                    host.to_ascii_lowercase()
+                });
+                ir::RewriteRoute {
+                    request_headers: headers,
+                    host,
+                }
+            }),
         }
     }
 

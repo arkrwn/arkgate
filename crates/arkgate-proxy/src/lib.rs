@@ -10,6 +10,7 @@ pub mod limits;
 pub mod metrics;
 pub mod pool;
 pub mod request;
+pub mod rewrite;
 pub mod service;
 pub mod snapshot;
 pub mod strict;
