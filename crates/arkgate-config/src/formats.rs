@@ -202,6 +202,7 @@ pub(crate) mod tests {
                     on_store_error: StoreErrorPolicy::Local,
                     action: action(ActionKind::Block, Some(429), "RL_LOGIN_IP"),
                 }],
+                cors: None,
                 crs: None,
                 crs_off: false,
                 rewrite: Some(Rewrite {

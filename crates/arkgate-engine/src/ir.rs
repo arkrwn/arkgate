@@ -45,12 +45,30 @@ pub enum ClientIpSource {
     ForwardedFor { trusted_hops: u8 },
 }
 
+/// Experimental browser sharing policy for a gateway route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Cors {
+    pub origins: Vec<String>,
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub headers: Vec<String>,
+    #[serde(default)]
+    pub expose: Vec<String>,
+    #[serde(default)]
+    pub credentials: bool,
+    #[serde(default)]
+    pub max_age: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Route {
     pub id: String,
     pub matcher: RouteMatch,
     pub upstream: String,
     pub on_engine_error: FailPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cors: Option<Box<Cors>>,
     pub body: Option<BodyPolicy>,
     pub rules: Vec<Rule>,
     pub rate_limits: Vec<RateLimit>,
@@ -396,6 +414,7 @@ mod tests {
                     action: Action::Block { status: 429 },
                     reason: ReasonCode::new("RL_LOGIN_IP").unwrap(),
                 }],
+                cors: None,
                 crs: None,
                 rewrite: None,
             }],

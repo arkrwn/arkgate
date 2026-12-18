@@ -72,6 +72,22 @@ pub enum ClientIpSource {
     ForwardedFor { trusted_hops: u8 },
 }
 
+/// Experimental browser sharing policy for a gateway route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Cors {
+    pub origins: Vec<String>,
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub headers: Vec<String>,
+    #[serde(default)]
+    pub expose: Vec<String>,
+    #[serde(default)]
+    pub credentials: bool,
+    #[serde(default)]
+    pub max_age: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Route {
@@ -80,6 +96,8 @@ pub struct Route {
     pub matcher: RouteMatch,
     pub upstream: String,
     pub on_engine_error: FailPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cors: Option<Box<Cors>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<Body>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -458,6 +476,7 @@ mod tests {
                     },
                 }],
                 rate_limits: Vec::new(),
+                cors: None,
                 crs: None,
                 crs_off: false,
                 rewrite: None,

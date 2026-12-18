@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod auth;
 pub mod config;
+mod cors;
 pub mod enforce;
 pub mod geo;
 pub mod head;

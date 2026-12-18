@@ -13,6 +13,52 @@ use serde_json::Value;
 
 use crate::error::{Diagnostic, PolicyError};
 
+/// Only canonical serialized web origins. No URL parser or normalization
+/// runs on the request path.
+fn web_origin(origin: &str) -> bool {
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    let default = match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => return false,
+    };
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if !authority.ends_with(']') => {
+            if !port
+                .parse::<u16>()
+                .is_ok_and(|n| n != default && n.to_string() == port)
+            {
+                return false;
+            }
+            host
+        }
+        _ => authority,
+    };
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ip
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|v| v.to_string() == ip);
+    }
+    if host
+        .rsplit('.')
+        .next()
+        .is_some_and(|s| s.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return host.parse::<std::net::Ipv4Addr>().is_ok();
+    }
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+}
+
 /// Depth used when a body section does not set `max-depth`.
 pub const DEFAULT_MAX_DEPTH: u16 = 32;
 
@@ -509,6 +555,63 @@ impl Compiler<'_> {
             body,
             rules,
             rate_limits,
+            cors: route.cors.as_ref().map(|c| {
+                let field = format!("{location}.cors");
+                if !route.matcher.methods.is_empty()
+                    && !route
+                        .matcher
+                        .methods
+                        .iter()
+                        .any(|v| v.eq_ignore_ascii_case("OPTIONS"))
+                {
+                    self.error(&field, "a CORS route must match OPTIONS");
+                }
+                if c.methods.is_empty() || c.origins.is_empty() {
+                    self.error(&field, "origins and methods must not be empty");
+                }
+                for list in [&c.origins, &c.methods, &c.headers, &c.expose] {
+                    if list.len() > 32 || list.iter().any(|s| s.len() > 255) {
+                        self.error(&field, "at most 32 items per list and 255 bytes per item");
+                    }
+                }
+                for origin in &c.origins {
+                    if origin == "*" {
+                        if c.credentials || c.origins.len() != 1 {
+                            self.error(
+                                &field,
+                                "wildcard origin requires a single origin and no credentials",
+                            );
+                        }
+                    } else if !web_origin(origin) {
+                        self.error(
+                            &field,
+                            "expected an exact lowercase HTTP(S) origin without a default port",
+                        );
+                    }
+                }
+                if c.max_age > 86400 {
+                    self.error(&field, "max-age must be at most 86400 seconds");
+                }
+                let mut names = |values: &[String]| {
+                    values
+                        .iter()
+                        .map(|v| {
+                            if v == "*" {
+                                self.error(&field, "expected explicit header names");
+                            }
+                            self.header_name(v, &field)
+                        })
+                        .collect()
+                };
+                Box::new(ir::Cors {
+                    origins: c.origins.clone(),
+                    headers: names(&c.headers),
+                    expose: names(&c.expose),
+                    methods: self.methods(&c.methods, &field),
+                    credentials: c.credentials,
+                    max_age: c.max_age,
+                })
+            }),
             crs: match &route.crs {
                 Some(crs) => {
                     if route.crs_off {
