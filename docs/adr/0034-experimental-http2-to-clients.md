@@ -64,8 +64,9 @@ until that integration and its tests land. No code is copied from the PR branch.
 - Operators can expose HTTP/2 only after reviewing the experimental limits and
   the open head-deadline integration.
 - HTTPS requests still fall back to HTTP/1.1 when the client does not offer h2.
-- Benchmark evidence and its limitations are linked from PR #229. No throughput
-  or latency claim is made without that report.
+- [The bounded benchmark](../benchmark-http2-d10ff7c.md) and its raw
+  JSON record the environment and limitations. No throughput or latency claim
+  is made without that report.
 
 ## Verification
 

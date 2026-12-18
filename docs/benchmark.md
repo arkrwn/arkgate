@@ -41,6 +41,14 @@ and [`tools/coraza-diff/proxy`](../tools/coraza-diff/proxy/main.go).
 To repeat it, start the workflow by hand, or build the three binaries as
 the workflow does and run `python3 scripts/bench.py <CRS checkout>`.
 
+## HTTP/2 comparison
+
+The [bounded HTTP/1.1 and HTTP/2 report](benchmark-http2-d10ff7c.md) compares
+identical T0 listeners in an external sandbox. Its
+[raw JSON](benchmark-http2-d10ff7c/) records the negotiated protocol of every
+answer. The short shared-machine run is not a sizing estimate or a claim that
+one protocol is faster in production.
+
 ## Soak test
 
 The [soak workflow](https://github.com/arkrwn/arkgate/actions/workflows/soak.yml)
