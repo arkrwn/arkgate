@@ -15,6 +15,7 @@ pub mod journal;
 mod oidc;
 #[cfg(fuzzing)]
 pub mod oidc;
+mod openapi;
 pub mod policies;
 #[cfg(not(fuzzing))]
 mod provider_http;

@@ -119,7 +119,10 @@ impl Api {
         let permitted = match (method, path) {
             (
                 "GET",
-                ["overview" | "events" | "policy" | "versions" | "proposals" | "audit"]
+                [
+                    "openapi.json" | "overview" | "events" | "policy" | "versions" | "proposals"
+                    | "audit",
+                ]
                 | ["versions" | "proposals", _],
             )
             | ("POST", ["analytics"] | ["policy", "check"]) => true,

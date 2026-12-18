@@ -276,6 +276,15 @@ characters each. Protect the audit log as personal data.
 The audit name binds issuer and subject. See [ADR 0025](adr/0025-oidc-sign-in.md)
 for revocation, key rotation and account separation.
 
+## OpenAPI
+
+Get the OpenAPI 3.1 description at `GET /api/v1/openapi.json` with a
+session or a read token. It describes the JSON endpoints, examples and
+errors. Replace example values before sending requests. Response schemas
+describe the top-level fields. Policy models and audit records can grow
+new fields, so clients should ignore fields they do not use. Breaking
+changes to the documented contract require a new API version.
+
 ## Access tokens
 
 Sign in with a local account and open **Access tokens**. Choose a name and

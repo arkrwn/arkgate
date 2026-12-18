@@ -212,7 +212,10 @@ impl Api {
     }
 
     pub fn handle(&self, request: &Request) -> Reply {
-        self.route(request).unwrap_or_else(|refused| refused)
+        let reply = self.route(request).unwrap_or_else(|refused| refused);
+        #[cfg(test)]
+        crate::openapi::check(request, &reply);
+        reply
     }
 
     fn route(&self, request: &Request) -> Answer {
@@ -242,6 +245,7 @@ impl Api {
             caller
         };
         match (request.method.as_str(), parts.as_slice()) {
+            ("GET", ["openapi.json"]) => Ok(Reply::new(200, crate::openapi::document())),
             ("GET" | "POST", ["tokens"]) => self.manage(&caller, request, None),
             ("DELETE", ["tokens", id]) => self.manage(&caller, request, Some(id)),
             ("GET", ["session"]) => Ok(Reply::new(
@@ -548,7 +552,8 @@ mod tests {
         }
     }
 
-    const ENDPOINTS: [(&str, &str); 19] = [
+    const ENDPOINTS: [(&str, &str); 20] = [
+        ("GET", "openapi.json"),
         ("GET", "tokens"),
         ("POST", "tokens"),
         ("DELETE", "tokens/id"),
@@ -589,6 +594,8 @@ mod tests {
                 }
             }
         }
+        let spec = admin.send(&ada, "GET", "openapi.json", json!({}));
+        assert_eq!(spec.body["openapi"], "3.1.0");
         // None of these attempts ended the session.
         assert_eq!(admin.send(&ada, "GET", "session", json!({})).status, 200);
         assert_eq!(admin.send(&ada, "DELETE", "session", json!({})).status, 200);
