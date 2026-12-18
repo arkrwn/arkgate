@@ -46,9 +46,9 @@ entry is refused.
    route matched.
 3. JWT verification and the WAF and rate limit decision on the original
    request. Inspection always sees what the client sent.
-4. Rewrite, only when the decision allows the request to continue.
-5. Upstream selection and forwarding, including the response inspection
-   path that fetches the upstream itself.
+4. The upstream request hook rewrites the copy that the upstream will
+   receive. The response inspection path, which fetches the upstream itself,
+   applies the same rewrite to its own copy.
 
 The audit record describes the original request, before the rewrite.
 
@@ -63,6 +63,12 @@ The audit record describes the original request, before the rewrite.
   pseudo header such as `:authority`.
 - `Host` is refused in `request-header`. Only the dedicated `host` entry can
   change it.
+- Names that Arkgate writes upstream are refused: `x-arkgate-client-ip`,
+  `x-forwarded-for`, `forwarded`, `x-real-ip`, `true-client-ip`,
+  `cf-connecting-ip`, `cf-connecting-ipv6`, `x-client-ip` and the source
+  header of each configured ingress. Identity resolution runs first, so a
+  rewrite could otherwise override the client identity or be overwritten
+  without a warning.
 - A value with a control character, CR, LF or NUL is refused.
 - At most 16 header edits, a name of at most 255 bytes, a value of at most
   1024 bytes, and 8 KiB in total. `host` is at most 255 bytes.
@@ -90,3 +96,8 @@ audit keep the client's view. Operators must not use this as an access
 control: a removed header is still what the WAF inspected, and a set header
 is not an authentication result. The feature is experimental and off by
 default until the release notes say otherwise.
+
+Header values live in the policy text. Every viewer of the web UI, the
+version history, a proposal and the snapshot sent to proxies sees them. Do
+not put credentials or other secrets in a rewrite. A future record can add
+references to secrets if that is needed.

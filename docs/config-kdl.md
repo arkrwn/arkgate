@@ -84,7 +84,9 @@ rewrite {
 - Experimental and off by default. The WAF, JWT check and route selection see the request as the client sent it. The rewrite runs only when the request continues to an upstream, and the audit record keeps the original request.
 - `request-header` needs exactly one of `set` or `remove`. `set` replaces every value with one value, and `remove` deletes the header.
 - `host` is the only way to change the Host header.
-- Refused names: hop-by-hop headers, `Content-Length`, `Host` in `request-header`, and pseudo headers.
+- Refused names: hop-by-hop headers, `Content-Length`, `Host` in `request-header`, and pseudo headers. Names that Arkgate writes itself are also refused: `x-arkgate-client-ip`, `x-forwarded-for`, `forwarded`, `x-real-ip`, `true-client-ip`, `cf-connecting-ip`, `cf-connecting-ipv6`, `x-client-ip` and the source header of each configured ingress.
+- The rewrite runs after identity resolution, so those headers keep the value Arkgate decided on.
+- Values are stored in plain text in the policy. Every viewer of the web UI, the version history, a proposal and the snapshot sent to proxies sees them. Do not put credentials or other secrets in a rewrite.
 - At most 16 header changes, a name of 255 bytes, a value of 1024 bytes, and 8 KiB of values in total.
 
 ## Rule

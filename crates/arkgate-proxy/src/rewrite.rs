@@ -1,7 +1,18 @@
 //! Changes the request after inspection and before the upstream sees it.
+use arkgate_engine::Engine;
 use arkgate_engine::ir::{HeaderEdit, RewriteRoute};
 use pingora::http::RequestHeader;
 use pingora::{Error, ErrorType};
+
+/// The rewrite of the route that the request was matched to, if any.
+pub fn route<'a>(engine: &'a Engine, id: Option<&str>) -> Option<&'a RewriteRoute> {
+    engine
+        .policy()
+        .routes
+        .iter()
+        .find(|route| Some(route.id.as_str()) == id)
+        .and_then(|route| route.rewrite.as_ref())
+}
 
 fn name(value: &str) -> pingora::Result<http::HeaderName> {
     http::HeaderName::from_bytes(value.as_bytes())

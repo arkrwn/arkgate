@@ -51,6 +51,9 @@ route "held" {
         on-incomplete "block" status=400
         inspect-responses #true
     }
+    rewrite {
+        request-header "X-Rewritten" set="yes"
+    }
 }
 route "watched" {
     match path-prefix="/watched"
@@ -319,6 +322,13 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
         fine.starts_with("HTTP/1.1 200") && fine.contains("ok"),
         "{fine}"
     );
+    // The response inspection path clones the request itself; the rewrite
+    // applies to that copy too.
+    assert!(
+        headers.lock().unwrap().contains("x-rewritten: yes"),
+        "{}",
+        headers.lock().unwrap()
+    );
     // A refused response is replaced whole: its own status and no content.
     for (case, target) in [("held-leak", "/held/leak"), ("held-large", "/held/large")] {
         let refused = reply(case, target);
@@ -371,7 +381,12 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
             .map(|(name, _)| name)
             .collect();
         names.sort();
-        assert_eq!(names, ["host", "x-arkgate-client-ip"], "{path}");
+        let expected: &[&str] = if path == "/held" {
+            &["host", "x-arkgate-client-ip", "x-rewritten"]
+        } else {
+            &["host", "x-arkgate-client-ip"]
+        };
+        assert_eq!(names, expected, "{path}");
     }
     drop(process);
     let log = fs::read_to_string(root.join("out")).unwrap();

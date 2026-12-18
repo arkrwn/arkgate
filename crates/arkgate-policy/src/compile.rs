@@ -52,6 +52,28 @@ pub fn compile(policy: &m::Policy, base_dir: &Path) -> Result<CompiledPolicy, Po
         base_dir,
         diagnostics: Vec::new(),
         crs_default: None,
+        reserved: [
+            "x-forwarded-for",
+            "forwarded",
+            "x-real-ip",
+            "true-client-ip",
+            "cf-connecting-ip",
+            "cf-connecting-ipv6",
+            "x-client-ip",
+            "x-arkgate-client-ip",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(
+            policy
+                .trust
+                .iter()
+                .filter_map(|ingress| match &ingress.client_ip {
+                    m::ClientIpSource::Header(name) => Some(name.to_ascii_lowercase()),
+                    m::ClientIpSource::ForwardedFor { .. } => None,
+                }),
+        )
+        .collect(),
     };
     let compiled = c.policy(policy);
     if c.diagnostics.is_empty() {
@@ -133,6 +155,8 @@ struct Compiler<'a> {
     diagnostics: Vec<Diagnostic>,
     /// The CRS setting of routes that do not set their own.
     crs_default: Option<ir::CrsRoute>,
+    /// Headers that Arkgate writes itself, so a rewrite must not set them.
+    reserved: HashSet<String>,
 }
 
 /// What a condition may refer to in its position.
@@ -505,7 +529,7 @@ impl Compiler<'_> {
                     if !seen.insert(name.clone()) {
                         self.error(&field, format!("header `{name}` appears more than once"));
                     }
-                    if forbidden_header(&name) {
+                    if forbidden_header(&name) || self.reserved.contains(&name) {
                         self.error(&field, format!("header `{name}` cannot be rewritten"));
                     }
                     match (&edit.set, edit.remove) {
