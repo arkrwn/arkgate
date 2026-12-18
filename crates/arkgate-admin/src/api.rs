@@ -219,7 +219,10 @@ fn process(config: &Config) -> Value {
     if let Some(clickhouse) = &config.clickhouse {
         add("clickhouse url", Some(clickhouse.url.clone()));
         add("clickhouse user", Some(clickhouse.user.clone()));
-        add("clickhouse password-file", Some(path(&clickhouse.password_file)));
+        add(
+            "clickhouse password-file",
+            Some(path(&clickhouse.password_file)),
+        );
     }
     for proxy in &config.proxies {
         let place = proxy.metrics.map(|addr| addr.to_string());
