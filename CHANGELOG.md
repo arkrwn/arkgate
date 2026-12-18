@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- The admin API serves its OpenAPI 3.1 description at `/api/v1/openapi.json`
 - Local accounts can issue and revoke scoped [access tokens](docs/admin.md#access-tokens) for the admin API
 - Alerts on traffic. An admin makes an alert from the filters of Analytics with a limit and a period. The admin role counts the matching requests twice a minute and tells the webhooks of the new kind `alert` when the count reaches the limit and when it is under it again
 - A form for rules in the policy editor of the web UI. It builds conditions from field, comparison and value with all, one of and not, writes the rule into the policy text, reads existing rules back, starts from the filters of Analytics, and counts the stored requests that match

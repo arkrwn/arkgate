@@ -273,7 +273,10 @@ impl Api {
     }
 
     pub fn handle(&self, request: &Request) -> Reply {
-        self.route(request).unwrap_or_else(|refused| refused)
+        let reply = self.route(request).unwrap_or_else(|refused| refused);
+        #[cfg(test)]
+        crate::openapi::check(request, &reply);
+        reply
     }
 
     fn route(&self, request: &Request) -> Answer {
@@ -303,6 +306,7 @@ impl Api {
             caller
         };
         match (request.method.as_str(), parts.as_slice()) {
+            ("GET", ["openapi.json"]) => Ok(Reply::new(200, crate::openapi::document())),
             ("GET" | "POST", ["tokens"]) => self.manage(&caller, request, None),
             ("DELETE", ["tokens", id]) => self.manage(&caller, request, Some(id)),
             ("GET", ["session"]) => Ok(Reply::new(
@@ -381,8 +385,10 @@ impl Api {
                 let query: Query = body(request)?;
                 let found = self.history.search(&query, now());
                 let view = found.map_err(|mistake| Reply::error(422, &mistake))?;
-                let view = serde_json::to_value(view.map_err(failed)?);
-                Ok(Reply::new(200, view.map_err(failed)?))
+                let answer = view.map_err(failed)?;
+                let mut view = serde_json::to_value(&answer).map_err(failed)?;
+                view["sampled"] = json!(answer.total > answer.stored);
+                Ok(Reply::new(200, view))
             }
             ("GET", ["policy"]) => {
                 let version = self.policies.active()?;
@@ -955,7 +961,8 @@ mod tests {
         }
     }
 
-    const ENDPOINTS: [(&str, &str); 36] = [
+    const ENDPOINTS: [(&str, &str); 37] = [
+        ("GET", "openapi.json"),
         ("GET", "tokens"),
         ("POST", "tokens"),
         ("DELETE", "tokens/id"),
@@ -1013,6 +1020,8 @@ mod tests {
                 }
             }
         }
+        let spec = admin.send(&ada, "GET", "openapi.json", json!({}));
+        assert_eq!(spec.body["openapi"], "3.1.0");
         // None of these attempts ended the session.
         assert_eq!(admin.send(&ada, "GET", "session", json!({})).status, 200);
         assert_eq!(admin.send(&ada, "DELETE", "session", json!({})).status, 200);
