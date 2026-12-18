@@ -173,7 +173,7 @@ fn respond(
 }
 
 fn send(reply: Reply) -> http::Response<Vec<u8>> {
-    let body = if reply.status == 202 {
+    let body = if reply.status == 202 && reply.body.is_null() {
         Vec::new()
     } else {
         reply.body.to_string().into_bytes()
@@ -433,4 +433,17 @@ pub fn serve(config: Config) -> Result<()> {
     service.add_tls_with_settings(&config.bind.to_string(), None, settings);
     server.add_service(service);
     server.run_forever()
+}
+
+#[test]
+fn only_notifications_have_an_empty_accepted_response() {
+    let accepted = |body| {
+        send(Reply {
+            status: 202,
+            body,
+            cookie: None,
+        })
+    };
+    assert!(accepted(serde_json::Value::Null).body().is_empty());
+    assert_eq!(accepted(serde_json::json!({})).body(), b"{}");
 }
