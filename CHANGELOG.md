@@ -9,6 +9,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - Experimental request header rewrite per route: set or remove request headers and change Host explicitly. The WAF, JWT check and route selection see the original request, and the audit record keeps it. See ADR 0040
+- The API page shows the OpenAPI examples and sends requests with the current session
+- The admin API serves its OpenAPI 3.1 description at `/api/v1/openapi.json`
+- Local accounts can issue and revoke scoped [access tokens](docs/admin.md#access-tokens) for the admin API
 - Alerts on traffic. An admin makes an alert from the filters of Analytics with a limit and a period. The admin role counts the matching requests twice a minute and tells the webhooks of the new kind `alert` when the count reaches the limit and when it is under it again
 - A form for rules in the policy editor of the web UI. It builds conditions from field, comparison and value with all, one of and not, writes the rule into the policy text, reads existing rules back, starts from the filters of Analytics, and counts the stored requests that match
 - Webhooks. The admin role tells other systems about changes of the policy, the state of the proxies and changes of accounts, with a signature, a queue on disk and new attempts for a day. An admin manages them on the Settings page

@@ -22,6 +22,11 @@ use std::{
     },
 };
 
+#[path = "tokens.rs"]
+mod tokens;
+#[cfg(fuzzing)]
+pub use tokens::fuzz as fuzz_token;
+
 pub const COOKIE: &str = "__Host-arkgate";
 
 /// Password checks at one time. Each one takes 64 MiB and a fifth of a second.
@@ -37,6 +42,7 @@ pub struct Request {
     pub origin: Option<String>,
     pub content_type: String,
     pub cookie: String,
+    pub authorization: Option<String>,
     pub csrf: String,
     /// The page refreshes itself and nobody touched it.
     pub background: bool,
@@ -174,6 +180,7 @@ struct Decision {
 pub struct Api {
     pub(crate) oidc: Option<crate::oidc::Provider>,
     accounts: Accounts,
+    tokens: tokens::Tokens,
     sessions: Sessions,
     attempts: Attempts,
     journal: Journal,
@@ -238,6 +245,7 @@ impl Api {
                 .clone()
                 .map(crate::oidc::Provider::open)
                 .transpose()?,
+            tokens: tokens::Tokens::open(&config.state)?,
             accounts: Accounts::open(&config.state),
             sessions: Sessions::default(),
             attempts: Attempts::default(),
@@ -265,31 +273,42 @@ impl Api {
     }
 
     pub fn handle(&self, request: &Request) -> Reply {
-        self.route(request).unwrap_or_else(|refused| refused)
+        let reply = self.route(request).unwrap_or_else(|refused| refused);
+        #[cfg(test)]
+        crate::openapi::check(request, &reply);
+        reply
     }
 
     fn route(&self, request: &Request) -> Answer {
         let Some(peer) = request.peer else {
             return Err(Reply::error(400, "The client address is not known."));
         };
-        let writes = request.method != "GET";
-        // A page of another site cannot make a browser send this header
-        // with our name in it.
-        if writes && request.origin.as_deref() != Some(&format!("https://{}", request.host)) {
-            return Err(Reply::error(403, "The request came from another site."));
-        }
-        let path = request.path.as_str();
-        if (request.method.as_str(), path) == ("POST", "/api/v1/session") {
-            return self.sign_in(request, peer);
-        }
-        // Everything below needs a session, also a path that does not exist.
-        let caller = self.caller(request, peer)?;
-        if writes && !same(&request.csrf, &caller.csrf) {
-            return Err(Reply::error(403, "The request token is missing or old."));
-        }
-        let rest = path.strip_prefix("/api/v1/").unwrap_or("");
+        let rest = request.path.strip_prefix("/api/v1/").unwrap_or("");
         let parts: Vec<&str> = rest.split('/').collect();
+        let caller = if let Some(header) = &request.authorization {
+            self.access(header, peer, &request.method, &parts)?
+        } else {
+            let writes = request.method != "GET";
+            // A page of another site cannot make a browser send this header
+            // with our name in it.
+            if writes && request.origin.as_deref() != Some(&format!("https://{}", request.host)) {
+                return Err(Reply::error(403, "The request came from another site."));
+            }
+            let path = request.path.as_str();
+            if (request.method.as_str(), path) == ("POST", "/api/v1/session") {
+                return self.sign_in(request, peer);
+            }
+            // Everything below needs a session, also a path that does not exist.
+            let caller = self.caller(request, peer)?;
+            if writes && !same(&request.csrf, &caller.csrf) {
+                return Err(Reply::error(403, "The request token is missing or old."));
+            }
+            caller
+        };
         match (request.method.as_str(), parts.as_slice()) {
+            ("GET", ["openapi.json"]) => Ok(Reply::new(200, crate::openapi::document())),
+            ("GET" | "POST", ["tokens"]) => self.manage(&caller, request, None),
+            ("DELETE", ["tokens", id]) => self.manage(&caller, request, Some(id)),
             ("GET", ["session"]) => Ok(Reply::new(
                 200,
                 json!({"name":caller.name,"roles":caller.roles,"csrf":caller.csrf,
@@ -366,8 +385,10 @@ impl Api {
                 let query: Query = body(request)?;
                 let found = self.history.search(&query, now());
                 let view = found.map_err(|mistake| Reply::error(422, &mistake))?;
-                let view = serde_json::to_value(view.map_err(failed)?);
-                Ok(Reply::new(200, view.map_err(failed)?))
+                let answer = view.map_err(failed)?;
+                let mut view = serde_json::to_value(&answer).map_err(failed)?;
+                view["sampled"] = json!(answer.total > answer.stored);
+                Ok(Reply::new(200, view))
             }
             ("GET", ["policy"]) => {
                 let version = self.policies.active()?;
@@ -940,7 +961,11 @@ mod tests {
         }
     }
 
-    const ENDPOINTS: [(&str, &str); 33] = [
+    const ENDPOINTS: [(&str, &str); 37] = [
+        ("GET", "openapi.json"),
+        ("GET", "tokens"),
+        ("POST", "tokens"),
+        ("DELETE", "tokens/id"),
         ("POST", "alerts"),
         ("POST", "alerts/id/change"),
         ("POST", "alerts/id/remove"),
@@ -995,10 +1020,121 @@ mod tests {
                 }
             }
         }
+        let spec = admin.send(&ada, "GET", "openapi.json", json!({}));
+        assert_eq!(spec.body["openapi"], "3.1.0");
         // None of these attempts ended the session.
         assert_eq!(admin.send(&ada, "GET", "session", json!({})).status, 200);
         assert_eq!(admin.send(&ada, "DELETE", "session", json!({})).status, 200);
         assert_eq!(admin.send(&ada, "GET", "session", json!({})).status, 401);
+    }
+
+    #[test]
+    fn usage_is_sampled_and_old_credentials_are_pruned() {
+        let a = admin();
+        let issue = |who: &Person| {
+            a.send(
+                who,
+                "POST",
+                "tokens",
+                json!({"name":"client","expires":now()+600}),
+            )
+            .body
+        };
+        let ada = a.sign_in("ada");
+        let first = issue(&ada);
+        let mut req = request("GET", "overview", json!({}));
+        req.authorization = Some(format!("Bearer {}", first["token"].as_str().unwrap()));
+        for _ in 0..50 {
+            assert_eq!(a.api.handle(&req).status, 200);
+        }
+        let list = a.send(&ada, "GET", "tokens", json!({})).body;
+        assert!(list["tokens"][0]["used"].is_u64());
+        req.path = "/api/v1/tokens".into();
+        for _ in 0..2 {
+            assert_eq!(a.api.handle(&req).status, 403);
+        }
+        let log = a.api.journal.latest(100).unwrap();
+        for action in ["token-use", "token-denied"] {
+            assert_eq!(log.iter().filter(|e| e.action == action).count(), 1);
+        }
+        a.api.accounts.remove("ada").unwrap();
+        issue(&a.sign_in("ben"));
+        let file = fs::read_to_string(a.dir.path().join("admin/tokens.json")).unwrap();
+        assert!(!file.contains(first["id"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn personal_access_is_scoped_audited_and_revocable() {
+        let a = admin();
+        let ada = a.sign_in("ada");
+        let ben = a.sign_in("ben");
+        let issue = |grant| a.send(&ada, "POST", "tokens", grant);
+        let expiry = now() + 3600;
+        assert_eq!(issue(json!({"name":"expired","expires":now()})).status, 422);
+        let read = issue(json!({"name":"report","expires":expiry})).body;
+        let key = read["token"].as_str().unwrap();
+        let use_key = |api: &Api, secret: &str, method, path, body| {
+            let mut r = request(method, path, body);
+            r.origin = None;
+            r.authorization = Some(format!("Bearer {secret}"));
+            api.handle(&r).status
+        };
+        let again = Api::open(&config(a.dir.path()), Fleet::new(&[])).unwrap();
+        assert_eq!(use_key(&again, key, "GET", "policy", json!({})), 200);
+        assert_eq!(
+            use_key(&a.api, key, "POST", "analytics", json!({"last":60})),
+            200
+        );
+        assert_eq!(use_key(&a.api, key, "POST", "proposals", json!({})), 403);
+        let write = issue(json!({"name":"ci","scope":"write","expires":expiry})).body;
+        let writer = write["token"].as_str().unwrap();
+        let proposal =
+            json!({"base":1,"summary":"Change","text":FIRST.replace("fail-closed","fail-open")});
+        assert_eq!(use_key(&a.api, writer, "POST", "proposals", proposal), 201);
+        for path in [
+            "proposals/1/approve",
+            "proposals/1/reject",
+            "tokens",
+            "session",
+            "password",
+        ] {
+            assert_eq!(use_key(&a.api, writer, "POST", path, json!({})), 403);
+        }
+        for (method, path) in [
+            ("GET", "accounts"),
+            ("POST", "accounts"),
+            ("POST", "accounts/x/roles"),
+            ("GET", "sessions"),
+            ("DELETE", "sessions/id"),
+            ("GET", "tokens"),
+            ("DELETE", "tokens/id"),
+        ] {
+            assert_eq!(use_key(&a.api, writer, method, path, json!({})), 403);
+        }
+        let list = a.send(&ada, "GET", "tokens", json!({})).body;
+        assert_eq!(list["tokens"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            a.send(&ben, "GET", "tokens", json!({})).body["tokens"],
+            json!([])
+        );
+        let path = format!("tokens/{}", read["id"].as_str().unwrap());
+        assert_eq!(a.send(&ben, "DELETE", &path, json!({})).status, 404);
+        assert_eq!(a.send(&ada, "DELETE", &path, json!({})).status, 200);
+        assert_eq!(use_key(&a.api, key, "GET", "policy", json!({})), 401);
+        let state = a.dir.path().join("admin");
+        let log = fs::read_to_string(state.join("audit.jsonl")).unwrap();
+        for action in ["token-use", "token-create", "token-denied", "token-revoke"] {
+            assert!(log.contains(action));
+        }
+        for text in [
+            log,
+            list.to_string(),
+            fs::read_to_string(state.join("tokens.json")).unwrap(),
+        ] {
+            assert!(!text.contains(writer) && !text.contains(key));
+        }
+        a.api.accounts.remove("ada").unwrap();
+        assert_eq!(use_key(&a.api, writer, "GET", "policy", json!({})), 401);
     }
 
     #[test]

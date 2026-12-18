@@ -22,7 +22,7 @@ const MAX_BODY: usize = 2 * crate::policies::MAX_TEXT + 4096;
 const READ_TIME: Duration = Duration::from_secs(15);
 
 /// The files of the web UI are part of the binary.
-const PAGES: [(&str, &str, &str); 10] = [
+const PAGES: [(&str, &str, &str); 11] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -32,6 +32,11 @@ const PAGES: [(&str, &str, &str); 10] = [
         "/app.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/app.js"),
+    ),
+    (
+        "/api.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/api.js"),
     ),
     (
         "/views.js",
@@ -280,6 +285,13 @@ impl ServeHttp for App {
             host: text("host"),
             origin: head.headers.contains_key("origin").then(|| text("origin")),
             content_type: text("content-type"),
+            authorization: head.headers.contains_key("authorization").then(|| {
+                if head.headers.get_all("authorization").iter().count() == 1 {
+                    text("authorization")
+                } else {
+                    String::new()
+                }
+            }),
             cookie: text("cookie"),
             csrf: text("x-arkgate-token"),
             background: head.headers.contains_key("x-arkgate-background"),

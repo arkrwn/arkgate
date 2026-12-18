@@ -154,3 +154,10 @@ path = "fuzz_targets/admin_analytics.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "admin_token"
+path = "fuzz_targets/admin_token.rs"
+test = false
+doc = false
+bench = false
