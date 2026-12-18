@@ -409,7 +409,7 @@ async function main() {
   const dir = mkdtempSync(join(tmpdir(), "arkgate-ui-"));
   mkdirSync(join(dir, "files"));
   const passwords = Object.fromEntries(
-    ["editor", "editor2", "approver", "viewer"].map((name) => [name, randomBytes(16).toString("hex")]),
+    ["editor", "editor2", "approver", "viewer", "root"].map((name) => [name, randomBytes(16).toString("hex")]),
   );
 
   let upstream = null;
@@ -451,6 +451,7 @@ async function main() {
       ["editor2", "editor"],
       ["approver", "approver"],
       ["viewer", "viewer"],
+      ["root", "admin"],
     ]) {
       await account(["account", "admin.kdl", "set", name, "--role", role], passwords[name], dir);
     }
@@ -675,6 +676,71 @@ async function main() {
       await page.waitFor("nothing left", `document.body.innerText.includes("No request matches the filters.")`);
       await press("main .pill button", "Remove the filter Path");
       await page.waitFor("the bars again", `!!document.querySelector(".chart svg .bars rect")`);
+    });
+
+    await step("the profile changes the look and the password", async () => {
+      await page.js(`document.querySelector(".who .me").click()`);
+      await page.waitFor("the own session", `document.querySelector("main table")?.innerText.includes("This browser")`);
+      await page.js(`(() => { const one = document.getElementById("theme"); one.value = "dark"; one.dispatchEvent(new Event("change")); })()`);
+      assert((await page.js("document.documentElement.dataset.theme")) === "dark", "the look did not change");
+      assert((await page.js(`getComputedStyle(document.body).colorScheme`)) === "dark", "the page is not dark");
+      const next = randomBytes(12).toString("hex");
+      await page.fill("#current", passwords.approver);
+      await page.fill("#new", next);
+      await page.fill("#again", next);
+      await page.js(`document.querySelector("main form").requestSubmit()`);
+      await page.waitFor("the confirmation", `document.getElementById("notice").innerText.includes("The password is changed.")`);
+      // The session of this browser goes on, and the new password signs in.
+      await page.click("Sign out", "button");
+      await signIn(page, "approver", next);
+      await page.waitFor("the pages", `!!document.querySelector("nav a")`);
+    });
+
+    await step("an admin creates, changes and removes an account", async () => {
+      assert(!(await page.js(`document.querySelector("nav").innerText`)).includes("Settings"), "an approver sees the settings");
+      await page.click("Sign out", "button");
+      await signIn(page, "root", passwords.root);
+      await page.click("Settings", "nav a");
+      await page.waitFor("the accounts", `document.querySelector("main table")?.innerText.includes("editor2")`);
+      const confirm = async (values) => {
+        for (const [selector, value] of Object.entries({ ...values, "#own-password": passwords.root })) await page.fill(selector, value);
+        await page.js(`document.querySelector("dialog form").requestSubmit()`);
+        await page.waitFor("the form to close", `!document.querySelector("dialog")`);
+      };
+      const first = randomBytes(12).toString("hex");
+      await page.click("New account", "main button");
+      await page.js(`document.getElementById("role-editor").click()`);
+      await confirm({ "#new-name": "newcomer", "#set-password": first });
+      const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "newcomer")`;
+      await page.waitFor("the new account", `${line}?.children[1].innerText === "editor"`);
+      await page.js(`${line}.querySelectorAll("button")[0].click()`);
+      await page.js(`document.getElementById("role-editor").click(); document.getElementById("role-approver").click()`);
+      await confirm({});
+      await page.waitFor("the new role", `${line}?.children[1].innerText === "approver"`);
+      await page.js(`${line}.querySelectorAll("button")[2].click()`);
+      await confirm({});
+      await page.waitFor("the account to go", `!${line}`);
+      assert((await page.js(`[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "root").querySelectorAll("button").length`)) === 0, "an admin can change their own account");
+    });
+
+    await step("an admin creates, tests and removes a webhook", async () => {
+      const confirm = async (values) => {
+        for (const [selector, value] of Object.entries({ ...values, "#own-password": passwords.root })) await page.fill(selector, value);
+        await page.js(`document.querySelector("dialog form").requestSubmit()`);
+      };
+      await page.click("New webhook", "main button");
+      // A receiver on this machine is refused, so nothing leaves the test.
+      await confirm({ "#hook-name": "chat", "#hook-url": "https://localhost:9/in" });
+      await page.waitFor("the secret", `document.getElementById("secret")?.value.length === 64`);
+      await page.click("Done", "dialog button");
+      const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText.startsWith("chat"))`;
+      await page.waitFor("the webhook", `${line}?.children[1].innerText === "Changes"`);
+      await page.js(`${line}.querySelectorAll("button")[0].click()`);
+      await page.waitFor("the refused delivery", `${line}?.children[2].innerText.includes("Test failed")`, 20_000);
+      assert((await page.js(`document.querySelector("details.more").textContent`)).includes("private address"), "the reason is not shown");
+      await page.js(`${line}.querySelectorAll("button")[3].click()`);
+      await confirm({});
+      await page.waitFor("the webhook to go", `!${line}`);
     });
 
     await step("no console error and no policy violation", async () => {

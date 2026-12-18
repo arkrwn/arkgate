@@ -1,9 +1,22 @@
 // Pieces that several pages share: text formats, tables, panels and icons.
 import { el } from "/app.js";
 
-const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-const exact = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
-const zone = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" }).formatToParts(0).find((part) => part.type === "timeZoneName")?.value ?? "";
+// What a person chose for this browser. Nothing of it reaches the server.
+export const CHOICES = { theme: "arkgate:theme", zone: "arkgate:zone" };
+export function chosen(key) {
+  try {
+    return localStorage.getItem(CHOICES[key]) ?? "";
+  } catch {
+    return "";
+  }
+}
+export const UTC = chosen("zone") === "utc";
+/** A format for times in the zone that the person chose. */
+export const times = (options) => new Intl.DateTimeFormat(undefined, { ...options, ...(UTC ? { timeZone: "UTC" } : {}) });
+
+const dateTime = times({ dateStyle: "medium", timeStyle: "short" });
+const exact = times({ month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+const zone = times({ timeZoneName: "short" }).formatToParts(0).find((part) => part.type === "timeZoneName")?.value ?? "";
 export const numbers = new Intl.NumberFormat();
 const brief = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 2 });
 /** 13.7M for a large number, 1,234 for a small one. */
@@ -41,6 +54,8 @@ const ICONS = {
   close: "M7 7l10 10M17 7 7 17",
   only: "M12 5v14M5 12h14",
   without: "M5 12h14",
+  settings: "M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5",
+  profile: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4.5 20a7.5 7.5 0 0 1 15 0",
   search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM16 16l4.5 4.5",
 };
 export const icon = (name) => shape("svg", { class: "icon", viewBox: "0 0 24 24", "aria-hidden": "true" }, shape("path", { d: ICONS[name] }));

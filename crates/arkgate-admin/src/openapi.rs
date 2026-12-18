@@ -147,10 +147,10 @@ pub fn document() -> Value {
         if path == "/session" && method == "post" {
             security = json!([]);
         }
-        let code = if method == "post" && matches!(path, "/proposals" | "/tokens") {
-            "201"
-        } else {
-            "200"
+        let code = match (method, path) {
+            ("post", "/proposals" | "/tokens" | "/webhooks") => "201",
+            ("post", "/webhooks/{id}/test") => "202",
+            _ => "200",
         };
         let mut op =
             json!({"summary":summary,"security":security,"responses":{(code):response(&example)}});
@@ -159,13 +159,19 @@ pub fn document() -> Value {
         ] {
             op["responses"][err] = json!({"$ref":format!("#/components/responses/{err}")});
         }
+        let text = ["/tokens/", "/sessions/", "/webhooks/"]
+            .iter()
+            .any(|start| path.starts_with(start));
         if path.contains("{id}") {
-            let schema = if path.starts_with("/tokens/") {
-                json!({"type":"string"})
+            let (schema, example) = if text {
+                (json!({"type":"string"}), json!("abcd"))
             } else {
-                json!({"type":"integer","minimum":1})
+                (json!({"type":"integer","minimum":1}), json!(1))
             };
-            op["parameters"] = json!([{"name":"id","in":"path","required":true,"schema":schema,"example":if path.starts_with("/tokens/"){json!("abcd")}else{json!(1)}}]);
+            op["parameters"] = json!([{"name":"id","in":"path","required":true,"schema":schema,"example":example}]);
+        }
+        if path.contains("{name}") {
+            op["parameters"] = json!([{"name":"name","in":"path","required":true,"schema":{"type":"string"},"example":"ben"}]);
         }
         if !body.is_null() {
             op["requestBody"] = body;
@@ -200,7 +206,7 @@ pub fn document() -> Value {
             &["name", "password"],
             json!({"name":"alex","password":"example"}),
         ),
-        session.clone(),
+        session,
     );
     add(
         "get",
@@ -208,7 +214,7 @@ pub fn document() -> Value {
         "Read your session and CSRF token",
         false,
         Value::Null,
-        session,
+        json!({"name":"alex","roles":["editor"],"csrf":"example","local":true}),
     );
     add(
         "delete",
@@ -244,6 +250,158 @@ pub fn document() -> Value {
         "Revoke your token",
         false,
         Value::Null,
+        json!({}),
+    );
+    let secret = json!({"type":"string","format":"password","description":"Your own password. A session alone is not enough for this change."});
+    let roles = json!({"type":"array","items":{"type":"string","enum":["viewer","editor","approver","admin"]}});
+    let events =
+        json!({"type":"array","items":{"type":"string","enum":["change","proxy","account"]}});
+    add(
+        "get",
+        "/sessions",
+        "List your open sessions",
+        false,
+        Value::Null,
+        json!({"sessions":[{"id":"0123456789abcdef","peer":"192.0.2.1","created":1800000000,"seen":1800000100,"current":true}]}),
+    );
+    add(
+        "delete",
+        "/sessions/{id}",
+        "End one of your sessions",
+        false,
+        Value::Null,
+        json!({}),
+    );
+    add(
+        "post",
+        "/password",
+        "Change your own password. Your other sessions and your access tokens end.",
+        false,
+        request(
+            json!({"current":{"type":"string","format":"password"},"new":{"type":"string","format":"password"}}),
+            &["current", "new"],
+            json!({"current":"example","new":"another example"}),
+        ),
+        json!({}),
+    );
+    add(
+        "get",
+        "/accounts",
+        "List the local accounts as an admin",
+        false,
+        Value::Null,
+        json!({"accounts":[{"name":"ben","roles":["editor"],"changed":1800000000}]}),
+    );
+    add(
+        "post",
+        "/accounts",
+        "Create a local account as an admin",
+        false,
+        request(
+            json!({"password":secret,"name":s,"roles":roles,"new_password":{"type":"string","format":"password"}}),
+            &["password", "name", "roles", "new_password"],
+            json!({"password":"example","name":"ben","roles":["editor"],"new_password":"another example"}),
+        ),
+        json!({}),
+    );
+    add(
+        "post",
+        "/accounts/{name}/roles",
+        "Set the roles of another account as an admin",
+        false,
+        request(
+            json!({"password":secret,"roles":roles}),
+            &["password", "roles"],
+            json!({"password":"example","roles":["approver"]}),
+        ),
+        json!({}),
+    );
+    add(
+        "post",
+        "/accounts/{name}/password",
+        "Set the password of another account as an admin. Its sessions end.",
+        false,
+        request(
+            json!({"password":secret,"new_password":{"type":"string","format":"password"}}),
+            &["password", "new_password"],
+            json!({"password":"example","new_password":"another example"}),
+        ),
+        json!({}),
+    );
+    add(
+        "post",
+        "/accounts/{name}/remove",
+        "Remove another account as an admin",
+        false,
+        request(
+            json!({"password":secret}),
+            &["password"],
+            json!({"password":"example"}),
+        ),
+        json!({}),
+    );
+    add(
+        "get",
+        "/webhooks",
+        "List the webhooks and their last deliveries as an admin",
+        false,
+        Value::Null,
+        json!({"webhooks":[],"private":false}),
+    );
+    add(
+        "post",
+        "/webhooks",
+        "Create a webhook as an admin. Copy the secret once.",
+        false,
+        request(
+            json!({"password":secret,"name":s,"url":{"type":"string","format":"uri"},"events":events,"enabled":{"type":"boolean"}}),
+            &["password", "name", "url", "events"],
+            json!({"password":"example","name":"chat","url":"https://hooks.example/in","events":["change"]}),
+        ),
+        json!({"id":"abcd","secret":"example"}),
+    );
+    add(
+        "post",
+        "/webhooks/{id}/change",
+        "Change the name, address, events or state of a webhook as an admin",
+        false,
+        request(
+            json!({"password":secret,"name":s,"url":{"type":"string","format":"uri"},"events":events,"enabled":{"type":"boolean"}}),
+            &["password"],
+            json!({"password":"example","enabled":false}),
+        ),
+        json!({}),
+    );
+    add(
+        "post",
+        "/webhooks/{id}/secret",
+        "Replace the secret of a webhook as an admin. Copy the new one once.",
+        false,
+        request(
+            json!({"password":secret}),
+            &["password"],
+            json!({"password":"example"}),
+        ),
+        json!({"secret":"example"}),
+    );
+    add(
+        "post",
+        "/webhooks/{id}/remove",
+        "Remove a webhook as an admin",
+        false,
+        request(
+            json!({"password":secret}),
+            &["password"],
+            json!({"password":"example"}),
+        ),
+        json!({}),
+    );
+    add(
+        "post",
+        "/webhooks/{id}/test",
+        "Queue a message of the event webhook.test as an admin",
+        false,
+        request(json!({}), &[], json!({})),
         json!({}),
     );
     add(
@@ -387,8 +545,12 @@ pub fn check(request: &crate::api::Request, reply: &crate::api::Reply) {
     static DOC: LazyLock<Value> = LazyLock::new(document);
     let path = request.path.trim_start_matches("/api/v1");
     let mut parts: Vec<_> = path.split('/').collect();
-    if matches!(parts.get(1), Some(&"versions" | &"proposals" | &"tokens")) && parts.len() > 2 {
-        parts[2] = "{id}";
+    if parts.len() > 2 {
+        match parts[1] {
+            "versions" | "proposals" | "tokens" | "sessions" | "webhooks" => parts[2] = "{id}",
+            "accounts" => parts[2] = "{name}",
+            _ => (),
+        }
     }
     let op = &DOC["paths"][parts.join("/")][request.method.to_lowercase()];
     if op.is_null() {

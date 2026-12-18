@@ -1,0 +1,959 @@
+//! Webhooks. The admin role tells other systems what happened: a change of
+//! the policy, a proxy that stopped answering, a change of an account. A
+//! thread of its own sends, so neither a proxy nor the web UI waits for a
+//! receiver. See `docs/adr/0036-webhooks.md`.
+
+use crate::{Result, fleet::Replica, hex, journal::Entry, now, random_hex};
+use openssl::{
+    hash::MessageDigest,
+    pkey::PKey,
+    sign::Signer,
+    ssl::{SslConnector, SslMethod},
+    x509::X509,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+/// What a webhook can ask for.
+pub const KINDS: [&str; 3] = ["change", "proxy", "account"];
+pub const MAX_HOOKS: usize = 16;
+const MAX_URL: usize = 2048;
+/// Messages that wait, for all webhooks together. The oldest goes first.
+const MAX_QUEUE: usize = 1000;
+/// Deliveries that the web UI shows for one webhook.
+const SHOWN: usize = 20;
+/// Pauses after a failure. The last one repeats.
+const PAUSES: [u64; 6] = [10, 30, 120, 600, 1800, 3600];
+/// A message that could not be sent for this long is given up.
+const GIVE_UP: u64 = 24 * 3600;
+const TIMEOUT: Duration = Duration::from_secs(5);
+/// A proxy is reported after it did not answer for this long.
+const DOWN_AFTER: u64 = 30;
+/// Wrong passwords for one name in a quarter of an hour that are reported.
+const WRONG: usize = 5;
+const WRONG_WINDOW: u64 = 900;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Hook {
+    id: String,
+    name: String,
+    url: String,
+    /// Signs every message. The API gives it out once and never again.
+    secret: String,
+    events: Vec<String>,
+    enabled: bool,
+    created: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Message {
+    id: String,
+    hook: String,
+    event: String,
+    time: u64,
+    body: String,
+    tries: u32,
+    next: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Delivery {
+    time: u64,
+    id: String,
+    event: String,
+    /// The status that the receiver answered, if it answered.
+    status: Option<u16>,
+    error: String,
+    tries: u32,
+    /// Whether it is sent again.
+    waits: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Stored {
+    hooks: Vec<Hook>,
+    queue: Vec<Message>,
+    /// How far the audit log is read.
+    cursor: Option<u64>,
+}
+
+#[derive(Default)]
+struct Inner {
+    stored: Stored,
+    recent: HashMap<String, VecDeque<Delivery>>,
+    /// Per proxy: since when it does not answer, whether that was reported,
+    /// and whether it refused a policy.
+    proxies: HashMap<String, (Option<u64>, bool, bool)>,
+    active: Option<String>,
+    wrong: HashMap<String, VecDeque<u64>>,
+}
+
+pub struct Hooks {
+    path: PathBuf,
+    journal: PathBuf,
+    inner: Mutex<Inner>,
+    tls: SslConnector,
+    /// Private addresses are allowed as receivers.
+    private: bool,
+    started: Instant,
+}
+
+/// The fields of a webhook that a person sets.
+#[derive(Default)]
+pub struct Change {
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub events: Option<Vec<String>>,
+    pub enabled: Option<bool>,
+}
+
+/// Whether an address is one of the internet. Everything else is refused
+/// unless the process file allows it, so that a webhook cannot be used to
+/// reach a service next to the admin role.
+fn public(ip: IpAddr) -> bool {
+    let v4 = |v: Ipv4Addr| {
+        let [a, b, c, _] = v.octets();
+        !(v.is_private()
+            || v.is_loopback()
+            || v.is_link_local()
+            || v.is_unspecified()
+            || v.is_broadcast()
+            || v.is_multicast()
+            || v.is_documentation()
+            || a == 0
+            || a >= 240
+            || (a == 100 && (64..128).contains(&b))
+            || (a == 192 && b == 0 && c == 0)
+            || (a == 198 && (18..20).contains(&b)))
+    };
+    match ip {
+        IpAddr::V4(v) => v4(v),
+        IpAddr::V6(v) => match v.to_ipv4_mapped() {
+            Some(inner) => v4(inner),
+            None => {
+                let first = v.segments()[0];
+                !(v.is_loopback()
+                    || v.is_unspecified()
+                    || v.is_multicast()
+                    || first & 0xfe00 == 0xfc00
+                    || first & 0xffc0 == 0xfe80
+                    // Addresses that stand for an IPv4 address.
+                    || (first == 0x64 && v.segments()[1] == 0xff9b)
+                    || first == 0x2002
+                    || (first == 0x2001 && v.segments()[1] == 0xdb8))
+            }
+        },
+    }
+}
+
+/// Host, port and path of a receiver. HTTPS only, and no credentials in it.
+fn address(url: &str) -> std::result::Result<(String, u16, String), &'static str> {
+    const BAD: &str =
+        "A webhook needs an address that starts with https://, without a password in it.";
+    if url.len() > MAX_URL || url.chars().any(|c| c.is_control() || c == ' ') {
+        return Err(BAD);
+    }
+    let uri: http::Uri = url.parse().map_err(|_| BAD)?;
+    let authority = uri.authority().ok_or(BAD)?;
+    if uri.scheme_str() != Some("https") || authority.as_str().contains('@') {
+        return Err(BAD);
+    }
+    let host = authority.host().trim_matches(['[', ']']);
+    if host.is_empty() {
+        return Err(BAD);
+    }
+    let path = uri.path_and_query().map_or("/", |p| p.as_str());
+    Ok((
+        host.into(),
+        authority.port_u16().unwrap_or(443),
+        path.into(),
+    ))
+}
+
+fn checked(change: &Change) -> std::result::Result<(), &'static str> {
+    let bad = |name: &String| {
+        name.trim().is_empty() || name.len() > 64 || name.chars().any(char::is_control)
+    };
+    if change.name.as_ref().is_some_and(bad) {
+        return Err("A webhook needs a name of 1 to 64 bytes.");
+    }
+    if let Some(url) = &change.url {
+        address(url)?;
+    }
+    if let Some(events) = &change.events {
+        let known = events.iter().all(|e| KINDS.contains(&e.as_str()));
+        let mut once = events.clone();
+        once.sort();
+        once.dedup();
+        if events.is_empty() || !known || once.len() != events.len() {
+            return Err("Choose at least one of: change, proxy, account.");
+        }
+    }
+    Ok(())
+}
+
+/// The kind and the name of the event for an entry of the audit log.
+fn named(action: &str) -> Option<(&'static str, &'static str)> {
+    Some(match action {
+        "propose" => ("change", "change.proposed"),
+        "approve" => ("change", "change.approved"),
+        "reject" => ("change", "change.rejected"),
+        "withdraw" => ("change", "change.withdrawn"),
+        "publish" => ("change", "change.published"),
+        "publish-failed" => ("change", "change.publish_failed"),
+        "account-create" => ("account", "account.created"),
+        "account-roles" => ("account", "account.roles_changed"),
+        "account-password" => ("account", "account.password_set"),
+        "account-remove" => ("account", "account.removed"),
+        "password-change" => ("account", "account.password_changed"),
+        "webhook-create" => ("account", "webhook.created"),
+        "webhook-change" => ("account", "webhook.changed"),
+        "webhook-secret" => ("account", "webhook.secret_replaced"),
+        "webhook-remove" => ("account", "webhook.removed"),
+        _ => return None,
+    })
+}
+
+/// `t=<time>,v1=<HMAC-SHA-256 of "<id>.<time>.<body>" in hex>`.
+pub fn signature(secret: &str, id: &str, time: u64, body: &str) -> Result<String> {
+    let key = PKey::hmac(secret.as_bytes())?;
+    let mut signer = Signer::new(MessageDigest::sha256(), &key)?;
+    signer.update(format!("{id}.{time}.").as_bytes())?;
+    signer.update(body.as_bytes())?;
+    Ok(format!("t={time},v1={}", hex(&signer.sign_to_vec()?)))
+}
+
+impl Hooks {
+    /// `ca` adds authorities for receivers inside the organisation.
+    pub fn open(state: &Path, private: bool, ca: Option<&Path>) -> Result<Self> {
+        let path = state.join("webhooks.json");
+        let stored = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::default(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut tls = SslConnector::builder(SslMethod::tls())?;
+        if let Some(file) = ca {
+            for cert in X509::stack_from_pem(&std::fs::read(file)?)? {
+                tls.cert_store_mut().add_cert(cert)?;
+            }
+        }
+        Ok(Self {
+            path,
+            journal: state.join("audit.jsonl"),
+            inner: Mutex::new(Inner {
+                stored,
+                ..Inner::default()
+            }),
+            tls: tls.build(),
+            private,
+            started: Instant::now(),
+        })
+    }
+
+    fn save(&self, inner: &Inner) -> Result<()> {
+        let bytes = serde_json::to_vec(&inner.stored)?;
+        Ok(arkgate_state::file::replace(&self.path, &bytes, 0o600)?)
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>> {
+        Ok(self.inner.lock().map_err(|_| "webhooks failed")?)
+    }
+
+    /// What the web UI shows. The secret is not in it.
+    pub fn list(&self) -> Result<Value> {
+        let inner = self.lock()?;
+        let hooks: Vec<Value> = inner
+            .stored
+            .hooks
+            .iter()
+            .map(|h| {
+                let waiting = inner.stored.queue.iter().filter(|m| m.hook == h.id).count();
+                json!({"id": h.id, "name": h.name, "url": h.url, "events": h.events,
+                    "enabled": h.enabled, "created": h.created, "waiting": waiting,
+                    "deliveries": inner.recent.get(&h.id)})
+            })
+            .collect();
+        Ok(json!({ "webhooks": hooks, "private": self.private }))
+    }
+
+    pub fn has(&self, id: &str) -> bool {
+        self.lock()
+            .is_ok_and(|inner| inner.stored.hooks.iter().any(|h| h.id == id))
+    }
+
+    /// Whether the fields are good, with words for the person if not.
+    pub fn check(&self, change: &Change, new: bool) -> std::result::Result<(), &'static str> {
+        checked(change)?;
+        let full = self
+            .lock()
+            .is_ok_and(|inner| inner.stored.hooks.len() >= MAX_HOOKS);
+        if new && full {
+            return Err("Remove a webhook first. The limit is 16.");
+        }
+        Ok(())
+    }
+
+    /// Returns the id and the secret, which is shown this one time.
+    pub fn create(&self, change: Change) -> Result<(String, String)> {
+        self.create_as(random_hex(8)?, change)
+    }
+
+    /// The same with an id that the caller wrote down before.
+    pub fn create_as(&self, id: String, change: Change) -> Result<(String, String)> {
+        let secret = random_hex(32)?;
+        let mut inner = self.lock()?;
+        inner.stored.hooks.push(Hook {
+            id: id.clone(),
+            name: change.name.unwrap_or_default(),
+            url: change.url.unwrap_or_default(),
+            secret: secret.clone(),
+            events: change.events.unwrap_or_default(),
+            enabled: true,
+            created: now(),
+        });
+        self.save(&inner)?;
+        Ok((id, secret))
+    }
+
+    pub fn change(&self, id: &str, change: Change) -> Result<()> {
+        let mut inner = self.lock()?;
+        if let Some(hook) = inner.stored.hooks.iter_mut().find(|h| h.id == id) {
+            hook.name = change.name.unwrap_or(std::mem::take(&mut hook.name));
+            hook.url = change.url.unwrap_or(std::mem::take(&mut hook.url));
+            hook.events = change.events.unwrap_or(std::mem::take(&mut hook.events));
+            hook.enabled = change.enabled.unwrap_or(hook.enabled);
+            if !hook.enabled {
+                // What waited for a webhook that is switched off is not
+                // sent later, when it may be old.
+                inner.stored.queue.retain(|m| m.hook != id);
+            }
+        }
+        self.save(&inner)
+    }
+
+    pub fn replace_secret(&self, id: &str) -> Result<String> {
+        let secret = random_hex(32)?;
+        let mut inner = self.lock()?;
+        if let Some(hook) = inner.stored.hooks.iter_mut().find(|h| h.id == id) {
+            hook.secret = secret.clone();
+        }
+        self.save(&inner)?;
+        Ok(secret)
+    }
+
+    pub fn remove(&self, id: &str) -> Result<()> {
+        let mut inner = self.lock()?;
+        inner.stored.hooks.retain(|h| h.id != id);
+        inner.stored.queue.retain(|m| m.hook != id);
+        inner.recent.remove(id);
+        self.save(&inner)
+    }
+
+    /// Puts a test message in the queue of one webhook.
+    pub fn test(&self, id: &str, who: &str) -> Result<()> {
+        let mut inner = self.lock()?;
+        let event = json!({"event": "webhook.test", "kind": "test", "who": who,
+            "detail": "A test message. Nothing happened."});
+        enqueue(&mut inner, Some(id), "test", event, now())?;
+        self.save(&inner)
+    }
+
+    /// Starts the thread that collects and sends.
+    pub fn watch(self: std::sync::Arc<Self>, fleet: crate::fleet::Fleet) -> Result<()> {
+        let run = move || {
+            loop {
+                let _ = self.tick(&fleet.replicas(), now());
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        };
+        std::thread::Builder::new()
+            .name("webhooks".into())
+            .spawn(run)?;
+        Ok(())
+    }
+
+    /// One round: take in what happened, then send what is due.
+    pub fn tick(&self, replicas: &[Replica], time: u64) -> Result<()> {
+        let due = {
+            let mut inner = self.lock()?;
+            let before = (inner.stored.queue.len(), inner.stored.cursor);
+            let entries = self.unread(&mut inner)?;
+            for entry in entries {
+                take(&mut inner, &entry)?;
+            }
+            // The first answers after a start say nothing about a change.
+            let settled = self.started.elapsed() >= Duration::from_secs(60);
+            watch(&mut inner, replicas, time, settled)?;
+            if before != (inner.stored.queue.len(), inner.stored.cursor) {
+                self.save(&inner)?;
+            }
+            // One message per webhook in a round, so the order stays and a
+            // receiver that is down does not hold up the others for long.
+            let mut seen = Vec::new();
+            let mut due = Vec::new();
+            for message in &inner.stored.queue {
+                if seen.contains(&&message.hook) {
+                    continue;
+                }
+                seen.push(&message.hook);
+                let hook = inner.stored.hooks.iter().find(|h| h.id == message.hook);
+                if let Some(hook) = hook.filter(|h| h.enabled && message.next <= time) {
+                    due.push((hook.clone(), message.clone()));
+                }
+            }
+            due
+        };
+        if due.is_empty() {
+            return Ok(());
+        }
+        // Without the lock, so that the web UI does not wait for a receiver.
+        let results: Vec<_> = due
+            .iter()
+            .map(|(hook, message)| self.deliver(hook, message, now()))
+            .collect();
+        let mut inner = self.lock()?;
+        for ((hook, message), result) in due.into_iter().zip(results) {
+            let tries = message.tries + 1;
+            let old = time.saturating_sub(message.time) >= GIVE_UP;
+            let done = result
+                .as_ref()
+                .is_ok_and(|status| (200..300).contains(status));
+            // A test is sent once. Its sender looks at the answer.
+            let waits = !done && !old && message.event != "webhook.test";
+            let queue = &mut inner.stored.queue;
+            if let Some(at) = queue.iter().position(|m| m.id == message.id) {
+                if waits {
+                    let pause = PAUSES[(tries as usize - 1).min(PAUSES.len() - 1)];
+                    queue[at].tries = tries;
+                    queue[at].next = time + pause;
+                } else {
+                    queue.remove(at);
+                }
+            }
+            let (status, error) = match result {
+                Ok(status) if done => (Some(status), String::new()),
+                Ok(status) => (
+                    Some(status),
+                    "The receiver did not answer with success.".into(),
+                ),
+                Err(error) => (None, error),
+            };
+            let shown = inner.recent.entry(hook.id).or_default();
+            shown.push_front(Delivery {
+                time,
+                id: message.id,
+                event: message.event,
+                status,
+                error,
+                tries,
+                waits,
+            });
+            shown.truncate(SHOWN);
+        }
+        self.save(&inner)
+    }
+
+    /// The entries of the audit log since the last round.
+    fn unread(&self, inner: &mut Inner) -> Result<Vec<Entry>> {
+        let Ok(mut file) = File::open(&self.journal) else {
+            return Ok(Vec::new());
+        };
+        let length = file.metadata()?.len();
+        // What happened before the first start is not news.
+        let from = inner
+            .stored
+            .cursor
+            .filter(|at| *at <= length)
+            .unwrap_or(length);
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        file.take(1024 * 1024).read_to_end(&mut bytes)?;
+        // A line that is still being written waits for the next round.
+        let whole = bytes
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |at| at + 1);
+        inner.stored.cursor = Some(from + whole as u64);
+        Ok(bytes[..whole]
+            .split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice(line).ok())
+            .collect())
+    }
+
+    /// Sends one message and returns the status of the answer.
+    fn deliver(
+        &self,
+        hook: &Hook,
+        message: &Message,
+        time: u64,
+    ) -> std::result::Result<u16, String> {
+        let (host, port, path) = address(&hook.url).map_err(str::to_string)?;
+        let found: Vec<SocketAddr> = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|_| "The name of the receiver was not found.".to_string())?
+            .collect();
+        // Checked after the name is looked up, and the same address is used.
+        let allowed: Vec<_> = found
+            .iter()
+            .filter(|a| self.private || public(a.ip()))
+            .take(3)
+            .collect();
+        if allowed.is_empty() {
+            return Err(
+                "The receiver has a private address, which the process file does not allow.".into(),
+            );
+        }
+        let socket = allowed
+            .into_iter()
+            .find_map(|addr| TcpStream::connect_timeout(addr, TIMEOUT).ok())
+            .ok_or("The receiver did not accept a connection.")?;
+        let failed = |_| "The connection to the receiver failed.".to_string();
+        socket.set_write_timeout(Some(TIMEOUT)).map_err(failed)?;
+        socket.set_read_timeout(Some(TIMEOUT)).map_err(failed)?;
+        let mut stream = self
+            .tls
+            .connect(&host, socket)
+            .map_err(|_| "The certificate of the receiver was not accepted.".to_string())?;
+        let signed = signature(&hook.secret, &message.id, time, &message.body)
+            .map_err(|_| "The message could not be signed.".to_string())?;
+        let authority = if port == 443 {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
+        let authority = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            authority
+        };
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: arkgate-webhook\r\nContent-Type: application/json\r\nContent-Length: {}\r\nArkgate-Id: {}\r\nArkgate-Event: {}\r\nArkgate-Signature: {signed}\r\nConnection: close\r\n\r\n{}",
+            message.body.len(),
+            message.id,
+            message.event,
+            message.body
+        );
+        stream.write_all(request.as_bytes()).map_err(failed)?;
+        // Only the status matters. A redirect is an answer like any other.
+        let until = Instant::now() + TIMEOUT;
+        let mut head = Vec::new();
+        let mut part = [0; 64];
+        while !head.contains(&b'\n') && head.len() < 256 {
+            let left = until.checked_duration_since(Instant::now());
+            let left = left
+                .filter(|d| !d.is_zero())
+                .ok_or("The receiver did not answer in time.")?;
+            stream
+                .get_ref()
+                .set_read_timeout(Some(left))
+                .map_err(failed)?;
+            match stream.read(&mut part) {
+                Ok(count) if count > 0 => head.extend_from_slice(&part[..count]),
+                _ => break,
+            }
+        }
+        let line = String::from_utf8_lossy(&head);
+        let mut words = line.split(' ');
+        let status = match (
+            words.next(),
+            words.next().and_then(|w| w.trim().parse::<u16>().ok()),
+        ) {
+            (Some("HTTP/1.1" | "HTTP/1.0"), Some(status)) if (100..600).contains(&status) => status,
+            _ => return Err("The receiver did not answer with HTTP.".into()),
+        };
+        Ok(status)
+    }
+}
+
+/// Puts one event in the queue of every webhook that asked for its kind, or
+/// of the one that is named.
+fn enqueue(
+    inner: &mut Inner,
+    only: Option<&str>,
+    kind: &str,
+    event: Value,
+    time: u64,
+) -> Result<()> {
+    let hooks: Vec<(String, String)> = inner
+        .stored
+        .hooks
+        .iter()
+        .filter(|h| match only {
+            Some(id) => h.id == id,
+            None => h.enabled && h.events.iter().any(|e| e == kind),
+        })
+        .map(|h| (h.id.clone(), h.name.clone()))
+        .collect();
+    for (hook, name) in hooks {
+        let id = random_hex(16)?;
+        let mut body = event.clone();
+        body["id"] = json!(id);
+        body["time"] = json!(time);
+        body["webhook"] = json!(name);
+        let queue = &mut inner.stored.queue;
+        if queue.len() >= MAX_QUEUE {
+            queue.remove(0);
+        }
+        queue.push(Message {
+            id,
+            hook,
+            event: body["event"].as_str().unwrap_or_default().into(),
+            time,
+            body: body.to_string(),
+            tries: 0,
+            next: time,
+        });
+    }
+    Ok(())
+}
+
+/// Turns an entry of the audit log into an event. The address of the person
+/// is left out, since it can be personal data.
+fn take(inner: &mut Inner, entry: &Entry) -> Result<()> {
+    if entry.action == "sign-in-failed" {
+        if inner.wrong.len() > 1000 {
+            inner.wrong.clear();
+        }
+        let times = inner.wrong.entry(entry.who.clone()).or_default();
+        times.push_back(entry.time);
+        while times.front().is_some_and(|t| t + WRONG_WINDOW < entry.time) {
+            times.pop_front();
+        }
+        if times.len() < WRONG {
+            return Ok(());
+        }
+        // The next message needs as many again.
+        times.clear();
+        let event = json!({"event": "account.sign_in_failing", "kind": "account", "who": entry.who,
+            "detail": "Five wrong passwords in a quarter of an hour."});
+        return enqueue(inner, None, "account", event, entry.time);
+    }
+    let Some((kind, name)) = named(&entry.action) else {
+        return Ok(());
+    };
+    let event = json!({"event": name, "kind": kind, "who": entry.who,
+        "target": entry.target, "detail": entry.detail});
+    enqueue(inner, None, kind, event, entry.time)
+}
+
+/// Compares the proxies with the round before.
+fn watch(inner: &mut Inner, replicas: &[Replica], time: u64, settled: bool) -> Result<()> {
+    let mut events = Vec::new();
+    for replica in replicas {
+        let known = inner.proxies.contains_key(&replica.name);
+        let state = inner.proxies.entry(replica.name.clone()).or_default();
+        let proxy = |event: &str, detail: &str| json!({"event": event, "kind": "proxy", "target": replica.name, "detail": detail});
+        if replica.up {
+            if state.1 {
+                events.push(proxy("proxy.back", "The proxy answers again."));
+            }
+            (state.0, state.1) = (None, false);
+        } else {
+            let since = *state.0.get_or_insert(time);
+            if settled && known && !state.1 && time.saturating_sub(since) >= DOWN_AFTER {
+                state.1 = true;
+                events.push(proxy("proxy.unreachable", "The proxy does not answer."));
+            }
+        }
+        if replica.up && replica.reload_failing && !state.2 && known {
+            let detail = "The proxy refused a new policy and kept the one it had.";
+            events.push(proxy("proxy.policy_refused", detail));
+        }
+        state.2 = replica.up && replica.reload_failing;
+    }
+    inner
+        .proxies
+        .retain(|name, _| replicas.iter().any(|r| &r.name == name));
+    // A version is active when every proxy answers and runs it.
+    let first = replicas.first().map(|r| r.version.clone());
+    let same = replicas
+        .iter()
+        .all(|r| r.up && Some(&r.version) == first.as_ref());
+    if let Some(version) = first.filter(|v| same && !v.is_empty()) {
+        if inner.active.as_ref().is_some_and(|old| old != &version) {
+            let detail = "Every proxy runs this version.";
+            events.push(json!({"event": "change.active", "kind": "change", "target": version, "detail": detail}));
+        }
+        inner.active = Some(version);
+    }
+    for event in events {
+        let kind = event["kind"].as_str().unwrap_or_default().to_string();
+        enqueue(inner, None, &kind, event, time)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openssl::{
+        asn1::Asn1Time,
+        bn::BigNum,
+        ec::{EcGroup, EcKey},
+        nid::Nid,
+        ssl::{SslAcceptor, SslMethod as Method},
+        x509::{X509NameBuilder, extension::SubjectAlternativeName},
+    };
+    use std::{io::BufRead, net::TcpListener, sync::mpsc};
+
+    /// A receiver on loopback that answers each request with the next status.
+    fn receiver(dir: &Path, answers: Vec<u16>) -> (u16, mpsc::Receiver<String>) {
+        let key =
+            EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap();
+        let key = PKey::from_ec_key(key).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "localhost").unwrap();
+        let name = name.build();
+        let mut cert = X509::builder().unwrap();
+        cert.set_version(2).unwrap();
+        let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+        cert.set_serial_number(&serial).unwrap();
+        cert.set_subject_name(&name).unwrap();
+        cert.set_issuer_name(&name).unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        let names = SubjectAlternativeName::new()
+            .dns("localhost")
+            .build(&cert.x509v3_context(None, None))
+            .unwrap();
+        cert.append_extension(names).unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        let cert = cert.build();
+        std::fs::write(dir.join("ca.pem"), cert.to_pem().unwrap()).unwrap();
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(Method::tls()).unwrap();
+        acceptor.set_private_key(&key).unwrap();
+        acceptor.set_certificate(&cert).unwrap();
+        let acceptor = acceptor.build();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (send, got) = mpsc::channel();
+        std::thread::spawn(move || {
+            for status in answers {
+                let (socket, _) = listener.accept().unwrap();
+                let mut stream = std::io::BufReader::new(acceptor.accept(socket).unwrap());
+                let mut head = String::new();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    head += &line;
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).unwrap();
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nLocation: https://example.com/\r\n\r\n"
+                );
+                stream.get_mut().write_all(answer.as_bytes()).unwrap();
+                send.send(head + &String::from_utf8(body).unwrap()).unwrap();
+            }
+        });
+        (port, got)
+    }
+
+    fn entry(dir: &Path, who: &str, action: &str, target: &str) {
+        let journal = crate::journal::Journal::open(dir).unwrap();
+        journal
+            .write(
+                who,
+                Some("203.0.113.9".parse().unwrap()),
+                action,
+                target,
+                "why",
+            )
+            .unwrap();
+    }
+
+    fn hook(url: String, events: &[&str]) -> Change {
+        Change {
+            name: Some("chat".into()),
+            url: Some(url),
+            events: Some(events.iter().map(ToString::to_string).collect()),
+            enabled: None,
+        }
+    }
+
+    #[test]
+    fn a_change_is_signed_sent_and_sent_again_after_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (port, got) = receiver(dir.path(), vec![500, 302, 200]);
+        entry(dir.path(), "old", "approve", "1");
+        let hooks = Hooks::open(dir.path(), true, Some(&dir.path().join("ca.pem"))).unwrap();
+        let url = format!("https://localhost:{port}/in?room=1");
+        let (id, secret) = hooks.create(hook(url, &["change"])).unwrap();
+        let time = now();
+        // What the log held before the first round is not sent.
+        hooks.tick(&[], time).unwrap();
+        assert!(got.try_recv().is_err());
+        entry(dir.path(), "ada", "propose", "2");
+        entry(dir.path(), "ada", "sign-out", "");
+        entry(dir.path(), "ada", "account-create", "dan");
+        hooks.tick(&[], time).unwrap();
+        let first = got.recv().unwrap();
+        assert!(first.starts_with("POST /in?room=1 HTTP/1.1\r\n"));
+        let field = |text: &str, name: &str| {
+            let line = text.lines().find(|l| l.starts_with(name)).unwrap();
+            line[name.len() + 2..].to_string()
+        };
+        let body = first.lines().last().unwrap();
+        let message: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(message["event"], "change.proposed");
+        assert_eq!(
+            (&message["who"], &message["target"]),
+            (&json!("ada"), &json!("2"))
+        );
+        // The address of the person is not in the message.
+        assert!(!body.contains("203.0.113.9") && !body.contains(&secret));
+        let signed = field(&first, "Arkgate-Signature");
+        let sent: u64 = signed[2..signed.find(',').unwrap()].parse().unwrap();
+        let id_of = field(&first, "Arkgate-Id");
+        assert_eq!(signed, signature(&secret, &id_of, sent, body).unwrap());
+        assert_eq!(message["id"], id_of.as_str());
+        // A failure and a redirect are both sent again, with the same id.
+        let shown = |hooks: &Hooks| hooks.list().unwrap()["webhooks"][0].clone();
+        assert_eq!(shown(&hooks)["waiting"], 1);
+        assert_eq!(shown(&hooks)["deliveries"][0]["status"], 500);
+        hooks.tick(&[], time + 5).unwrap();
+        assert!(got.try_recv().is_err());
+        hooks.tick(&[], time + 10).unwrap();
+        assert_eq!(field(&got.recv().unwrap(), "Arkgate-Id"), id_of);
+        // The queue is on disk, so a restart sends what waits.
+        let again = Hooks::open(dir.path(), true, Some(&dir.path().join("ca.pem"))).unwrap();
+        again.tick(&[], time + 40).unwrap();
+        assert_eq!(field(&got.recv().unwrap(), "Arkgate-Id"), id_of);
+        assert_eq!(shown(&again)["waiting"], 0);
+        assert_eq!(shown(&again)["deliveries"][0]["tries"], 3);
+        assert!(!again.list().unwrap().to_string().contains(&secret));
+        // A new secret signs from then on, and a removed webhook is gone.
+        assert_ne!(again.replace_secret(&id).unwrap(), secret);
+        again.remove(&id).unwrap();
+        assert!(!again.has(&id));
+    }
+
+    #[test]
+    fn private_receivers_and_bad_addresses_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (port, got) = receiver(dir.path(), vec![200]);
+        let hooks = Hooks::open(dir.path(), false, Some(&dir.path().join("ca.pem"))).unwrap();
+        let (id, _) = hooks
+            .create(hook(format!("https://localhost:{port}/"), &["account"]))
+            .unwrap();
+        hooks.test(&id, "ada").unwrap();
+        hooks.tick(&[], now()).unwrap();
+        assert!(got.try_recv().is_err());
+        let shown = hooks.list().unwrap()["webhooks"][0]["deliveries"][0].clone();
+        assert!(shown["error"].as_str().unwrap().contains("private address"));
+        for ip in [
+            "10.0.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+            "224.0.0.1",
+        ] {
+            assert!(!public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["1.1.1.1", "8.8.8.8", "2606:4700::1111"] {
+            assert!(public(ip.parse().unwrap()), "{ip}");
+        }
+        for url in [
+            "http://example.com/",
+            "https://user:pass@example.com/",
+            "https:///x",
+            "ftp://example.com",
+            "https://exa mple.com/",
+            "example.com",
+        ] {
+            assert!(
+                hooks.check(&hook(url.into(), &["change"]), true).is_err(),
+                "{url}"
+            );
+        }
+        assert!(
+            hooks
+                .check(&hook("https://example.com/x".into(), &["other"]), true)
+                .is_err()
+        );
+        assert!(
+            hooks
+                .check(&hook("https://example.com/x".into(), &[]), true)
+                .is_err()
+        );
+        assert!(
+            hooks
+                .check(&hook("https://example.com/x".into(), &["proxy"]), true)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn proxies_and_wrong_passwords_become_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = Hooks::open(dir.path(), false, None).unwrap();
+        // The receiver is never reached, so the messages stay in the queue.
+        let url = "https://localhost:9/".to_string();
+        hooks
+            .create(hook(url, &["proxy", "change", "account"]))
+            .unwrap();
+        let replica = |up: bool, version: &str, failing: bool| Replica {
+            name: "a".into(),
+            up,
+            version: version.into(),
+            reload_failing: failing,
+            ..Replica::default()
+        };
+        let queued = || {
+            let inner = hooks.lock().unwrap();
+            let events: Vec<_> = inner.stored.queue.iter().map(|m| m.event.clone()).collect();
+            events.join(" ")
+        };
+        let mut inner = hooks.lock().unwrap();
+        watch(&mut inner, &[replica(true, "1-aa", false)], 100, true).unwrap();
+        watch(&mut inner, &[replica(false, "1-aa", false)], 110, true).unwrap();
+        assert!(inner.stored.queue.is_empty());
+        watch(&mut inner, &[replica(false, "1-aa", false)], 141, true).unwrap();
+        watch(&mut inner, &[replica(false, "1-aa", false)], 150, true).unwrap();
+        watch(&mut inner, &[replica(true, "1-aa", true)], 160, true).unwrap();
+        watch(&mut inner, &[replica(true, "2-bb", false)], 170, true).unwrap();
+        watch(&mut inner, &[replica(true, "2-bb", false)], 180, true).unwrap();
+        for second in 0..7 {
+            let failed = Entry {
+                time: 200 + second,
+                who: "ada".into(),
+                peer: None,
+                action: "sign-in-failed".into(),
+                target: String::new(),
+                detail: String::new(),
+            };
+            take(&mut inner, &failed).unwrap();
+        }
+        drop(inner);
+        assert_eq!(
+            queued(),
+            "proxy.unreachable proxy.back proxy.policy_refused change.active account.sign_in_failing"
+        );
+    }
+}

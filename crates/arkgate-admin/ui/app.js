@@ -1,6 +1,6 @@
 // The session, the API client and the routes. Text from the server only ever
 // reaches the page as text nodes.
-import { icon } from "/parts.js";
+import { chosen, icon, times } from "/parts.js";
 import * as views from "/views.js";
 
 export function el(tag, attributes = {}, ...children) {
@@ -23,6 +23,13 @@ export class ApiError extends Error {
   }
 }
 
+// The look that a person chose wins over the one of the system.
+export function look(theme = chosen("theme")) {
+  if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+  else delete document.documentElement.dataset.theme;
+}
+look();
+
 const app = document.getElementById("app");
 const notice = document.getElementById("notice");
 let session = null;
@@ -31,6 +38,7 @@ let visit = 0;
 
 export const can = (role) => session?.roles.includes(role) ?? false;
 export const me = () => session?.name;
+export const account = () => session;
 export const DRAFT_KEY = "arkgate:draft";
 export function clearDraft() {
   views.resetDraft?.();
@@ -203,7 +211,11 @@ const PAGES = [
   ["changes", "Changes", "Protect"],
   ["tokens", "Access tokens", "Protect"],
   ["audit", "Audit log", "Protect"],
+  ["settings", "Settings", "Manage", "admin"],
+  // Opens from the name at the top.
+  ["profile", "Profile", null],
 ];
+const open = (page) => !page[3] || can(page[3]);
 
 export function waiting(count) {
   const badge = document.getElementById("waiting");
@@ -236,7 +248,7 @@ document.addEventListener("keydown", (event) => event.key === "Escape" && drawer
 function shell() {
   const link = ([path, label]) =>
     el("a", { href: `#/${path}`, "data-page": path, title: label, onclick: () => drawer(false) }, icon(path), el("span", {}, label), path === "changes" && el("span", { id: "waiting", class: "count", hidden: true }));
-  const groups = [...new Set(PAGES.map((page) => page[2]))].map((group) => el("div", { class: "group" }, el("p", {}, group), PAGES.filter((page) => page[2] === group).map(link)));
+  const groups = [...new Set(PAGES.map((page) => page[2]).filter(Boolean))].map((group) => [group, PAGES.filter((page) => page[2] === group && open(page))]).filter(([, pages]) => pages.length).map(([group, pages]) => el("div", { class: "group" }, el("p", {}, group), pages.map(link)));
   const roles = session.roles.length ? session.roles.join(", ") : "viewer";
   const narrow = el("button", {
     type: "button", class: "quiet", "aria-label": "Narrow navigation", "aria-pressed": String(remembered()),
@@ -272,7 +284,7 @@ function shell() {
         el(
           "div",
           { class: "who" },
-          el("span", {}, session.name, el("small", {}, roles)),
+          el("a", { href: "#/profile", class: "me", title: "Profile and password" }, session.name, el("small", {}, roles)),
           action("Sign out", async () => {
             await api("DELETE", "session");
             session = null;
@@ -290,13 +302,15 @@ function shell() {
 function mark() {
   const link = document.querySelector("nav a[aria-current]");
   const marker = document.querySelector(".marker");
-  if (!link || !marker) return;
+  if (!marker) return;
+  marker.hidden = !link;
+  if (!link) return;
   marker.style.transform = `translateY(${link.offsetTop}px)`;
   marker.style.height = `${link.offsetHeight}px`;
 }
 window.addEventListener("resize", mark);
 
-const clock = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
+const clock = times({ timeStyle: "medium" });
 /** Says when the numbers on the page arrived. */
 function fresh() {
   const node = document.getElementById("fresh");
@@ -311,7 +325,7 @@ async function route() {
   const current = (visit += 1);
   const [where, question] = location.hash.replace(/^#\/?/, "").split(/\?(.*)/s);
   const parts = where.split("/");
-  const page = PAGES.find(([path]) => path === parts[0]) ?? PAGES[0];
+  const page = PAGES.find((page) => page[0] === parts[0] && open(page)) ?? PAGES[0];
   for (const link of document.querySelectorAll("nav a")) {
     if (link.dataset.page === page[0]) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
