@@ -22,7 +22,7 @@ const MAX_BODY: usize = 2 * crate::policies::MAX_TEXT + 4096;
 const READ_TIME: Duration = Duration::from_secs(15);
 
 /// The files of the web UI are part of the binary.
-const PAGES: [(&str, &str, &str); 10] = [
+const PAGES: [(&str, &str, &str); 11] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -32,6 +32,11 @@ const PAGES: [(&str, &str, &str); 10] = [
         "/app.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/app.js"),
+    ),
+    (
+        "/api.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/api.js"),
     ),
     (
         "/views.js",
@@ -173,7 +178,11 @@ fn respond(
 }
 
 fn send(reply: Reply) -> http::Response<Vec<u8>> {
-    let body = reply.body.to_string().into_bytes();
+    let body = if reply.status == 202 && reply.body.is_null() {
+        Vec::new()
+    } else {
+        reply.body.to_string().into_bytes()
+    };
     respond(reply.status, "application/json", reply.cookie, body)
 }
 
@@ -262,7 +271,58 @@ impl ServeHttp for App {
                 });
             }
         }
-        if !path.starts_with("/api/") {
+        let mcp = path == "/mcp";
+        if mcp {
+            let headers = &head.headers;
+            if headers.get_all("origin").iter().count() > 1
+                || headers.get("origin").is_some_and(|o| {
+                    headers
+                        .get("host")
+                        .and_then(|v| v.to_str().ok())
+                        .is_none_or(|h| o.as_bytes() != format!("https://{h}").as_bytes())
+                })
+            {
+                return send(Reply::error(403, "Invalid origin."));
+            }
+            if head.method != http::Method::POST {
+                let mut response = send(Reply::error(405, "Use POST."));
+                response
+                    .headers_mut()
+                    .insert("allow", http::HeaderValue::from_static("POST"));
+                return response;
+            }
+            if headers
+                .get("mcp-protocol-version")
+                .is_some_and(|v| v != crate::api::mcp::VERSION)
+            {
+                return send(Reply::error(400, "Unsupported protocol version."));
+            }
+            let accepts = |mime: &str| {
+                headers
+                    .get_all("accept")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .flat_map(|v| v.split(','))
+                    .any(|v| {
+                        v.split(';')
+                            .next()
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case(mime))
+                    })
+            };
+            if !accepts("application/json") || !accepts("text/event-stream") {
+                return send(Reply::error(
+                    406,
+                    "Accept application/json and text/event-stream.",
+                ));
+            }
+            if !headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.split(';').next() == Some("application/json"))
+            {
+                return send(Reply::error(415, "Send application/json."));
+            }
+        } else if !path.starts_with("/api/") {
             let page = PAGES.iter().find(|(name, _, _)| *name == path);
             return match (head.method.as_str(), page) {
                 ("GET", Some((_, kind, text))) => respond(200, kind, None, text.as_bytes().into()),
@@ -280,6 +340,13 @@ impl ServeHttp for App {
             host: text("host"),
             origin: head.headers.contains_key("origin").then(|| text("origin")),
             content_type: text("content-type"),
+            authorization: head.headers.contains_key("authorization").then(|| {
+                if head.headers.get_all("authorization").iter().count() == 1 {
+                    text("authorization")
+                } else {
+                    String::new()
+                }
+            }),
             cookie: text("cookie"),
             csrf: text("x-arkgate-token"),
             background: head.headers.contains_key("x-arkgate-background"),
@@ -296,7 +363,13 @@ impl ServeHttp for App {
         };
         let api = self.api.clone();
         // Passwords and policies take time on the CPU and files on the disk.
-        let work = tokio::task::spawn_blocking(move || api.handle(&request));
+        let work = tokio::task::spawn_blocking(move || {
+            if mcp {
+                api.mcp(request)
+            } else {
+                api.handle(&request)
+            }
+        });
         send(work.await.unwrap_or_else(|_| {
             Reply::error(
                 500,
@@ -338,7 +411,9 @@ pub fn serve(config: Config) -> Result<()> {
     )?;
     settings.check_private_key()?;
     fleet.watch(config.proxies.clone(), api.history.clone())?;
-    api.hooks.clone().watch(fleet.clone())?;
+    api.hooks
+        .clone()
+        .watch(fleet.clone(), api.history.clone())?;
     let kind = if certificate.self_signed {
         "self-signed"
     } else {
@@ -366,4 +441,17 @@ pub fn serve(config: Config) -> Result<()> {
     service.add_tls_with_settings(&config.bind.to_string(), None, settings);
     server.add_service(service);
     server.run_forever()
+}
+
+#[test]
+fn only_notifications_have_an_empty_accepted_response() {
+    let accepted = |body| {
+        send(Reply {
+            status: 202,
+            body,
+            cookie: None,
+        })
+    };
+    assert!(accepted(serde_json::Value::Null).body().is_empty());
+    assert_eq!(accepted(serde_json::json!({})).body(), b"{}");
 }

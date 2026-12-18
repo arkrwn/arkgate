@@ -557,6 +557,25 @@ async function main() {
     await step("a viewer sees no action buttons", async () => {
       await signOut(page);
       await signIn(page, "viewer", passwords.viewer);
+      await page.click("API", "nav a");
+      await page.waitFor("OpenAPI operations", '!!document.querySelector("#operation")');
+      await page.click("Send request");
+      await page.waitFor("the overview response", 'document.querySelector("#response")?.textContent.includes("replicas")');
+      await page.js('const op = document.querySelector("#operation"); op.value = "POST /analytics"; op.dispatchEvent(new Event("change")); true');
+      await page.fill("#request-json", '{"last":60}');
+      await page.click("Send request");
+      await page.waitFor("the analytics response", 'document.querySelector("#response")?.textContent.includes("stored")');
+      // An operation that takes a password is not sent from this page.
+      await page.js('{ const pick = document.querySelector("#operation"); pick.value = "POST /password"; pick.dispatchEvent(new Event("change")); } true');
+      await page.waitFor("the note about the password", 'document.querySelector("main").textContent.includes("takes a password")');
+      assert(await page.js('!document.querySelector("#request-json") && ![...document.querySelectorAll("main button")].some((button) => button.textContent === "Send request")'));
+      await page.click("Access tokens", "nav a");
+      await page.waitFor("the token page", '!!document.querySelector("#token-name")');
+      await page.fill("#token-name", "report");
+      await page.click("Create token");
+      await page.waitFor("the one-time secret", 'document.querySelector("#token-secret")?.value.length === 64 && document.querySelector("main tbody")?.innerText.includes("report")');
+      await page.click("Revoke");
+      await page.waitFor("revocation", '!document.querySelector("#token-secret") && document.querySelector("main").innerText.includes("No active tokens.")');
       await page.click("Policy", "nav a");
       await page.waitFor("the policy page", `document.body.innerText.includes("Version 1 is active")`);
       const policyControls = await page.js(`[...document.querySelectorAll("main button, main a.button")].map((one) => one.textContent.trim())`);
@@ -734,6 +753,23 @@ async function main() {
       await page.js(`${line}.querySelectorAll("button")[3].click()`);
       await confirm({});
       await page.waitFor("the webhook to go", `!${line}`);
+    });
+
+    await step("an admin makes an alert from the filters of Analytics", async () => {
+      await page.js(`location.hash = "#/statistics?last=3600&f=" + encodeURIComponent(JSON.stringify(["decision", "is", "block"]))`);
+      await page.waitFor("the filter", `document.querySelector(".pill")?.innerText.includes("Blocked")`);
+      await page.click("Alert on these filters", "main button");
+      await page.waitFor("the new alert", `location.hash === "#/settings" && document.querySelector("dialog #alert-name")`);
+      assert((await page.js(`document.querySelector("dialog .watches").innerText`)).includes("Decision is Blocked"), "the filters are not taken over");
+      for (const [selector, value] of Object.entries({ "#alert-name": "blocked", "#alert-limit": "3", "#alert-minutes": "10", "#own-password": passwords.root })) await page.fill(selector, value);
+      await page.js(`document.querySelector("dialog form").requestSubmit()`);
+      const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "blocked")`;
+      await page.waitFor("the alert", `${line}?.children[2].innerText === "3 in 10 minutes" && ${line}.children[1].innerText.includes("Decision is Blocked")`);
+      assert((await page.js(`document.querySelector("main").innerText`)).includes("No webhook tells about alerts yet"), "nothing says that no webhook listens");
+      await page.js(`${line}.querySelectorAll("button")[1].click()`);
+      await page.fill("#own-password", passwords.root);
+      await page.js(`document.querySelector("dialog form").requestSubmit()`);
+      await page.waitFor("the alert to go", `!${line}`);
     });
 
     await step("a rule is written with the form and read back from the text", async () => {
