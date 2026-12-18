@@ -1,6 +1,6 @@
 # 0028. Experimental CORS on a gateway route
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-17
 
 ## Context
@@ -33,3 +33,10 @@ CORS controls browser access to responses. It does not protect the upstream
 from requests. WAF blocks and authentication errors stay outside CORS.
 A WAF-only listener warns when it ignores CORS. The experimental syntax
 and behavior can change or disappear in any release.
+
+Benchmarks in pull request #202 measured equal throughput but a small p99
+increase with CRS enabled. On the final commit c05285e the 30 s paired runs
+rose by 0.231, 0.377 and 0.434 ms, while p50 improved. The cause was not
+isolated. The change adds per response header work on enabled routes, and
+c05285e removed a copied CORS policy and a clone of response settings. The
+measurements do not establish unchanged tail latency.
