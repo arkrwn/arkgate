@@ -181,6 +181,36 @@ header {
 .who { margin-left: auto; display: flex; align-items: center; gap: 0.9rem; text-align: right; }
 .who .me { line-height: 1.25; font-weight: 550; color: inherit; text-decoration: none; border-radius: 8px; padding: 0.15rem 0.4rem; }
 .who .me:hover { background: var(--sunken); }
+button.danger { background: var(--block); border-color: transparent; color: #fff; }
+dialog.confirm { width: min(30rem, calc(100vw - 2rem)); padding: 1.4rem; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); color: var(--ink); box-shadow: var(--high); }
+dialog.confirm::backdrop { background: rgb(8 12 18 / 0.55); backdrop-filter: blur(3px); }
+dialog.confirm h2 { margin: 0; font-size: 1.15rem; }
+dialog.confirm .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+dialog.confirm.wide { width: min(56rem, calc(100vw - 2rem)); }
+.builder { display: grid; gap: 0.9rem; }
+.builder .row { align-items: flex-end; }
+.builder .field { margin: 0; }
+.builder h3 { margin: 0.4rem 0 0; font-size: 0.82rem; font-weight: 620; letter-spacing: 0.04em; text-transform: uppercase; color: var(--soft); }
+.conditions { margin: 0; padding: 0.7rem; display: grid; gap: 0.5rem; border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
+.conditions .conditions { background: var(--sunken); }
+.condition { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.condition select, .condition input:not([type="checkbox"]) { width: auto; min-width: 0; flex: 0 1 11rem; }
+.condition input.wide { flex: 1 1 12rem; }
+.condition .not { display: inline-flex; align-items: center; gap: 0.3rem; font-weight: 500; }
+.condition .not input { width: 16px; height: 16px; min-height: 0; accent-color: var(--accent); }
+.rule-text { margin: 0; padding: 0.8rem; overflow: auto; max-height: 14rem; border-radius: 10px; background: var(--sunken); font: 0.85rem/1.5 var(--mono); }
+.narrow-form { max-width: none; }
+.checks { border: 0; padding: 0; margin: 0; display: grid; gap: 0.5rem; }
+.checks legend { padding: 0; margin-bottom: 0.4rem; font-weight: 560; }
+.checks label { display: flex; gap: 0.6rem; align-items: flex-start; font-weight: 500; }
+.checks input { width: 18px; height: 18px; min-height: 0; margin-top: 0.15rem; flex: none; accent-color: var(--accent); }
+.checks small { display: block; color: var(--soft); font-weight: 400; }
+.checks.one { margin: 0; }
+.block { display: block; }
+details.more { margin-top: 0.9rem; }
+details.more summary { cursor: pointer; font-weight: 560; padding: 0.3rem 0; }
+.row.tight { gap: 0.4rem; flex-wrap: nowrap; }
+.row.tight button { min-height: 32px; padding: 0 0.7rem; }
 .narrow-form { max-width: 26rem; display: grid; gap: 0.9rem; }
 .narrow-form button { justify-self: start; }
 .who small { display: block; color: var(--soft); font-weight: 400; }

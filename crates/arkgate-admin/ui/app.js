@@ -210,9 +210,11 @@ const PAGES = [
   ["policy", "Policy", "Protect"],
   ["changes", "Changes", "Protect"],
   ["audit", "Audit log", "Protect"],
+  ["settings", "Settings", "Manage", "admin"],
   // Opens from the name at the top.
   ["profile", "Profile", null],
 ];
+const open = (page) => !page[3] || can(page[3]);
 
 export function waiting(count) {
   const badge = document.getElementById("waiting");
@@ -245,7 +247,7 @@ document.addEventListener("keydown", (event) => event.key === "Escape" && drawer
 function shell() {
   const link = ([path, label]) =>
     el("a", { href: `#/${path}`, "data-page": path, title: label, onclick: () => drawer(false) }, icon(path), el("span", {}, label), path === "changes" && el("span", { id: "waiting", class: "count", hidden: true }));
-  const groups = [...new Set(PAGES.map((page) => page[2]).filter(Boolean))].map((group) => el("div", { class: "group" }, el("p", {}, group), PAGES.filter((page) => page[2] === group).map(link)));
+  const groups = [...new Set(PAGES.map((page) => page[2]).filter(Boolean))].map((group) => [group, PAGES.filter((page) => page[2] === group && open(page))]).filter(([, pages]) => pages.length).map(([group, pages]) => el("div", { class: "group" }, el("p", {}, group), pages.map(link)));
   const roles = session.roles.length ? session.roles.join(", ") : "viewer";
   const narrow = el("button", {
     type: "button", class: "quiet", "aria-label": "Narrow navigation", "aria-pressed": String(remembered()),
@@ -322,7 +324,7 @@ async function route() {
   const current = (visit += 1);
   const [where, question] = location.hash.replace(/^#\/?/, "").split(/\?(.*)/s);
   const parts = where.split("/");
-  const page = PAGES.find(([path]) => path === parts[0]) ?? PAGES[0];
+  const page = PAGES.find((page) => page[0] === parts[0] && open(page)) ?? PAGES[0];
   for (const link of document.querySelectorAll("nav a")) {
     if (link.dataset.page === page[0]) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");

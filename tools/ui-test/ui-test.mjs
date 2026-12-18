@@ -409,7 +409,7 @@ async function main() {
   const dir = mkdtempSync(join(tmpdir(), "arkgate-ui-"));
   mkdirSync(join(dir, "files"));
   const passwords = Object.fromEntries(
-    ["editor", "editor2", "approver", "viewer"].map((name) => [name, randomBytes(16).toString("hex")]),
+    ["editor", "editor2", "approver", "viewer", "root"].map((name) => [name, randomBytes(16).toString("hex")]),
   );
 
   let upstream = null;
@@ -451,6 +451,7 @@ async function main() {
       ["editor2", "editor"],
       ["approver", "approver"],
       ["viewer", "viewer"],
+      ["root", "admin"],
     ]) {
       await account(["account", "admin.kdl", "set", name, "--role", role], passwords[name], dir);
     }
@@ -686,6 +687,78 @@ async function main() {
       await page.click("Sign out", "button");
       await signIn(page, "approver", next);
       await page.waitFor("the pages", `!!document.querySelector("nav a")`);
+    });
+
+    await step("an admin creates, changes and removes an account", async () => {
+      assert(!(await page.js(`document.querySelector("nav").innerText`)).includes("Settings"), "an approver sees the settings");
+      await page.click("Sign out", "button");
+      await signIn(page, "root", passwords.root);
+      await page.click("Settings", "nav a");
+      await page.waitFor("the accounts", `document.querySelector("main table")?.innerText.includes("editor2")`);
+      const confirm = async (values) => {
+        for (const [selector, value] of Object.entries({ ...values, "#own-password": passwords.root })) await page.fill(selector, value);
+        await page.js(`document.querySelector("dialog form").requestSubmit()`);
+        await page.waitFor("the form to close", `!document.querySelector("dialog")`);
+      };
+      const first = randomBytes(12).toString("hex");
+      await page.click("New account", "main button");
+      await page.js(`document.getElementById("role-editor").click()`);
+      await confirm({ "#new-name": "newcomer", "#set-password": first });
+      const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "newcomer")`;
+      await page.waitFor("the new account", `${line}?.children[1].innerText === "editor"`);
+      await page.js(`${line}.querySelectorAll("button")[0].click()`);
+      await page.js(`document.getElementById("role-editor").click(); document.getElementById("role-approver").click()`);
+      await confirm({});
+      await page.waitFor("the new role", `${line}?.children[1].innerText === "approver"`);
+      await page.js(`${line}.querySelectorAll("button")[2].click()`);
+      await confirm({});
+      await page.waitFor("the account to go", `!${line}`);
+      assert((await page.js(`[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "root").querySelectorAll("button").length`)) === 0, "an admin can change their own account");
+    });
+
+    await step("an admin creates, tests and removes a webhook", async () => {
+      const confirm = async (values) => {
+        for (const [selector, value] of Object.entries({ ...values, "#own-password": passwords.root })) await page.fill(selector, value);
+        await page.js(`document.querySelector("dialog form").requestSubmit()`);
+      };
+      await page.click("New webhook", "main button");
+      // A receiver on this machine is refused, so nothing leaves the test.
+      await confirm({ "#hook-name": "chat", "#hook-url": "https://localhost:9/in" });
+      await page.waitFor("the secret", `document.getElementById("secret")?.value.length === 64`);
+      await page.click("Done", "dialog button");
+      const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText.startsWith("chat"))`;
+      await page.waitFor("the webhook", `${line}?.children[1].innerText === "Changes"`);
+      await page.js(`${line}.querySelectorAll("button")[0].click()`);
+      await page.waitFor("the refused delivery", `${line}?.children[2].innerText.includes("Test failed")`, 20_000);
+      assert((await page.js(`document.querySelector("details.more").textContent`)).includes("private address"), "the reason is not shown");
+      await page.js(`${line}.querySelectorAll("button")[3].click()`);
+      await confirm({});
+      await page.waitFor("the webhook to go", `!${line}`);
+    });
+
+    await step("a rule is written with the form and read back from the text", async () => {
+      await page.click("Sign out", "button");
+      await signIn(page, "editor", passwords.editor);
+      await page.waitFor("the pages", `!!document.querySelector("nav a")`);
+      await page.js(`location.hash = "#/statistics?last=3600&f=" + encodeURIComponent(JSON.stringify(["path", "starts_with", "/admin"])) + "&f=" + encodeURIComponent(JSON.stringify(["decision", "is", "block"]))`);
+      await page.waitFor("the filters", `document.querySelectorAll(".filters-on .pill").length === 2`);
+      await page.click("Make a rule from these filters", "main button");
+      await page.waitFor("the form with the filter", `document.querySelector("dialog .condition input.wide")?.value === "/admin"`);
+      assert((await page.js(`document.getElementById("notice").innerText`)).includes("Left out: Decision"), "what was left out is not said");
+      await page.fill("#rule-id", "from-the-form");
+      await page.fill("#rule-reason", "FROM_THE_FORM");
+      await page.click("Count matching requests", "dialog button");
+      await page.waitFor("the count", `/About [\\d,.]+ of [\\d,.]+ requests/.test(document.querySelector("dialog").innerText)`);
+      await page.js(`document.querySelector("dialog form").requestSubmit()`);
+      await page.waitFor("the checked draft", `document.querySelector("main").innerText.includes("The policy compiles")`);
+      const text = await page.js(`document.getElementById("policy-text").value`);
+      assert(text.includes('rule "from-the-form" mode="shadow" {') && text.includes('path prefix="/admin"') && text.includes('action "block" status=403 reason="FROM_THE_FORM"'), "the rule is not in the text");
+      const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "from-the-form")`;
+      await page.waitFor("the rule in the list", `!!${line}`);
+      await page.js(`${line}.querySelector("button").click()`);
+      await page.waitFor("the rule in the form", `document.querySelector("dialog .condition input.wide")?.value === "/admin" && document.getElementById("rule-reason").value === "FROM_THE_FORM"`);
+      await page.click("Cancel", "dialog button");
+      await page.click("Discard draft", "main button");
     });
 
     await step("no console error and no policy violation", async () => {

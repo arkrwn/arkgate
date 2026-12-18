@@ -104,6 +104,35 @@ struct NewPassword {
     new: String,
 }
 
+/// A change of an account. `password` is the one of the person who asks.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountChange {
+    password: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    roles: Option<Vec<Role>>,
+    #[serde(default)]
+    new_password: Option<String>,
+}
+
+/// A change of a webhook. `password` is the one of the person who asks.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HookChange {
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    events: Option<Vec<String>>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Check {
@@ -134,6 +163,7 @@ pub struct Api {
     policies: Policies,
     fleet: Fleet,
     pub(crate) history: Arc<History>,
+    pub(crate) hooks: Arc<crate::hooks::Hooks>,
     sign_ins: AtomicUsize,
     oidc_sign_ins: AtomicUsize,
 }
@@ -198,6 +228,11 @@ impl Api {
             journal,
             fleet,
             history,
+            hooks: Arc::new(crate::hooks::Hooks::open(
+                &config.state,
+                config.webhook_private,
+                config.webhook_ca.as_deref(),
+            )?),
             sign_ins: AtomicUsize::new(0),
             oidc_sign_ins: AtomicUsize::new(0),
         })
@@ -260,6 +295,32 @@ impl Api {
                 Ok(Reply::new(200, json!({})))
             }
             ("POST", ["password"]) => self.change_password(request, &caller),
+            ("GET", ["accounts"]) => {
+                caller.needs(Role::Admin, "Only an admin can see the accounts.")?;
+                let accounts = self.accounts.list().map_err(failed)?;
+                let accounts: Vec<Value> = accounts
+                    .iter()
+                    .map(|a| json!({"name": a.name, "roles": a.roles, "changed": a.changed}))
+                    .collect();
+                Ok(Reply::new(200, json!({ "accounts": accounts })))
+            }
+            ("GET", ["webhooks"]) => {
+                caller.needs(Role::Admin, "Only an admin can see the webhooks.")?;
+                Ok(Reply::new(200, self.hooks.list().map_err(failed)?))
+            }
+            ("POST", ["webhooks"]) => self.change_hook(request, &caller, None, "create"),
+            (
+                "POST",
+                [
+                    "webhooks",
+                    id,
+                    action @ ("change" | "secret" | "remove" | "test"),
+                ],
+            ) => self.change_hook(request, &caller, Some(id), action),
+            ("POST", ["accounts"]) => self.change_account(request, &caller, None, "create"),
+            ("POST", ["accounts", name, action @ ("roles" | "password" | "remove")]) => {
+                self.change_account(request, &caller, Some(name), action)
+            }
             ("DELETE", ["session"]) => {
                 self.sessions.end(caller.token);
                 let name = &caller.name;
@@ -442,21 +503,8 @@ impl Api {
             return Err(Reply::error(422, message));
         }
         let (name, peer) = (caller.name.as_str(), caller.peer);
-        // Guessing the current password here is as slow as at the sign-in.
-        let wait = self.attempts.wait(name, peer, now());
-        if wait > 0 {
-            let message = format!("Too many attempts. Try again in {wait} seconds.");
-            return Err(Reply::error(429, &message));
-        }
-        let busy = self.sign_ins.fetch_add(1, Ordering::Relaxed) >= MAX_SIGN_INS;
-        let checked = (!busy).then(|| self.accounts.verify(name, &current));
-        self.sign_ins.fetch_sub(1, Ordering::Relaxed);
-        let Some(checked) = checked else {
-            return Err(Reply::error(503, "Busy. Try again in a moment."));
-        };
         let write = |action| self.journal.write(name, Some(peer), action, "", "");
-        if checked.map_err(failed)?.is_none() {
-            self.attempts.failed(name, peer, now());
+        if !self.proves(caller, &current)? {
             write("password-change-failed").map_err(failed)?;
             return Err(Reply::error(403, "The current password is wrong."));
         }
@@ -464,6 +512,197 @@ impl Api {
         let account = account.map_err(failed)?;
         self.sessions.renew(caller.token, &account.credential);
         write("password-change").map_err(failed)?;
+        Ok(Reply::new(200, json!({})))
+    }
+
+    /// Whether the caller knows their own password. Guessing it here is as
+    /// slow as at the sign-in.
+    fn proves(&self, caller: &Caller, password: &str) -> std::result::Result<bool, Reply> {
+        let (name, peer) = (caller.name.as_str(), caller.peer);
+        let wait = self.attempts.wait(name, peer, now());
+        if wait > 0 {
+            let message = format!("Too many attempts. Try again in {wait} seconds.");
+            return Err(Reply::error(429, &message));
+        }
+        let busy = self.sign_ins.fetch_add(1, Ordering::Relaxed) >= MAX_SIGN_INS;
+        let checked = (!busy).then(|| self.accounts.verify(name, password));
+        self.sign_ins.fetch_sub(1, Ordering::Relaxed);
+        let Some(checked) = checked else {
+            return Err(Reply::error(503, "Busy. Try again in a moment."));
+        };
+        let right = checked.map_err(failed)?.is_some();
+        if !right {
+            self.attempts.failed(name, peer, now());
+        }
+        Ok(right)
+    }
+
+    /// An admin creates, changes, tests or removes a webhook. Like a change
+    /// of an account it takes the password of the admin, since a webhook
+    /// sends what happens here to another place.
+    fn change_hook(
+        &self,
+        request: &Request,
+        caller: &Caller,
+        id: Option<&str>,
+        action: &str,
+    ) -> Answer {
+        caller.needs(Role::Admin, "Only an admin can change webhooks.")?;
+        if caller.credential.is_none() {
+            let message = "Only an account with a password of its own can change webhooks.";
+            return Err(Reply::error(403, message));
+        }
+        let given: HookChange = body(request)?;
+        if id.is_some_and(|id| !self.hooks.has(id)) {
+            return Err(Reply::error(404, "Not found."));
+        }
+        let change = crate::hooks::Change {
+            name: given.name,
+            url: given.url,
+            events: given.events,
+            enabled: given.enabled,
+        };
+        let whole = change.name.is_some() && change.url.is_some() && change.events.is_some();
+        let empty = change.name.is_none() && change.url.is_none() && change.events.is_none();
+        let fits = match action {
+            "create" => whole && change.enabled.is_none(),
+            "change" => !empty || change.enabled.is_some(),
+            _ => empty && change.enabled.is_none(),
+        };
+        if !fits {
+            return Err(Reply::error(422, "This change takes other fields."));
+        }
+        let invalid = |message: &str| Reply::error(422, message);
+        self.hooks
+            .check(&change, action == "create")
+            .map_err(invalid)?;
+        let write = |action: &str, target: &str, detail: &str| {
+            self.journal
+                .write(&caller.name, Some(caller.peer), action, target, detail)
+        };
+        // A test message says nothing that the receiver does not get anyway.
+        if action != "test" && !self.proves(caller, &given.password)? {
+            write("webhook-change-failed", id.unwrap_or_default(), "").map_err(failed)?;
+            return Err(Reply::error(403, "Your password is wrong."));
+        }
+        // The address can hold a key of the receiver, so only the name of
+        // the host is written down.
+        let host = |url: &Option<String>| {
+            let uri = url.as_deref().and_then(|u| u.parse::<http::Uri>().ok());
+            uri.and_then(|u| u.host().map(str::to_string))
+                .unwrap_or_default()
+        };
+        match (action, id) {
+            ("create", _) => {
+                let place = host(&change.url);
+                let id = crate::random_hex(8).map_err(failed)?;
+                write("webhook-create", &id, &place).map_err(failed)?;
+                let (id, secret) = self.hooks.create_as(id, change).map_err(failed)?;
+                Ok(Reply::new(201, json!({"id": id, "secret": secret})))
+            }
+            ("change", Some(id)) => {
+                write("webhook-change", id, &host(&change.url)).map_err(failed)?;
+                self.hooks.change(id, change).map_err(failed)?;
+                Ok(Reply::new(200, json!({})))
+            }
+            ("secret", Some(id)) => {
+                write("webhook-secret", id, "").map_err(failed)?;
+                let secret = self.hooks.replace_secret(id).map_err(failed)?;
+                Ok(Reply::new(200, json!({"secret": secret})))
+            }
+            ("remove", Some(id)) => {
+                write("webhook-remove", id, "").map_err(failed)?;
+                self.hooks.remove(id).map_err(failed)?;
+                Ok(Reply::new(200, json!({})))
+            }
+            (_, Some(id)) => {
+                write("webhook-test", id, "").map_err(failed)?;
+                self.hooks.test(id, &caller.name).map_err(failed)?;
+                Ok(Reply::new(202, json!({})))
+            }
+            _ => Err(Reply::error(404, "Not found.")),
+        }
+    }
+
+    /// An admin creates, changes or removes an account. Each change takes the
+    /// password of the admin, so a session alone is not enough for it.
+    fn change_account(
+        &self,
+        request: &Request,
+        caller: &Caller,
+        target: Option<&str>,
+        action: &str,
+    ) -> Answer {
+        caller.needs(Role::Admin, "Only an admin can change accounts.")?;
+        if caller.credential.is_none() {
+            let message = "Only an account with a password of its own can change accounts.";
+            return Err(Reply::error(403, message));
+        }
+        let change: AccountChange = body(request)?;
+        let name = target.unwrap_or(&change.name);
+        // Nobody adds to their own rights, and so one admin always stays.
+        if name == caller.name {
+            let message =
+                "Another admin has to change your account. Your own password is in your profile.";
+            return Err(Reply::error(403, message));
+        }
+        let invalid = |message: &str| Err(Reply::error(422, message));
+        let exists = self.accounts.find(name).map_err(failed)?.is_some();
+        let roles = change.roles.as_deref();
+        let new = change.new_password.as_deref();
+        let password = format!("A password has {MIN_PASSWORD} to {MAX_PASSWORD} bytes.");
+        match (action, roles, new) {
+            ("create", Some(_), Some(new)) => {
+                if exists {
+                    return Err(Reply::error(409, "An account with this name exists."));
+                }
+                if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&new.len()) {
+                    return invalid(&password);
+                }
+            }
+            ("password", None, Some(new)) if exists => {
+                if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&new.len()) {
+                    return invalid(&password);
+                }
+            }
+            ("roles", Some(_), None) | ("remove", None, None) if exists => {}
+            ("create", ..) => return invalid("A new account needs a name, roles and a password."),
+            _ if !exists => return Err(Reply::error(404, "Not found.")),
+            _ => return invalid("This change takes other fields."),
+        }
+        let who = caller.name.as_str();
+        let write = |action: &str, detail: &str| {
+            self.journal
+                .write(who, Some(caller.peer), action, name, detail)
+        };
+        if !self.proves(caller, &change.password)? {
+            write("account-change-failed", "").map_err(failed)?;
+            return Err(Reply::error(403, "Your password is wrong."));
+        }
+        let listed = |roles: &[Role]| {
+            let names: Vec<_> = roles.iter().map(ToString::to_string).collect();
+            names.join(", ")
+        };
+        // The entry is written before the change, as for a policy.
+        match (action, roles, new) {
+            ("create", Some(roles), Some(new)) => {
+                write("account-create", &listed(roles)).map_err(failed)?;
+                let made = self.accounts.set(name, roles, new);
+                made.map_err(|error| Reply::error(422, &error.to_string()))?;
+            }
+            ("roles", Some(roles), _) => {
+                write("account-roles", &listed(roles)).map_err(failed)?;
+                self.accounts.set_roles(name, roles).map_err(failed)?;
+            }
+            ("password", _, Some(new)) => {
+                write("account-password", "").map_err(failed)?;
+                self.accounts.change_password(name, new).map_err(failed)?;
+            }
+            _ => {
+                write("account-remove", "").map_err(failed)?;
+                self.accounts.remove(name).map_err(failed)?;
+            }
+        }
         Ok(Reply::new(200, json!({})))
     }
 
@@ -605,7 +844,18 @@ mod tests {
         }
     }
 
-    const ENDPOINTS: [(&str, &str); 19] = [
+    const ENDPOINTS: [(&str, &str); 30] = [
+        ("GET", "webhooks"),
+        ("POST", "webhooks"),
+        ("POST", "webhooks/id/change"),
+        ("POST", "webhooks/id/secret"),
+        ("POST", "webhooks/id/remove"),
+        ("POST", "webhooks/id/test"),
+        ("GET", "accounts"),
+        ("POST", "accounts"),
+        ("POST", "accounts/ben/roles"),
+        ("POST", "accounts/ben/password"),
+        ("POST", "accounts/ben/remove"),
         ("GET", "session"),
         ("DELETE", "session"),
         ("GET", "sessions"),
@@ -922,6 +1172,157 @@ mod tests {
             assert!(log.contains(&format!("\"{action}\"")), "{action}");
         }
         assert!(!log.contains(new) && !log.contains("wrong-password-12"));
+    }
+
+    #[test]
+    fn an_admin_manages_accounts_with_their_password() {
+        let admin = admin();
+        admin
+            .api
+            .accounts
+            .set("root", &[Role::Admin], PASSWORD)
+            .unwrap();
+        admin
+            .api
+            .accounts
+            .set("zoe", &[Role::Admin], PASSWORD)
+            .unwrap();
+        let (root, ada) = (admin.sign_in("root"), admin.sign_in("ada"));
+        let post = |who: &Person, path: &str, body: Value| admin.send(who, "POST", path, body);
+        let fresh = json!({"password": PASSWORD, "name": "dan", "roles": ["editor"],
+            "new_password": "initial-synthetic-3"});
+        // Neither an approver nor an admin with a wrong password gets through.
+        assert_eq!(admin.send(&ada, "GET", "accounts", json!({})).status, 403);
+        assert_eq!(post(&ada, "accounts", fresh.clone()).status, 403);
+        let mut wrong = fresh.clone();
+        wrong["password"] = json!("not-the-password-1");
+        assert_eq!(post(&root, "accounts", wrong).status, 403);
+        assert!(admin.api.accounts.find("dan").unwrap().is_none());
+        assert_eq!(post(&root, "accounts", fresh.clone()).status, 200);
+        assert_eq!(post(&root, "accounts", fresh).status, 409);
+        let dan = Person {
+            ..admin_sign_in(&admin, "dan", "initial-synthetic-3")
+        };
+        let next = FIRST.replace("fail-closed", "fail-open");
+        assert_eq!(admin.propose(&dan, 1, &next).status, 201);
+        // An admin as such neither proposes nor approves.
+        assert_eq!(post(&root, "proposals/1/approve", json!({})).status, 403);
+        // New roles end the sessions of the account.
+        let roles = json!({"password": PASSWORD, "roles": ["viewer"]});
+        assert_eq!(post(&root, "accounts/dan/roles", roles.clone()).status, 200);
+        assert_eq!(admin.send(&dan, "GET", "session", json!({})).status, 401);
+        let list = admin.send(&root, "GET", "accounts", json!({})).body;
+        let listed = list["accounts"].as_array().unwrap();
+        let dan = listed.iter().find(|a| a["name"] == "dan").unwrap();
+        assert_eq!(dan["roles"], json!(["viewer"]));
+        assert!(!list.to_string().contains("salt") && !list.to_string().contains("credential"));
+        // Nobody changes their own account here, so an admin always stays.
+        for action in ["roles", "remove"] {
+            let body = if action == "roles" {
+                roles.clone()
+            } else {
+                json!({"password": PASSWORD})
+            };
+            assert_eq!(
+                post(&root, &format!("accounts/root/{action}"), body).status,
+                403
+            );
+        }
+        let reset = json!({"password": PASSWORD, "new_password": "second-synthetic-4"});
+        assert_eq!(
+            post(&root, "accounts/dan/password", reset.clone()).status,
+            200
+        );
+        assert_eq!(post(&root, "accounts/nobody/password", reset).status, 404);
+        let short = json!({"password": PASSWORD, "new_password": "short"});
+        assert_eq!(post(&root, "accounts/dan/password", short).status, 422);
+        let gone = json!({"password": PASSWORD});
+        assert_eq!(post(&root, "accounts/zoe/remove", gone.clone()).status, 200);
+        assert_eq!(post(&root, "accounts/dan/remove", gone).status, 200);
+        assert!(admin.api.accounts.find("dan").unwrap().is_none());
+        let log = fs::read_to_string(admin.dir.path().join("admin/audit.jsonl")).unwrap();
+        for action in [
+            "account-create",
+            "account-roles",
+            "account-password",
+            "account-remove",
+            "account-change-failed",
+        ] {
+            assert!(log.contains(&format!("\"{action}\"")), "{action}");
+        }
+        assert!(!log.contains("synthetic-3") && !log.contains("synthetic-4"));
+    }
+
+    #[test]
+    fn an_admin_manages_webhooks_with_their_password() {
+        let admin = admin();
+        admin
+            .api
+            .accounts
+            .set("root", &[Role::Admin], PASSWORD)
+            .unwrap();
+        let (root, ada) = (admin.sign_in("root"), admin.sign_in("ada"));
+        let post = |who: &Person, path: &str, body: Value| admin.send(who, "POST", path, body);
+        let fresh = json!({"password": PASSWORD, "name": "chat", "events": ["change"],
+            "url": "https://hooks.example.com/in/SYNTHETIC_KEY"});
+        assert_eq!(admin.send(&ada, "GET", "webhooks", json!({})).status, 403);
+        assert_eq!(post(&ada, "webhooks", fresh.clone()).status, 403);
+        let mut wrong = fresh.clone();
+        wrong["password"] = json!("not-the-password-1");
+        assert_eq!(post(&root, "webhooks", wrong).status, 403);
+        let mut plain = fresh.clone();
+        plain["url"] = json!("http://hooks.example.com/in");
+        assert_eq!(post(&root, "webhooks", plain).status, 422);
+        let made = post(&root, "webhooks", fresh);
+        assert_eq!(made.status, 201);
+        let (id, secret) = (
+            made.body["id"].as_str().unwrap(),
+            made.body["secret"].as_str().unwrap(),
+        );
+        assert_eq!(secret.len(), 64);
+        let list = admin.send(&root, "GET", "webhooks", json!({})).body;
+        assert_eq!(list["webhooks"][0]["name"], "chat");
+        assert!(!list.to_string().contains(secret));
+        let path = |action: &str| format!("webhooks/{id}/{action}");
+        let off = json!({"password": PASSWORD, "enabled": false});
+        assert_eq!(post(&root, &path("change"), off).status, 200);
+        assert_eq!(
+            post(&root, &path("change"), json!({"password": PASSWORD})).status,
+            422
+        );
+        let next = post(&root, &path("secret"), json!({"password": PASSWORD}));
+        assert_ne!(next.body["secret"], secret);
+        assert_eq!(post(&root, &path("test"), json!({})).status, 202);
+        assert_eq!(post(&ada, &path("test"), json!({})).status, 403);
+        assert_eq!(post(&root, "webhooks/nothing/test", json!({})).status, 404);
+        assert_eq!(post(&root, &path("remove"), json!({})).status, 403);
+        assert_eq!(
+            post(&root, &path("remove"), json!({"password": PASSWORD})).status,
+            200
+        );
+        let log = fs::read_to_string(admin.dir.path().join("admin/audit.jsonl")).unwrap();
+        for action in [
+            "webhook-create",
+            "webhook-change",
+            "webhook-secret",
+            "webhook-test",
+            "webhook-remove",
+        ] {
+            assert!(log.contains(&format!("\"{action}\"")), "{action}");
+        }
+        // The path of the receiver can be a key and stays out of the log.
+        assert!(log.contains("hooks.example.com") && !log.contains("SYNTHETIC_KEY"));
+        assert!(!log.contains(secret));
+    }
+
+    fn admin_sign_in(admin: &Admin, name: &str, password: &str) -> Person {
+        let body = json!({"name": name, "password": password});
+        let reply = admin.api.handle(&request("POST", "session", body));
+        assert_eq!(reply.status, 200);
+        Person {
+            cookie: reply.cookie.unwrap().split(';').next().unwrap().into(),
+            csrf: reply.body["csrf"].as_str().unwrap().into(),
+        }
     }
 
     #[test]

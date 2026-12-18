@@ -1,5 +1,6 @@
-//! Local accounts. They are managed on the host with `arkgate account`, so
-//! the network has no way to create one or to change a role.
+//! Local accounts. They are managed on the host with `arkgate account`. Only
+//! there can the first account with the role admin come from, which then
+//! manages accounts in the web UI. See `docs/adr/0035-accounts-in-the-web-ui.md`.
 
 use crate::{Result, hex, now, random_hex, unhex};
 use arkgate_state::file;
@@ -23,6 +24,8 @@ pub enum Role {
     Editor,
     /// Approves or rejects the changes of somebody else.
     Approver,
+    /// Manages accounts. It neither proposes nor approves.
+    Admin,
 }
 
 impl std::fmt::Display for Role {
@@ -31,6 +34,7 @@ impl std::fmt::Display for Role {
             Self::Viewer => "viewer",
             Self::Editor => "editor",
             Self::Approver => "approver",
+            Self::Admin => "admin",
         })
     }
 }
@@ -42,7 +46,8 @@ impl std::str::FromStr for Role {
             "viewer" => Ok(Self::Viewer),
             "editor" => Ok(Self::Editor),
             "approver" => Ok(Self::Approver),
-            _ => Err("use viewer, editor or approver".into()),
+            "admin" => Ok(Self::Admin),
+            _ => Err("use viewer, editor, approver or admin".into()),
         }
     }
 }
@@ -140,6 +145,20 @@ impl Accounts {
         });
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
         self.save(&accounts)
+    }
+
+    /// Replaces the roles of an account and keeps its password. The new
+    /// credential ends its sessions, which hold the old roles on a page.
+    pub fn set_roles(&self, name: &str, roles: &[Role]) -> Result<bool> {
+        let mut accounts = self.list()?;
+        let Some(account) = accounts.iter_mut().find(|a| a.name == name) else {
+            return Ok(false);
+        };
+        account.roles = roles.to_vec();
+        account.credential = random_hex(16)?;
+        account.changed = now();
+        self.save(&accounts)?;
+        Ok(true)
     }
 
     /// Replaces the password of an account and keeps its roles. The new
