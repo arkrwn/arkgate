@@ -1,6 +1,6 @@
 # 0032. Personal access tokens and API compatibility
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-18
 
 ## Context
@@ -13,7 +13,9 @@ an operator's password or turning a browser session into a permanent grant.
 Local accounts may issue expiring, individually rate limited bearer tokens.
 Store only a SHA-256 digest of a random 256-bit secret. Recheck the account
 and credential generation on every request. OIDC grants expire separately
-and cannot issue tokens. Journal issuance, use, scope refusals and revocation.
+and cannot issue tokens. Journal issuance and revocation.
+Per token, log use at most once per hour and scope refusals once per minute,
+keeping those timers and the last use in memory.
 
 Read is the default. Write adds proposals only, subject to the owner's roles.
 Only people can decide proposals. Browser writes still require Origin and CSRF.

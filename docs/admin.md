@@ -305,7 +305,9 @@ With a browser session, list your tokens with `GET /api/v1/tokens`.
 seconds and optional `scope` (`read` by default or `write`). The response
 has `id` and `token`. Revoke with `DELETE /api/v1/tokens/{id}`. Browser
 writes require the same origin and CSRF header. Each account can have 16
-active tokens. The journal records creation, use, scope denials and revocation.
+active tokens. The list includes the last use since startup in Unix seconds
+(`used`, null if unused). The journal records creation and revocation, plus
+one use per hour and one scope denial per minute at most for each token.
 
 ## Audit log
 
