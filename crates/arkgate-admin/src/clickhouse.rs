@@ -234,7 +234,10 @@ impl Writer {
     }
 
     pub fn flush(&self) -> Result<bool> {
-        let mut pending = self.pending.lock().unwrap_or_else(|error| error.into_inner());
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if pending.is_none() {
             let (ids, events) = self.queue.batch_with_ids();
             if events.is_empty() {
