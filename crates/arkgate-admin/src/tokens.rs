@@ -135,6 +135,7 @@ impl Api {
             .filter(|a| a.credential == item.credential)
             .ok_or_else(invalid)?;
         let permitted = match (method, path) {
+            ("MCP", ["mcp"]) => true,
             (
                 "GET",
                 [

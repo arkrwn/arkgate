@@ -32,6 +32,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0030](0030-request-details-in-the-audit-log.md) | Audit records name the request | Accepted |
 | [0031](0031-request-history-of-the-admin-role.md) | The admin role keeps a history of requests | Accepted |
 | [0032](0032-access-tokens.md) | Personal access tokens and API compatibility | Accepted |
+| [0033](0033-admin-mcp.md) | MCP on the admin HTTPS listener | Accepted |
 | [0035](0035-accounts-in-the-web-ui.md) | Accounts are managed in the web UI by a role of its own | Accepted |
 | [0036](0036-webhooks.md) | Webhooks are signed and sent at least once from a queue on disk | Accepted |
 | [0038](0038-alerts-on-request-counts.md) | Alerts count requests in the history and tell the webhooks | Accepted |

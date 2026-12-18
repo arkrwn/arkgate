@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - Experimental request header rewrite per route: set or remove request headers and change Host explicitly. The WAF, JWT check and route selection see the original request, and the audit record keeps it. See ADR 0040
+- The admin role offers [MCP tools](docs/admin.md#mcp) for reading and proposing changes over HTTPS
 - The API page shows the OpenAPI examples and sends requests with the current session
 - The admin API serves its OpenAPI 3.1 description at `/api/v1/openapi.json`
 - Local accounts can issue and revoke scoped [access tokens](docs/admin.md#access-tokens) for the admin API

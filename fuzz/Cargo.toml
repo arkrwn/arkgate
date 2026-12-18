@@ -161,3 +161,10 @@ path = "fuzz_targets/admin_token.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "admin_mcp"
+path = "fuzz_targets/admin_mcp.rs"
+test = false
+doc = false
+bench = false

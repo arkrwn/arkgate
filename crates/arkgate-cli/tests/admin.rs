@@ -102,6 +102,17 @@ impl Admin {
         path: &str,
         body: &Value,
     ) -> Option<(String, String)> {
+        self.with_headers(who, method, path, body, "")
+    }
+
+    fn with_headers(
+        &self,
+        who: &Person,
+        method: &str,
+        path: &str,
+        body: &Value,
+        extra: &str,
+    ) -> Option<(String, String)> {
         let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
         let cert = X509::from_pem(&fs::read(&self.cert).ok()?).ok()?;
         tls.cert_store_mut().add_cert(cert).unwrap();
@@ -111,7 +122,7 @@ impl Admin {
         let mut stream = tls.build().connect("localhost", stream).ok()?;
         let body = body.to_string();
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: https://localhost\r\nContent-Type: application/json\r\nCookie: {}\r\nX-Arkgate-Token: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: https://localhost\r\nContent-Type: application/json\r\nCookie: {}\r\nX-Arkgate-Token: {}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             who.cookie,
             who.csrf,
             body.len()
@@ -238,6 +249,65 @@ fn a_change_in_the_admin_role_reaches_two_proxies_that_outlive_it() {
     eventually(|| all(" 200 "));
 
     let (ada, ben) = (admin.sign_in("ada"), admin.sign_in("ben"));
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let (_, issued) = admin.api(
+        &ada,
+        "POST",
+        "tokens",
+        &json!({"name":"tools","expires":expires}),
+    );
+    let key = issued["token"].as_str().unwrap();
+    let accept = "Accept: application/json, text/event-stream\r\n";
+    let headers =
+        format!("{accept}Authorization: Bearer {key}\r\nMCP-Protocol-Version: 2025-11-25\r\n");
+    let mcp = |message: Value| {
+        admin
+            .with_headers(&nobody, "POST", "/mcp", &message, &headers)
+            .unwrap()
+    };
+    assert!(
+        admin
+            .with_headers(&ada, "POST", "/mcp", &empty, accept)
+            .unwrap()
+            .0
+            .contains(" 401 ")
+    );
+    assert!(
+        admin
+            .send(&nobody, "GET", "/mcp", &empty)
+            .unwrap()
+            .0
+            .contains(" 405 ")
+    );
+    let (_, data) = mcp(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"test","version":"1"},"capabilities":{}}}),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&data).unwrap()["result"]["protocolVersion"],
+        "2025-11-25"
+    );
+    let (head, data) = mcp(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    assert!(head.contains(" 202 ") && data.is_empty());
+    let (_, data) = mcp(json!({"jsonrpc":"2.0","id":"t","method":"tools/list"}));
+    assert_eq!(
+        serde_json::from_str::<Value>(&data).unwrap()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    let (_, data) =
+        mcp(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"policy"}}));
+    let reply: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(reply["result"]["structuredContent"]["untrusted"], true);
+    assert_eq!(
+        reply["result"]["structuredContent"]["data"]["version"]["sequence"],
+        1
+    );
     let text = POLICY.replace("mode=\"shadow\"", "mode=\"enforce\"");
     let change = json!({"base": 1, "summary": "Enforce the rule", "text": text});
     assert_eq!(admin.api(&ada, "POST", "proposals", &change).0, 201);
