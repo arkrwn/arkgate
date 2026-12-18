@@ -182,6 +182,62 @@ struct Decision {
     note: String,
 }
 
+/// The settings of the process as the Settings page shows them. A file with
+/// a secret appears with its path, never with what it holds.
+fn process(config: &Config) -> Value {
+    let path = |path: &std::path::Path| path.display().to_string();
+    let mut all = vec![
+        ("state", path(&config.state)),
+        ("store", path(&config.store)),
+        ("files", path(&config.files)),
+        ("bind", config.bind.to_string()),
+        ("history-days", config.history_days.to_string()),
+        ("webhook-private", config.webhook_private.to_string()),
+    ];
+    let mut add = |name: &'static str, value: Option<String>| all.extend(value.map(|v| (name, v)));
+    add("initial", config.initial.as_deref().map(path));
+    add("public-key", config.public_key.as_deref().map(path));
+    add("snapshot-token", config.snapshot_token.as_deref().map(path));
+    add("any-address", config.any_address.then(|| "true".into()));
+    add(
+        "name",
+        (!config.names.is_empty()).then(|| config.names.join(", ")),
+    );
+    let own = config.tls.as_ref().map(|tls| path(&tls.cert));
+    add(
+        "tls",
+        Some(own.unwrap_or_else(|| "Self-signed, kept in the state directory".into())),
+    );
+    add("webhook-ca", config.webhook_ca.as_deref().map(path));
+    if let Some(oidc) = &config.oidc {
+        add("oidc issuer", Some(oidc.issuer.clone()));
+        add("oidc client-id", Some(oidc.client_id.clone()));
+        add("oidc redirect", Some(oidc.redirect.clone()));
+        add("oidc claim", Some(oidc.claim.clone()));
+        add("oidc secret", Some(path(&oidc.secret)));
+    }
+    if let Some(clickhouse) = &config.clickhouse {
+        add("clickhouse url", Some(clickhouse.url.clone()));
+        add("clickhouse user", Some(clickhouse.user.clone()));
+        add("clickhouse password-file", Some(path(&clickhouse.password_file)));
+    }
+    for proxy in &config.proxies {
+        let place = proxy.metrics.map(|addr| addr.to_string());
+        add(
+            "proxy",
+            Some(format!(
+                "{} at {}",
+                proxy.name,
+                place.or(proxy.find.clone()).unwrap_or_default()
+            )),
+        );
+    }
+    all.sort_by_key(|(name, _)| *name);
+    all.iter()
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect()
+}
+
 pub struct Api {
     pub(crate) oidc: Option<crate::oidc::Provider>,
     accounts: Accounts,
@@ -194,6 +250,8 @@ pub struct Api {
     pub(crate) history: Arc<History>,
     clickhouse: Option<crate::clickhouse::Queue>,
     pub(crate) hooks: Arc<crate::hooks::Hooks>,
+    /// What the process file says, without the content of any secret.
+    process: Value,
     sign_ins: AtomicUsize,
     oidc_sign_ins: AtomicUsize,
 }
@@ -264,6 +322,7 @@ impl Api {
             fleet,
             history,
             clickhouse,
+            process: process(config),
             hooks: Arc::new(crate::hooks::Hooks::open(
                 &config.state,
                 config.webhook_private,
@@ -342,6 +401,10 @@ impl Api {
                 Ok(Reply::new(200, json!({})))
             }
             ("POST", ["password"]) => self.change_password(request, &caller),
+            ("GET", ["settings"]) => {
+                caller.needs(Role::Admin, "Only an admin can see the settings.")?;
+                Ok(Reply::new(200, json!({ "settings": self.process })))
+            }
             ("GET", ["accounts"]) => {
                 caller.needs(Role::Admin, "Only an admin can see the accounts.")?;
                 let accounts = self.accounts.list().map_err(failed)?;
@@ -975,7 +1038,8 @@ mod tests {
         }
     }
 
-    const ENDPOINTS: [(&str, &str); 37] = [
+    const ENDPOINTS: [(&str, &str); 38] = [
+        ("GET", "settings"),
         ("GET", "openapi.json"),
         ("GET", "tokens"),
         ("POST", "tokens"),
@@ -1014,6 +1078,26 @@ mod tests {
         ("POST", "proposals/1/withdraw"),
         ("GET", "audit"),
     ];
+
+    #[test]
+    fn an_admin_reads_the_settings_without_any_secret() {
+        let admin = admin();
+        let set = admin.api.accounts.set("root", &[Role::Admin], PASSWORD);
+        set.unwrap();
+        let (root, ada) = (admin.sign_in("root"), admin.sign_in("ada"));
+        assert_eq!(admin.send(&ada, "GET", "settings", json!({})).status, 403);
+        let reply = admin.send(&root, "GET", "settings", json!({}));
+        assert_eq!(reply.status, 200);
+        let all = reply.body["settings"].as_array().unwrap();
+        let value = |name: &str| {
+            let one = all.iter().find(|one| one["name"] == name);
+            one.map(|one| one["value"].as_str().unwrap().to_string())
+        };
+        assert_eq!(value("history-days").as_deref(), Some("31"));
+        assert!(value("state").unwrap().starts_with('/'));
+        assert!(value("tls").unwrap().starts_with("Self-signed"));
+        assert!(!reply.body.to_string().contains(PASSWORD));
+    }
 
     #[test]
     fn every_endpoint_needs_a_session_and_every_write_its_token() {

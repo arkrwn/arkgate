@@ -406,6 +406,18 @@ A receiver with a private address is refused unless the process file has
 `webhook-private #true`. The reasons are in
 [ADR 0036](adr/0036-webhooks.md).
 
+## Settings of the process
+
+The **Settings** page lists what the process file says: the directories,
+the address, the certificate, the retention of the history, the sign-in
+with OpenID Connect and the proxies. An account with the role `admin` sees
+it, also over `GET /api/v1/settings`. A file with a secret, such as the
+client secret or the snapshot token, shows its path and never what it
+holds.
+
+These settings are read at start. To change one, edit the file on the host
+and start the process again.
+
 ## Alerts
 
 An alert counts requests and tells the webhooks when there are many. An

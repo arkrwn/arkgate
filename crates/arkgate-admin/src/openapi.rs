@@ -290,6 +290,14 @@ pub fn document() -> Value {
     );
     add(
         "get",
+        "/settings",
+        "Read the settings of the process file as an admin. A file with a secret shows its path only.",
+        false,
+        Value::Null,
+        json!({"settings":[{"name":"history-days","value":"31"}]}),
+    );
+    add(
+        "get",
         "/accounts",
         "List the local accounts as an admin",
         false,
