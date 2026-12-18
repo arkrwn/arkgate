@@ -1,6 +1,6 @@
 # 0040. Request header and path rewrite on a gateway route
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-18
 
 ## Context
