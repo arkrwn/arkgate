@@ -186,6 +186,13 @@ dialog.confirm { width: min(30rem, calc(100vw - 2rem)); padding: 1.4rem; border:
 dialog.confirm::backdrop { background: rgb(8 12 18 / 0.55); backdrop-filter: blur(3px); }
 dialog.confirm h2 { margin: 0; font-size: 1.15rem; }
 dialog.confirm .narrow-form { max-width: none; }
+.watches { margin: 0; padding: 0; list-style: none; }
+.watches li + li { margin-top: 0.2rem; }
+.pair > .field + .field { margin-top: 0; }
+.after-table { margin: 0.8rem 0 0; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 0.9rem; align-items: start; }
+.field .label { display: block; font-weight: 560; margin-bottom: 0.3rem; }
+.field + .pair, .pair + .checks, .pair + .field { margin-top: 1.1rem; }
 .checks { border: 0; padding: 0; margin: 0; display: grid; gap: 0.5rem; }
 .checks legend { padding: 0; margin-bottom: 0.4rem; font-weight: 560; }
 .checks label { display: flex; gap: 0.6rem; align-items: flex-start; font-weight: 500; }

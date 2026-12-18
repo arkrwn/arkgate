@@ -3,7 +3,14 @@
 //! thread of its own sends, so neither a proxy nor the web UI waits for a
 //! receiver. See `docs/adr/0036-webhooks.md`.
 
-use crate::{Result, fleet::Replica, hex, journal::Entry, now, random_hex};
+use crate::{
+    Result,
+    fleet::Replica,
+    hex,
+    history::{History, Query},
+    journal::Entry,
+    now, random_hex,
+};
 use openssl::{
     hash::MessageDigest,
     pkey::PKey,
@@ -24,7 +31,10 @@ use std::{
 };
 
 /// What a webhook can ask for.
-pub const KINDS: [&str; 3] = ["change", "proxy", "account"];
+pub const KINDS: [&str; 4] = ["change", "proxy", "account", "alert"];
+pub const MAX_ALERTS: usize = 16;
+/// An alert counts the requests of at most this many minutes.
+const MAX_MINUTES: u64 = 60;
 pub const MAX_HOOKS: usize = 16;
 const MAX_URL: usize = 2048;
 /// Messages that wait, for all webhooks together. The oldest goes first.
@@ -78,8 +88,39 @@ struct Delivery {
     waits: bool,
 }
 
+/// Tells when more requests than a limit match filters in a period.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Alert {
+    id: String,
+    name: String,
+    /// Filters as the analytics take them.
+    filters: Value,
+    limit: u64,
+    minutes: u64,
+    enabled: bool,
+    created: u64,
+    /// Whether the last count was over the limit, so that one message goes
+    /// out when it starts and one when it ends.
+    #[serde(default)]
+    firing: bool,
+    #[serde(default)]
+    count: Option<u64>,
+}
+
+/// The fields of an alert that a person sets.
+#[derive(Default)]
+pub struct AlertChange {
+    pub name: Option<String>,
+    pub filters: Option<Value>,
+    pub limit: Option<u64>,
+    pub minutes: Option<u64>,
+    pub enabled: Option<bool>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Stored {
+    #[serde(default)]
+    alerts: Vec<Alert>,
     hooks: Vec<Hook>,
     queue: Vec<Message>,
     /// How far the audit log is read.
@@ -195,7 +236,7 @@ fn checked(change: &Change) -> std::result::Result<(), &'static str> {
         once.sort();
         once.dedup();
         if events.is_empty() || !known || once.len() != events.len() {
-            return Err("Choose at least one of: change, proxy, account.");
+            return Err("Choose at least one of: change, proxy, account, alert.");
         }
     }
     Ok(())
@@ -219,6 +260,9 @@ fn named(action: &str) -> Option<(&'static str, &'static str)> {
         "webhook-change" => ("account", "webhook.changed"),
         "webhook-secret" => ("account", "webhook.secret_replaced"),
         "webhook-remove" => ("account", "webhook.removed"),
+        "alert-create" => ("account", "alert.created"),
+        "alert-change" => ("account", "alert.changed"),
+        "alert-remove" => ("account", "alert.removed"),
         _ => return None,
     })
 }
@@ -283,7 +327,17 @@ impl Hooks {
                     "deliveries": inner.recent.get(&h.id)})
             })
             .collect();
-        Ok(json!({ "webhooks": hooks, "private": self.private }))
+        let alerts: Vec<Value> = inner
+            .stored
+            .alerts
+            .iter()
+            .map(|a| {
+                json!({"id": a.id, "name": a.name, "filters": a.filters, "limit": a.limit,
+                    "minutes": a.minutes, "enabled": a.enabled, "created": a.created,
+                    "firing": a.firing, "count": a.count})
+            })
+            .collect();
+        Ok(json!({ "webhooks": hooks, "alerts": alerts, "private": self.private }))
     }
 
     pub fn has(&self, id: &str) -> bool {
@@ -359,6 +413,129 @@ impl Hooks {
         self.save(&inner)
     }
 
+    pub fn has_alert(&self, id: &str) -> bool {
+        self.lock()
+            .is_ok_and(|inner| inner.stored.alerts.iter().any(|a| a.id == id))
+    }
+
+    /// Whether the fields of an alert are good. The filters are tried on the
+    /// history, which knows the fields.
+    pub fn check_alert(
+        &self,
+        change: &AlertChange,
+        new: bool,
+        history: &History,
+    ) -> std::result::Result<(), String> {
+        let bad = |name: &String| {
+            name.trim().is_empty() || name.len() > 64 || name.chars().any(char::is_control)
+        };
+        if change.name.as_ref().is_some_and(bad) {
+            return Err("An alert needs a name of 1 to 64 bytes.".into());
+        }
+        if change.limit.is_some_and(|limit| limit == 0) {
+            return Err("The limit is at least 1 request.".into());
+        }
+        if change
+            .minutes
+            .is_some_and(|m| !(1..=MAX_MINUTES).contains(&m))
+        {
+            return Err("The period is 1 to 60 minutes.".into());
+        }
+        if let Some(filters) = &change.filters {
+            counted(history, filters, 1, now())?;
+        }
+        let full = self
+            .lock()
+            .is_ok_and(|inner| inner.stored.alerts.len() >= MAX_ALERTS);
+        if new && full {
+            return Err("Remove an alert first. The limit is 16.".into());
+        }
+        Ok(())
+    }
+
+    pub fn create_alert(&self, id: String, change: AlertChange) -> Result<()> {
+        let mut inner = self.lock()?;
+        inner.stored.alerts.push(Alert {
+            id,
+            name: change.name.unwrap_or_default(),
+            filters: change.filters.unwrap_or_else(|| json!([])),
+            limit: change.limit.unwrap_or(1),
+            minutes: change.minutes.unwrap_or(5),
+            enabled: true,
+            created: now(),
+            firing: false,
+            count: None,
+        });
+        self.save(&inner)
+    }
+
+    pub fn change_alert(&self, id: &str, change: AlertChange) -> Result<()> {
+        let mut inner = self.lock()?;
+        if let Some(alert) = inner.stored.alerts.iter_mut().find(|a| a.id == id) {
+            alert.name = change.name.unwrap_or(std::mem::take(&mut alert.name));
+            alert.filters = change.filters.unwrap_or(alert.filters.take());
+            alert.limit = change.limit.unwrap_or(alert.limit);
+            alert.minutes = change.minutes.unwrap_or(alert.minutes);
+            alert.enabled = change.enabled.unwrap_or(alert.enabled);
+            // A changed alert starts again, without a message that it ended.
+            (alert.firing, alert.count) = (false, None);
+        }
+        self.save(&inner)
+    }
+
+    pub fn remove_alert(&self, id: &str) -> Result<()> {
+        let mut inner = self.lock()?;
+        inner.stored.alerts.retain(|a| a.id != id);
+        self.save(&inner)
+    }
+
+    /// Counts for every alert and tells when one starts or ends.
+    pub fn judge(&self, history: &History, time: u64) -> Result<()> {
+        let alerts: Vec<Alert> = {
+            let inner = self.lock()?;
+            let on = inner.stored.alerts.iter().filter(|a| a.enabled);
+            on.cloned().collect()
+        };
+        // Without the lock: the history reads files.
+        let counts: Vec<(String, u64)> = alerts
+            .iter()
+            .filter_map(|a| {
+                let count = counted(history, &a.filters, a.minutes, time).ok()?;
+                Some((a.id.clone(), count))
+            })
+            .collect();
+        let mut inner = self.lock()?;
+        let mut changed = false;
+        for (id, count) in counts {
+            let Some(alert) = inner.stored.alerts.iter_mut().find(|a| a.id == id) else {
+                continue;
+            };
+            let over = count >= alert.limit;
+            changed |= alert.count != Some(count);
+            alert.count = Some(count);
+            if over == alert.firing {
+                continue;
+            }
+            alert.firing = over;
+            let (event, words) = if over {
+                ("alert.fired", "reached")
+            } else {
+                ("alert.ended", "is under")
+            };
+            let (limit, minutes) = (alert.limit, alert.minutes);
+            let detail = format!(
+                "{count} requests in {minutes} minutes. That {words} the limit of {limit}."
+            );
+            let event = json!({"event": event, "kind": "alert", "target": alert.name,
+                "detail": detail, "count": count, "limit": limit, "minutes": minutes});
+            enqueue(&mut inner, None, "alert", event, time)?;
+        }
+        if changed {
+            self.save(&inner)?;
+        }
+        Ok(())
+    }
+
     /// Puts a test message in the queue of one webhook.
     pub fn test(&self, id: &str, who: &str) -> Result<()> {
         let mut inner = self.lock()?;
@@ -369,9 +546,19 @@ impl Hooks {
     }
 
     /// Starts the thread that collects and sends.
-    pub fn watch(self: std::sync::Arc<Self>, fleet: crate::fleet::Fleet) -> Result<()> {
+    pub fn watch(
+        self: std::sync::Arc<Self>,
+        fleet: crate::fleet::Fleet,
+        history: std::sync::Arc<History>,
+    ) -> Result<()> {
         let run = move || {
+            let mut round = 0u64;
             loop {
+                // Alerts every half minute. A count reads files.
+                if round.is_multiple_of(15) {
+                    let _ = self.judge(&history, now());
+                }
+                round += 1;
                 let _ = self.tick(&fleet.replicas(), now());
                 std::thread::sleep(Duration::from_secs(2));
             }
@@ -573,6 +760,20 @@ impl Hooks {
         };
         Ok(status)
     }
+}
+
+/// How many requests of the last minutes match the filters.
+fn counted(
+    history: &History,
+    filters: &Value,
+    minutes: u64,
+    time: u64,
+) -> std::result::Result<u64, String> {
+    let wrong = |_| "The filters of the alert have an unexpected form.".to_string();
+    let query = json!({"last": minutes * 60, "filters": filters, "rows": 0});
+    let query: Query = serde_json::from_value(query).map_err(wrong)?;
+    let answer = history.search(&query, time)?;
+    Ok(answer.map_err(|error| error.to_string())?.total)
 }
 
 /// Puts one event in the queue of every webhook that asked for its kind, or
@@ -907,6 +1108,56 @@ mod tests {
                 .check(&hook("https://example.com/x".into(), &["proxy"]), true)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn an_alert_tells_when_it_starts_and_when_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path(), 31).unwrap();
+        let hooks = Hooks::open(dir.path(), false, None).unwrap();
+        hooks
+            .create(hook("https://localhost:9/".into(), &["alert"]))
+            .unwrap();
+        let filters = json!([{"field": "path", "op": "starts_with", "values": ["/admin"]}]);
+        let change = AlertChange {
+            name: Some("admin area".into()),
+            filters: Some(filters),
+            limit: Some(3),
+            minutes: Some(5),
+            enabled: None,
+        };
+        assert!(hooks.check_alert(&change, true, &history).is_ok());
+        hooks.create_alert("a1".into(), change).unwrap();
+        let time = now();
+        let request = |number: u64, path: &str, at: u64| {
+            json!({"timestamp": at, "request_id": number, "weight": 1.0, "replica": "a",
+                "method": "GET", "host": "example.com", "path": path, "status": 403,
+                "client": "192.0.2.7", "route": "r", "decision": "block", "reasons": ["R"],
+                "shadow_reasons": [], "matched": [], "engine_us": 100, "total_us": 2500})
+        };
+        let queued = || {
+            let inner = hooks.lock().unwrap();
+            let events: Vec<_> = inner.stored.queue.iter().map(|m| m.body.clone()).collect();
+            events.join(" ")
+        };
+        history.add(
+            &[request(1, "/admin/a", time), request(2, "/admin/b", time)],
+            time,
+        );
+        history.add(&[request(3, "/shop", time)], time);
+        hooks.judge(&history, time).unwrap();
+        assert_eq!(queued(), "");
+        history.add(&[request(4, "/admin/c", time)], time);
+        hooks.judge(&history, time).unwrap();
+        hooks.judge(&history, time + 30).unwrap();
+        assert!(queued().contains("alert.fired") && queued().contains("3 requests in 5 minutes"));
+        assert_eq!(queued().matches("alert.").count(), 1);
+        assert_eq!(hooks.list().unwrap()["alerts"][0]["firing"], true);
+        // The requests leave the period, and one message says so.
+        hooks.judge(&history, time + 400).unwrap();
+        assert_eq!(queued().matches("alert.ended").count(), 1);
+        // The path of a request is not in a message, only the count.
+        assert!(!queued().contains("/admin/a"));
     }
 
     #[test]

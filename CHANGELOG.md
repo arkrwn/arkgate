@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Alerts on traffic. An admin makes an alert from the filters of Analytics with a limit and a period. The admin role counts the matching requests twice a minute and tells the webhooks of the new kind `alert` when the count reaches the limit and when it is under it again
 - Webhooks. The admin role tells other systems about changes of the policy, the state of the proxies and changes of accounts, with a signature, a queue on disk and new attempts for a day. An admin manages them on the Settings page
 - Accounts can be managed in the web UI. The new role `admin` creates accounts, changes roles, sets passwords and removes accounts on a Settings page, and each change asks for the password of the admin
 - The web UI has a profile page. A person changes their own password there, sees and ends their own sessions, and chooses a light or dark look and UTC for the times

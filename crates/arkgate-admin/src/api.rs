@@ -133,6 +133,23 @@ struct HookChange {
     enabled: Option<bool>,
 }
 
+/// A change of an alert. `password` is the one of the person who asks.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlertBody {
+    password: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    filters: Option<Value>,
+    #[serde(default)]
+    limit: Option<u64>,
+    #[serde(default)]
+    minutes: Option<u64>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Check {
@@ -307,6 +324,10 @@ impl Api {
             ("GET", ["webhooks"]) => {
                 caller.needs(Role::Admin, "Only an admin can see the webhooks.")?;
                 Ok(Reply::new(200, self.hooks.list().map_err(failed)?))
+            }
+            ("POST", ["alerts"]) => self.change_alert(request, &caller, None, "create"),
+            ("POST", ["alerts", id, action @ ("change" | "remove")]) => {
+                self.change_alert(request, &caller, Some(id), action)
             }
             ("POST", ["webhooks"]) => self.change_hook(request, &caller, None, "create"),
             (
@@ -535,6 +556,81 @@ impl Api {
             self.attempts.failed(name, peer, now());
         }
         Ok(right)
+    }
+
+    /// An admin creates, changes or removes an alert. The webhooks that ask
+    /// for alerts get its messages.
+    fn change_alert(
+        &self,
+        request: &Request,
+        caller: &Caller,
+        id: Option<&str>,
+        action: &str,
+    ) -> Answer {
+        caller.needs(Role::Admin, "Only an admin can change alerts.")?;
+        if caller.credential.is_none() {
+            let message = "Only an account with a password of its own can change alerts.";
+            return Err(Reply::error(403, message));
+        }
+        let given: AlertBody = body(request)?;
+        if id.is_some_and(|id| !self.hooks.has_alert(id)) {
+            return Err(Reply::error(404, "Not found."));
+        }
+        let change = crate::hooks::AlertChange {
+            name: given.name,
+            filters: given.filters,
+            limit: given.limit,
+            minutes: given.minutes,
+            enabled: given.enabled,
+        };
+        let parts = [
+            change.name.is_some(),
+            change.filters.is_some(),
+            change.limit.is_some(),
+            change.minutes.is_some(),
+        ];
+        let fits = match action {
+            "create" => parts == [true; 4] && change.enabled.is_none(),
+            "change" => parts.contains(&true) || change.enabled.is_some(),
+            _ => parts == [false; 4] && change.enabled.is_none(),
+        };
+        if !fits {
+            return Err(Reply::error(422, "This change takes other fields."));
+        }
+        let checked = self
+            .hooks
+            .check_alert(&change, action == "create", &self.history);
+        checked.map_err(|message| Reply::error(422, &message))?;
+        let write = |action: &str, target: &str, detail: &str| {
+            self.journal
+                .write(&caller.name, Some(caller.peer), action, target, detail)
+        };
+        if !self.proves(caller, &given.password)? {
+            write("alert-change-failed", id.unwrap_or_default(), "").map_err(failed)?;
+            return Err(Reply::error(403, "Your password is wrong."));
+        }
+        let name = change.name.clone().unwrap_or_default();
+        match (action, id) {
+            ("create", _) => {
+                let id = crate::random_hex(8).map_err(failed)?;
+                write("alert-create", &id, &name).map_err(failed)?;
+                self.hooks
+                    .create_alert(id.clone(), change)
+                    .map_err(failed)?;
+                Ok(Reply::new(201, json!({ "id": id })))
+            }
+            ("change", Some(id)) => {
+                write("alert-change", id, &name).map_err(failed)?;
+                self.hooks.change_alert(id, change).map_err(failed)?;
+                Ok(Reply::new(200, json!({})))
+            }
+            (_, Some(id)) => {
+                write("alert-remove", id, "").map_err(failed)?;
+                self.hooks.remove_alert(id).map_err(failed)?;
+                Ok(Reply::new(200, json!({})))
+            }
+            _ => Err(Reply::error(404, "Not found.")),
+        }
     }
 
     /// An admin creates, changes, tests or removes a webhook. Like a change
@@ -844,7 +940,10 @@ mod tests {
         }
     }
 
-    const ENDPOINTS: [(&str, &str); 30] = [
+    const ENDPOINTS: [(&str, &str); 33] = [
+        ("POST", "alerts"),
+        ("POST", "alerts/id/change"),
+        ("POST", "alerts/id/remove"),
         ("GET", "webhooks"),
         ("POST", "webhooks"),
         ("POST", "webhooks/id/change"),
@@ -1310,6 +1409,35 @@ mod tests {
         ] {
             assert!(log.contains(&format!("\"{action}\"")), "{action}");
         }
+        // An alert has filters of the analytics, a limit and a period.
+        let alert = json!({"password": PASSWORD, "name": "admin area", "limit": 3, "minutes": 5,
+            "filters": [{"field": "path", "op": "starts_with", "values": ["/admin"]}]});
+        assert_eq!(post(&ada, "alerts", alert.clone()).status, 403);
+        for (key, value) in [
+            ("minutes", json!(61)),
+            ("limit", json!(0)),
+            (
+                "filters",
+                json!([{"field": "nothing", "op": "is", "values": ["x"]}]),
+            ),
+        ] {
+            let mut bad = alert.clone();
+            bad[key] = value;
+            assert_eq!(post(&root, "alerts", bad).status, 422, "{key}");
+        }
+        let made = post(&root, "alerts", alert);
+        assert_eq!(made.status, 201);
+        let list = admin.send(&root, "GET", "webhooks", json!({})).body;
+        assert_eq!(list["alerts"][0]["name"], "admin area");
+        let path = format!("alerts/{}/", made.body["id"].as_str().unwrap());
+        let more = json!({"password": PASSWORD, "limit": 9});
+        assert_eq!(post(&root, &format!("{path}change"), more).status, 200);
+        let gone = json!({"password": PASSWORD});
+        assert_eq!(
+            post(&root, &format!("{path}remove"), gone.clone()).status,
+            200
+        );
+        assert_eq!(post(&root, &format!("{path}remove"), gone).status, 404);
         // The path of the receiver can be a key and stays out of the log.
         assert!(log.contains("hooks.example.com") && !log.contains("SYNTHETIC_KEY"));
         assert!(!log.contains(secret));
