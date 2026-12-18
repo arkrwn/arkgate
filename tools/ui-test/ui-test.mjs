@@ -557,6 +557,18 @@ async function main() {
     await step("a viewer sees no action buttons", async () => {
       await signOut(page);
       await signIn(page, "viewer", passwords.viewer);
+      await page.click("API", "nav a");
+      await page.waitFor("OpenAPI operations", '!!document.querySelector("#operation")');
+      await page.click("Send request");
+      await page.waitFor("the overview response", 'document.querySelector("#response")?.textContent.includes("replicas")');
+      await page.js('const op = document.querySelector("#operation"); op.value = "POST /analytics"; op.dispatchEvent(new Event("change")); true');
+      await page.fill("#request-json", '{"last":60}');
+      await page.click("Send request");
+      await page.waitFor("the analytics response", 'document.querySelector("#response")?.textContent.includes("stored")');
+      // An operation that takes a password is not sent from this page.
+      await page.js('{ const pick = document.querySelector("#operation"); pick.value = "POST /password"; pick.dispatchEvent(new Event("change")); } true');
+      await page.waitFor("the note about the password", 'document.querySelector("main").textContent.includes("takes a password")');
+      assert(await page.js('!document.querySelector("#request-json") && ![...document.querySelectorAll("main button")].some((button) => button.textContent === "Send request")'));
       await page.click("Access tokens", "nav a");
       await page.waitFor("the token page", '!!document.querySelector("#token-name")');
       await page.fill("#token-name", "report");

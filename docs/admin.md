@@ -308,6 +308,12 @@ for revocation, key rotation and account separation.
 
 ## OpenAPI
 
+Open **API** to choose an operation, inspect its JSON examples and errors,
+or download the description. **Send request** uses your current session
+and roles. Changes take effect just as they do on the other pages. For
+sign-in, sign-out, access tokens and every operation that takes a
+password, use their own pages. The API page never asks for a password.
+
 Get the OpenAPI 3.1 description at `GET /api/v1/openapi.json` with a
 session or a read token. It describes the JSON endpoints, examples and
 errors. Replace example values before sending requests. Response schemas

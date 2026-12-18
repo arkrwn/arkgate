@@ -22,7 +22,7 @@ const MAX_BODY: usize = 2 * crate::policies::MAX_TEXT + 4096;
 const READ_TIME: Duration = Duration::from_secs(15);
 
 /// The files of the web UI are part of the binary.
-const PAGES: [(&str, &str, &str); 10] = [
+const PAGES: [(&str, &str, &str); 11] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -32,6 +32,11 @@ const PAGES: [(&str, &str, &str); 10] = [
         "/app.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/app.js"),
+    ),
+    (
+        "/api.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/api.js"),
     ),
     (
         "/views.js",

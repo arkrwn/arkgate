@@ -6,6 +6,7 @@ import { blocks, handedOver, openBuilder, place } from "/builder.js";
 import { ask, filterText, keptForAlert } from "/query.js";
 import { activity, decisionSeries, eventTable, figures, openEvents } from "/traffic.js";
 
+export { reference } from "/api.js";
 export { events, statistics } from "/traffic.js";
 
 // Overview: is the fleet healthy, does a change wait, what gets blocked.
