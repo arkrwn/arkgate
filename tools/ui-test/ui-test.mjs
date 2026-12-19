@@ -778,6 +778,19 @@ async function main() {
       const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "history-days")`;
       await page.waitFor("the settings of the process", `${line}?.children[1].innerText === "31"`);
       assert(!(await page.js(`document.querySelector("main").textContent`)).includes(passwords.root));
+      // The days of history are the one setting that changes on the page.
+      assert((await page.js(`document.querySelectorAll("main tbody tr button").length`)) > 0, "no setting can change");
+      await page.js(`${line}.querySelector("button").click()`);
+      await page.waitFor("the dialog", `document.getElementById("history-days")?.value === "31"`);
+      await page.fill("#history-days", "7");
+      await page.fill("#own-password", passwords.root);
+      await page.js(`document.querySelector("dialog form").requestSubmit()`);
+      await page.waitFor("the changed days", `${line}?.children[1].innerText === "7 (set here, the file says 31)"`);
+      await page.js(`[...${line}.querySelectorAll("button")].find((one) => one.textContent === "Use the file").click()`);
+      await page.waitFor("the dialog", `!!document.getElementById("own-password")`);
+      await page.fill("#own-password", passwords.root);
+      await page.js(`document.querySelector("dialog form").requestSubmit()`);
+      await page.waitFor("the days of the file", `${line}?.children[1].innerText === "31"`);
     });
 
     await step("an admin creates, tests and removes a webhook", async () => {
