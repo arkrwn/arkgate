@@ -1,9 +1,11 @@
 //! A proxy that is asked to stop finishes its requests and then leaves at once.
 #![cfg(unix)]
+mod ports;
+
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     process::{Child, Command},
     thread,
     time::{Duration, Instant},
@@ -28,7 +30,7 @@ impl Drop for Process {
 
 /// Answers each request, and the path `/slow` only after a while.
 fn upstream() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = ports::bind();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
         for socket in listener.incoming() {
@@ -61,7 +63,7 @@ fn ask(addr: SocketAddr, path: &str) -> TcpStream {
 fn open_requests_end_and_then_the_process_does() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path();
-    let free = [(); 3].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let free = [(); 3].map(|_| ports::bind());
     let [proxy, other, metrics] = free.each_ref().map(|s| s.local_addr().unwrap());
     drop(free);
     fs::write(base.join("policy.kdl"), POLICY).unwrap();

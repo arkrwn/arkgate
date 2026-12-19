@@ -211,6 +211,97 @@ fn first_matching_route_wins() {
     assert_eq!(route_of("GET", "/health").as_deref(), Some("any"));
 }
 
+/// A path names a place, and applications read one place in several ways:
+/// with a slash at the end, with path parameters, in another case. A route
+/// or a rule for a place must not be passed by one of these.
+#[test]
+fn a_place_is_matched_as_a_lenient_upstream_reads_it() {
+    let mut p = policy();
+    p.routes = vec![
+        route("admin", "", PathMatch::Exact("/admin".into())),
+        route("files", "", PathMatch::Prefix("/files/".into())),
+        route("any", "", PathMatch::Any),
+    ];
+    let engine = Engine::new(p).unwrap();
+    let route_of = |path: &'static str| {
+        engine
+            .evaluate(&Request::new("GET", path).view(), NOW)
+            .unwrap()
+            .route
+            .unwrap()
+    };
+    for path in [
+        "/admin",
+        "/admin/",
+        "/admin;x",
+        "/admin;x=1/",
+        "/admin/;x",
+        "/;x/admin",
+        "/Admin",
+        "/ADMIN/",
+    ] {
+        assert_eq!(route_of(path), "admin", "{path}");
+    }
+    for path in [
+        "/files/a",
+        "/files",
+        "/files/",
+        "/files;x/a",
+        "/FILES/a",
+        "/files;x",
+    ] {
+        assert_eq!(route_of(path), "files", "{path}");
+    }
+    for path in [
+        "/administrator",
+        "/admin/users",
+        "/admi",
+        "/filesystem",
+        "/",
+        "/x/admin",
+    ] {
+        assert_eq!(route_of(path), "any", "{path}");
+    }
+
+    let exact = |value: &str| {
+        test(Predicate::Path {
+            matcher: StrMatch::Exact(value.into()),
+        })
+    };
+    for path in ["/admin", "/admin/", "/admin;x", "/Admin", "/admin;a/;b"] {
+        assert!(
+            matches(exact("/admin"), &Request::new("GET", path)),
+            "{path}"
+        );
+        assert!(
+            matches(exact("/admin/"), &Request::new("GET", path)),
+            "{path}"
+        );
+    }
+    assert!(!matches(
+        exact("/admin"),
+        &Request::new("GET", "/admin/users")
+    ));
+    assert!(!matches(exact("/admin"), &Request::new("GET", "/")));
+    assert!(matches(exact("/"), &Request::new("GET", "/")));
+    assert!(matches(exact("/"), &Request::new("GET", "/;x")));
+    assert!(!matches(exact("/"), &Request::new("GET", "/a")));
+    for path in ["/admin/users", "/admin", "/admin;x/users", "/ADMIN/users"] {
+        assert!(
+            matches(path_prefix("/admin/"), &Request::new("GET", path)),
+            "{path}"
+        );
+    }
+    assert!(!matches(
+        path_prefix("/admin/"),
+        &Request::new("GET", "/administrator")
+    ));
+    // A value that has a path parameter or another case itself still
+    // matches what it matched before.
+    assert!(matches(exact("/a;b"), &Request::new("GET", "/a;b")));
+    assert!(matches(path_prefix("/A;b"), &Request::new("GET", "/A;bc")));
+}
+
 #[test]
 fn route_host_ignores_case_and_port() {
     let mut p = policy();
@@ -384,9 +475,23 @@ fn host_path_and_method_predicates() {
         }),
         &request
     ));
-    assert!(!matches(
+    // A place is matched without regard to case. The other operators
+    // look at the text as it is.
+    assert!(matches(
         test(Predicate::Path {
             matcher: StrMatch::Exact("/v1/users".into())
+        }),
+        &request
+    ));
+    assert!(!matches(
+        test(Predicate::Path {
+            matcher: StrMatch::Suffix("/users".into())
+        }),
+        &request
+    ));
+    assert!(!matches(
+        test(Predicate::Path {
+            matcher: StrMatch::Exact("/v1/user".into())
         }),
         &request
     ));
