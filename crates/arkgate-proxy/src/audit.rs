@@ -95,6 +95,7 @@ impl AuditRecord {
             referer: None,
             origin: None,
             transform: None,
+            cache: None,
             headers: Default::default(),
             country: None,
             asn: None,
