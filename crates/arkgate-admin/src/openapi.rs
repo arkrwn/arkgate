@@ -547,7 +547,7 @@ pub fn document() -> Value {
         "Read the active policy",
         true,
         Value::Null,
-        json!({"version":version,"model":{}}),
+        json!({"version":version,"model":{},"upstream_networks":["10.0.0.0/8"]}),
     );
     add(
         "post",

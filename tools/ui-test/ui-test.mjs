@@ -211,14 +211,15 @@ function describe(message) {
 // The sign-in page asks for the session before anybody has one, and a wrong
 // password is a 401 by design. Chrome logs both as a failed resource load, and
 // they are the only errors that the test lets pass.
+// The browser logs each refused call. Two are part of the test: the session
+// before a sign-in, and the one proposal that the admin role must refuse.
+let refusedProposals = 0;
 function expected(message) {
-  return (
-    message.kind === "log" &&
-    message.level === "error" &&
-    message.source === "network" &&
-    (message.url ?? "").endsWith("/api/v1/session") &&
-    message.text.includes("401")
-  );
+  if (message.kind !== "log" || message.level !== "error" || message.source !== "network") return false;
+  const url = message.url ?? "";
+  if (url.endsWith("/api/v1/session") && message.text.includes("401")) return true;
+  if (url.endsWith("/api/v1/proposals") && message.text.includes("422")) return ++refusedProposals === 1;
+  return false;
 }
 
 class Browser {
@@ -856,10 +857,31 @@ async function main() {
     });
 
     await step("upstreams in a change are shown, approved and brought back with a version", async () => {
-      // The pages cannot write upstreams yet, so the change comes over the API of the page.
       const address = `127.0.0.1:${app}`;
-      const [id, base] = await page.js(`(async () => { const { api } = await import("/app.js"); const { version } = await api("GET", "policy"); const { proposal } = await api("POST", "proposals", { base: version.sequence, summary: "Move the app", text: version.text, settings: { upstreams: [{ name: "app", address: ${JSON.stringify(address)} }] } }); location.hash = "#/changes/" + proposal.id; return [proposal.id, version.sequence]; })()`);
       const shows = (...texts) => `(() => { const text = document.querySelector("main")?.innerText ?? ""; return ${JSON.stringify(texts)}.every((one) => text.includes(one)); })()`;
+      const base = await page.js(`(async () => (await (await import("/app.js")).api("GET", "policy")).version.sequence)()`);
+      await page.js(`location.hash = "#/policy/edit"`);
+      await page.waitFor("the form for upstreams", `!!document.getElementById("upstream-name")`);
+      assert(await page.js(shows("Allowed networks: 127.0.0.0/8")), "the networks are not shown");
+      const set = async (name, value) => {
+        await page.fill("#upstream-name", name);
+        await page.fill("#upstream-address", value);
+        await page.js(`document.getElementById("upstream-name").form.requestSubmit()`);
+      };
+      // A host name is refused on the page, an address outside the networks by the admin role.
+      await set("app", "app.internal:80");
+      await page.waitFor("the refusal of a name", shows("Names are not looked up"));
+      assert(!(await page.js(shows("What changes in the upstreams"))), "a refused upstream is in the draft");
+      await set("app", "192.0.2.1:80");
+      await page.waitFor("the draft with the upstream", shows("What changes in the upstreams", "192.0.2.1:80"));
+      await page.fill("#summary", "Move the app");
+      await page.click("Propose change", "main button");
+      await page.waitFor("the refusal of the admin role", shows("outside the allowed networks"));
+      await set("app", address);
+      await page.waitFor("the corrected draft", `!document.querySelector("main").innerText.includes("192.0.2.1:80")`);
+      await page.click("Propose change", "main button");
+      await page.waitFor("the page of the change", `location.hash.startsWith("#/changes/")`);
+      const id = Number(await page.js(`location.hash.split("/")[2]`));
       await page.waitFor("the upstreams of the change", shows("Move the app", "Upstreams of the proxies", "From the file of each proxy", address, "moves the traffic"));
       await signOut(page);
       await signIn(page, "approver", passwords.approver);
@@ -877,7 +899,7 @@ async function main() {
       await page.waitFor("the older version", `[...document.querySelectorAll("main button")].some((one) => one.textContent.trim() === "Propose this version again")`);
       assert(!(await page.js(shows("Upstreams of the proxies"))), "a version without upstreams shows a list of them");
       await page.click("Propose this version again", "main button");
-      await page.waitFor("the draft with the upstreams", shows("This draft also brings back the upstreams", "From the file of each proxy", address));
+      await page.waitFor("the draft with the upstreams", shows("What changes in the upstreams", "From the file of each proxy", address));
       await page.click("Propose change", "main button");
       await page.waitFor("the change that takes them away", shows(`Return to version ${base}`, "Upstreams of the proxies", address, "From the file of each proxy"));
     });
