@@ -322,7 +322,7 @@ impl ProxyHttp for Proxy {
             a,
             &self.config,
             &self.listener,
-            inspection.snapshot.engine.policy(),
+            &inspection.snapshot,
             inspection.retry_after.get().copied(),
         )
         .await?;
@@ -634,8 +634,8 @@ pub fn serve(config: Config) -> Startup<()> {
     let live = Arc::new(Live::boot(
         source,
         &cfg.state,
-        Arc::new(move |p| {
-            check.check_policy(p)?;
+        Arc::new(move |p, added| {
+            check.check_policy(p, added)?;
             geo.lock()
                 .map_err(|_| "database loader failed")?
                 .load(check.geo.as_ref(), p)

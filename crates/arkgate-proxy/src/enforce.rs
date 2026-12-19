@@ -22,9 +22,10 @@ pub async fn apply(
     a: &mut AuditRecord,
     cfg: &Config,
     listener: &Listener,
-    policy: &arkgate_engine::CompiledPolicy,
+    snapshot: &crate::snapshot::Snapshot,
     retry_after: Option<u64>,
 ) -> pingora::Result<Option<SocketAddr>> {
+    let (policy, added) = (snapshot.engine.policy(), &snapshot.upstreams[..]);
     a.reasons = d.reasons.iter().map(|v| v.as_str().to_owned()).collect();
     a.shadow_reasons = d
         .shadow_reasons
@@ -70,7 +71,7 @@ pub async fn apply(
             (status, body)
         }
         Action::Divert { upstream, .. } => {
-            if let Some(peer) = cfg.peer(&upstream, true)
+            if let Some(peer) = cfg.peer_with(added, &upstream, true)
                 && s.is_body_empty()
             {
                 isolate(s.req_header_mut())?;
@@ -91,7 +92,7 @@ pub async fn apply(
                         .find(|r| Some(&r.id) == d.route.as_ref())
                         .map(|r| r.upstream.as_str())
                 })
-                .and_then(|name| cfg.peer(name, false))
+                .and_then(|name| cfg.peer_with(added, name, false))
             {
                 a.decision = if a.shadow_reasons.is_empty() {
                     "allow"
@@ -158,11 +159,39 @@ upstream name="app" address="192.0.2.1:80"
         std::path::Path::new("."),
     )
     .unwrap();
+    let check: crate::snapshot::Check = std::sync::Arc::new(|_, _| Ok(Default::default()));
+    let snapshot = |upstreams| crate::snapshot::Snapshot::new(policy.clone(), upstreams, 1, &check);
+    let plain = snapshot(Vec::new()).unwrap();
+    let moved = snapshot(vec![crate::config::Added {
+        name: "app".into(),
+        address: "10.0.0.9:80".parse().unwrap(),
+        honeypot: false,
+    }])
+    .unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
+        // An upstream of the snapshot goes before the one of the file.
+        for (snapshot, address) in [(&plain, "192.0.2.1:80"), (&moved, "10.0.0.9:80")] {
+            let mut session = Session::new_h1(Box::new(std::io::Cursor::new(raw.to_vec())));
+            assert!(session.read_request().await.unwrap());
+            let peer = "192.0.2.1".parse().unwrap();
+            let mut audit = AuditRecord::start(ListenerMode::Waf, peer, "test".into());
+            let decision = Decision::allow(None);
+            let listener = &cfg.listeners[0];
+            let peer = apply(
+                &mut session,
+                decision,
+                &mut audit,
+                &cfg,
+                listener,
+                snapshot,
+                None,
+            );
+            assert_eq!(peer.await.unwrap(), Some(address.parse().unwrap()));
+        }
         for action in [
             Action::Block { status: 403 },
             Action::Respond {
@@ -187,7 +216,7 @@ upstream name="app" address="192.0.2.1:80"
                 &mut audit,
                 &cfg,
                 &cfg.listeners[0],
-                &policy,
+                &plain,
                 None,
             )
             .await
