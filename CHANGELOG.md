@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Experimental: the policy accepts `cache-response` on a route and checks it. The proxy does not cache yet, see [ADR 0045](docs/adr/0045-response-cache.md)
 - Experimental: the admin role can also write its request history to a ClickHouse table of the operator, and Analytics then asks ClickHouse first and falls back to the files. Off by default, see [ClickHouse](docs/admin.md#clickhouse)
 - The Helm chart has `admin.upstreamNetworks`, the networks in which an approved change may place an upstream
 - The editor of the web UI writes the upstreams of the proxies, inside the networks that the admin role allows
@@ -43,6 +44,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Audit events include Origin and the HTTP or HTTPS Referer without credentials, query or fragment. Operators can select up to eight extra request headers with `log_header`. All require request details to be enabled.
 - Audit records have the method, protocol, host, path without its query and user agent, and the country and network when the operator databases are there. `log_details #false` leaves out host, path and user agent, see [ADR 0030](docs/adr/0030-request-details-in-the-audit-log.md)
 - The policy page lists each rule and rate limit with the requests that it acted on in the last day
+
+### Security
+
+- A policy with a character that hides a line break or reorders text is refused, also in a comment, and so is such a note on a proposal. Before, a proposal could show a rule to its approver as a part of a comment line. Found in a review of the code, not reported from use
 
 ### Changed
 

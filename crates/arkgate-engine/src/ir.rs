@@ -78,6 +78,20 @@ pub struct Route {
     pub rewrite: Option<RewriteRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<TransformRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheRoute>,
+}
+
+/// Stores answers of the upstream and serves them again. See ADR 0045.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheRoute {
+    /// Longest life of an entry in seconds.
+    pub ttl: u64,
+    pub max_bytes: u64,
+    /// Media types in lower case, without parameters.
+    pub content_types: Vec<String>,
+    /// Request headers in lower case whose values are part of the key.
+    pub vary: Vec<String>,
 }
 
 /// Reshapes a JSON response after inspection and before the client sees it.
@@ -439,6 +453,7 @@ mod tests {
                 crs: None,
                 rewrite: None,
                 transform: None,
+                cache: None,
             }],
             rules: Vec::new(),
             exceptions: Vec::new(),

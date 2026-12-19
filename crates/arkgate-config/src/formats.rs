@@ -242,6 +242,12 @@ pub(crate) mod tests {
                         ],
                     },
                 }),
+                cache_response: Some(CacheResponse {
+                    ttl: 60,
+                    max_bytes: Some(4096),
+                    content_types: vec!["application/json".into(), "text/plain".into()],
+                    vary: vec!["accept-language".into()],
+                }),
             }],
             rules: vec![Rule {
                 id: "admin-geo-ua".into(),
