@@ -17,6 +17,12 @@ exception "id" expires="2027-01-31" owner="team" { ... }
 test "name" { ... }
 ```
 
+A policy holds no control character other than a line break and a tab, and
+none that changes the direction of text, such as U+202E. This holds in
+comments too. KDL ends a line at characters that an editor does not show as
+a line break, and with one of them a comment could hold a rule that only
+the parser sees. A carriage return is allowed directly before a line break.
+
 ## Trust
 
 ```kdl
@@ -173,6 +179,27 @@ transform-response {
 - On a route that also has response rules with `on-incomplete "block"`, a body too large for those rules is blocked as before, transformation or not.
 - With response rules on the same route, those decide first, on the body as the upstream sent it. A body over their limit that they pass unseen is still transformed, up to `max-bytes` of this block.
 - A rename target is a member name of at most 128 bytes.
+
+### Response cache
+
+Experimental and off by default. **The proxy reads and checks this setting
+and does not cache yet.** The rules that it will follow are in
+[ADR 0045](adr/0045-response-cache.md).
+
+```kdl
+cache-response {
+    ttl 60
+    max-bytes 262144
+    content-type "application/json"
+    vary "accept-language"
+}
+```
+
+- `ttl` is required: the longest life of an entry in seconds, from 1 to 3600.
+- `content-type` is required: 1 to 8 media types without parameters. An answer of another type is not stored.
+- `max-bytes` is the largest stored body. It defaults to 262144 and is at most 1048576.
+- `vary` names up to 8 request headers whose values are part of the key. `Authorization` and `Cookie` are refused, because a request with one of them is never cached.
+- Names of media types and headers are compared in lower case.
 
 ## Rule
 

@@ -59,7 +59,47 @@ fn without_quoted_dashes(input: &str) -> String {
     copy
 }
 
+/// A character that can make a policy read differently from what it does.
+///
+/// KDL ends a line at more characters than an editor or a page shows as a
+/// line break, so `// a comment` followed by one of them and a rule is one
+/// line to a reader and two to the parser. Characters that change the
+/// direction of text reorder what a reader sees. Neither has a use in a
+/// policy, so both are refused wherever they stand, comments included.
+pub fn misleading(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
 fn parse(input: &str) -> Result<KdlDocument, ConfigError> {
+    let mut before = None;
+    for (at, c) in input.char_indices() {
+        // A carriage return is a part of a line break or it is refused.
+        let alone = before == Some('\r') && c != '\n';
+        if misleading(c) || alone {
+            let (at, c) = if alone { (at - 1, '\r') } else { (at, c) };
+            let message = format!(
+                "the character U+{:04X} is not allowed in a policy, also not in a comment",
+                c as u32
+            );
+            return Err(make_error(input, Some(at), message));
+        }
+        before = Some(c);
+    }
+    if before == Some('\r') {
+        let message = "the character U+000D is not allowed in a policy, also not in a comment";
+        return Err(make_error(input, Some(input.len() - 1), message.into()));
+    }
     KdlDocument::parse_v2(input).map_err(|error| {
         let (message, offset) = match error.diagnostics.first() {
             Some(diagnostic) => {
@@ -268,6 +308,18 @@ fn write_route(route: &Route) -> KdlNode {
     }
     if let Some(transform) = &route.transform_response {
         push_child(&mut node, write_transform_response(transform));
+    }
+    if let Some(cache) = &route.cache_response {
+        let mut child = KdlNode::new("cache-response");
+        push_child(&mut child, leaf("ttl", int(cache.ttl)));
+        if let Some(max_bytes) = cache.max_bytes {
+            push_child(&mut child, leaf("max-bytes", int(max_bytes)));
+        }
+        push_child(&mut child, list("content-type", &cache.content_types));
+        if !cache.vary.is_empty() {
+            push_child(&mut child, list("vary", &cache.vary));
+        }
+        push_child(&mut node, child);
     }
     if let Some(crs) = &route.crs {
         let mut child = KdlNode::new("crs");
@@ -1001,6 +1053,7 @@ impl Reader<'_> {
         let mut crs = None;
         let mut rewrite = None;
         let mut transform = None;
+        let mut cache = None;
         for child in self.children(node)? {
             match child.name().value() {
                 "cors" => {
@@ -1061,6 +1114,10 @@ impl Reader<'_> {
                     let value = self.transform_response(child)?;
                     self.set_once(&mut transform, child, value)?;
                 }
+                "cache-response" => {
+                    let value = self.cache_response(child)?;
+                    self.set_once(&mut cache, child, value)?;
+                }
                 _ => return self.unknown(child, "route"),
             }
         }
@@ -1077,6 +1134,43 @@ impl Reader<'_> {
             crs: crs.flatten(),
             rewrite,
             transform_response: transform,
+            cache_response: cache,
+        })
+    }
+
+    fn cache_response(&self, node: &KdlNode) -> Res<CacheResponse> {
+        self.entries(node, 0, 0, &[])?;
+        let (mut ttl, mut max_bytes, mut content_types, mut vary) = (None, None, None, None);
+        for child in self.children(node)? {
+            let name = child.name().value();
+            let many = matches!(name, "content-type" | "vary");
+            let entries = self.entries(child, 1, if many { usize::MAX } else { 1 }, &[])?;
+            self.no_children(child)?;
+            match name {
+                "ttl" => {
+                    let value = self.integer::<u64>(entries.args[0])?;
+                    self.set_once(&mut ttl, child, value)?;
+                }
+                "max-bytes" => {
+                    let value = self.integer::<u64>(entries.args[0])?;
+                    self.set_once(&mut max_bytes, child, value)?;
+                }
+                "content-type" => {
+                    let value = self.strings(&entries.args)?;
+                    self.set_once(&mut content_types, child, value)?;
+                }
+                "vary" => {
+                    let value = self.strings(&entries.args)?;
+                    self.set_once(&mut vary, child, value)?;
+                }
+                _ => return self.unknown(child, "cache-response"),
+            }
+        }
+        Ok(CacheResponse {
+            ttl: self.require(ttl, node, "ttl")?,
+            max_bytes,
+            content_types: self.require(content_types, node, "content-type")?,
+            vary: vary.unwrap_or_default(),
         })
     }
 
@@ -1920,6 +2014,29 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Why `misleading` exists: the library ends a comment at characters
+    /// that no editor shows as a line break. If this test fails after an
+    /// update of the library, the list may need a new entry.
+    #[test]
+    fn the_library_ends_a_line_where_a_reader_sees_none() {
+        for sign in [
+            "\u{000b}", "\u{000c}", "\r", "\u{0085}", "\u{2028}", "\u{2029}",
+        ] {
+            let text = format!("// a comment{sign}hidden 1\n");
+            let document = KdlDocument::parse_v2(&text).unwrap();
+            assert_eq!(document.nodes().len(), 1, "{sign:?}");
+            assert_eq!(document.nodes()[0].name().value(), "hidden");
+            let error = from_str(&text).unwrap_err().to_string();
+            assert!(
+                error.contains("is not allowed in a policy"),
+                "{sign:?} {error}"
+            );
+        }
+        let error = from_str("schema-version 1\n/* \u{202e} */\n").unwrap_err();
+        assert!(error.to_string().contains("U+202E"), "{error}");
+    }
+
     use crate::formats::tests::full_policy;
 
     fn error_of(input: &str) -> (String, Option<u32>, Option<u32>) {

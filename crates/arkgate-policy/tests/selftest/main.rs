@@ -92,6 +92,7 @@ fn policy() -> Policy {
             crs_off: false,
             rewrite: None,
             transform_response: None,
+            cache_response: None,
         }],
         ..Policy::default()
     }

@@ -69,6 +69,7 @@ fn route(id: &str) -> Route {
         crs_off: false,
         rewrite: None,
         transform_response: None,
+        cache_response: None,
     }
 }
 
@@ -1053,6 +1054,66 @@ fn keep(pointers: &[&str]) -> TransformOp {
     TransformOp::Keep {
         pointers: pointers.iter().map(|p| (*p).into()).collect(),
     }
+}
+
+fn cache(ttl: u64, kinds: &[&str], vary: &[&str]) -> CacheResponse {
+    CacheResponse {
+        ttl,
+        max_bytes: None,
+        content_types: kinds.iter().map(|k| (*k).into()).collect(),
+        vary: vary.iter().map(|v| (*v).into()).collect(),
+    }
+}
+
+#[test]
+fn cache_settings_are_checked_and_made_lower_case() {
+    let json = ["application/json"];
+    let nine: Vec<String> = (0..9).map(|n| format!("x-h{n}")).collect();
+    let nine: Vec<&str> = nine.iter().map(String::as_str).collect();
+    let big = CacheResponse {
+        max_bytes: Some((1 << 20) + 1),
+        ..cache(60, &json, &[])
+    };
+    for (value, fragment) in [
+        (cache(0, &json, &[]), "between 1 and 3600"),
+        (cache(3601, &json, &[]), "between 1 and 3600"),
+        (big, "between 1 and 1048576"),
+        (cache(60, &[], &[]), "1 to 8 media types"),
+        (cache(60, &["json"], &[]), "media type"),
+        (
+            cache(60, &["application/json; charset=utf-8"], &[]),
+            "media type",
+        ),
+        (cache(60, &["*/*"], &[]), "media type"),
+        (cache(60, &json, &nine), "at most 8"),
+        (cache(60, &json, &["bad name"]), "name of a header"),
+        (cache(60, &json, &["Cookie"]), "never cached"),
+        (cache(60, &json, &["authorization"]), "never cached"),
+    ] {
+        let mut p = policy();
+        p.routes[0].cache_response = Some(value);
+        assert_problem(&p, "routes[search].cache-response", fragment);
+    }
+    let mut p = policy();
+    p.routes[0].cache_response = Some(cache(
+        60,
+        &["Text/Plain", "application/json"],
+        &["X-Tenant", "Accept-Language", "x-tenant"],
+    ));
+    let compiled = compile(&p, &fixtures()).unwrap();
+    assert_eq!(
+        compiled.routes[0].cache,
+        Some(ir::CacheRoute {
+            ttl: 60,
+            max_bytes: 262144,
+            content_types: vec!["application/json".into(), "text/plain".into()],
+            vary: vec!["accept-language".into(), "x-tenant".into()],
+        })
+    );
+    assert_eq!(
+        compile(&policy(), &fixtures()).unwrap().routes[0].cache,
+        None
+    );
 }
 
 #[test]
