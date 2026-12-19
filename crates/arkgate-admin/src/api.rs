@@ -185,6 +185,9 @@ struct Propose {
     base: u64,
     summary: String,
     text: String,
+    /// Left out, the upstreams of the active version stay.
+    #[serde(default)]
+    settings: Option<arkgate_state::Settings>,
 }
 
 #[derive(Deserialize)]
@@ -211,6 +214,9 @@ fn process(config: &Config) -> Value {
     add("public-key", config.public_key.as_deref().map(path));
     add("snapshot-token", config.snapshot_token.as_deref().map(path));
     add("any-address", config.any_address.then(|| "true".into()));
+    for network in &config.upstream_networks {
+        add("upstream-network", Some(network.to_string()));
+    }
     add(
         "name",
         (!config.names.is_empty()).then(|| config.names.join(", ")),
@@ -551,15 +557,16 @@ impl Api {
             )),
             ("POST", ["proposals"]) => {
                 caller.needs(Permission::Propose, "Only an editor can propose a change.")?;
+                let change: Propose = body(request)?;
+                let (actor, policies) = (caller.actor(), &self.policies);
                 let Propose {
                     base,
                     summary,
                     text,
-                } = body(request)?;
-                let actor = caller.actor();
+                    settings,
+                } = change;
                 let proposal =
-                    self.policies
-                        .propose(actor, base, &summary, &text, &self.journal)?;
+                    policies.propose(actor, base, &summary, &text, settings, &self.journal)?;
                 Ok(Reply::new(201, json!({ "proposal": proposal })))
             }
             ("GET", ["proposals", number]) => {
@@ -1179,16 +1186,25 @@ mod tests {
     }
 
     fn config(dir: &Path) -> Config {
+        config_with(dir, "")
+    }
+
+    fn config_with(dir: &Path, more: &str) -> Config {
         let text = "state \"admin\"\nstore \"store\"\nfiles \"files\"\ninitial \"policy.kdl\"\nbind \"127.0.0.1:443\"\n";
-        fs::write(dir.join("admin.kdl"), text).unwrap();
+        fs::write(dir.join("admin.kdl"), format!("{text}{more}")).unwrap();
         Config::load(&dir.join("admin.kdl")).unwrap()
     }
 
     fn admin() -> Admin {
+        admin_with("")
+    }
+
+    /// An admin role with more lines in its file.
+    fn admin_with(more: &str) -> Admin {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("policy.kdl"), FIRST).unwrap();
         fs::create_dir(dir.path().join("files")).unwrap();
-        let api = Api::open(&config(dir.path()), Fleet::new(&[])).unwrap();
+        let api = Api::open(&config_with(dir.path(), more), Fleet::new(&[])).unwrap();
         let set = |name, roles: &[Role]| api.accounts.set(name, roles, PASSWORD).unwrap();
         set("ada", &[Role::Editor, Role::Approver]);
         set("ben", &[Role::Approver]);
@@ -1648,6 +1664,112 @@ mod tests {
         assert_eq!(reply.status, 401);
         accounts.remove("cleo").unwrap();
         assert_eq!(admin.send(&cleo, "GET", "policy", json!({})).status, 401);
+    }
+
+    #[test]
+    fn upstreams_change_through_a_proposal_inside_the_networks_of_the_file() {
+        let upstream = |address: &str| json!({"upstreams": [{"name": "app", "address": address}]});
+        let change = |text: &str, base: u64, settings: Value| {
+            let mut body = json!({"base": base, "summary": "Change", "text": text});
+            if !settings.is_null() {
+                body["settings"] = settings;
+            }
+            body
+        };
+        // Without a network in the file no proposal carries upstreams.
+        let closed = admin();
+        let ada = closed.sign_in("ada");
+        let reply = closed.send(
+            &ada,
+            "POST",
+            "proposals",
+            change(FIRST, 1, upstream("10.0.0.5:80")),
+        );
+        assert_eq!(reply.status, 422);
+        assert_eq!(reply.body["problems"][0]["location"], "settings.upstreams");
+
+        let networks = "upstream-network \"10.0.0.0/8\"\n";
+        let admin = admin_with(networks);
+        let (ada, ben) = (admin.sign_in("ada"), admin.sign_in("ben"));
+        let propose = |text: &str, base, settings| {
+            admin.send(&ada, "POST", "proposals", change(text, base, settings))
+        };
+        let approve = |id: u64| {
+            let reply = admin.send(&ben, "POST", &format!("proposals/{id}/approve"), json!({}));
+            assert_eq!(reply.status, 200, "{}", reply.body);
+        };
+        for refused in [
+            upstream("192.0.2.1:80"),
+            upstream("169.254.169.254:80"),
+            upstream("10.0.0.5:0"),
+            json!({"upstreams": [{"name": "app", "address": "10.0.0.5:80"}, {"name": "app", "address": "10.0.0.6:80"}]}),
+        ] {
+            assert_eq!(propose(FIRST, 1, refused.clone()).status, 422, "{refused}");
+        }
+        assert_eq!(
+            propose(FIRST, 1, json!({"upstreams": [], "limits": 1})).status,
+            400
+        );
+
+        // The same policy text with upstreams is a change.
+        let reply = propose(FIRST, 1, upstream("10.0.0.5:80"));
+        assert_eq!(reply.status, 201, "{}", reply.body);
+        let first = &reply.body["proposal"]["settings"]["upstreams"][0];
+        assert_eq!(
+            first,
+            &json!({"name": "app", "address": "10.0.0.5:80", "honeypot": false})
+        );
+        assert!(admin.published().settings.is_none());
+        approve(1);
+        let address = |admin: &Admin| {
+            let settings = admin.published().settings;
+            settings.map(|s| s.upstreams[0].address.to_string())
+        };
+        assert_eq!(address(&admin).as_deref(), Some("10.0.0.5:80"));
+        let version = admin.send(&ada, "GET", "versions/2", json!({})).body;
+        let first = &version["version"]["settings"]["upstreams"][0];
+        assert_eq!(first["address"], "10.0.0.5:80");
+        assert_eq!(propose(FIRST, 2, upstream("10.0.0.5:80")).status, 409);
+
+        // A proposal without settings keeps those of the active version.
+        let open = FIRST.replace("fail-closed", "fail-open");
+        assert_eq!(propose(&open, 2, Value::Null).status, 201);
+        approve(2);
+        assert_eq!(address(&admin).as_deref(), Some("10.0.0.5:80"));
+        assert_eq!(propose(&open, 3, upstream("10.0.0.6:80")).status, 201);
+        approve(3);
+        assert_eq!(address(&admin).as_deref(), Some("10.0.0.6:80"));
+
+        // After a restart the active upstreams are still the base, and a
+        // file without the network refuses what was proposed before.
+        let later = Api::open(&config_with(admin.dir.path(), networks), Fleet::new(&[])).unwrap();
+        assert_eq!(
+            later
+                .policies
+                .active()
+                .unwrap()
+                .settings
+                .unwrap()
+                .upstreams
+                .len(),
+            1
+        );
+        drop(later);
+
+        // An empty list takes the upstreams away.
+        assert_eq!(propose(&open, 4, json!({"upstreams": []})).status, 201);
+        approve(4);
+        assert!(admin.published().settings.is_none());
+
+        let audit = admin.send(&ben, "GET", "audit", json!({})).body.to_string();
+        for text in [
+            "version 2, upstreams: app new at 10.0.0.5:80",
+            "version 4, upstreams: app 10.0.0.5:80 to 10.0.0.6:80",
+            "version 5, upstreams: app removed from 10.0.0.6:80",
+        ] {
+            assert!(audit.contains(text), "{text}\n{audit}");
+        }
+        assert!(audit.contains("\"version 3\""), "{audit}");
     }
 
     #[test]

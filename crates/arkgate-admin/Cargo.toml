@@ -13,6 +13,7 @@ arkgate-config.workspace = true
 arkgate-engine.workspace = true
 arkgate-policy.workspace = true
 arkgate-state.workspace = true
+ipnet.workspace = true
 async-trait = "0.1"
 http = "1"
 kdl.workspace = true
