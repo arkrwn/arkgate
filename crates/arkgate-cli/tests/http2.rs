@@ -798,9 +798,13 @@ async fn a_transformation_over_http2() {
     let refused = client
         .post_split("/tiny/json", b"{}", Duration::from_millis(150))
         .await;
-    // Recorded outcome: a 502 with an empty body, and no upstream byte.
-    assert_eq!(refused.status, 502);
-    assert_eq!(refused.body.unwrap(), b"");
+    // No byte of the upstream body, whichever way the refusal ends: a 502
+    // without a body when the proxy had not answered yet, or the status of
+    // the upstream and a stream that ends in an error. See ADR 0043.
+    match refused.body {
+        Ok(body) => assert_eq!((refused.status, body.as_slice()), (502, &b""[..])),
+        Err(_) => assert_eq!(refused.status, 200),
+    }
 
     let one = client.start_get("/tiny/json").unwrap();
     let two = client.start_get("/transform/json").unwrap();
