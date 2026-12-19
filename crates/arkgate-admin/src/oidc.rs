@@ -472,12 +472,27 @@ impl Provider {
 const MAX_FLOWS: usize = 4096;
 const MAX_FLOWS_PER_PEER: usize = 16;
 
+/// Whoever has one IPv6 address has the /64 around it.
+fn network(peer: IpAddr) -> IpAddr {
+    match peer.to_canonical() {
+        IpAddr::V6(address) => {
+            let mut parts = address.segments();
+            parts[4..].fill(0);
+            IpAddr::V6(parts.into())
+        }
+        other => other,
+    }
+}
+
 /// Makes room for one more sign-in, or says that this address has too many.
 /// A full table drops the sign-in that ends soonest, so that many addresses
 /// together cannot keep everybody else from starting one.
 fn admit(pending: &mut HashMap<String, Flow>, peer: IpAddr, time: Instant) -> bool {
     pending.retain(|_, f| time < f.until);
-    if pending.values().filter(|f| f.peer == peer).count() >= MAX_FLOWS_PER_PEER {
+    // An IPv6 /64 is one address, as for wrong passwords.
+    let from = network(peer);
+    let same = |f: &&Flow| network(f.peer) == from;
+    if pending.values().filter(same).count() >= MAX_FLOWS_PER_PEER {
         return false;
     }
     if pending.len() >= MAX_FLOWS
@@ -604,6 +619,22 @@ mod tests {
         assert!(admit(&mut pending, "192.0.2.1".parse().unwrap(), start));
         assert_eq!(pending.len(), MAX_FLOWS - 1);
         assert!(!pending.contains_key("0") && pending.contains_key("1"));
+        // Another address of the same IPv6 /64 is the same address here.
+        let mut six = HashMap::new();
+        for n in 0..MAX_FLOWS_PER_PEER as u16 {
+            let peer: IpAddr = format!("2001:db8:1:2::{n:x}").parse().unwrap();
+            assert!(admit(&mut six, peer, start));
+            six.insert(
+                n.to_string(),
+                flow(peer, start + std::time::Duration::from_secs(60)),
+            );
+        }
+        assert!(!admit(
+            &mut six,
+            "2001:db8:1:2:ffff::1".parse().unwrap(),
+            start
+        ));
+        assert!(admit(&mut six, "2001:db8:1:3::1".parse().unwrap(), start));
         // Those whose time is over go by themselves.
         let later = start + std::time::Duration::from_secs(60 + 100);
         assert!(admit(&mut pending, "10.0.0.0".parse().unwrap(), later));

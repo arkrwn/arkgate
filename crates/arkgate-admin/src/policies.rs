@@ -18,10 +18,12 @@ pub const MAX_TEXT: usize = 512 * 1024;
 const MAX_SUMMARY: usize = 200;
 const MAX_NOTE: usize = 1000;
 const MAX_PENDING: usize = 50;
-/// Rejected and withdrawn proposals that are kept. Each holds a whole policy
-/// text on disk, and whoever may propose could fill the disk with them. The
-/// audit log keeps the record of every one.
-const MAX_CLOSED: usize = if cfg!(test) { 4 } else { 200 };
+/// Withdrawn proposals of one author that are kept. Each holds a whole
+/// policy text on disk, and whoever may propose could fill the disk by
+/// proposing and withdrawing. Only the author's own go, so nobody can push
+/// out what another person proposed or what an approver rejected. The audit
+/// log keeps the record of every one.
+const MAX_WITHDRAWN: usize = if cfg!(test) { 4 } else { 50 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -627,15 +629,23 @@ impl Policies {
         inner.proposals[at] = proposal;
         // The oldest go first. The newest proposal of all stays in any
         // case, since the next number is counted from it.
-        let closed = |p: &Proposal| matches!(p.state, State::Rejected | State::Withdrawn);
-        while inner.proposals.iter().filter(|p| closed(p)).count() > MAX_CLOSED {
-            let Some(oldest) = inner.proposals.iter().position(closed) else {
+        let author = inner.proposals[at].author.clone();
+        let own = |p: &Proposal| p.state == State::Withdrawn && p.author == author;
+        while inner.proposals.iter().filter(|p| own(p)).count() > MAX_WITHDRAWN {
+            let Some(oldest) = inner.proposals.iter().position(own) else {
                 break;
             };
             if oldest + 1 == inner.proposals.len() {
                 break;
             }
-            fs::remove_file(numbered(&self.proposals, inner.proposals[oldest].id))?;
+            // The decision above stands whatever happens to an old file. One
+            // that cannot be removed comes back at the next start.
+            let path = numbered(&self.proposals, inner.proposals[oldest].id);
+            if let Err(error) = fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("admin: cannot remove {}: {error}", path.display());
+            }
             inner.proposals.remove(oldest);
         }
         Ok(())

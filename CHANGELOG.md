@@ -49,7 +49,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Security
 
 - At most 8 Analytics questions run or wait at the same time. One more gets a `503`. Before, somebody who may only read could pile them up until no thread was left
-- Only the newest 200 rejected and withdrawn proposals are kept. Before, whoever may propose could fill the disk with proposals that they withdrew again. The audit log keeps the record of every one
+- Only the newest 50 withdrawn proposals of an author are kept. Before, whoever may propose could fill the disk with proposals that they withdrew again. The audit log keeps the record of every one
 - A full table of OpenID Connect sign-ins that are under way drops the one that ends soonest and holds 4096 in place of 256. Before, a few addresses could keep everybody else from starting one
 - The web UI closes its dialogs when the session ends, so that a secret or a password prompt does not stay on the screen
 - A request over HTTP/2 on a route that holds the answer whole, for response rules or a transformation, reached the upstream with a request line of HTTP/2 and without a Host field. It now goes out as HTTP/1.1 with the host of the request. Such an answer also has 60 seconds and at most 16 interim answers

@@ -2087,33 +2087,59 @@ mod tests {
     }
 
     /// Whoever may propose cannot fill the disk with proposals that they
-    /// withdraw again: only the newest of those are kept.
+    /// withdraw again: only the newest of their own are kept. What another
+    /// person proposed, and what an approver rejected, stays.
     #[test]
-    fn old_withdrawn_proposals_are_removed() {
+    fn old_withdrawn_proposals_of_an_author_are_removed() {
         let admin = admin();
-        let ada = admin.sign_in("ada");
-        for round in 1..=7 {
-            let text = FIRST.replace("path-prefix=\"/\"", &format!("path-prefix=\"/p{round}\""));
-            assert_eq!(admin.propose(&ada, 1, &text).status, 201);
-            let path = format!("proposals/{round}/withdraw");
-            assert_eq!(admin.send(&ada, "POST", &path, json!({})).status, 200);
-        }
-        let files = fs::read_dir(admin.dir.path().join("admin/proposals")).unwrap();
-        assert_eq!(files.count(), 4);
+        let (ada, ben) = (admin.sign_in("ada"), admin.sign_in("ben"));
+        let text = |n: u32| FIRST.replace("path-prefix=\"/\"", &format!("path-prefix=\"/p{n}\""));
+        // Number 1 is rejected, number 2 is withdrawn by another author.
+        assert_eq!(admin.propose(&ada, 1, &text(1)).status, 201);
         assert_eq!(
-            admin.send(&ada, "GET", "proposals/3", json!({})).status,
-            404
-        );
-        assert_eq!(
-            admin.send(&ada, "GET", "proposals/4", json!({})).status,
+            admin
+                .send(&ben, "POST", "proposals/1/reject", json!({}))
+                .status,
             200
         );
+        let set = admin.api.accounts.set("dan", &[Role::Editor], PASSWORD);
+        set.unwrap();
+        let dan = admin.sign_in("dan");
+        assert_eq!(admin.propose(&dan, 1, &text(2)).status, 201);
+        assert_eq!(
+            admin
+                .send(&dan, "POST", "proposals/2/withdraw", json!({}))
+                .status,
+            200
+        );
+        // A file that is gone already does not stop a later decision.
+        for round in 3..=9 {
+            assert_eq!(admin.propose(&ada, 1, &text(round)).status, 201);
+            if round == 4 {
+                fs::remove_file(admin.dir.path().join("admin/proposals/00000003.json")).unwrap();
+            }
+            let path = format!("proposals/{round}/withdraw");
+            assert_eq!(
+                admin.send(&ada, "POST", &path, json!({})).status,
+                200,
+                "{round}"
+            );
+        }
+        let get = |id: u32| {
+            admin
+                .send(&ada, "GET", &format!("proposals/{id}"), json!({}))
+                .status
+        };
+        assert_eq!([get(1), get(2)], [200, 200]);
+        assert_eq!([get(3), get(4), get(5)], [404, 404, 404]);
+        assert_eq!([get(6), get(9)], [200, 200]);
+        let files = fs::read_dir(admin.dir.path().join("admin/proposals")).unwrap();
+        assert_eq!(files.count(), 6);
         // The numbers go on, and the audit log has every one.
-        let text = FIRST.replace("fail-closed", "fail-open");
-        let reply = admin.propose(&ada, 1, &text);
-        assert_eq!(reply.body["proposal"]["id"], 8, "{}", reply.body);
+        let reply = admin.propose(&ada, 1, &FIRST.replace("fail-closed", "fail-open"));
+        assert_eq!(reply.body["proposal"]["id"], 10, "{}", reply.body);
         let audit = fs::read_to_string(admin.dir.path().join("admin/audit.jsonl")).unwrap();
-        assert_eq!(audit.matches("\"withdraw\"").count(), 7, "{audit}");
+        assert_eq!(audit.matches("\"withdraw\"").count(), 8, "{audit}");
     }
 
     #[test]
