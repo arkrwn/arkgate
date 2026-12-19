@@ -654,7 +654,12 @@ impl Compiler<'_> {
                     if !seen.insert(name.clone()) {
                         self.error(&field, format!("header `{name}` appears more than once"));
                     }
-                    if forbidden_header(&name) || self.reserved.contains(&name) {
+                    // Some upstreams read an underscore as a dash, so a name
+                    // is refused in that spelling too.
+                    let plain = name.replace('_', "-");
+                    if forbidden_header(&plain)
+                        || self.reserved.iter().any(|r| r.replace('_', "-") == plain)
+                    {
                         self.error(&field, format!("header `{name}` cannot be rewritten"));
                     }
                     match (&edit.set, edit.remove) {
