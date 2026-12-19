@@ -502,6 +502,17 @@ holds.
 These settings are read at start. To change one, edit the file on the host
 and start the process again.
 
+One setting changes on the page, see
+[ADR 0044](adr/0044-settings-changed-at-run-time.md): `history-days`, the
+days that requests stay in the history. **Change** next to it asks for 1 to
+366 days and for your password. Fewer days remove the older requests for
+good. The value is kept in `settings.json` in the state directory and goes
+before the process file, also after a restart. **Use the file** gives the
+setting back to the file. Over the API that is
+`POST /api/v1/settings/history-days` with `password` and `days`, or without
+`days` for the value of the file. It needs a session, and the audit log
+names the old and the new value.
+
 ## Alerts
 
 An alert counts requests and tells the webhooks when there are many. An

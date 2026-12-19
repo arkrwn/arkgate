@@ -827,9 +827,23 @@ async function accountsAndGroups() {
 
 async function processSettings() {
   const { settings } = await api("GET", "settings");
-  const rows = settings.map((one) => row(mono(one.name), one.value));
-  return panel("Process", { note: "What the admin role needs to start comes from its file on the host and is read at start. Change it there and start the process again. A file with a secret shows its path only." },
-    table(["Setting", "Value"], rows, "Settings of the process file"));
+  // Only the days of history change here, see ADR 0044.
+  const set = (text) => async ({ password, days }) => {
+    await api("POST", "settings/history-days", days === undefined ? { password } : { password, days });
+    say(text);
+    go("settings");
+  };
+  const tools = (one) => {
+    if (one.days === undefined) return "";
+    const days = el("input", { id: "history-days", "data-value": "days", type: "number", inputmode: "numeric", required: true, min: 1, max: 366, step: 1, value: one.days });
+    const field = el("div", { class: "field" }, el("label", { for: "history-days" }, "Days, 1 to 366"), days);
+    const change = el("button", { type: "button", onclick: () => confirmed("Days of history", "Requests older than this are removed for good and no longer show in Analytics and Events. More days bring nothing back.", field, "Change days", set("The days of history are changed.")) }, "Change");
+    const back = one.changed && el("button", { type: "button", onclick: () => confirmed("Days of history from the file", "The process file decides again. If it says fewer days, the older requests are removed for good.", null, "Use the file", set("The process file decides the days of history again.")) }, "Use the file");
+    return el("div", { class: "row tight" }, change, back);
+  };
+  const rows = settings.map((one) => row(mono(one.name), one.value, tools(one)));
+  return panel("Process", { note: "What the admin role needs to start comes from its file on the host and is read at start. Change it there and start the process again. A file with a secret shows its path only. The days of history can change here." },
+    table(["Setting", "Value", ""], rows, "Settings of the process"));
 }
 
 const KINDS = [
