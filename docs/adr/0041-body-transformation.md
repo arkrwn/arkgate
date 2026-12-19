@@ -1,6 +1,6 @@
 # 0041. Declarative JSON transformation of a response
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-18
 
 ## Context
@@ -157,10 +157,19 @@ Instead the raw body is scanned before parsing and the answer is refused with
 `502` when a number cannot be kept exactly:
 
 - Integers outside the `i64` and `u64` range.
-- Decimal or exponent tokens that differ from the shortest round trip form of
-  their `f64` value. Examples that are refused: `9007199254740993`,
-  `123456789012345678901234567890`, `0.1000000000000000000001` and `1e400`.
-  Examples accepted: `0`, `-1`, `1.5`, `0.1` and `1e10`.
+- Decimal or exponent tokens whose **value** cannot be kept. Compare the
+  exact decimal value of the token with the exact decimal value of the
+  shortest round trip form of the parsed `f64`, after trailing zeros are
+  removed and the exponent is normalized. A different spelling with the same
+  value is accepted, and that is a visible change: `10.50` becomes `10.5`,
+  `1.0E3` becomes `1000.0`, and `-0.0` keeps its sign. Refused examples:
+  `0.1000000000000000000001`, `9007199254740993.0`, `1e400` and `1e-400`.
+  Accepted examples: `0`, `-1`, `1.5`, `0.1`, `10.50` and `1.0E3`.
+
+  This is neither a text comparison nor an `f64` comparison of the token
+  with itself. Both sides are read as decimal numbers with arbitrary
+  precision from their digit strings, which is a small helper and not a new
+  crate.
 
 A duplicate member name is refused with `502`, because two parsers can read
 it differently and serde_json silently keeps the last one. Key order is not
@@ -220,6 +229,7 @@ message. The reason goes to the audit record only.
   bytes that does not start with `/`, an invalid rename target, a keep list
   that is empty, and `max-bytes` of zero or above 1 MiB.
 - Unit: nested remove, rename, keep with arrays, `*` over an array of objects and over a non-array, a missing pointer, a rename onto an existing member, a body over the limit, depth over 32, invalid JSON, a big integer, a long decimal, and a duplicate key.
+- Unit, numbers: `10.50` is accepted and written as `10.5`, `1.0E3` is accepted and written as `1000.0`, `-0.0` is accepted and keeps its sign, and the refused examples above stay refused.
 - Listener: the client receives the transformed body and the corrected
   headers, the CRS response rules see the original body (a blocked answer is
   not transformed), a blocked or diverted request gets no transformation, the

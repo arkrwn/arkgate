@@ -41,7 +41,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0034](0034-experimental-http2-to-clients.md) | Experimental HTTP/2 to clients | Accepted |
 | [0039](0039-optional-clickhouse-analytics.md) | Optional ClickHouse storage for analytics | Accepted |
 | [0040](0040-route-rewrite.md) | Request header and path rewrite on a gateway route | Accepted |
-| [0041](0041-body-transformation.md) | Declarative JSON transformation of a response | Proposed |
+| [0041](0041-body-transformation.md) | Declarative JSON transformation of a response | Accepted |
 
 ## Template
 
