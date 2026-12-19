@@ -219,6 +219,8 @@ pub(crate) mod tests {
                         },
                     ],
                     host: Some("api.internal".into()),
+
+                    ..Rewrite::default()
                 }),
             }],
             rules: vec![Rule {
