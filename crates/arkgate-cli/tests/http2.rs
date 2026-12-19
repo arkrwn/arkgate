@@ -288,26 +288,39 @@ fn start_mode(settings: &str, mode: &str) -> Fixture {
             .spawn()
             .unwrap(),
     );
-    eventually_with(Duration::from_secs(30), || {
-        assert!(
-            process.0.try_wait().unwrap().is_none(),
-            "{}",
-            fs::read_to_string(base.join("error.log")).unwrap()
-        );
-        TcpStream::connect(metrics).is_ok()
-    });
     // The metrics listener can answer before the proxy listener serves, and
     // a first connection right after the start was seen to end inside the
     // TLS handshake. A whole handshake says that the listener is ready.
-    eventually_with(Duration::from_secs(30), || {
-        let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
-        tls.set_verify(SslVerifyMode::NONE);
-        let Ok(stream) = TcpStream::connect(addr) else {
-            return false;
-        };
-        stream.set_read_timeout(Some(LIMIT)).unwrap();
-        tls.build().connect("localhost", stream).is_ok()
-    });
+    let started = Instant::now();
+    loop {
+        let alive = process.0.try_wait().unwrap().is_none();
+        let metrics_ok = TcpStream::connect(metrics).is_ok();
+        let tls_ok = TcpStream::connect(addr).ok().is_some_and(|stream| {
+            stream.set_read_timeout(Some(LIMIT)).unwrap();
+            let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
+            tls.set_verify(SslVerifyMode::NONE);
+            tls.build().connect("localhost", stream).is_ok()
+        });
+        if !alive {
+            panic!("{}", fs::read_to_string(base.join("error.log")).unwrap());
+        }
+        if metrics_ok && tls_ok {
+            break;
+        }
+        if started.elapsed() >= Duration::from_secs(30) {
+            let error = fs::read_to_string(base.join("error.log")).unwrap_or_default();
+            let load = fs::read_to_string("/proc/loadavg").unwrap_or_default();
+            let count = Command::new("pgrep")
+                .args(["-c", "arkgate"])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                .unwrap_or_default();
+            panic!(
+                "fixture not ready after 30 s: metrics_ok={metrics_ok} tls_ok={tls_ok} arkgate_processes={count} load={load} stderr={error}"
+            );
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
     Fixture {
         _process: process,
         mock,
