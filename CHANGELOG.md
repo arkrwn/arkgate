@@ -47,6 +47,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- A `Host` with a dot at its end, as in `example.com.`, is the same host to a route and a rule. Before, it missed a route for that host. A `Host` with a port that is empty or not a number is refused with `400`
+- A request header that spells a header which the route sets or removes with `request-header` in underscores, such as `X_User_Role`, is removed as well
+- A request header that spells an identity header with underscores, such as `X_Forwarded_For`, is removed. Servers that hand headers to an application as CGI variables read it as the real name
+- A number from an upstream with an exponent at the edge of 64 bits is refused by the response transformation without an overflow
+- The proxy says at start when a listener in `gateway` mode serves a policy with rules, rate limits, body checks or CRS, which that mode does not apply
 - A route or rule for a place also takes the spellings of it that common upstreams accept: with a slash at the end, with path parameters and in another case of ASCII letters. Before, `/admin/`, `/admin;x` and `/Admin` missed a route or rule for `/admin`. A request with a segment such as `..;x` is refused with `400` ([ADR 0046](docs/adr/0046-places-are-matched-leniently.md))
 - One address can no longer keep everybody else from signing in to the admin role. Wrong passwords are also counted per address, with an IPv6 /64 as one address, a full table drops its oldest entry in place of making newcomers wait, an account has at most 16 sessions, and a session of an account that is gone gives its place back
 - The limits of the sign-in to the admin role hold in three more cases. Attempts at the same moment, also from many addresses, count before their passwords are checked, so they no longer pass a limit together. One account that signs in from many addresses keeps eight known ones and no longer pushes out those of other accounts. A right password that confirms a change clears the count of wrong ones as a sign-in does, and an account of a sign-in provider that is asked for a password is not counted

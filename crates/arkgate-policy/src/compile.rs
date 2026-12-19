@@ -559,7 +559,12 @@ impl Compiler<'_> {
         ir::Route {
             id: route.id.clone(),
             matcher: ir::RouteMatch {
-                host: route.matcher.host.as_ref().map(|h| h.to_ascii_lowercase()),
+                // A request host loses the dot at its end before it is
+                // compared, so a route written with one would never match.
+                host: route.matcher.host.as_ref().map(|h| {
+                    let host = h.to_ascii_lowercase();
+                    host.strip_suffix('.').map(str::to_owned).unwrap_or(host)
+                }),
                 methods: self.methods(&route.matcher.methods, &match_location),
                 path,
             },
