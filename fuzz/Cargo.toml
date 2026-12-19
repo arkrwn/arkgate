@@ -58,6 +58,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "transform_raw"
+path = "fuzz_targets/transform_raw.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "body_parse"
 path = "fuzz_targets/body_parse.rs"
 test = false
