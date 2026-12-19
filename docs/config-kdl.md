@@ -17,6 +17,12 @@ exception "id" expires="2027-01-31" owner="team" { ... }
 test "name" { ... }
 ```
 
+A policy holds no control character other than a line break and a tab, and
+none that changes the direction of text, such as U+202E. This holds in
+comments too. KDL ends a line at characters that an editor does not show as
+a line break, and with one of them a comment could hold a rule that only
+the parser sees. A carriage return is allowed directly before a line break.
+
 ## Trust
 
 ```kdl

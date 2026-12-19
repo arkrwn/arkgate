@@ -45,6 +45,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Audit records have the method, protocol, host, path without its query and user agent, and the country and network when the operator databases are there. `log_details #false` leaves out host, path and user agent, see [ADR 0030](docs/adr/0030-request-details-in-the-audit-log.md)
 - The policy page lists each rule and rate limit with the requests that it acted on in the last day
 
+### Security
+
+- A policy with a character that hides a line break or reorders text is refused, also in a comment, and so is such a note on a proposal. Before, a proposal could show a rule to its approver as a part of a comment line. Found in a review of the code, not reported from use
+
 ### Changed
 
 - New design of the web UI with a navigation at the side, on small screens as a drawer

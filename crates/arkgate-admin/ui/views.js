@@ -1018,7 +1018,11 @@ async function alerts() {
 
 // Policy text and differences.
 
-const line = (number, sign, text, kind) => el("div", { class: kind }, el("i", {}, number), el("span", {}, sign), el("span", {}, text));
+// A character that hides a line break or reorders text is drawn as its
+// number. New policies cannot hold one, a version from before that rule can.
+const MISLEADING = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/g;
+const plain = (text) => text.replace(MISLEADING, (sign) => `<U+${sign.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
+const line = (number, sign, text, kind) => el("div", { class: kind }, el("i", {}, number), el("span", {}, sign), el("span", {}, plain(text)));
 
 function code(text) {
   return el("pre", { class: "code", tabindex: 0 }, text.replace(/\n$/, "").split("\n").map((part, at) => line(String(at + 1), "", part)));
