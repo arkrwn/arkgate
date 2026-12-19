@@ -160,14 +160,35 @@ fn derive(password: &str, salt: &[u8], (n, r, p): (u64, u64, u64)) -> Result<[u8
 /// 64 MiB per attempt, one of the settings that OWASP lists for scrypt.
 const COST: (u64, u64, u64) = (1 << 16, 8, 2);
 
+/// A new password, ready to store.
+fn hashed(password: &str) -> Result<Hashed> {
+    if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&password.len()) {
+        return Err(format!("a password has {MIN_PASSWORD} to {MAX_PASSWORD} bytes").into());
+    }
+    let salt = random_hex(16)?;
+    let hash = derive(password, &unhex(&salt).ok_or("invalid salt")?, COST)?;
+    Ok(Hashed {
+        n: COST.0,
+        r: COST.1,
+        p: COST.2,
+        salt,
+        hash: hex(&hash),
+    })
+}
+
 pub struct Accounts {
     path: PathBuf,
+    /// One change at a time: each reads the file, changes it and writes it
+    /// back. Two at once would lose one, and the lost one can be the removal
+    /// of a right.
+    writer: std::sync::Mutex<()>,
 }
 
 impl Accounts {
     pub fn open(state: &Path) -> Self {
         Self {
             path: state.join("accounts.json"),
+            writer: std::sync::Mutex::new(()),
         }
     }
 
@@ -189,11 +210,9 @@ impl Accounts {
         if name.is_empty() || name.len() > 64 || !name.chars().all(allowed) {
             return Err("a name uses a-z, 0-9, dot, dash and underscore, at most 64".into());
         }
-        if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&password.len()) {
-            return Err(format!("a password has {MIN_PASSWORD} to {MAX_PASSWORD} bytes").into());
-        }
-        let salt = random_hex(16)?;
-        let hash = derive(password, &unhex(&salt).ok_or("invalid salt")?, COST)?;
+        // The slow part comes before the file is read, outside the lock.
+        let password = hashed(password)?;
+        let _one = self.one();
         let mut accounts = self.list()?;
         // A new password or new roles do not take an account out of its
         // groups.
@@ -205,13 +224,7 @@ impl Accounts {
             groups,
             credential: random_hex(16)?,
             changed: now(),
-            password: Hashed {
-                n: COST.0,
-                r: COST.1,
-                p: COST.2,
-                salt,
-                hash: hex(&hash),
-            },
+            password,
         });
         accounts.sort_by(|a, b| a.name.cmp(&b.name));
         self.save(&accounts)
@@ -220,6 +233,7 @@ impl Accounts {
     /// Replaces the roles of an account and keeps its password. The new
     /// credential ends its sessions, which hold the old roles on a page.
     pub fn set_roles(&self, name: &str, roles: &[Role]) -> Result<bool> {
+        let _one = self.one();
         let mut accounts = self.list()?;
         let Some(account) = accounts.iter_mut().find(|a| a.name == name) else {
             return Ok(false);
@@ -234,6 +248,7 @@ impl Accounts {
     /// Replaces the groups of an account. The new credential ends its
     /// sessions, as new roles do.
     pub fn set_groups(&self, name: &str, groups: &[String]) -> Result<bool> {
+        let _one = self.one();
         let mut accounts = self.list()?;
         let Some(account) = accounts.iter_mut().find(|a| a.name == name) else {
             return Ok(false);
@@ -249,6 +264,7 @@ impl Accounts {
 
     /// Ends the sessions of every account in a group, after the group changed.
     pub fn end_sessions_of(&self, group: &str) -> Result<()> {
+        let _one = self.one();
         let mut accounts = self.list()?;
         for account in accounts
             .iter_mut()
@@ -261,13 +277,34 @@ impl Accounts {
 
     /// Replaces the password of an account and keeps its roles. The new
     /// credential ends every session of the old password.
+    ///
+    /// Roles and groups are those of the moment of the write, not of the
+    /// moment the request came in: a change of them that happened while the
+    /// password was hashed stays. An account that is gone by then stays gone.
     pub fn change_password(&self, name: &str, password: &str) -> Result<Account> {
-        let account = self.find(name)?.ok_or("no such account")?;
-        self.set(name, &account.roles, password)?;
-        Ok(self.find(name)?.ok_or("no such account")?)
+        let password = hashed(password)?;
+        let _one = self.one();
+        let mut accounts = self.list()?;
+        let account = accounts
+            .iter_mut()
+            .find(|a| a.name == name)
+            .ok_or("no such account")?;
+        account.password = password;
+        account.credential = random_hex(16)?;
+        account.changed = now();
+        let account = account.clone();
+        self.save(&accounts)?;
+        Ok(account)
+    }
+
+    fn one(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.writer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     pub fn remove(&self, name: &str) -> Result<bool> {
+        let _one = self.one();
         let mut accounts = self.list()?;
         let before = accounts.len();
         accounts.retain(|a| a.name != name);
@@ -311,6 +348,41 @@ impl Accounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Somebody who loses a right cannot get it back by changing their own
+    /// password at the same moment: the password change takes a while, and
+    /// what it writes must not be the roles from before.
+    #[test]
+    fn a_password_change_does_not_undo_a_change_of_roles_or_a_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = std::sync::Arc::new(Accounts::open(&dir.path().join("admin")));
+        let password = "synthetic-password-1";
+        accounts
+            .set("eve", &[Role::Editor, Role::Approver], password)
+            .unwrap();
+        accounts.set("mal", &[Role::Editor], password).unwrap();
+        let racing = |name: &'static str| {
+            let accounts = accounts.clone();
+            std::thread::spawn(move || {
+                for round in 0..6 {
+                    let _ = accounts.change_password(name, &format!("synthetic-password-{round}x"));
+                }
+            })
+        };
+        let threads = [racing("eve"), racing("eve"), racing("mal"), racing("mal")];
+        // In the middle of the password changes.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(accounts.set_roles("eve", &[Role::Viewer]).unwrap());
+        assert!(accounts.remove("mal").unwrap());
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let eve = accounts.find("eve").unwrap().unwrap();
+        assert_eq!(eve.roles, [Role::Viewer]);
+        assert!(accounts.find("mal").unwrap().is_none());
+        assert!(accounts.change_password("mal", password).is_err());
+        assert!(accounts.find("mal").unwrap().is_none());
+    }
 
     #[test]
     fn passwords_are_hashed_and_verified() {

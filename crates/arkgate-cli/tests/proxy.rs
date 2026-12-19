@@ -1,4 +1,6 @@
 //! Wire tests use only ephemeral loopback sockets and synthetic requests.
+mod ports;
+
 use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
@@ -7,7 +9,7 @@ use std::{
     process::{Child, Command},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -77,17 +79,7 @@ route "api" {
 /// talks to the proxy of another one. So the ports come from below that
 /// range, each one only once, starting at a place of this process.
 fn bind() -> TcpListener {
-    const FIRST: u16 = 20_000;
-    const COUNT: u16 = 12_000;
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let own = (std::process::id() % u32::from(COUNT / 100)) as u16 * 100;
-    loop {
-        let port = FIRST + (own + NEXT.fetch_add(1, Ordering::Relaxed)) % COUNT;
-        // Taken by another program: the next one.
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
-            return listener;
-        }
-    }
+    ports::bind()
 }
 fn eventually(mut ok: impl FnMut() -> bool) {
     let start = Instant::now();
