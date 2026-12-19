@@ -583,7 +583,10 @@ pub fn document() -> Value {
         "Propose a change as an editor (write scope)",
         true,
         request(
-            json!({"base":n,"summary":{"type":"string","maxLength":200},"text":s}),
+            json!({"base":n,"summary":{"type":"string","maxLength":200},"text":s,
+                "settings":{"type":"object","description":"The upstreams of the proxies that become active with the policy. Left out, those of the active version stay. An empty list takes them away. Addresses must be inside the networks of the admin role file.",
+                    "properties":{"upstreams":{"type":"array","maxItems":256,"items":{"type":"object","required":["name","address"],
+                        "properties":{"name":{"type":"string","maxLength":64},"address":{"type":"string","description":"An IP address and a port, such as 10.0.0.5:8080."},"honeypot":{"type":"boolean"}}}}}}}),
             &["base", "summary", "text"],
             json!({"base":1,"summary":"Update","text":POLICY}),
         ),

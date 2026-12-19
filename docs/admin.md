@@ -423,6 +423,36 @@ A receiver with a private address is refused unless the process file has
 `webhook-private #true`. The reasons are in
 [ADR 0036](adr/0036-webhooks.md).
 
+## Upstreams of the proxies
+
+A proposal can carry the addresses of upstreams beside the policy text, so
+that a new address needs no edit on a host, has a version and takes the
+approval of a second person. See
+[ADR 0037](adr/0037-proxy-settings-in-the-snapshot.md). Over the API for
+now:
+
+```json
+{"base": 4, "summary": "Move the app", "text": "...", "settings": {"upstreams": [{"name": "app", "address": "10.20.0.7:8080"}]}}
+```
+
+- The file of the admin role names where such an address may point, one
+  line for each network: `upstream-network "10.20.0.0/16"`. JSON and TOML use
+  a list `upstream-networks`. Without one, a proposal with upstreams is
+  refused with `422`. A proxy has a list of its own, see
+  [Upstreams from a snapshot](config-kdl.md#upstreams-from-a-snapshot), and
+  that one decides for its host.
+- A proposal without `settings` keeps the upstreams of the active version.
+  One with an empty list takes them away, and the files of the proxies have
+  their say again.
+- A version holds the policy and the upstreams. To go back to an older
+  version, propose its text and its `settings` together.
+- An upstream with `"honeypot": true` is one that a `divert` action names.
+- The audit entry of the approval names each address that changed.
+- A proxy that does not allow the network keeps its last good snapshot,
+  policy included, and the Overview shows it on its older version. Allow the
+  network on that host, or take the upstream out again.
+- Whoever can approve a policy can move traffic inside these networks.
+
 ## Groups
 
 An account has the permissions of its roles. An admin can add to that with

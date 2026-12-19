@@ -319,7 +319,9 @@ impl Policies {
             let ip = upstream.address.ip();
             if !self.networks.iter().any(|network| network.contains(&ip)) {
                 let name = &upstream.name;
-                return Err(problem(format!("the upstream {name} is outside the allowed networks")));
+                return Err(problem(format!(
+                    "the upstream {name} is outside the allowed networks"
+                )));
             }
         }
         Ok(())
@@ -634,7 +636,9 @@ fn moved(before: Option<&Settings>, after: Option<&Settings>) -> String {
     let kind = |honeypot| if honeypot { " (honeypot)" } else { "" };
     let mut changes = Vec::new();
     for new in after {
-        let old = before.iter().find(|u| u.name == new.name && u.honeypot == new.honeypot);
+        let old = before
+            .iter()
+            .find(|u| u.name == new.name && u.honeypot == new.honeypot);
         let (name, kind) = (&new.name, kind(new.honeypot));
         match old {
             Some(old) if old.address == new.address => {}
@@ -643,8 +647,16 @@ fn moved(before: Option<&Settings>, after: Option<&Settings>) -> String {
         }
     }
     for old in before {
-        if !after.iter().any(|u| u.name == old.name && u.honeypot == old.honeypot) {
-            changes.push(format!("{}{} removed from {}", old.name, kind(old.honeypot), old.address));
+        if !after
+            .iter()
+            .any(|u| u.name == old.name && u.honeypot == old.honeypot)
+        {
+            changes.push(format!(
+                "{}{} removed from {}",
+                old.name,
+                kind(old.honeypot),
+                old.address
+            ));
         }
     }
     if changes.is_empty() {
@@ -653,7 +665,11 @@ fn moved(before: Option<&Settings>, after: Option<&Settings>) -> String {
     // The log line stays short. The version holds the whole list.
     let more = changes.len().saturating_sub(8);
     changes.truncate(8);
-    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
     format!(", upstreams: {}{more}", changes.join(", "))
 }
 
