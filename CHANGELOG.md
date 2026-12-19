@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- An admin makes groups from the permissions `propose`, `approve`, `notify` and `settings` over the API and puts accounts into them, see [ADR 0042](docs/adr/0042-groups-and-permissions.md). The Settings page for it follows
+- An admin makes groups from the permissions `propose`, `approve`, `notify` and `settings` over the API and puts accounts into them, see [ADR 0042](docs/adr/0042-groups-and-permissions.md). The Settings page has a panel for the groups, and the web UI shows each account what its permissions allow
 - The answer of `GET /api/v1/session` and of a sign-in lists the permissions of the account next to its roles. The admin API checks these permissions, with the same result as the roles gave
 - Experimental request rewrite per route: set or remove request headers, change Host explicitly, and strip or prepend an upstream path prefix. The WAF, JWT check and route selection see the original request, and the audit record keeps it. See ADR 0040
 - Experimental HTTP/2 can be enabled per TLS listener with ALPN and bounds on streams, pending resets, header size and idle time, see [ADR 0034](docs/adr/0034-experimental-http2-to-clients.md)
