@@ -34,6 +34,8 @@ pub fn bypass(req: &RequestHeader) -> Option<&'static str> {
         ("authorization", "authorization"),
         ("cookie", "cookie"),
         ("range", "range"),
+        // What follows a change of protocol is not an answer to keep.
+        ("upgrade", "upgrade"),
         ("if-match", "conditional"),
         ("if-none-match", "conditional"),
         ("if-modified-since", "conditional"),
@@ -120,6 +122,17 @@ pub fn storable(
     }
     if headers.contains_key("set-cookie") {
         return Err("set-cookie");
+    }
+    // An answer that names one origin was made for the origin that asked.
+    // It is for all only when the origin is part of the key.
+    let open = |value: &HeaderValue| value.as_bytes() == b"*";
+    if !headers
+        .get_all("access-control-allow-origin")
+        .iter()
+        .all(open)
+        && !route.vary.iter().any(|name| name == "origin")
+    {
+        return Err("origin");
     }
     let encodings = listed(headers, "content-encoding").ok_or("encoding")?;
     if encodings.iter().any(|e| e != "identity") {
@@ -384,6 +397,7 @@ mod tests {
             ("Authorization", "authorization"),
             ("Cookie", "cookie"),
             ("Range", "range"),
+            ("Upgrade", "upgrade"),
             ("If-None-Match", "conditional"),
             ("If-Match", "conditional"),
             ("If-Modified-Since", "conditional"),
@@ -507,6 +521,14 @@ mod tests {
             ),
             (vec![JSON, ("set-cookie", "a=b")], "set-cookie"),
             (vec![JSON, ("set-cookie", "")], "set-cookie"),
+            (
+                vec![JSON, ("access-control-allow-origin", "https://a.example")],
+                "origin",
+            ),
+            (
+                vec![JSON, ("access-control-allow-origin", "null")],
+                "origin",
+            ),
             (vec![JSON, ("content-encoding", "gzip")], "encoding"),
             (vec![JSON, ("content-encoding", "identity, br")], "encoding"),
             (vec![JSON, ("vary", "*")], "vary"),
@@ -552,6 +574,18 @@ mod tests {
         ] {
             assert_eq!(life(200, &headers, 0), Err(cause), "{headers:?}");
         }
+        assert_eq!(
+            life(200, &[JSON, ("access-control-allow-origin", "*")], 0),
+            minute
+        );
+        let mut by_origin = route();
+        by_origin.vary.push("origin".into());
+        let named = head(&[
+            JSON,
+            ("access-control-allow-origin", "https://a.example"),
+            ("vary", "Origin"),
+        ]);
+        assert_eq!(storable(&by_origin, 200, &named, 0), minute);
         // A route that lists `*` does not make `Vary: *` an answer for all.
         let mut wide = route();
         wide.vary.push("*".into());
