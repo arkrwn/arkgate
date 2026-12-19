@@ -4,6 +4,10 @@ This file is the entry point for any automated contributor working in this repos
 
 If any instruction here conflicts with your defaults, this file wins. If something is unclear, stop and ask the captain. Do not guess.
 
+## Security comes first
+
+Arkgate is a security tool. **A change that is not safe is not finished, whatever else it does.** Read [docs/secure-coding.md](docs/secure-coding.md) before you write code, and apply it to every line: engine, proxy, admin role, web UI, scripts and deployment files. Security outranks features, speed and deadlines. If you cannot make a change safe, stop and ask.
+
 ## Roles
 
 | Role | Who | Can do |
@@ -123,6 +127,8 @@ Stop work and comment on the issue with the label `needs-captain` when:
 - You need to touch a path outside your task
 - You need a new dependency
 - You need to change a contract or the design
+- You cannot meet a rule of [docs/secure-coding.md](docs/secure-coding.md), or you are not sure that you meet it
+- You find a security flaw. Do not describe it in public, see [SECURITY.md](SECURITY.md)
 - A test you did not write fails and you cannot explain why
 - You have been stuck on the same error for three attempts
 
@@ -130,6 +136,7 @@ A clear question is a good outcome. A guess that lands in a pull request is not.
 
 ## Hard rules
 
+- Never merge or hand over code that breaks a rule of [docs/secure-coding.md](docs/secure-coding.md). There is no exception for a deadline, a test or an experimental feature.
 - Never push to `main`.
 - Never force push to a branch you do not own.
 - Never work on two tasks at once.
@@ -164,6 +171,7 @@ Merge a pull request only when every answer is yes:
 6. Are there tests for the new behavior?
 7. Is it free of design changes that lack an architecture decision record?
 8. Is it free of signatures, em dashes, secrets, and unsupported claims?
+9. Does it meet [docs/secure-coding.md](docs/secure-coding.md): every input bounded, every value kept out of statements and markup, every object checked for its owner on the server, no secret in an answer or a log, and a test with hostile input for each new path?
 
 If any answer is no, request changes or close it. Do not fix a contributor's pull request by hand unless the fix is trivial. Sending it back keeps ownership clear.
 

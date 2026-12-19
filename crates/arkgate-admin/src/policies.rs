@@ -166,7 +166,7 @@ fn write<T: Serialize>(dir: &Path, number: u64, value: &T) -> Result<()> {
 /// Control characters, and those that change the direction of the text around
 /// them. With these a summary could read differently from what it says.
 fn hidden(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    c.is_control() || arkgate_config::kdl::misleading(c)
 }
 
 fn one_line(text: &str, limit: usize) -> bool {
@@ -628,6 +628,12 @@ impl Policies {
 fn note_fits(note: &str) -> Outcome<()> {
     if note.chars().count() > MAX_NOTE {
         return Err(Refusal::Conflict("A note has at most 1000 characters."));
+    }
+    // Lines are fine in a note. Characters that hide or reorder text are not.
+    if note.contains(|c| c != '\n' && hidden(c)) {
+        return Err(Refusal::Conflict(
+            "A note has no control characters and none that change the direction of text.",
+        ));
     }
     Ok(())
 }

@@ -48,6 +48,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Security
 
 - A request over HTTP/2 on a route that holds the answer whole, for response rules or a transformation, reached the upstream with a request line of HTTP/2 and without a Host field. It now goes out as HTTP/1.1 with the host of the request. Such an answer also has 60 seconds and at most 16 interim answers
+- A policy with a character that hides a line break or reorders text is refused, also in a comment, and so is such a note on a proposal. Before, a proposal could show a rule to its approver as a part of a comment line. Found in a review of the code, not reported from use
 
 ### Changed
 
