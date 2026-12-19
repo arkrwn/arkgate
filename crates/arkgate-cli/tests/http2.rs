@@ -684,6 +684,7 @@ fn a_client_without_a_preface_is_cut_and_frees_its_place() {
             .set_read_timeout(Some(Duration::from_secs(4)))
             .unwrap();
         let mut stream = tls.build().connect("localhost", stream).unwrap();
+        eventually(|| fixture.downstream_connections() == 1);
         stream.write_all(sent).unwrap();
         let started = Instant::now();
         // The end of the connection ends this read. A connection that stays
