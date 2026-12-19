@@ -406,6 +406,25 @@ A receiver with a private address is refused unless the process file has
 `webhook-private #true`. The reasons are in
 [ADR 0036](adr/0036-webhooks.md).
 
+## Groups
+
+An account has the permissions of its roles. An admin can add to that with
+groups of their own making, over the API for now:
+
+| Call | Meaning |
+| --- | --- |
+| `GET /api/v1/groups` | The groups and the built-in ones with their permissions |
+| `POST /api/v1/groups` | Make a group from `propose`, `approve`, `notify` and `settings` |
+| `POST /api/v1/groups/{name}/change` | Set its permissions. The sessions of its members end |
+| `POST /api/v1/groups/{name}/remove` | Remove a group that no account is in |
+| `POST /api/v1/accounts/{name}/roles` | With `groups`, put an account into groups |
+
+The rules are those of accounts: each change takes the password of the
+admin, is in the audit log with the old and the new permissions, and nobody
+changes a group that they are in themselves. No group holds the permission
+over accounts. That stays with the role `admin`. There are at most 64
+groups. See [ADR 0042](adr/0042-groups-and-permissions.md).
+
 ## Settings of the process
 
 The **Settings** page lists what the process file says: the directories,
