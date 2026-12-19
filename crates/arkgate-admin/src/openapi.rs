@@ -296,7 +296,19 @@ pub fn document() -> Value {
         "Read the settings of the process file as an admin. A file with a secret shows its path only.",
         false,
         Value::Null,
-        json!({"settings":[{"name":"history-days","value":"31"}]}),
+        json!({"settings":[{"name":"history-days","value":"31","days":31,"changed":false}]}),
+    );
+    add(
+        "post",
+        "/settings/history-days",
+        "Set for how many days requests stay in the history, with a session and a password. Fewer days remove the older requests for good. Without `days` the process file decides again.",
+        false,
+        request(
+            json!({"password":secret,"days":{"type":"integer","minimum":1,"maximum":366}}),
+            &["password"],
+            json!({"password":"example","days":7}),
+        ),
+        json!({"days":7,"changed":true}),
     );
     add(
         "get",
@@ -535,7 +547,7 @@ pub fn document() -> Value {
         "Read the active policy",
         true,
         Value::Null,
-        json!({"version":version,"model":{}}),
+        json!({"version":version,"model":{},"upstream_networks":["10.0.0.0/8"]}),
     );
     add(
         "post",
