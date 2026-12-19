@@ -50,12 +50,15 @@ pub fn refuse(name: &str, permissions: &[Permission]) -> Option<&'static str> {
 
 pub struct Groups {
     path: PathBuf,
+    /// One change at a time, so that none is lost.
+    writer: std::sync::Mutex<()>,
 }
 
 impl Groups {
     pub fn open(state: &Path) -> Self {
         Self {
             path: state.join("groups.json"),
+            writer: std::sync::Mutex::new(()),
         }
     }
 
@@ -82,6 +85,7 @@ impl Groups {
         if let Some(reason) = refuse(name, permissions) {
             return Err(reason.into());
         }
+        let _one = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let mut groups = self.list()?;
         groups.retain(|group| group.name != name);
         if groups.len() >= MAX_GROUPS {
@@ -100,6 +104,7 @@ impl Groups {
     }
 
     pub fn remove(&self, name: &str) -> Result<bool> {
+        let _one = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let mut groups = self.list()?;
         let before = groups.len();
         groups.retain(|group| group.name != name);
