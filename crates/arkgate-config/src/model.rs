@@ -113,6 +113,24 @@ pub struct Route {
     pub rewrite: Option<Rewrite>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform_response: Option<TransformResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_response: Option<CacheResponse>,
+}
+
+/// Stores answers of the upstream and serves them again. See ADR 0045.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CacheResponse {
+    /// Longest life of an entry in seconds.
+    pub ttl: u64,
+    /// Largest body that is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    /// Media types of the answers that are stored.
+    pub content_types: Vec<String>,
+    /// Request headers whose values are part of the key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vary: Vec<String>,
 }
 
 /// Reshapes a JSON response before the client sees it.
@@ -514,6 +532,7 @@ mod tests {
                 crs_off: false,
                 rewrite: None,
                 transform_response: None,
+                cache_response: None,
             }],
             ..Policy::default()
         }

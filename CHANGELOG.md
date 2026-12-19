@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Experimental: the policy accepts `cache-response` on a route and checks it. The proxy does not cache yet, see [ADR 0045](docs/adr/0045-response-cache.md)
 - Experimental: the admin role can also write its request history to a ClickHouse table of the operator, and Analytics then asks ClickHouse first and falls back to the files. Off by default, see [ClickHouse](docs/admin.md#clickhouse)
 - The Helm chart has `admin.upstreamNetworks`, the networks in which an approved change may place an upstream
 - The editor of the web UI writes the upstreams of the proxies, inside the networks that the admin role allows

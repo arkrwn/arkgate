@@ -762,6 +762,65 @@ impl Compiler<'_> {
                     operations,
                 }
             }),
+            cache: route.cache_response.as_ref().map(|c| {
+                let field = format!("{location}.cache-response");
+                if c.ttl == 0 || c.ttl > 3600 {
+                    self.error(&format!("{field}.ttl"), "must be between 1 and 3600");
+                }
+                let max_bytes = c.max_bytes.unwrap_or(262144);
+                if max_bytes == 0 || max_bytes > (1 << 20) {
+                    self.error(
+                        &format!("{field}.max-bytes"),
+                        "must be between 1 and 1048576",
+                    );
+                }
+                let token = |text: &str| {
+                    !text.is_empty()
+                        && text.len() <= 127
+                        && text
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
+                };
+                if c.content_types.is_empty() || c.content_types.len() > 8 {
+                    self.error(&format!("{field}.content-type"), "needs 1 to 8 media types");
+                }
+                for kind in &c.content_types {
+                    let whole = kind.split_once('/');
+                    if !whole.is_some_and(|(a, b)| token(a) && token(b)) {
+                        self.error(
+                            &format!("{field}.content-type"),
+                            "a media type such as application/json, without parameters",
+                        );
+                    }
+                }
+                if c.vary.len() > 8 {
+                    self.error(&format!("{field}.vary"), "at most 8 headers");
+                }
+                for name in &c.vary {
+                    if !token(name) {
+                        self.error(&format!("{field}.vary"), "is not the name of a header");
+                    }
+                    // A request with one of them never takes part.
+                    if ["authorization", "cookie"].contains(&name.to_ascii_lowercase().as_str()) {
+                        self.error(
+                            &format!("{field}.vary"),
+                            "a request with Authorization or Cookie is never cached",
+                        );
+                    }
+                }
+                let lower = |all: &[String]| {
+                    let mut all: Vec<String> = all.iter().map(|v| v.to_ascii_lowercase()).collect();
+                    all.sort();
+                    all.dedup();
+                    all
+                };
+                ir::CacheRoute {
+                    ttl: c.ttl,
+                    max_bytes,
+                    content_types: lower(&c.content_types),
+                    vary: lower(&c.vary),
+                }
+            }),
         }
     }
 
