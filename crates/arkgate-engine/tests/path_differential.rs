@@ -7,22 +7,51 @@
 //! with a comment where they are counted: double decoding, and a trailing dot
 //! or space that only a Windows-style upstream drops.
 
+use arkgate_engine::matcher::{path_is, path_under};
 use arkgate_engine::normalize;
 
 const ALPHA: &[&str] = &[
     "admin",
+    "Admin",
+    "public",
     "x",
     "",
-    "..",
     ".",
+    "..",
     ";x",
+    ";",
+    "..;x",
     "%2e%2e",
+    "%2E",
+    "%3Bx",
     "%2F",
     "%5C",
     "\\",
-    "admin\\",
-    "%2Fadmin",
+    "a;x",
     "%252e%252e",
+    "%00",
+    "admin;x",
+    "x%2Fadmin",
+    "x\\admin",
+    ".\\admin",
+    "%2Fadmin",
+    "\\admin",
+    "%5Cadmin",
+    "admin\\",
+    "admin%5C",
+    "..\\admin",
+    "x%2F..",
+    "%252Fadmin",
+    "admin%2F",
+    "%3B",
+    ".%2e",
+    "%2e.",
+    "%5c",
+    "x\\",
+    "x%2F%2E",
+    "admin.",
+    "admin%20",
+    "x%2F.",
 ];
 
 fn decode(raw: &str, keep: &[u8]) -> Option<String> {
@@ -193,68 +222,6 @@ fn windows_model(raw: &str) -> Option<String> {
     Some(resolve(&trimmed.join("/"), true))
 }
 
-fn ascii_lower(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_ascii() {
-                c.to_ascii_lowercase()
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-fn bare(path: &str) -> String {
-    if !path.contains(';') {
-        return path.to_owned();
-    }
-    let mut out = String::new();
-    for segment in path.split('/').skip(1) {
-        let name = segment.split(';').next().unwrap_or("");
-        if name.is_empty() && !segment.is_empty() {
-            continue;
-        }
-        out.push('/');
-        out.push_str(name);
-    }
-    if out.is_empty() { "/".to_owned() } else { out }
-}
-
-fn without_slash(path: &str) -> &str {
-    if path.ends_with('/') && path.len() > 1 {
-        &path[..path.len() - 1]
-    } else {
-        path
-    }
-}
-
-fn same(a: &str, b: &str) -> bool {
-    ascii_lower(a) == ascii_lower(b)
-}
-
-fn starts(text: &str, prefix: &str) -> bool {
-    let (text, prefix) = (text.as_bytes(), prefix.as_bytes());
-    text.len() >= prefix.len()
-        && text[..prefix.len()]
-            .iter()
-            .zip(prefix)
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-}
-
-fn path_is(expected: &str, path: &str) -> bool {
-    expected == path || same(without_slash(&bare(path)), without_slash(expected))
-}
-
-fn path_under(prefix: &str, path: &str) -> bool {
-    if path.starts_with(prefix) {
-        return true;
-    }
-    let bare = bare(path);
-    starts(&bare, prefix)
-        || (prefix.ends_with('/') && bare.len() + 1 == prefix.len() && starts(prefix, &bare))
-}
-
 #[derive(Default)]
 struct Stats {
     accepted: usize,
@@ -333,10 +300,10 @@ impl Rng {
     }
 }
 
-fn random(count: usize, max: usize, stats: &mut Stats) {
+fn random(count: usize, first: usize, last: usize, stats: &mut Stats) {
     let mut rng = Rng(0x05ee_d175);
     for _ in 0..count {
-        let length = 1 + (rng.next() as usize) % max;
+        let length = first + (rng.next() as usize) % (last - first + 1);
         let mut raw = String::new();
         for _ in 0..length {
             raw.push('/');
@@ -346,10 +313,10 @@ fn random(count: usize, max: usize, stats: &mut Stats) {
     }
 }
 
-fn run(exhaustive_depth: usize, random_count: usize) -> Stats {
+fn run(exhaustive_depth: usize, random_count: usize, first: usize, last: usize) -> Stats {
     let mut stats = Stats::default();
     exhaustive(exhaustive_depth, &mut stats);
-    random(random_count, exhaustive_depth + 2, &mut stats);
+    random(random_count, first, last, &mut stats);
     assert!(
         stats.hits.is_empty(),
         "{} counterexamples: {:?}",
@@ -361,7 +328,7 @@ fn run(exhaustive_depth: usize, random_count: usize) -> Stats {
 
 #[test]
 fn normalize_agrees_with_upstream_models() {
-    let stats = run(4, 20_000);
+    let stats = run(3, 100_000, 4, 7);
     println!(
         "accepted {}, double-decode {}, windows {}, counterexamples {}",
         stats.accepted,
@@ -374,7 +341,7 @@ fn normalize_agrees_with_upstream_models() {
 #[test]
 #[ignore]
 fn normalize_agrees_with_upstream_models_deep() {
-    let stats = run(5, 400_000);
+    let stats = run(4, 500_000, 4, 8);
     println!(
         "accepted {}, double-decode {}, windows {}, counterexamples {}",
         stats.accepted,
