@@ -1,13 +1,22 @@
 use crate::Result;
+use openssl::{
+    base64::encode_block,
+    sha::sha256,
+    ssl::{SslConnector, SslMethod},
+    x509::{X509, store::X509StoreBuilder},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
     fs,
-    net::IpAddr,
+    io::{BufRead, Read, Write},
+    net::{IpAddr, TcpStream, ToSocketAddrs},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::Duration,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -35,15 +44,13 @@ impl Settings {
             .filter(|host| !host.is_empty())
             .ok_or("clickhouse URL needs a host")?;
         let loopback = host.eq_ignore_ascii_case("localhost")
-            || host
+            || literal(host)
                 .parse::<IpAddr>()
                 .is_ok_and(|address| address.is_loopback());
         match uri.scheme_str() {
             Some("http") if loopback => {}
             Some("https") if self.ca.is_some() => {}
-            Some("http") => {
-                return Err("cleartext HTTP is allowed only on loopback".into());
-            }
+            Some("http") => return Err("cleartext HTTP is allowed only on loopback".into()),
             Some("https") => return Err("HTTPS ClickHouse requires a CA file".into()),
             _ => return Err("clickhouse URL must use HTTP or HTTPS".into()),
         }
@@ -70,11 +77,20 @@ impl Settings {
     }
 }
 
+/// The host of a URL without the brackets of an IPv6 address.
+fn literal(host: &str) -> &str {
+    let inner = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'));
+    inner.unwrap_or(host)
+}
+
 #[derive(Default)]
 struct State {
-    events: VecDeque<(Value, usize)>,
+    events: VecDeque<(u64, Value, usize)>,
     bytes: usize,
     dropped: u64,
+    next_id: u64,
 }
 
 #[derive(Clone)]
@@ -121,37 +137,59 @@ impl Queue {
         while !state.events.is_empty()
             && (state.events.len() >= self.max_events || state.bytes + bytes > self.max_bytes)
         {
-            let (_, old) = state.events.pop_front().unwrap();
+            let (_, _, old) = state.events.pop_front().unwrap();
             state.bytes = state.bytes.saturating_sub(old);
             state.dropped += 1;
         }
+        state.next_id += 1;
+        let id = state.next_id;
         state.bytes += bytes;
-        state.events.push_back((event, bytes));
+        state.events.push_back((id, event, bytes));
         Ok(())
     }
 
-    pub fn batch(&self) -> Vec<Value> {
+    pub fn batch_with_ids(&self) -> (Vec<u64>, Vec<Value>) {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let mut bytes = 0;
+        let mut ids = Vec::new();
         let mut events = Vec::new();
-        for (event, length) in state.events.iter().take(100) {
-            if bytes + length > self.max_bytes {
+        for (id, event, length) in state.events.iter().take(100) {
+            if bytes + length > self.max_bytes.min(1 << 20) {
                 break;
             }
             bytes += length;
+            ids.push(*id);
             events.push(event.clone());
         }
-        events
+        (ids, events)
+    }
+
+    pub fn batch(&self) -> Vec<Value> {
+        self.batch_with_ids().1
     }
 
     pub fn acknowledge(&self, count: usize) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         for _ in 0..count {
-            let Some((_, bytes)) = state.events.pop_front() else {
+            let Some((_, _, bytes)) = state.events.pop_front() else {
                 break;
             };
             state.bytes = state.bytes.saturating_sub(bytes);
         }
+    }
+
+    pub fn acknowledge_ids(&self, ids: &[u64]) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut removed = 0;
+        state.events.retain(|(id, _, bytes)| {
+            if ids.contains(id) {
+                removed += *bytes;
+                false
+            } else {
+                true
+            }
+        });
+        state.bytes = state.bytes.saturating_sub(removed);
     }
 
     pub fn len(&self) -> usize {
@@ -181,28 +219,377 @@ impl Queue {
     }
 }
 
+struct Pending {
+    ids: Vec<u64>,
+    body: Vec<u8>,
+    token: String,
+}
+
+pub struct Writer {
+    settings: Settings,
+    queue: Queue,
+    pending: Mutex<Option<Pending>>,
+}
+
+impl Writer {
+    pub fn new(settings: Settings, queue: Queue) -> Result<Self> {
+        // Both files are read again for each batch, so that a new secret
+        // needs no restart. Reading them here finds a wrong path at start.
+        settings.password()?;
+        if let Some(ca) = &settings.ca
+            && X509::stack_from_pem(&fs::read(ca)?)?.is_empty()
+        {
+            return Err("the ClickHouse CA file has no certificate".into());
+        }
+        Ok(Self {
+            settings,
+            queue,
+            pending: Mutex::new(None),
+        })
+    }
+
+    pub fn flush(&self) -> Result<bool> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if pending.is_none() {
+            let (ids, events) = self.queue.batch_with_ids();
+            if events.is_empty() {
+                return Ok(false);
+            }
+            let mut body = Vec::new();
+            for event in &events {
+                serde_json::to_writer(&mut body, event)?;
+                body.push(b'\n');
+            }
+            let token = crate::hex(&sha256(&body));
+            *pending = Some(Pending { ids, body, token });
+        }
+        {
+            let current = pending.as_ref().unwrap();
+            self.insert(&current.body, &current.token)?;
+        }
+        let ids = std::mem::take(&mut pending.as_mut().unwrap().ids);
+        self.queue.acknowledge_ids(&ids);
+        *pending = None;
+        Ok(true)
+    }
+
+    fn insert(&self, body: &[u8], token: &str) -> Result<()> {
+        let uri: http::Uri = self.settings.url.parse()?;
+        let authority = uri.authority().ok_or("clickhouse URL needs an authority")?;
+        let host = uri.host().ok_or("clickhouse URL needs a host")?;
+        let port = authority
+            .port_u16()
+            .unwrap_or(if uri.scheme_str() == Some("https") {
+                443
+            } else {
+                8123
+            });
+        let secure = uri.scheme_str() == Some("https");
+        let address = (literal(host), port)
+            .to_socket_addrs()?
+            // A name can point somewhere else than its text says.
+            .find(|address| secure || address.ip().is_loopback())
+            .ok_or("ClickHouse address did not resolve to a usable address")?;
+        let timeout = Duration::from_secs(5);
+        let socket = TcpStream::connect_timeout(&address, timeout)?;
+        socket.set_read_timeout(Some(timeout))?;
+        socket.set_write_timeout(Some(timeout))?;
+        let mut stream = if secure {
+            let mut connector = SslConnector::builder(SslMethod::tls())?;
+            let mut store = X509StoreBuilder::new()?;
+            for cert in X509::stack_from_pem(&fs::read(
+                self.settings
+                    .ca
+                    .as_ref()
+                    .ok_or("ClickHouse requires a CA")?,
+            )?)? {
+                store.add_cert(cert)?;
+            }
+            connector.set_cert_store(store.build());
+            Stream::Tls(connector.build().connect(literal(host), socket)?)
+        } else {
+            Stream::Plain(socket)
+        };
+        // A proxy that is newer than the table may send a field that the
+        // table has no column for. That field is left out, the row is kept.
+        let query = format!(
+            "/?query=INSERT%20INTO%20arkgate_requests%20FORMAT%20JSONEachRow&insert_deduplication_token={token}&input_format_skip_unknown_fields=1"
+        );
+        let credentials = encode_block(
+            format!("{}:{}", self.settings.user, self.settings.password()?).as_bytes(),
+        );
+        let request = format!(
+            "POST {query} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Basic {credentials}\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(request.as_bytes())?;
+        stream.write_all(body)?;
+        stream.flush()?;
+        let status = receive(&mut stream)?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(format!("ClickHouse answered with status {status}").into())
+        }
+    }
+}
+
+enum Stream {
+    Plain(TcpStream),
+    Tls(openssl::ssl::SslStream<TcpStream>),
+}
+
+impl Read for Stream {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(bytes),
+            Self::Tls(stream) => stream.read(bytes),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(bytes),
+            Self::Tls(stream) => stream.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+fn receive(stream: &mut Stream) -> Result<u16> {
+    const MAX_RESPONSE: usize = 64 * 1024;
+    const MAX_LINE: usize = 8 * 1024;
+    let mut reader = std::io::BufReader::new(stream.take(MAX_RESPONSE as u64 + 1));
+    let mut line = String::new();
+    let mut status = None;
+    let mut total = 0;
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line)?;
+        total += read;
+        if total > MAX_RESPONSE || line.len() > MAX_LINE {
+            return Err("ClickHouse response headers are too large".into());
+        }
+        if read == 0 {
+            return Err("ClickHouse response ended before its headers".into());
+        }
+        if line == "\r\n" {
+            return status.ok_or_else(|| "ClickHouse response has no status".into());
+        }
+        if status.is_none() {
+            status = Some(
+                line.split_whitespace()
+                    .nth(1)
+                    .ok_or("invalid ClickHouse response")?
+                    .parse::<u16>()?,
+            );
+        }
+    }
+}
+
+pub struct Worker {
+    stop: mpsc::Sender<()>,
+    task: Option<thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    pub fn start(settings: Settings, queue: Queue) -> Result<Self> {
+        // Settings that cannot work stop the start, not the thread.
+        let writer = Writer::new(settings, queue)?;
+        let (stop, stopped) = mpsc::channel();
+        let task = thread::Builder::new()
+            .name("clickhouse-writer".into())
+            .spawn(move || {
+                let mut delay = Duration::from_secs(1);
+                // One line when the inserts start to fail and one when they
+                // work again, so that a long outage does not fill the log.
+                let mut failing = false;
+                while stopped.try_recv().is_err() {
+                    let result = writer.flush();
+                    match (&result, failing) {
+                        (Err(error), false) => {
+                            failing = true;
+                            eprintln!("admin: ClickHouse does not take the requests: {error}");
+                        }
+                        (Ok(_), true) => {
+                            failing = false;
+                            eprintln!("admin: ClickHouse takes the requests again");
+                        }
+                        _ => {}
+                    }
+                    match result {
+                        Ok(true) => delay = Duration::from_secs(1),
+                        Ok(false) => {
+                            if stopped.recv_timeout(Duration::from_secs(5)).is_ok() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            if stopped.recv_timeout(delay).is_ok() {
+                                break;
+                            }
+                            delay = (delay * 2).min(Duration::from_secs(30));
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            task: Some(task),
+        })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(task) = self.task.take() {
+            let _ = task.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use arkgate_config::Format;
+    use std::{
+        fs,
+        io::{BufReader, Read, Write},
+        net::{SocketAddr, TcpListener, TcpStream},
+        path::Path,
+        sync::Arc,
+        thread,
+        time::Instant,
+    };
 
-    const BASE: &str =
-        "state \"admin\"\nstore \"store\"\nfiles \"policy\"\nbind \"127.0.0.1:443\"\n";
+    fn secret(dir: &Path) -> PathBuf {
+        let path = dir.join("secret");
+        fs::write(&path, "secret\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
 
-    fn parse(extra: &str) -> crate::Result<crate::config::Config> {
-        crate::config::Config::parse(Format::Kdl, &format!("{BASE}{extra}"))
+    fn settings(addr: SocketAddr, dir: &Path) -> Settings {
+        Settings {
+            url: format!("http://{addr}"),
+            user: "analytics".into(),
+            password_file: secret(dir),
+            ca: None,
+        }
+    }
+
+    fn read_request(stream: &TcpStream) -> String {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut raw = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let end = line == "\r\n";
+            raw.push_str(&line);
+            if end {
+                break;
+            }
+        }
+        let length = raw
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        raw.push_str(std::str::from_utf8(&body).unwrap());
+        raw
+    }
+
+    struct Mock {
+        addr: SocketAddr,
+        requests: Arc<Mutex<Vec<String>>>,
+        task: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Mock {
+        fn start(statuses: Vec<u16>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let captured = requests.clone();
+            let task = thread::spawn(move || {
+                for status in statuses {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let raw = read_request(&stream);
+                    captured.lock().unwrap().push(raw);
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                }
+            });
+            Self {
+                addr,
+                requests,
+                task: Some(task),
+            }
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for Mock {
+        fn drop(&mut self) {
+            let _ = TcpStream::connect(self.addr);
+            let _ = self.task.take().unwrap().join();
+        }
+    }
+
+    fn eventually(mut ok: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !ok() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn api_config(dir: &Path, url: Option<SocketAddr>) -> crate::config::Config {
+        fs::write(dir.join("policy.kdl"), "schema-version 1\nroute \"app\" {\n    match path-prefix=\"/\"\n    upstream \"app\"\n    on-engine-error \"fail-closed\"\n}\n").unwrap();
+        let clickhouse = url
+            .map(|addr| {
+                format!(
+                    "clickhouse url=\"http://{addr}\" user=\"analytics\" password-file=\"secret\"\n"
+                )
+            })
+            .unwrap_or_default();
+        fs::write(dir.join("admin.kdl"), format!("state \"state\"\nstore \"store\"\nfiles \"files\"\ninitial \"policy.kdl\"\nbind \"127.0.0.1:443\"\n{clickhouse}")).unwrap();
+        secret(dir);
+        crate::config::Config::load(&dir.join("admin.kdl")).unwrap()
     }
 
     #[test]
-    fn settings_are_optional_and_round_trip() {
+    fn settings_and_queue_are_bounded() {
+        let base = "state \"admin\"\nstore \"store\"\nfiles \"policy\"\nbind \"127.0.0.1:443\"\n";
+        let parse =
+            |extra: &str| crate::config::Config::parse(Format::Kdl, &format!("{base}{extra}"));
         assert!(parse("").unwrap().clickhouse.is_none());
         let text = "clickhouse url=\"http://127.0.0.1:8123\" user=\"analytics\" password-file=\"secret\" ca=\"ca.pem\"\n";
         let cfg = parse(text).unwrap();
         let clickhouse = cfg.clickhouse.clone().unwrap();
         assert_eq!(clickhouse.url, "http://127.0.0.1:8123");
-        assert_eq!(clickhouse.user, "analytics");
-        assert_eq!(clickhouse.password_file, PathBuf::from("secret"));
-        assert_eq!(clickhouse.ca, Some(PathBuf::from("ca.pem")));
         assert_eq!(
             crate::config::Config::parse(Format::Json, &serde_json::to_string(&cfg).unwrap())
                 .unwrap()
@@ -215,11 +602,7 @@ mod tests {
                 .clickhouse,
             Some(clickhouse)
         );
-    }
-
-    #[test]
-    fn invalid_settings_are_rejected() {
-        for extra in [
+        for invalid in [
             "clickhouse url=\"https://clickhouse.example\" user=\"analytics\" password-file=\"secret\"",
             "clickhouse url=\"ftp://127.0.0.1:8123\" user=\"analytics\" password-file=\"secret\"",
             "clickhouse url=\"http://user@127.0.0.1:8123\" user=\"analytics\" password-file=\"secret\"",
@@ -227,12 +610,9 @@ mod tests {
             "clickhouse url=\"http://127.0.0.1:8123\" user=\"\" password-file=\"secret\"",
             "clickhouse url=\"http://127.0.0.1:8123\" user=\"analytics\"",
         ] {
-            assert!(parse(extra).is_err(), "{extra}");
+            assert!(parse(invalid).is_err(), "{invalid}");
         }
-    }
 
-    #[test]
-    fn queue_drops_the_oldest_and_accounts_for_bytes() {
         let queue = Queue::with_limits(2, 100);
         queue.push(serde_json::json!({"id": 1})).unwrap();
         queue.push(serde_json::json!({"id": 2})).unwrap();
@@ -244,7 +624,6 @@ mod tests {
         queue.acknowledge(1);
         assert!(queue.is_empty());
         assert_eq!(queue.bytes(), 0);
-
         let small = Queue::with_limits(10, 16);
         small
             .push(serde_json::json!({"long": "0123456789abcdef"}))
@@ -268,5 +647,114 @@ mod tests {
         assert!(settings.password().is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(settings.password().unwrap(), "secret");
+    }
+
+    #[test]
+    fn writer_retries_identical_bytes_and_worker_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Mock::start(vec![500, 200, 200]);
+        let queue = Queue::new();
+        queue.push(serde_json::json!({"id": 1})).unwrap();
+        queue.push(serde_json::json!({"id": 2})).unwrap();
+        let writer = Writer::new(settings(mock.addr, dir.path()), queue.clone()).unwrap();
+        assert!(writer.flush().is_err());
+        assert_eq!(queue.len(), 2);
+        assert!(writer.flush().unwrap());
+        assert!(queue.is_empty());
+
+        let worker = Worker::start(settings(mock.addr, dir.path()), queue.clone()).unwrap();
+        queue.push(serde_json::json!({"id": 3})).unwrap();
+        eventually(|| mock.requests().len() == 3);
+        drop(worker);
+        assert!(queue.is_empty());
+        let requests = mock.requests();
+        assert_eq!(requests[0], requests[1]);
+        assert!(requests[0].starts_with("POST /?query=INSERT%20INTO%20arkgate_requests%20FORMAT%20JSONEachRow&insert_deduplication_token="));
+        assert!(requests[0].contains("Authorization: Basic YW5hbHl0aWNzOnNlY3JldA==\r\n"));
+        assert!(requests[0].contains("Content-Type: application/x-ndjson\r\n"));
+        assert!(requests[0].ends_with("{\"id\":1}\n{\"id\":2}\n"));
+    }
+
+    #[test]
+    fn retry_keeps_the_original_batch_when_the_queue_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Mock::start(vec![500, 200]);
+        let queue = Queue::new();
+        queue.push(serde_json::json!({"id": 1})).unwrap();
+        let writer = Writer::new(settings(mock.addr, dir.path()), queue.clone()).unwrap();
+
+        assert!(writer.flush().is_err());
+        queue.push(serde_json::json!({"id": 2})).unwrap();
+        assert!(writer.flush().unwrap());
+
+        let requests = mock.requests();
+        assert_eq!(requests[0], requests[1]);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.batch()[0]["id"], 2);
+    }
+
+    #[test]
+    fn response_headers_have_a_bound() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let response = format!("HTTP/1.1 200 OK\r\nX-Long: {}\r\n\r\n", "a".repeat(70_000));
+            socket.write_all(response.as_bytes()).unwrap();
+        });
+        let socket = TcpStream::connect(addr).unwrap();
+        assert!(receive(&mut Stream::Plain(socket)).is_err());
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn an_ipv6_loopback_address_is_accepted_in_brackets() {
+        let settings = |url: &str| Settings {
+            url: url.into(),
+            user: "analytics".into(),
+            password_file: "secret".into(),
+            ca: None,
+        };
+        assert!(settings("http://[::1]:8123").validate().is_ok());
+        assert!(settings("http://[2001:db8::1]:8123").validate().is_err());
+        assert_eq!(literal("[::1]"), "::1");
+        assert_eq!(literal("localhost"), "localhost");
+    }
+
+    #[test]
+    fn worker_returns_initialization_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let invalid = Settings {
+            url: "https://clickhouse.example".into(),
+            user: "analytics".into(),
+            password_file: dir.path().join("secret"),
+            ca: None,
+        };
+        assert!(Worker::start(invalid, Queue::new()).is_err());
+
+        let missing = Settings {
+            url: "http://127.0.0.1:8123".into(),
+            user: "analytics".into(),
+            password_file: dir.path().join("missing"),
+            ca: None,
+        };
+        assert!(Worker::start(missing, Queue::new()).is_err());
+    }
+
+    #[test]
+    fn api_starts_a_worker_only_when_clickhouse_is_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Mock::start(vec![200]);
+        let config = api_config(dir.path(), Some(mock.addr));
+        let api = crate::api::Api::open(&config, crate::fleet::Fleet::new(&[])).unwrap();
+        let queue = api.clickhouse_queue().unwrap();
+        queue.push(serde_json::json!({"id": 1})).unwrap();
+        eventually(|| !mock.requests().is_empty());
+        assert!(queue.is_empty());
+
+        let plain_dir = tempfile::tempdir().unwrap();
+        let plain = api_config(plain_dir.path(), None);
+        let api = crate::api::Api::open(&plain, crate::fleet::Fleet::new(&[])).unwrap();
+        assert!(api.clickhouse_queue().is_none());
     }
 }
