@@ -187,6 +187,7 @@ export async function statistics(_, link) {
 function basis(data) {
   const parts = [data.stored === data.total ? `${plural(data.total, "request")}, each one stored.` : `About ${plural(data.total, "request")}, estimated from a sample of ${numbers.format(data.stored)}. Rare values can be missing.`];
   if (data.oldest && data.oldest > data.from + data.step) parts.push(" The oldest stored request is from ", when(data.oldest), ".");
+  if (data.degraded) parts.push(" ClickHouse did not answer, so these numbers come from the files of the admin role and can be incomplete.");
   return el("p", { class: "soft basis" }, parts);
 }
 

@@ -277,7 +277,115 @@ impl Writer {
     }
 
     fn insert(&self, body: &[u8], token: &str) -> Result<()> {
-        let uri: http::Uri = self.settings.url.parse()?;
+        let (mut stream, authority, credentials) = open(&self.settings)?;
+        // A proxy that is newer than the table may send a field that the
+        // table has no column for. That field is left out, the row is kept.
+        let query = format!(
+            "/?query=INSERT%20INTO%20arkgate_requests%20FORMAT%20JSONEachRow&insert_deduplication_token={token}&input_format_skip_unknown_fields=1"
+        );
+        let request = format!(
+            "POST {query} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Basic {credentials}\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(request.as_bytes())?;
+        stream.write_all(body)?;
+        stream.flush()?;
+        let status = receive(&mut stream)?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(format!("ClickHouse answered with status {status}").into())
+        }
+    }
+}
+
+/// The most that one answer to a question of Analytics may hold.
+const MAX_ANSWER: usize = 8 << 20;
+/// The longest path with its parameters. The server refuses longer ones.
+const MAX_QUESTION: usize = 256 << 10;
+
+fn percent(text: &str, to: &mut String) {
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            to.push(byte as char);
+        } else {
+            to.push_str(&format!("%{byte:02X}"));
+        }
+    }
+}
+
+/// Asks one question and returns the lines of the answer. The values never
+/// become a part of the statement: they travel as parameters, each under
+/// the name that the statement uses for it.
+pub fn select(
+    settings: &Settings,
+    statement: &str,
+    values: &[(String, String)],
+) -> Result<Vec<u8>> {
+    // The server waits with its status until the answer is whole, and gives
+    // up a question that takes too long.
+    let mut path = String::from(
+        "/?wait_end_of_query=1&max_execution_time=5&output_format_json_quote_64bit_integers=0",
+    );
+    for (name, value) in values {
+        path.push_str("&param_");
+        path.push_str(name);
+        path.push('=');
+        // A parameter is read like a value of a tab separated line.
+        let mut escaped = String::new();
+        for sign in value.chars() {
+            match sign {
+                '\\' => escaped.push_str("\\\\"),
+                '\t' => escaped.push_str("\\t"),
+                '\n' => escaped.push_str("\\n"),
+                '\r' => escaped.push_str("\\r"),
+                '\0' => escaped.push_str("\\0"),
+                other => escaped.push(other),
+            }
+        }
+        percent(&escaped, &mut path);
+    }
+    if path.len() > MAX_QUESTION {
+        return Err("the question is too long for ClickHouse".into());
+    }
+    let (mut stream, authority, credentials) = open(settings)?;
+    // Version 1.0, so that the answer ends with the connection and needs no
+    // decoding of chunks.
+    let request = format!(
+        "POST {path} HTTP/1.0\r\nHost: {authority}\r\nAuthorization: Basic {credentials}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        statement.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    stream.write_all(statement.as_bytes())?;
+    stream.flush()?;
+    let mut all = Vec::new();
+    stream.take(MAX_ANSWER as u64 + 1).read_to_end(&mut all)?;
+    if all.len() > MAX_ANSWER {
+        return Err("the answer of ClickHouse is too large".into());
+    }
+    let end = all
+        .windows(4)
+        .position(|part| part == b"\r\n\r\n")
+        .ok_or("ClickHouse answer has no end of its headers")?;
+    let head = std::str::from_utf8(&all[..end])?;
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok());
+    if status != Some(200) {
+        return Err(format!("ClickHouse answered a question with status {status:?}").into());
+    }
+    // An answer in chunks would be read as lines with lengths in between.
+    if head.to_ascii_lowercase().contains("transfer-encoding") {
+        return Err("ClickHouse answered in chunks".into());
+    }
+    Ok(all.split_off(end + 4))
+}
+
+/// A connection to the server of the settings, with what a request needs.
+fn open(settings: &Settings) -> Result<(Stream, String, String)> {
+    {
+        let uri: http::Uri = settings.url.parse()?;
         let authority = uri.authority().ok_or("clickhouse URL needs an authority")?;
         let host = uri.host().ok_or("clickhouse URL needs a host")?;
         let port = authority
@@ -297,14 +405,11 @@ impl Writer {
         let socket = TcpStream::connect_timeout(&address, timeout)?;
         socket.set_read_timeout(Some(timeout))?;
         socket.set_write_timeout(Some(timeout))?;
-        let mut stream = if secure {
+        let stream = if secure {
             let mut connector = SslConnector::builder(SslMethod::tls())?;
             let mut store = X509StoreBuilder::new()?;
             for cert in X509::stack_from_pem(&fs::read(
-                self.settings
-                    .ca
-                    .as_ref()
-                    .ok_or("ClickHouse requires a CA")?,
+                settings.ca.as_ref().ok_or("ClickHouse requires a CA")?,
             )?)? {
                 store.add_cert(cert)?;
             }
@@ -313,27 +418,9 @@ impl Writer {
         } else {
             Stream::Plain(socket)
         };
-        // A proxy that is newer than the table may send a field that the
-        // table has no column for. That field is left out, the row is kept.
-        let query = format!(
-            "/?query=INSERT%20INTO%20arkgate_requests%20FORMAT%20JSONEachRow&insert_deduplication_token={token}&input_format_skip_unknown_fields=1"
-        );
-        let credentials = encode_block(
-            format!("{}:{}", self.settings.user, self.settings.password()?).as_bytes(),
-        );
-        let request = format!(
-            "POST {query} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Basic {credentials}\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(request.as_bytes())?;
-        stream.write_all(body)?;
-        stream.flush()?;
-        let status = receive(&mut stream)?;
-        if (200..300).contains(&status) {
-            Ok(())
-        } else {
-            Err(format!("ClickHouse answered with status {status}").into())
-        }
+        let credentials =
+            encode_block(format!("{}:{}", settings.user, settings.password()?).as_bytes());
+        Ok((stream, authority.to_string(), credentials))
     }
 }
 

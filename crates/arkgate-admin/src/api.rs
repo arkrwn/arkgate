@@ -18,7 +18,7 @@ use std::{
     net::IpAddr,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -278,6 +278,8 @@ pub struct Api {
     fleet: Fleet,
     pub(crate) history: Arc<History>,
     clickhouse: Option<(crate::clickhouse::Worker, crate::clickhouse::Queue)>,
+    /// Where Analytics asks first, and when that failed last, in seconds.
+    reads: Option<(crate::clickhouse::Settings, AtomicU64)>,
     pub(crate) hooks: Arc<crate::hooks::Hooks>,
     /// What the process file says, without the content of any secret.
     process: Value,
@@ -367,6 +369,10 @@ impl Api {
             history,
             process: process(config),
             clickhouse,
+            reads: config
+                .clickhouse
+                .clone()
+                .map(|settings| (settings, AtomicU64::new(0))),
             groups: crate::groups::Groups::open(&config.state),
             runtime,
             file_history_days: config.history_days,
@@ -378,6 +384,32 @@ impl Api {
             sign_ins: AtomicUsize::new(0),
             oidc_sign_ins: AtomicUsize::new(0),
         })
+    }
+
+    /// The answer of ClickHouse, when it is set up and answers. After a
+    /// failure the files answer for a while, so that a server that is away
+    /// does not make every question wait for it.
+    fn ask_clickhouse(&self, plan: &crate::history::Plan) -> Option<crate::history::Answer> {
+        const PAUSE: u64 = 30;
+        let (settings, failed) = self.reads.as_ref()?;
+        let last = failed.load(Ordering::Relaxed);
+        if last > 0 && now() < last + PAUSE {
+            return None;
+        }
+        match (crate::history::sql::Reader { settings }).read(plan) {
+            Ok(answer) => {
+                if failed.swap(0, Ordering::Relaxed) > 0 {
+                    eprintln!("admin: ClickHouse answers Analytics again");
+                }
+                Some(answer)
+            }
+            Err(error) => {
+                if failed.swap(now().max(1), Ordering::Relaxed) == 0 {
+                    eprintln!("admin: ClickHouse does not answer Analytics, the files do: {error}");
+                }
+                None
+            }
+        }
     }
 
     pub(crate) fn clickhouse_queue(&self) -> Option<crate::clickhouse::Queue> {
@@ -553,9 +585,16 @@ impl Api {
             // belong into a URL, where logs and histories keep it.
             ("POST", ["analytics"]) => {
                 let query: Query = body(request)?;
-                let found = self.history.search(&query, now());
-                let view = found.map_err(|mistake| Reply::error(422, &mistake))?;
-                let answer = view.map_err(failed)?;
+                let plan = self.history.plan(&query, now());
+                let plan = plan.map_err(|mistake| Reply::error(422, &mistake))?;
+                let answer = match self.ask_clickhouse(&plan) {
+                    Some(answer) => answer,
+                    None => {
+                        let mut answer = self.history.read(&plan).map_err(failed)?;
+                        answer.degraded = self.reads.is_some();
+                        answer
+                    }
+                };
                 let mut view = serde_json::to_value(&answer).map_err(failed)?;
                 view["sampled"] = json!(answer.total > answer.stored);
                 Ok(Reply::new(200, view))
@@ -1285,6 +1324,42 @@ mod tests {
         admin_with("")
     }
 
+    /// A ClickHouse that is away does not take Analytics with it: the files
+    /// answer, and the answer says so.
+    #[test]
+    fn analytics_fall_back_to_the_files_when_clickhouse_is_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("policy.kdl"), FIRST).unwrap();
+        fs::create_dir(dir.path().join("files")).unwrap();
+        let secret = dir.path().join("ch.pass");
+        fs::write(&secret, "synthetic").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        // A port that nothing listens on.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let more = format!(
+            "clickhouse url=\"http://127.0.0.1:{port}/\" user=\"arkgate\" password-file=\"ch.pass\"\n"
+        );
+        let api = Api::open(&config_with(dir.path(), &more), Fleet::new(&[])).unwrap();
+        api.accounts.set("cleo", &[Role::Viewer], PASSWORD).unwrap();
+        let admin = Admin { dir, api };
+        let cleo = admin.sign_in("cleo");
+        let event = json!({"timestamp": now() - 5, "request_id": 1, "weight": 1.0, "replica": "a",
+            "decision": "allow", "reasons": [], "shadow_reasons": [], "matched": []});
+        admin.api.history.add(&[event], now());
+        for _ in 0..2 {
+            let reply = admin.send(&cleo, "POST", "analytics", json!({"last": 60}));
+            assert_eq!(reply.status, 200);
+            assert_eq!(reply.body["total"], 1);
+            assert_eq!(reply.body["storage"], "files");
+            assert_eq!(reply.body["degraded"], true);
+        }
+    }
+
     /// An admin role with more lines in its file.
     fn admin_with(more: &str) -> Admin {
         let dir = tempfile::tempdir().unwrap();
@@ -1811,6 +1886,8 @@ mod tests {
         }
         let ask = |query| admin.send(&cleo, "POST", "analytics", query);
         assert_eq!(ask(json!({"last": 60})).body["total"], 0);
+        assert_eq!(ask(json!({"last": 60})).body["storage"], "files");
+        assert_eq!(ask(json!({"last": 60})).body["degraded"], false);
         assert_eq!(ask(json!({"last": 60, "group": "body"})).status, 422);
         assert_eq!(ask(json!({"last": 60, "surprise": 1})).status, 400);
         // A role that is taken away counts for a session that is open.

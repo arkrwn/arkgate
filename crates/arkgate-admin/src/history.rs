@@ -32,6 +32,8 @@ const MAX_STEPS: u64 = 120;
 const TOP: usize = 50;
 pub const MAX_ROWS: usize = 1000;
 
+pub mod sql;
+
 /// Route, reason and decision of a group of requests.
 pub type Group = (String, String, String);
 
@@ -275,6 +277,19 @@ pub struct Answer {
     /// Time in milliseconds that 99% of the inspections took at most.
     pub inspection_ms: Option<f64>,
     pub rows: Vec<Value>,
+    /// Where the answer comes from: `files` or `clickhouse`.
+    pub storage: &'static str,
+    /// ClickHouse is set up and did not answer, so the files did.
+    pub degraded: bool,
+}
+
+/// A question that was checked, ready for the files or for ClickHouse.
+pub struct Plan {
+    from: u64,
+    to: u64,
+    tests: Vec<Test>,
+    group: Field,
+    rows: usize,
 }
 
 /// A value to compare with, ready for many requests.
@@ -782,6 +797,10 @@ impl History {
 
     /// The outer error is a mistake in the question.
     pub fn search(&self, query: &Query, now: u64) -> std::result::Result<Result<Answer>, String> {
+        Ok(self.read(&self.plan(query, now)?))
+    }
+
+    pub fn plan(&self, query: &Query, now: u64) -> std::result::Result<Plan, String> {
         // `to` is not part of the period, so this second needs the next one.
         let to = query.to.unwrap_or(u64::MAX).min(now + 1);
         let from = match (query.last, query.from) {
@@ -807,17 +826,18 @@ impl History {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let group = query.group.as_deref().unwrap_or("decision");
         let group = Field::parse(group).ok_or(format!("There is no field {group}."))?;
-        Ok(self.read(from, to, &tests, &group, query.rows.min(MAX_ROWS)))
+        Ok(Plan {
+            from,
+            to,
+            tests,
+            group,
+            rows: query.rows.min(MAX_ROWS),
+        })
     }
 
-    fn read(
-        &self,
-        from: u64,
-        to: u64,
-        tests: &[Test],
-        group: &Field,
-        rows: usize,
-    ) -> Result<Answer> {
+    pub fn read(&self, plan: &Plan) -> Result<Answer> {
+        let (from, to, rows) = (plan.from, plan.to, plan.rows);
+        let (tests, group) = (&plan.tests, &plan.group);
         let _one = self.search.lock().map_err(|_| "a search failed")?;
         let step = step(to - from);
         let first = from - from % step;
@@ -916,6 +936,8 @@ impl History {
                 .iter()
                 .filter_map(|(_, _, l)| serde_json::from_str(l).ok())
                 .collect(),
+            storage: "files",
+            degraded: false,
         })
     }
 }
