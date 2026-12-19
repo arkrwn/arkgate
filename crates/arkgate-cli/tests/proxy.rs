@@ -157,15 +157,21 @@ impl Mock {
                 }
                 raw.push_str(std::str::from_utf8(&body).unwrap());
                 thread::sleep(delay);
-                let extra = if raw.starts_with("GET /cors ") {
-                    "Vary: Accept-Encoding\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Old\r\n"
+                let (payload, extra) = if raw.starts_with("GET /cors ") {
+                    (
+                        "ok",
+                        "Vary: Accept-Encoding\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Old\r\n",
+                    )
+                } else if raw.starts_with("POST /json") || raw.starts_with("POST /small") {
+                    (r#"{"a":1,"secret":2}"#, "")
                 } else {
-                    ""
+                    ("ok", "")
                 };
                 seen.lock().unwrap().push(raw);
                 let _ = write!(
                     socket,
-                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n{extra}Set-Cookie: {MARK}\r\n\r\nok"
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n{extra}Set-Cookie: {MARK}\r\n\r\n{payload}",
+                    payload.len()
                 );
             }
         }));
@@ -1179,4 +1185,264 @@ upstream name="trap" address="{}" honeypot=#true
     let raw = decoys[0].to_lowercase();
     assert!(raw.contains("host: honeypot.invalid"), "{raw}");
     assert!(!raw.contains("x-added:"), "{raw}");
+}
+
+/// An upstream for the transformation: the path picks the answer, and
+/// every request head is kept.
+fn json_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = bind();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let heads = seen.clone();
+    thread::spawn(move || {
+        for socket in listener.incoming().flatten() {
+            let heads = heads.clone();
+            thread::spawn(move || {
+                let mut socket = socket;
+                socket.set_read_timeout(Some(LIMIT)).unwrap();
+                let mut raw = Vec::new();
+                let mut byte = [0];
+                while !raw.ends_with(b"\r\n\r\n") && socket.read(&mut byte).is_ok_and(|n| n == 1) {
+                    raw.push(byte[0]);
+                }
+                let raw = String::from_utf8_lossy(&raw).into_owned();
+                let path = raw.split(' ').nth(1).unwrap_or("").to_owned();
+                heads.lock().unwrap().push(raw);
+                let body = r#"{"a":1,"secret":2}"#;
+                let full = |status: &str, extra: &str| {
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{body}",
+                        body.len()
+                    )
+                };
+                let answer = match path.as_str() {
+                    "/hints" => format!(
+                        "HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\n{}",
+                        full("200 OK", "")
+                    ),
+                    "/gzip" => full("200 OK", "Content-Encoding: gzip\r\n"),
+                    "/partial" => full("206 Partial Content", "Content-Range: bytes 0-17/18\r\n"),
+                    "/error" => full("500 Internal Server Error", ""),
+                    "/empty" => {
+                        "HTTP/1.1 204 No Content\r\nConnection: close\r\nETag: \"v1\"\r\n\r\n"
+                            .into()
+                    }
+                    _ => full(
+                        "200 OK",
+                        "ETag: \"v1\"\r\nDigest: sha-256=abc\r\nLast-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\n",
+                    ),
+                };
+                let _ = socket.write_all(answer.as_bytes());
+            });
+        }
+    });
+    (addr, seen)
+}
+
+#[test]
+fn a_transform_decides_from_the_answer_and_asks_for_a_plain_body() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let (app, seen) = json_upstream();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        r#"schema-version 1
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    transform-response {
+        json { remove "/secret" }
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"gateway\"\nupstream name=\"app\" address=\"{app}\"\n"
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    let ask = |method: &str, path: &str| {
+        let mut socket = TcpStream::connect(gateway).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(
+            socket,
+            "{method} {path} HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip, br\r\nRange: bytes=0-3\r\nIf-Range: \"v1\"\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        let _ = socket.read_to_string(&mut response);
+        response
+    };
+    let plain = ask("GET", "/plain");
+    assert!(
+        plain.contains(r#"{"a":1}"#) && !plain.contains("secret"),
+        "{plain}"
+    );
+    let lower = plain.to_ascii_lowercase();
+    assert!(
+        !lower.contains("etag") && !lower.contains("digest"),
+        "{plain}"
+    );
+    assert!(lower.contains("last-modified"), "{plain}");
+    // An interim answer does not decide for the answer that follows it.
+    let hints = ask("GET", "/hints");
+    assert!(
+        hints.contains(r#"{"a":1}"#) && !hints.contains("secret"),
+        "{hints}"
+    );
+    // An error answer is transformed like any other.
+    let error = ask("GET", "/error");
+    assert!(
+        error.contains(" 500 ") && error.contains(r#"{"a":1}"#),
+        "{error}"
+    );
+    assert!(!error.contains("secret"), "{error}");
+    for path in ["/gzip", "/partial"] {
+        let refused = ask("GET", path);
+        assert!(
+            !refused.contains("secret") && !refused.contains(r#"{"a""#),
+            "{refused}"
+        );
+    }
+    let empty = ask("GET", "/empty");
+    assert!(
+        empty.contains(" 204 ") && empty.to_ascii_lowercase().contains("etag"),
+        "{empty}"
+    );
+    let head = ask("HEAD", "/plain");
+    assert!(head.contains(" 200 ") && !head.contains("secret"), "{head}");
+
+    for raw in seen.lock().unwrap().iter() {
+        let raw = raw.to_ascii_lowercase();
+        assert!(!raw.contains("range:"), "{raw}");
+        assert!(
+            raw.contains("accept-encoding: identity") && !raw.contains("br"),
+            "{raw}"
+        );
+    }
+    eventually(|| {
+        let log = fs::read_to_string(root.join("out")).unwrap_or_default();
+        let count = |what: &str| log.matches(what).count();
+        count("\"transform\":\"applied\"") == 3
+            && count("\"transform\":\"refused:encoding\"") == 1
+            && count("\"transform\":\"refused:range\"") == 1
+            && count("\"transform\":\"skipped\"") == 2
+    });
+}
+
+#[test]
+fn a_transform_buffers_and_cuts_on_refusal() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let app = Mock::start();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        r#"schema-version 1
+route "small" {
+    match path-prefix="/small"
+    upstream "app"
+    on-engine-error "fail-closed"
+    transform-response {
+        max-bytes 4
+        json { remove "/secret" }
+    }
+}
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    transform-response {
+        max-bytes 1024
+        json { remove "/secret" }
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            r#"policy "policy.kdl"
+state "state"
+metrics "{metrics}"
+listener bind="{gateway}" mode="gateway"
+upstream name="app" address="{}"
+"#,
+            app.addr
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+
+    let slow = |path: &str| {
+        let mut socket = TcpStream::connect(gateway).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(
+            socket,
+            "POST {path} HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        socket.flush().unwrap();
+        thread::sleep(Duration::from_millis(150));
+        socket.write_all(b"hello").unwrap();
+        let mut response = String::new();
+        let _ = socket.read_to_string(&mut response);
+        response
+    };
+
+    let applied = slow("/json");
+    assert!(applied.contains(r#"{"a":1}"#), "{applied}");
+    assert!(!applied.contains("secret"), "{applied}");
+    assert!(
+        applied
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"),
+        "{applied}"
+    );
+
+    let refused = slow("/small");
+    assert!(!refused.contains(r#"{"a"#), "{refused}");
+    assert!(!refused.contains("secret"), "{refused}");
+
+    let not_json = slow("/text");
+    assert!(
+        !not_json.is_empty() && !not_json.ends_with("ok"),
+        "{not_json}"
+    );
+
+    let mut socket = TcpStream::connect(gateway).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(
+        socket,
+        "POST /json HTTP/1.1\r\nHost: example.com\r\nRange: bytes=0-1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+    )
+    .unwrap();
+    let mut ranged = String::new();
+    let _ = socket.read_to_string(&mut ranged);
+    assert!(
+        !app.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|raw| raw.to_lowercase().contains("range:")),
+        "Range reached the upstream"
+    );
+
+    eventually(|| {
+        let log = fs::read_to_string(root.join("out")).unwrap_or_default();
+        log.contains("\"transform\":\"applied\"")
+            && log.contains("\"transform\":\"refused:too-large\"")
+            && log.contains("\"transform\":\"refused:parse\"")
+    });
 }
