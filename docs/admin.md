@@ -169,6 +169,7 @@ Paths are relative to the file. JSON and TOML work as well. Start it with
 | `any-address #true` | Allows `0.0.0.0` or `[::]`, for a container whose port is published on a private address |
 | `name "waf.example.com"` | An extra name or address in the self-signed certificate. Can be repeated |
 | `tls cert="..." key="..."` | Your own certificate chain and key in PEM form |
+| `tls cert="..." key="..." hsts=#true` | Also sends `Strict-Transport-Security` for a year. Browsers then use HTTPS only for this host name, on every port. Leave it off when the same name serves plain HTTP elsewhere, such as a metrics listener that people open in a browser |
 | `proxy name="..." metrics="..."` | A proxy whose status the dashboard shows. Only its metrics listener is read |
 | `proxy name="..." find="name:port"` | The same for every address behind a name, such as a headless Kubernetes service. The name is looked up every 5 seconds |
 

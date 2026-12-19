@@ -89,6 +89,10 @@ const HEADERS: [(&str, &str); 7] = [
     ("cache-control", "no-store"),
 ];
 
+/// Whether answers carry `Strict-Transport-Security`. Set once at start
+/// from the `tls` setting.
+static HSTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 struct App {
     api: Arc<Api>,
     snapshots: Option<Arc<Snapshots>>,
@@ -170,6 +174,9 @@ fn respond(
         .header("content-length", body.len());
     for (name, value) in HEADERS {
         response = response.header(name, value);
+    }
+    if HSTS.load(std::sync::atomic::Ordering::Relaxed) {
+        response = response.header("strict-transport-security", "max-age=31536000");
     }
     if let Some(cookie) = cookie {
         response = response.header("set-cookie", cookie);
@@ -380,6 +387,10 @@ impl ServeHttp for App {
 }
 
 pub fn serve(config: Config) -> Result<()> {
+    HSTS.store(
+        config.tls.as_ref().is_some_and(|tls| tls.hsts),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     // The server would retry a busy address without a word.
     drop(
         std::net::TcpListener::bind(config.bind)

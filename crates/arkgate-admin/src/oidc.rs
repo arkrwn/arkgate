@@ -224,8 +224,7 @@ impl Provider {
     pub fn begin(&self, peer: IpAddr) -> Result<(String, String)> {
         let mut pending = self.pending.lock().map_err(|_| REFUSED)?;
         let time = Instant::now();
-        pending.retain(|_, f| time < f.until);
-        if pending.len() >= 256 || pending.values().filter(|f| f.peer == peer).count() >= 16 {
+        if !admit(&mut pending, peer, time) {
             return Err(REFUSED.into());
         }
         let (state, browser, nonce, verifier) = (
@@ -469,6 +468,29 @@ impl Provider {
     }
 }
 
+/// Sign-ins that are under way at the same time, and those of one address.
+const MAX_FLOWS: usize = 4096;
+const MAX_FLOWS_PER_PEER: usize = 16;
+
+/// Makes room for one more sign-in, or says that this address has too many.
+/// A full table drops the sign-in that ends soonest, so that many addresses
+/// together cannot keep everybody else from starting one.
+fn admit(pending: &mut HashMap<String, Flow>, peer: IpAddr, time: Instant) -> bool {
+    pending.retain(|_, f| time < f.until);
+    if pending.values().filter(|f| f.peer == peer).count() >= MAX_FLOWS_PER_PEER {
+        return false;
+    }
+    if pending.len() >= MAX_FLOWS
+        && let Some(oldest) = pending
+            .iter()
+            .min_by_key(|(_, f)| f.until)
+            .map(|(k, _)| k.clone())
+    {
+        pending.remove(&oldest);
+    }
+    true
+}
+
 /// Checks one ID token against a key set without a provider to ask.
 #[cfg(any(fuzzing, test))]
 pub fn check_token(
@@ -555,6 +577,39 @@ mod tests {
         );
         assert!(check(json!(["oncall", "admin", "sec-admins"])).is_err());
     }
+    /// Many addresses that start sign-ins and never finish them do not keep
+    /// another address from starting one.
+    #[test]
+    fn a_full_table_of_sign_ins_drops_the_oldest() {
+        let start = Instant::now();
+        let flow = |peer: IpAddr, until: Instant| Flow {
+            peer,
+            args: HashMap::new(),
+            until,
+            browser: [0; 32],
+            nonce: String::new(),
+            verifier: String::new(),
+        };
+        let mut pending = HashMap::new();
+        for n in 0..MAX_FLOWS as u32 {
+            let peer = IpAddr::V4((0x0a00_0000 + n / 16).into());
+            assert!(admit(&mut pending, peer, start), "{n}");
+            let until = start + std::time::Duration::from_secs(60 + u64::from(n));
+            pending.insert(n.to_string(), flow(peer, until));
+        }
+        // That address has its share.
+        assert!(!admit(&mut pending, "10.0.0.0".parse().unwrap(), start));
+        assert_eq!(pending.len(), MAX_FLOWS);
+        // Another one gets in, at the cost of the sign-in that ends soonest.
+        assert!(admit(&mut pending, "192.0.2.1".parse().unwrap(), start));
+        assert_eq!(pending.len(), MAX_FLOWS - 1);
+        assert!(!pending.contains_key("0") && pending.contains_key("1"));
+        // Those whose time is over go by themselves.
+        let later = start + std::time::Duration::from_secs(60 + 100);
+        assert!(admit(&mut pending, "10.0.0.0".parse().unwrap(), later));
+        assert_eq!(pending.len(), MAX_FLOWS - 101);
+    }
+
     #[test]
     fn rotation_and_outages_share_the_refresh_limit() {
         let time = Instant::now();
