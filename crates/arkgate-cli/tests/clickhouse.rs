@@ -15,8 +15,8 @@ fn record() -> AuditRecord {
         user_agent: None,
         referer: None,
         origin: None,
-        transform: None,
-        trace: None,
+        transform: Some("applied".into()),
+        trace: Some("a3f09c1b7e24d5c8".into()),
         cache: None,
         headers: [("accept".to_string(), "*/*".to_string())].into(),
         country: None,
@@ -49,10 +49,21 @@ fn the_table_has_a_column_for_every_field_of_an_audit_record() {
         .nth(1)
         .unwrap();
     let table = table.split(") ENGINE").next().unwrap();
-    let columns: Vec<(&str, &str)> = table
+    let mut columns: Vec<(&str, &str)> = table
         .lines()
         .filter_map(|line| line.trim().trim_end_matches(',').split_once(' '))
         .collect();
+    // The decision record keeps its statement. A column that came later is
+    // a statement in the guide, which an operator runs on their table.
+    let guide = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/admin.md");
+    let guide = std::fs::read_to_string(guide).unwrap();
+    let later = "ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS ";
+    for added in guide.split(later).skip(1) {
+        let statement = added.split('`').next().unwrap();
+        let column = statement.split_once(' ').unwrap();
+        assert!(column.1.contains("Nullable"), "{statement}");
+        columns.push(column);
+    }
     let names: BTreeSet<&str> = columns.iter().map(|(name, _)| *name).collect();
 
     let record = serde_json::to_value(record()).unwrap();
@@ -67,8 +78,10 @@ fn the_table_has_a_column_for_every_field_of_an_audit_record() {
     assert_eq!(names, fields);
 
     // A field that a request may not have needs a column that takes null.
+    let later = ["transform", "trace"];
     for (name, value) in record.as_object().unwrap() {
         let kind = columns.iter().find(|(column, _)| column == name).unwrap().1;
-        assert_eq!(value.is_null(), kind.contains("Nullable"), "{name} {kind}");
+        let null = value.is_null() || later.contains(&name.as_str());
+        assert_eq!(null, kind.contains("Nullable"), "{name} {kind}");
     }
 }

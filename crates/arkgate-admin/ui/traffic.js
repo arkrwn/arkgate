@@ -366,6 +366,7 @@ function details(e, cell) {
       ["Client header", e.identity_discarded ? "Not used, because it could not be trusted" : null],
       ["Ingress", e.ingress],
       ["Proxy", cell("replica", e.replica, e.replica)],
+      ["Trace ID", e.trace ? mono(e.trace) : none("Not recorded")],
       ["In the log", mono(`request_id ${e.request_id}`)],
       ["Stands for", e.weight > 1.5 ? `About ${plural(Math.round(e.weight), "request")} like this one, because only a sample is stored` : null],
     ])),

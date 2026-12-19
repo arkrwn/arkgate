@@ -67,6 +67,8 @@ struct Seen {
     engine_us: u64,
     total_us: u64,
     status: u16,
+    /// Requests that were stored before the proxies gave IDs have none.
+    trace: Option<String>,
 }
 
 impl Seen {
@@ -134,6 +136,7 @@ impl Seen {
             Field::Peer => one(&self.peer),
             Field::Policy => one(&self.policy),
             Field::Mode => one(&self.mode),
+            Field::Trace => one(&self.trace),
             Field::Asn => number(self.asn.map(u64::from)),
             Field::Score => number(self.score.map(u64::from)),
             Field::Status => number((self.status > 0).then_some(self.status.into())),
@@ -167,6 +170,8 @@ enum Field {
     Peer,
     Policy,
     Mode,
+    /// The ID that the client got. Each request has its own.
+    Trace,
     Asn,
     Score,
     Status,
@@ -175,7 +180,7 @@ enum Field {
     Header(String),
 }
 
-const FIELDS: [(&str, Field); 22] = [
+const FIELDS: [(&str, Field); 23] = [
     ("decision", Field::Decision),
     ("reason", Field::Reason),
     ("cause", Field::Cause),
@@ -194,13 +199,20 @@ const FIELDS: [(&str, Field); 22] = [
     ("peer", Field::Peer),
     ("policy", Field::Policy),
     ("mode", Field::Mode),
+    ("trace", Field::Trace),
     ("asn", Field::Asn),
     ("score", Field::Score),
     ("status", Field::Status),
     ("duration", Field::Duration),
 ];
 /// Not worth a list of the most frequent values.
-const UNRANKED: [Field; 4] = [Field::Cause, Field::Score, Field::Duration, Field::Mode];
+const UNRANKED: [Field; 5] = [
+    Field::Cause,
+    Field::Score,
+    Field::Duration,
+    Field::Mode,
+    Field::Trace,
+];
 
 impl Field {
     fn parse(name: &str) -> Option<Self> {
@@ -335,6 +347,16 @@ impl Test {
         }
         if filter.values.iter().any(|v| v.len() > 512) {
             return Err("A filter value has at most 512 characters.".into());
+        }
+        // An ID is looked for as a whole. A value of another form is a
+        // mistake of the person who asks, and it is not repeated to them.
+        let id =
+            |v: &String| v.len() == 16 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if field == Field::Trace && !(filter.op == Op::Is && filter.values.iter().all(id)) {
+            return Err(
+                "A trace ID is 16 hex digits in lower case, and its only operator is \"is\"."
+                    .into(),
+            );
         }
         let exact = matches!(filter.op, Op::Is | Op::IsNot);
         let number = matches!(filter.op, Op::AtLeast | Op::AtMost);
@@ -826,6 +848,9 @@ impl History {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let group = query.group.as_deref().unwrap_or("decision");
         let group = Field::parse(group).ok_or(format!("There is no field {group}."))?;
+        if group == Field::Trace {
+            return Err("Requests cannot be grouped by their trace ID.".into());
+        }
         Ok(Plan {
             from,
             to,
@@ -1036,6 +1061,41 @@ mod tests {
     }
 
     #[test]
+    fn a_trace_id_finds_its_request_and_no_other() {
+        let (_dir, history) = history();
+        let mut first = event(NOW - 10, "/a", "block");
+        first["trace"] = json!("a3f09c1b7e24d5c8");
+        let mut second = event(NOW - 20, "/b", "allow");
+        second["trace"] = json!("a000000000000000");
+        // As a proxy wrote it before requests had IDs.
+        let old = event(NOW - 30, "/old", "allow");
+        history.add(&[first, second, old], NOW);
+        let find = |ids: Value| {
+            let filters = json!([{"field": "trace", "op": "is", "values": ids}]);
+            ask(
+                &history,
+                json!({"last": 3600, "filters": filters, "rows": 10}),
+            )
+        };
+        let found = find(json!(["a3f09c1b7e24d5c8"]));
+        assert_eq!((found.total, found.rows.len()), (1, 1));
+        assert_eq!(found.rows[0]["path"], "/a");
+        assert_eq!(found.rows[0]["trace"], "a3f09c1b7e24d5c8");
+        assert_eq!(
+            find(json!(["a3f09c1b7e24d5c8", "a000000000000000"])).total,
+            2
+        );
+        assert_eq!(find(json!(["affffffffffffff0"])).total, 0);
+        // IDs are not counted as the most frequent values of a field.
+        assert_eq!(ask(&history, json!({"last": 3600})).total, 3);
+        assert!(
+            !ask(&history, json!({"last": 3600}))
+                .top
+                .contains_key("trace")
+        );
+    }
+
+    #[test]
     fn mistakes_in_a_question_are_named() {
         let (_dir, history) = history();
         let filter = |field: &str, op: &str, value: &str| json!({"last": 60, "filters": [{"field": field, "op": op, "values": [value]}]});
@@ -1050,6 +1110,16 @@ mod tests {
             filter("client", "is", "192.0.2.0/33"),
             filter("status", "at_least", "x"),
             filter("status", "at_least", "inf"),
+            json!({"last": 60, "group": "trace"}),
+            filter("trace", "is", ""),
+            filter("trace", "is", "a3f09c1b7e24d5c"),
+            filter("trace", "is", "a3f09c1b7e24d5c80"),
+            filter("trace", "is", "A3F09C1B7E24D5C8"),
+            filter("trace", "is", "a3f09c1b7e24d5cg"),
+            filter("trace", "is", "a3f09c1b7e24d5c8' OR 1=1 --"),
+            filter("trace", "is_not", "a3f09c1b7e24d5c8"),
+            filter("trace", "contains", "a3f09c1b7e24d5c8"),
+            filter("trace", "starts_with", "a3f0"),
         ] {
             let asked = serde_json::from_value(query.clone()).unwrap();
             assert!(history.search(&asked, NOW).is_err(), "{query}");
