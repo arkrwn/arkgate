@@ -222,6 +222,26 @@ pub(crate) mod tests {
 
                     ..Rewrite::default()
                 }),
+                transform_response: Some(TransformResponse {
+                    max_bytes: Some(262144),
+                    json: TransformJson {
+                        operations: vec![
+                            TransformOp::Remove {
+                                pointer: "/data/internal_id".into(),
+                            },
+                            TransformOp::Rename {
+                                pointer: "/data/user_name".into(),
+                                to: "name".into(),
+                            },
+                            TransformOp::Keep {
+                                pointers: vec![
+                                    "/data/items/*/id".into(),
+                                    "/data/items/*/name".into(),
+                                ],
+                            },
+                        ],
+                    },
+                }),
             }],
             rules: vec![Rule {
                 id: "admin-geo-ua".into(),
