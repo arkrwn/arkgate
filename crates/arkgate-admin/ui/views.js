@@ -1,5 +1,5 @@
 // Overview, policy, changes and the audit log. Each returns the nodes of a page.
-import { DRAFT_KEY, account, action, api, can, look, clearDraft, el, every, forgetDraft, go, me, problem, resting, say, waiting } from "/app.js";
+import { DRAFT_KEY, account, action, api, look, clearDraft, el, every, forgetDraft, go, may, me, problem, resting, say, waiting } from "/app.js";
 import { spark } from "/charts.js";
 import { CHOICES, chosen, choice, empty, facts, head, mono, numbers, panel, plural, row, state, table, when } from "/parts.js";
 import { blocks, handedOver, openBuilder, place } from "/builder.js";
@@ -111,7 +111,7 @@ export async function policy(parts) {
   if (parts[0] === "edit") return editor();
   if (parts[0] === "version") return version(Number(parts[1]));
   const [{ version: active, model }, { versions }, day] = await Promise.all([api("GET", "policy"), api("GET", "versions"), ask({ last: 86400, group: "cause", filters: [{ field: "decision", op: "is_not", values: ["allow"] }] })]);
-  const edit = can("editor") && el("a", { class: "button main", href: "#/policy/edit" }, currentDraft()?.changed ? "Continue your draft" : "Change the policy");
+  const edit = may("propose") && el("a", { class: "button main", href: "#/policy/edit" }, currentDraft()?.changed ? "Continue your draft" : "Change the policy");
   const rows = versions.map((v) => row(String(v.sequence), el("a", { href: `#/policy/version/${v.sequence}` }, v.summary), v.author, v.approver ?? "Not needed", when(v.published)));
   return [
     head(`Version ${active.sequence} is active`, [`"${active.summary}", by ${active.author}${active.approver ? `, approved by ${active.approver}` : ""}, `, when(active.published), "."], ...(edit ? [edit] : [])),
@@ -191,7 +191,7 @@ async function version(number) {
   const old = shown.sequence !== active.sequence;
   const again =
     old &&
-    can("editor") &&
+    may("propose") &&
     el(
       "button",
       {
@@ -218,7 +218,7 @@ async function version(number) {
 }
 
 async function editor() {
-  if (!can("editor")) return [head("Change the policy"), empty("Your account cannot propose changes.", "An administrator of the host can give it the editor role.")];
+  if (!may("propose")) return [head("Change the policy"), empty("Your account cannot propose changes.", "An administrator of the host can give it the editor role.")];
   const { version: active } = await api("GET", "policy");
   if (!currentDraft()?.changed) draft = { author: me(), base: active.sequence, from: active.text, text: active.text, summary: "", changed: false };
   const gutter = el("pre", { "aria-hidden": "true" });
@@ -356,7 +356,7 @@ export async function changes(parts) {
   waiting(proposals.filter((p) => p.state === "pending").length);
   const rows = proposals.map((p) => row(state(...STATES[p.state]), el("a", { href: `#/changes/${p.id}` }, p.summary), p.author, when(p.created), p.decided_by ?? ""));
   return [
-    head("Changes", "A change becomes active when somebody other than its author approves it.", ...(can("editor") ? [el("a", { class: "button", href: "#/policy/edit" }, currentDraft()?.changed ? "Continue your draft" : "Change the policy")] : [])),
+    head("Changes", "A change becomes active when somebody other than its author approves it.", ...(may("propose") ? [el("a", { class: "button", href: "#/policy/edit" }, currentDraft()?.changed ? "Continue your draft" : "Change the policy")] : [])),
     rows.length ? table(["State", "Change", "Author", "Proposed", "Decided by"], rows, "Changes") : empty("No change was proposed yet.", "An editor proposes one from the Policy page. It then waits here for an approver."),
   ];
 }
@@ -385,7 +385,7 @@ async function change(id) {
   if (p.author === me()) {
     if (!stale) parts.push(el("p", { class: "hint" }, "Somebody else has to approve your own change."));
     buttons.push(action("Withdraw", async () => (await api("POST", `proposals/${id}/withdraw`), done("The change is withdrawn.")), { target: result }));
-  } else if (can("approver")) {
+  } else if (may("approve")) {
     const note = el("input", { id: "note", maxlength: 1000 });
     parts.push(el("div", {}, el("label", { for: "note" }, "Note (optional, visible to everybody)"), note));
     if (!stale) {
@@ -554,6 +554,8 @@ function confirmed(title, text, fields, label, work, kind = "main") {
         const values = { password: own.value };
         for (const input of form.querySelectorAll("[data-value]")) values[input.dataset.value] = input.type === "number" ? Number(input.value) : input.value;
         values.roles = [...form.querySelectorAll("[data-role]")].filter((one) => one.checked).map((one) => one.dataset.role);
+        values.groups = [...form.querySelectorAll("[data-group]")].filter((one) => one.checked).map((one) => one.dataset.group);
+        values.permissions = [...form.querySelectorAll("[data-permission]")].filter((one) => one.checked).map((one) => one.dataset.permission);
         values.events = [...form.querySelectorAll("[data-event]")].filter((one) => one.checked).map((one) => one.dataset.event);
         values.enabled = form.querySelector("[data-enabled]")?.checked;
         try {
@@ -592,18 +594,47 @@ const roleBoxes = (held = []) =>
     }),
     el("p", { class: "soft" }, "Every account can read. Without a role it does nothing else."),
   );
+const PERMISSIONS = [
+  ["propose", "Propose", "Proposes changes of the policy"],
+  ["approve", "Approve", "Approves or rejects the changes of somebody else"],
+  ["notify", "Notify", "Manages webhooks and alerts"],
+  ["settings", "Settings", "Reads the settings of the process"],
+];
+const boxes = (legend, kind, list, held, note) =>
+  el(
+    "fieldset",
+    { class: "checks" },
+    el("legend", {}, legend),
+    list.map(([value, label, text]) => {
+      const box = el("input", { type: "checkbox", id: `${kind}-${value}`, [`data-${kind}`]: value, checked: held.includes(value) });
+      return el("label", { for: `${kind}-${value}` }, box, el("span", {}, label, text && el("small", {}, text)));
+    }),
+    note && el("p", { class: "soft" }, note),
+  );
 const newPassword = (label) => {
   const input = el("input", { id: "set-password", "data-value": "new_password", type: "password", autocomplete: "new-password", required: true, minlength: 12, maxlength: 256 });
   return el("div", { class: "field" }, el("label", { for: "set-password" }, label), input, el("p", { class: "soft" }, "At least 12 characters. Give it to the person on a safe way. They change it in their profile."));
 };
 
 export async function settings() {
+  const parts = [head("Settings", "Accounts and groups of the web UI and the API, the webhooks that tell other systems what happens, the alerts on traffic, and what the process file says.")];
+  if (may("accounts")) parts.push(...(await accountsAndGroups()));
+  if (may("notify")) parts.push(await webhooks(), await alerts());
+  if (may("settings")) parts.push(await processSettings());
+  return parts;
+}
+
+async function accountsAndGroups() {
   const body = el("div");
+  const groupBody = el("div");
+  let own = [];
+  const groupBoxes = (held = []) => own.length > 0 && boxes("Groups", "group", own.map((group) => [group.name, group.name, group.permissions.join(", ")]), held, "A group adds its permissions to those of the roles.");
   const list = async () => {
-    const { accounts } = await api("GET", "accounts");
+    const [{ accounts }, { groups, built_in }] = await Promise.all([api("GET", "accounts"), api("GET", "groups")]);
+    own = groups;
     const change = (name, action, text) => async (values) => {
-      const { password, roles, new_password } = values;
-      const fields = { roles: { roles }, password: { new_password }, remove: {} }[action];
+      const { password, roles, groups, new_password } = values;
+      const fields = { roles: { roles, groups }, password: { new_password }, remove: {} }[action];
       await api("POST", `accounts/${name}/${action}`, { password, ...fields });
       say(text);
       await list();
@@ -615,30 +646,61 @@ export async function settings() {
         : el(
             "div",
             { class: "row tight" },
-            el("button", { type: "button", onclick: () => confirmed(`Roles of ${a.name}`, "New roles end the sessions of the account.", roleBoxes(a.roles), "Change roles", change(a.name, "roles", `The roles of ${a.name} are changed.`)) }, "Roles"),
+            el("button", { type: "button", onclick: () => confirmed(`Roles of ${a.name}`, "New roles or groups end the sessions of the account.", [roleBoxes(a.roles), groupBoxes(a.groups)], "Change roles", change(a.name, "roles", `The roles of ${a.name} are changed.`)) }, "Roles"),
             el("button", { type: "button", onclick: () => confirmed(`Password of ${a.name}`, "A new password ends the sessions of the account.", newPassword("New password"), "Set password", change(a.name, "password", `The password of ${a.name} is set.`)) }, "Password"),
             el("button", { type: "button", onclick: () => confirmed(`Remove ${a.name}`, "The account cannot sign in any more, and its sessions end. Its entries in the audit log stay.", null, "Remove account", change(a.name, "remove", `The account ${a.name} is removed.`), "danger") }, "Remove"),
           );
-      return row(mono(a.name), a.roles.length ? a.roles.join(", ") : "viewer", when(a.changed), tools);
+      return row(mono(a.name), a.roles.length ? a.roles.join(", ") : "viewer", a.groups.join(", "), when(a.changed), tools);
     });
-    body.replaceChildren(table(["Name", "Roles", "Changed", ""], rows, "Accounts"));
+    body.replaceChildren(table(["Name", "Roles", "Groups", "Changed", ""], rows, "Accounts"));
+
+    const send = (name, action, text) => async ({ password, permissions }) => {
+      await api("POST", `groups/${name}/${action}`, action === "remove" ? { password } : { password, permissions });
+      say(text);
+      await list();
+    };
+    const mine = (name) => accounts.find((a) => a.name === me())?.groups.includes(name);
+    const groupRows = [
+      ...groups.map((group) => {
+        const used = accounts.filter((a) => a.groups.includes(group.name)).length;
+        const tools = mine(group.name)
+          ? el("span", { class: "soft" }, "You are in this group")
+          : el(
+              "div",
+              { class: "row tight" },
+              el("button", { type: "button", onclick: () => confirmed(`Permissions of ${group.name}`, "New permissions end the sessions of the accounts in the group.", boxes("Permissions", "permission", PERMISSIONS, group.permissions), "Change permissions", send(group.name, "change", `The permissions of ${group.name} are changed.`)) }, "Permissions"),
+              el("button", { type: "button", disabled: used > 0, title: used > 0 ? "Take the accounts out of the group first" : null, onclick: () => confirmed(`Remove ${group.name}`, "The group is removed. Its entries in the audit log stay.", null, "Remove group", send(group.name, "remove", `The group ${group.name} is removed.`), "danger") }, "Remove"),
+            );
+        return row(mono(group.name), group.permissions.join(", "), plural(used, "account"), tools);
+      }),
+      ...built_in.map((group) => row(mono(group.name), group.permissions.join(", "), plural(accounts.filter((a) => a.roles.includes(group.name)).length, "account"), el("span", { class: "soft" }, "Built in"))),
+    ];
+    groupBody.replaceChildren(table(["Name", "Permissions", "Accounts", ""], groupRows, "Groups"));
   };
   await list();
+  const field = (id, value, label, hint) => {
+    const input = el("input", { id, "data-value": value, required: true, maxlength: 64, autocapitalize: "none", autocomplete: "off", spellcheck: "false" });
+    return el("div", { class: "field" }, el("label", { for: id }, label), input, el("p", { class: "soft" }, hint));
+  };
   const create = () => {
-    const name = el("input", { id: "new-name", "data-value": "name", required: true, maxlength: 64, pattern: "[a-z0-9._\\-]+", autocapitalize: "none", autocomplete: "off", spellcheck: "false" });
-    const fields = [el("div", { class: "field" }, el("label", { for: "new-name" }, "Name"), name, el("p", { class: "soft" }, "Small letters, digits, dot, dash and underscore.")), newPassword("First password"), roleBoxes()];
-    confirmed("New account", null, fields, "Create account", async ({ password, name, roles, new_password }) => {
-      await api("POST", "accounts", { password, name, roles, new_password });
+    const fields = [field("new-name", "name", "Name", "Small letters, digits, dot, dash and underscore."), newPassword("First password"), roleBoxes(), groupBoxes()];
+    confirmed("New account", null, fields, "Create account", async ({ password, name, roles, groups, new_password }) => {
+      await api("POST", "accounts", { password, name, roles, groups, new_password });
       say(`The account ${name} is created.`);
       await list();
     });
   };
+  const createGroup = () => {
+    const fields = [field("group-name", "name", "Name", "Small letters, digits, dash and underscore."), boxes("Permissions", "permission", PERMISSIONS, [])];
+    confirmed("New group", null, fields, "Create group", async ({ password, name, permissions }) => {
+      await api("POST", "groups", { password, name, permissions });
+      say(`The group ${name} is created.`);
+      await list();
+    });
+  };
   return [
-    head("Settings", "Accounts of the web UI and the API, the webhooks that tell other systems what happens, the alerts on traffic, and what the process file says."),
     panel("Accounts", { note: "Nobody changes their own account here, so one admin always stays. The first admin comes from the host, with the arkgate account command.", tools: el("button", { type: "button", class: "main", onclick: create }, "New account") }, body),
-    await webhooks(),
-    await alerts(),
-    await processSettings(),
+    panel("Groups", { note: "A group adds permissions to the accounts in it. The power over accounts stays with the role admin, and nobody changes a group that they are in.", tools: el("button", { type: "button", class: "main", onclick: createGroup }, "New group") }, groupBody),
   ];
 }
 
@@ -888,7 +950,7 @@ export async function tokens() {
   if (me().startsWith("oidc:")) return [title, el("p", {}, "Sign in with a local account to manage tokens.")];
   const name = el("input", { id: "token-name", maxlength: 64, autocomplete: "off" });
   const days = el("input", { id: "token-days", type: "number", min: 1, max: 365, value: 30 });
-  const scope = el("select", { id: "token-scope" }, el("option", { value: "read" }, "Read"), can("editor") && el("option", { value: "write" }, "Write (propose changes)"));
+  const scope = el("select", { id: "token-scope" }, el("option", { value: "read" }, "Read"), may("propose") && el("option", { value: "write" }, "Write (propose changes)"));
   const secret = el("div", { role: "status" });
   const list = el("div");
   const refresh = async () => {

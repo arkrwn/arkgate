@@ -43,7 +43,14 @@ pub fn check(body: &[u8], max_bytes: u64) -> Result<(), Refused> {
 // ---------------------------------------------------------------------------
 
 fn check_raw(body: &[u8]) -> Result<(), Refused> {
-    let mut scan = Scan { bytes: body, at: 0 };
+    // Checked once for the whole body. A check for each character of a
+    // string would read the rest of the body every time.
+    let text = std::str::from_utf8(body).map_err(|_| Refused::Parse)?;
+    let mut scan = Scan {
+        bytes: body,
+        text,
+        at: 0,
+    };
     scan.space();
     scan.value(0)?;
     scan.space();
@@ -56,6 +63,8 @@ fn check_raw(body: &[u8]) -> Result<(), Refused> {
 
 struct Scan<'a> {
     bytes: &'a [u8],
+    /// The same body as text.
+    text: &'a str,
     at: usize,
 }
 
@@ -206,11 +215,14 @@ impl Scan<'_> {
                 }
                 0..=0x1f => return Err(Refused::Parse),
                 _ => {
-                    let rest =
-                        std::str::from_utf8(&self.bytes[self.at..]).map_err(|_| Refused::Parse)?;
-                    let ch = rest.chars().next().ok_or(Refused::Parse)?;
-                    out.push(ch);
-                    self.at += ch.len_utf8();
+                    // Everything up to the next quote, escape or control
+                    // character. Those are ASCII, so both ends are character
+                    // boundaries.
+                    let rest = &self.bytes[self.at..];
+                    let stop = |b: &u8| matches!(b, b'"' | b'\\' | 0..=0x1f);
+                    let end = self.at + rest.iter().position(stop).unwrap_or(rest.len());
+                    out.push_str(self.text.get(self.at..end).ok_or(Refused::Parse)?);
+                    self.at = end;
                 }
             }
         }
@@ -332,7 +344,10 @@ fn number_is_exact(token: &str, float: bool) -> bool {
             token.parse::<u64>().is_ok()
         };
     }
-    let Ok(value) = token.parse::<f64>() else {
+    // Asked of serde_json itself, since it is what stores the number later.
+    // Without its feature `float_roundtrip` it reads some decimals as the
+    // neighbouring value, and this check would then refuse them.
+    let Ok(value) = serde_json::from_str::<f64>(token) else {
         return false;
     };
     value.is_finite() && same_decimal(token, &format!("{value}"))
@@ -368,6 +383,20 @@ mod tests {
     }
 
     #[test]
+    fn decimals_are_read_as_the_standard_library_reads_them() {
+        // These three came back as a neighbouring value before the feature
+        // `float_roundtrip` of serde_json was on.
+        for token in ["80499574e-270", "7871e-283", "14403e-130"] {
+            let read: f64 = serde_json::from_str(token).unwrap();
+            assert_eq!(read.to_bits(), token.parse::<f64>().unwrap().to_bits());
+            assert!(
+                check(format!("[{token}]").as_bytes(), 1 << 20).is_ok(),
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
     fn numbers_with_the_same_value_are_accepted() {
         for body in [
             r#"{"a":10.50,"b":1.0E3,"c":-0.0}"#,
@@ -381,6 +410,26 @@ mod tests {
     fn strings_that_look_like_numbers_or_keys_are_accepted() {
         let body = r#"{"a":"10.50","b":"{\"x\":1,\"x\":2}","c":"1e400"}"#;
         assert!(check(body.as_bytes(), 1 << 20).is_ok());
+    }
+
+    #[test]
+    fn strings_keep_every_character_and_end_where_they_end() {
+        assert!(check(r#"{"é":"日本語 \" \\ 😀","e\u0301":1}"#.as_bytes(), 1 << 20).is_ok());
+        assert_eq!(reason(r#"{"é":1,"\u00e9":2}"#), Refused::DuplicateKey);
+        assert_eq!(reason(r#"{"a\\":1,"a\u005c":2}"#), Refused::DuplicateKey);
+        assert_eq!(reason("{\"a\":\"x\ny\"}"), Refused::Parse);
+        assert_eq!(reason(r#"{"a":"x"#), Refused::Parse);
+        assert_eq!(check(b"{\"a\":\"\xff\"}", 1 << 20), Err(Refused::Parse));
+    }
+
+    #[test]
+    fn a_long_string_is_read_once() {
+        // Each character once checked the rest of the body, which took
+        // seconds for a body of this size.
+        let body = format!("{{\"a\":\"{}\"}}", "x".repeat(1 << 20));
+        let start = std::time::Instant::now();
+        assert!(check(body.as_bytes(), 2 << 20).is_ok());
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
