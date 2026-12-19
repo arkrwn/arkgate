@@ -124,7 +124,7 @@ The engine builds the values a rule inspects from complete request parts.
 - A form body fills the argument collections and `REQUEST_BODY`
 - A JSON body fills arguments named by their path, such as `json.user.name`
 - An XML body fills the two XML collections under the [XML decision](adr/0011-crs-mixed-targets.md)
-- A multipart body fills arguments from its fields and the file collections from its uploads under the [multipart decision](adr/0012-bounded-multipart.md). File content is not inspected
+- A multipart body fills arguments from its fields and the file collections from its uploads under the [multipart decision](adr/0012-bounded-multipart.md). A part is an upload when it has a file name that is not empty. With `filename=""` it is a field, and its content is inspected as one. File content is not inspected
 - Any other body is exposed as `REQUEST_BODY` only
 - Malformed JSON, and XML or multipart outside the parser limits, mark
   the request as incompletely inspected
