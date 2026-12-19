@@ -36,6 +36,28 @@ pub const COOKIE: &str = "__Host-arkgate";
 
 /// Password checks at one time. Each one takes 64 MiB and a fifth of a second.
 const MAX_SIGN_INS: usize = 4;
+/// Analytics questions that run or wait at the same time. They read one
+/// after another, and each waiting one holds a thread.
+const MAX_SEARCHES: usize = 8;
+
+/// A place among a bounded number, given back when it goes out of scope.
+struct Held<'a>(&'a AtomicUsize);
+
+impl<'a> Held<'a> {
+    fn take(count: &'a AtomicUsize, most: usize) -> Option<Self> {
+        if count.fetch_add(1, Ordering::Relaxed) >= most {
+            count.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(Self(count))
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// The parts of an HTTP request that the API looks at.
 #[derive(Clone, Debug, Default)]
@@ -289,6 +311,7 @@ pub struct Api {
     file_history_days: u16,
     sign_ins: AtomicUsize,
     oidc_sign_ins: AtomicUsize,
+    searches: AtomicUsize,
 }
 
 /// The signed-in person behind a request.
@@ -383,6 +406,7 @@ impl Api {
             )?),
             sign_ins: AtomicUsize::new(0),
             oidc_sign_ins: AtomicUsize::new(0),
+            searches: AtomicUsize::new(0),
         })
     }
 
@@ -587,6 +611,10 @@ impl Api {
                 let query: Query = body(request)?;
                 let plan = self.history.plan(&query, now());
                 let plan = plan.map_err(|mistake| Reply::error(422, &mistake))?;
+                // Without a bound, somebody who may only read could pile up
+                // questions until no thread is left for anybody else.
+                let _held = Held::take(&self.searches, MAX_SEARCHES)
+                    .ok_or_else(|| Reply::error(503, "Busy. Try again in a moment."))?;
                 let answer = match self.ask_clickhouse(&plan) {
                     Some(answer) => answer,
                     None => {
@@ -2046,6 +2074,81 @@ mod tests {
         assert_eq!(act(3, "approve").status, 404);
         assert_eq!(admin.propose(&ada, 1, &moved).status, 409);
         assert_eq!(admin.published().sequence, 2);
+    }
+
+    #[test]
+    fn analytics_questions_have_a_bound() {
+        let admin = admin();
+        let ada = admin.sign_in("ada");
+        let ask = || admin.send(&ada, "POST", "analytics", json!({"last": 60}));
+        assert_eq!(ask().status, 200);
+        admin.api.searches.store(MAX_SEARCHES, Ordering::Relaxed);
+        let busy = ask();
+        assert_eq!(busy.status, 503, "{}", busy.body);
+        // A refused question gives its place back, and so does an answered one.
+        assert_eq!(admin.api.searches.load(Ordering::Relaxed), MAX_SEARCHES);
+        admin
+            .api
+            .searches
+            .store(MAX_SEARCHES - 1, Ordering::Relaxed);
+        assert_eq!(ask().status, 200);
+        assert_eq!(admin.api.searches.load(Ordering::Relaxed), MAX_SEARCHES - 1);
+    }
+
+    /// Whoever may propose cannot fill the disk with proposals that they
+    /// withdraw again: only the newest of their own are kept. What another
+    /// person proposed, and what an approver rejected, stays.
+    #[test]
+    fn old_withdrawn_proposals_of_an_author_are_removed() {
+        let admin = admin();
+        let (ada, ben) = (admin.sign_in("ada"), admin.sign_in("ben"));
+        let text = |n: u32| FIRST.replace("path-prefix=\"/\"", &format!("path-prefix=\"/p{n}\""));
+        // Number 1 is rejected, number 2 is withdrawn by another author.
+        assert_eq!(admin.propose(&ada, 1, &text(1)).status, 201);
+        assert_eq!(
+            admin
+                .send(&ben, "POST", "proposals/1/reject", json!({}))
+                .status,
+            200
+        );
+        let set = admin.api.accounts.set("dan", &[Role::Editor], PASSWORD);
+        set.unwrap();
+        let dan = admin.sign_in("dan");
+        assert_eq!(admin.propose(&dan, 1, &text(2)).status, 201);
+        assert_eq!(
+            admin
+                .send(&dan, "POST", "proposals/2/withdraw", json!({}))
+                .status,
+            200
+        );
+        // A file that is gone already does not stop a later decision.
+        for round in 3..=9 {
+            assert_eq!(admin.propose(&ada, 1, &text(round)).status, 201);
+            if round == 4 {
+                fs::remove_file(admin.dir.path().join("admin/proposals/00000003.json")).unwrap();
+            }
+            let path = format!("proposals/{round}/withdraw");
+            assert_eq!(
+                admin.send(&ada, "POST", &path, json!({})).status,
+                200,
+                "{round}"
+            );
+        }
+        let get = |id: u32| {
+            admin
+                .send(&ada, "GET", &format!("proposals/{id}"), json!({}))
+                .status
+        };
+        assert_eq!([get(1), get(2)], [200, 200]);
+        assert_eq!([get(3), get(4), get(5)], [404, 404, 404]);
+        assert_eq!([get(6), get(9)], [200, 200]);
+        let files = fs::read_dir(admin.dir.path().join("admin/proposals")).unwrap();
+        assert_eq!(files.count(), 6);
+        // The numbers go on, and the audit log has every one.
+        let reply = admin.propose(&ada, 1, &FIRST.replace("fail-closed", "fail-open"));
+        assert_eq!(reply.body["proposal"]["id"], 10, "{}", reply.body);
+        let audit = fs::read_to_string(admin.dir.path().join("admin/audit.jsonl")).unwrap();
+        assert_eq!(audit.matches("\"withdraw\"").count(), 8, "{audit}");
     }
 
     #[test]

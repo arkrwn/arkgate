@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- `hsts=#true` on the `tls` setting of the admin role sends `Strict-Transport-Security` for a year
 - Experimental: the policy accepts `cache-response` on a route and checks it. The proxy does not cache yet, see [ADR 0045](docs/adr/0045-response-cache.md)
 - Experimental: the admin role can also write its request history to a ClickHouse table of the operator, and Analytics then asks ClickHouse first and falls back to the files. Off by default, see [ClickHouse](docs/admin.md#clickhouse)
 - The Helm chart has `admin.upstreamNetworks`, the networks in which an approved change may place an upstream
@@ -47,6 +48,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- At most 8 Analytics questions run or wait at the same time. One more gets a `503`. Before, somebody who may only read could pile them up until no thread was left
+- Only the newest 50 withdrawn proposals of an author are kept. Before, whoever may propose could fill the disk with proposals that they withdrew again. The audit log keeps the record of every one
+- A full table of OpenID Connect sign-ins that are under way drops the one that ends soonest and holds 4096 in place of 256. Before, a few addresses could keep everybody else from starting one
+- The web UI closes its dialogs when the session ends, so that a secret or a password prompt does not stay on the screen
 - A `Host` with a dot at its end, as in `example.com.`, is the same host to a route and a rule. Before, it missed a route for that host. A `Host` with a port that is empty or not a number is refused with `400`
 - A request header that spells a header which the route sets or removes with `request-header` in underscores, such as `X_User_Role`, is removed as well
 - A request header that spells an identity header with underscores, such as `X_Forwarded_For`, is removed. Servers that hand headers to an application as CGI variables read it as the real name
