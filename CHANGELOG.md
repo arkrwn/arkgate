@@ -48,6 +48,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Security
 
 - A `Host` with a dot at its end, as in `example.com.`, is the same host to a route and a rule. Before, it missed a route for that host. A `Host` with a port that is empty or not a number is refused with `400`
+- A request header that spells a header which the route sets or removes with `request-header` in underscores, such as `X_User_Role`, is removed as well
 - A request header that spells an identity header with underscores, such as `X_Forwarded_For`, is removed. Servers that hand headers to an application as CGI variables read it as the real name
 - A number from an upstream with an exponent at the edge of 64 bits is refused by the response transformation without an overflow
 - The proxy says at start when a listener in `gateway` mode serves a policy with rules, rate limits, body checks or CRS, which that mode does not apply

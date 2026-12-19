@@ -95,7 +95,7 @@ pub fn resolve(
 
 /// Whether two header names are one name to a server that reads an
 /// underscore as a dash and ignores case.
-fn same_name(a: &str, b: &str) -> bool {
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
     let plain = |byte: u8| match byte {
         b'_' => b'-',
         other => other.to_ascii_lowercase(),

@@ -72,7 +72,7 @@ route "auth-login" {
 ```
 
 - `match` takes `host`, `method`, `path`, and `path-prefix`. For several methods, use a block: `match path="/x" { methods "GET" "POST" }`.
-- A host is compared in lower case, without its port and without a dot at its end. A rule that tests the host sees it that way, so write `example.com` and not `example.com.`. A `Host` with a port that is empty or not a number is refused with `400`.
+- A host is compared in lower case, without its port and without a dot at its end. A rule condition on the host sees it that way too, so a value with a dot at its end matches nothing. A rule that tests the host sees it that way, so write `example.com` and not `example.com.`. A `Host` with a port that is empty or not a number is refused with `400`.
 - `path` and `path-prefix` name a place and are matched as a lenient upstream reads it: without path parameters (`/a;x` is `/a`), without regard to upper and lower case of ASCII letters, and for `path` without regard to a slash at the end. `path-prefix="/a/"` also takes `/a`. The same holds for `exact` and `prefix` on the path in a rule. See [ADR 0046](adr/0046-places-are-matched-leniently.md).
 - A request with a segment such as `..;x` is refused with `400`.
 - `on-engine-error` is `"fail-open"` or `"fail-closed"`.
@@ -141,7 +141,7 @@ rewrite {
 ```
 
 - Experimental and off by default. The WAF, JWT check and route selection see the request as the client sent it. The rewrite runs only when the request continues to an upstream, and the audit record keeps the original request.
-- `request-header` needs exactly one of `set` or `remove`. `set` replaces every value with one value, and `remove` deletes the header.
+- `request-header` needs exactly one of `set` or `remove`. `set` replaces every value with one value, and `remove` deletes the header. Both also delete the same name written with underscores, which some upstreams read as the same header.
 - `host` is the only way to change the Host header.
 - Refused names: hop-by-hop headers, `Content-Length`, `Host` in `request-header`, and pseudo headers. Names that Arkgate writes itself are also refused: `x-arkgate-client-ip`, `x-forwarded-for`, `forwarded`, `x-real-ip`, `true-client-ip`, `cf-connecting-ip`, `cf-connecting-ipv6`, `x-client-ip` and the source header of each configured ingress.
 - The rewrite runs after identity resolution, so those headers keep the value Arkgate decided on.
