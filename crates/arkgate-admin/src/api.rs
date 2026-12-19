@@ -2121,6 +2121,56 @@ mod tests {
         }
     }
 
+    /// A comment line must not hold a rule that only the parser sees: KDL
+    /// ends a line at more characters than a page shows as a line break.
+    #[test]
+    fn a_policy_cannot_hide_a_line_or_reorder_its_text() {
+        let admin = admin();
+        let ada = admin.sign_in("ada");
+        let ben = admin.sign_in("ben");
+        let rule = "rule \"open\" { when { path prefix=\"/\" }; action \"block\" status=403 reason=\"X\" }";
+        for sign in [
+            "\u{000b}", "\u{000c}", "\r", "\u{0085}", "\u{2028}", "\u{2029}", "\u{202e}",
+            "\u{2066}", "\u{200f}", "\u{061c}", "\u{feff}", "\u{0000}", "\u{001b}",
+        ] {
+            let text = format!("{FIRST}// keep the old limit{sign}{rule}\n");
+            let body = json!({"base": 1, "summary": "a comment", "text": text});
+            let reply = admin.send(&ada, "POST", "proposals", body.clone());
+            assert_eq!(reply.status, 422, "{sign:?} {}", reply.body);
+            assert!(
+                reply
+                    .body
+                    .to_string()
+                    .contains("is not allowed in a policy"),
+                "{}",
+                reply.body
+            );
+            let check = admin.send(&ada, "POST", "policy/check", json!({"text": body["text"]}));
+            assert!(
+                check
+                    .body
+                    .to_string()
+                    .contains("is not allowed in a policy"),
+                "{sign:?}"
+            );
+        }
+        // Line breaks of both usual kinds and tabs stay fine.
+        let text = FIRST.replace('\n', "\r\n") + "// a\tcomment\r\n";
+        let body = json!({"base": 1, "summary": "line breaks", "text": text});
+        assert_eq!(admin.send(&ada, "POST", "proposals", body).status, 201);
+        for note in ["fine \u{202e}ton", "a\u{000b}b", "a\u{2028}b"] {
+            let reply = admin.send(&ben, "POST", "proposals/1/reject", json!({"note": note}));
+            assert_eq!(reply.status, 409, "{note:?}");
+        }
+        let reply = admin.send(
+            &ben,
+            "POST",
+            "proposals/1/reject",
+            json!({"note": "two\nlines"}),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+    }
+
     #[test]
     fn wrong_passwords_are_logged_without_the_input_and_slowed_down() {
         let admin = admin();
