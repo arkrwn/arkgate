@@ -45,7 +45,10 @@ that came through a stricter or a looser route than it needed.
    content of a path, and a rule must see that content.
 6. A request with a dot segment that carries a path parameter, such as
    `..;x` or `.;x`, is refused with `400`, also when the `;` came
-   percent-encoded.
+   percent-encoded. So is a request with a percent-encoded slash
+   inside a path parameter, such as `/a;%2F..`: an upstream that drops
+   parameters reads no border there. A `..` goes past a segment that has
+   parameters and no name, so `/a/;x/../b` is `/b`.
 7. The normalized path itself does not change. Logs, the other operators,
    CRS rules and the upstream get what they got before.
 8. Letters outside ASCII are compared as they are. The engine does not
@@ -67,8 +70,11 @@ that came through a stricter or a looser route than it needed.
   requests reach such a route, and they get that refusal instead of another
   route.
 - An upstream that reads a path in yet another way is not covered: a
-  second round of percent-decoding, a backslash as a separator, or Unicode
-  case. A rule with `regex` is the tool for these.
+  second round of percent-decoding, a backslash as a separator, Unicode
+  case, a script with a path behind it as in `/admin.php/x`, a format at
+  the end as in `/admin.json`, or dots and spaces at the end that some
+  servers drop. A rule with `regex` or a `path-prefix` is the tool for
+  these.
 
 ## Alternatives
 
