@@ -1,4 +1,6 @@
 //! Wire tests use only ephemeral loopback sockets and synthetic requests.
+mod ports;
+
 use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
@@ -7,7 +9,7 @@ use std::{
     process::{Child, Command},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -77,17 +79,7 @@ route "api" {
 /// talks to the proxy of another one. So the ports come from below that
 /// range, each one only once, starting at a place of this process.
 fn bind() -> TcpListener {
-    const FIRST: u16 = 20_000;
-    const COUNT: u16 = 12_000;
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let own = (std::process::id() % u32::from(COUNT / 100)) as u16 * 100;
-    loop {
-        let port = FIRST + (own + NEXT.fetch_add(1, Ordering::Relaxed)) % COUNT;
-        // Taken by another program: the next one.
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
-            return listener;
-        }
-    }
+    ports::bind()
 }
 fn eventually(mut ok: impl FnMut() -> bool) {
     let start = Instant::now();
@@ -1228,6 +1220,12 @@ fn json_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
                         "HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\n{}",
                         full("200 OK", "")
                     ),
+                    // More interim answers than any upstream has a use for.
+                    "/flood" => format!(
+                        "{}{}",
+                        "HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\n".repeat(40),
+                        full("200 OK", "")
+                    ),
                     "/gzip" => full("200 OK", "Content-Encoding: gzip\r\n"),
                     "/partial" => full("206 Partial Content", "Content-Range: bytes 0-17/18\r\n"),
                     "/error" => full("500 Internal Server Error", ""),
@@ -1301,6 +1299,14 @@ route "app" {
     );
     assert!(lower.contains("last-modified"), "{plain}");
     // An interim answer does not decide for the answer that follows it.
+    // Interim answers without end do not hold a request: it is refused,
+    // and nothing of the answer behind them gets out.
+    let flood = ask("GET", "/flood");
+    assert!(flood.starts_with("HTTP/1.1 502"), "{flood}");
+    assert!(
+        !flood.contains("secret") && !flood.contains("\"a\""),
+        "{flood}"
+    );
     let hints = ask("GET", "/hints");
     assert!(
         hints.contains(r#"{"a":1}"#) && !hints.contains("secret"),

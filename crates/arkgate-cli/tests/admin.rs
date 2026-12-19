@@ -1,4 +1,6 @@
 //! The admin role as a process, over TLS, with two proxies behind it.
+mod ports;
+
 use openssl::{
     ssl::{SslConnector, SslMethod, SslVerifyMode},
     x509::X509,
@@ -7,7 +9,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -47,7 +49,7 @@ fn eventually(mut ok: impl FnMut() -> bool) {
 }
 
 fn free() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = ports::bind();
     listener.local_addr().unwrap()
 }
 
@@ -57,7 +59,7 @@ fn upstream() -> SocketAddr {
 
 /// An upstream that says who it is in a header of its answer.
 fn upstream_named(name: &'static str) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = ports::bind();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -631,7 +633,7 @@ fn oidc_uses_a_browser_bound_code_and_a_separate_identity() {
     let dir = tmp.path();
     fs::create_dir(dir.join("files")).unwrap();
     fs::write(dir.join("files/policy.kdl"), POLICY).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = ports::bind();
     let issuer = format!("https://{}", listener.local_addr().unwrap());
     let addr = free();
     admin_file(dir, addr, "");
