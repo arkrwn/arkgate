@@ -185,6 +185,9 @@ struct Propose {
     base: u64,
     summary: String,
     text: String,
+    /// Left out, the upstreams of the active version stay.
+    #[serde(default)]
+    settings: Option<arkgate_state::Settings>,
 }
 
 #[derive(Deserialize)]
@@ -551,15 +554,10 @@ impl Api {
             )),
             ("POST", ["proposals"]) => {
                 caller.needs(Permission::Propose, "Only an editor can propose a change.")?;
-                let Propose {
-                    base,
-                    summary,
-                    text,
-                } = body(request)?;
-                let actor = caller.actor();
-                let proposal =
-                    self.policies
-                        .propose(actor, base, &summary, &text, &self.journal)?;
+                let change: Propose = body(request)?;
+                let (actor, policies) = (caller.actor(), &self.policies);
+                let Propose { base, summary, text, settings } = change;
+                let proposal = policies.propose(actor, base, &summary, &text, settings, &self.journal)?;
                 Ok(Reply::new(201, json!({ "proposal": proposal })))
             }
             ("GET", ["proposals", number]) => {

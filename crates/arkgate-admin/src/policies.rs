@@ -4,7 +4,7 @@ use crate::{Result, config::Config, journal::Journal, now};
 use arkgate_config::{ConfigError, Format, Policy, formats};
 use arkgate_engine::CompiledPolicy;
 use arkgate_policy::{PolicyError, compile, hash::policy_hash, selftest};
-use arkgate_state::{Publisher, file};
+use arkgate_state::{Publisher, Settings, content_hash, file};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs,
@@ -45,6 +45,10 @@ pub struct Proposal {
     pub decided: Option<u64>,
     #[serde(default)]
     pub note: String,
+    /// The upstreams of the proxies that become active with the policy.
+    /// Missing when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Settings>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
 }
@@ -62,6 +66,9 @@ pub struct Version {
     pub published: u64,
     #[serde(default)]
     pub proposal: Option<u64>,
+    /// The upstreams of the proxies that were published with the policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Settings>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
 }
@@ -116,6 +123,8 @@ struct Inner {
 
 pub struct Policies {
     files: PathBuf,
+    /// Where an upstream in a proposal may point.
+    networks: Vec<ipnet::IpNet>,
     proposals: PathBuf,
     versions: PathBuf,
     /// Number of the last version that reached the store.
@@ -223,6 +232,7 @@ impl Policies {
         versions.iter_mut().for_each(|v| v.text.clear());
         let policies = Self {
             files: config.files.clone(),
+            networks: config.upstream_networks.clone(),
             proposals: dir("proposals"),
             versions: dir("versions"),
             published: dir("published"),
@@ -278,14 +288,48 @@ impl Policies {
                 approver: None,
                 published: now(),
                 proposal: None,
+                settings: None,
                 text,
             },
         )
     }
 
+    /// Refuses upstreams that no proxy could use or that point outside the
+    /// networks of this admin role. Each proxy checks its own networks too.
+    fn allowed(&self, settings: Option<&Settings>) -> Outcome<()> {
+        let Some(settings) = settings else {
+            return Ok(());
+        };
+        let problem = |message: String| {
+            Refusal::Invalid(vec![Problem {
+                location: "settings.upstreams".into(),
+                message,
+                line: None,
+                column: None,
+            }])
+        };
+        if let Some(reason) = settings.refuse() {
+            return Err(problem(reason.into()));
+        }
+        if self.networks.is_empty() {
+            let text = "this admin role allows no network for upstreams, see upstream-network";
+            return Err(problem(text.into()));
+        }
+        for upstream in &settings.upstreams {
+            let ip = upstream.address.ip();
+            if !self.networks.iter().any(|network| network.contains(&ip)) {
+                let name = &upstream.name;
+                return Err(problem(format!("the upstream {name} is outside the allowed networks")));
+            }
+        }
+        Ok(())
+    }
+
     fn publish(&self, inner: &mut Inner, checked: &Checked, mut version: Version) -> Result<()> {
         write(&self.versions, version.sequence, &version)?;
-        let result = inner.publisher.publish(version.sequence, &checked.compiled);
+        let settings = version.settings.as_ref();
+        let publisher = &inner.publisher;
+        let result = publisher.publish_with(version.sequence, &checked.compiled, settings);
         if let Err(error) = result {
             fs::remove_file(numbered(&self.versions, version.sequence))?;
             return Err(error);
@@ -398,6 +442,7 @@ impl Policies {
         base: u64,
         summary: &str,
         text: &str,
+        settings: Option<Settings>,
         journal: &Journal,
     ) -> Outcome<Proposal> {
         if !one_line(summary, MAX_SUMMARY) {
@@ -413,7 +458,15 @@ impl Policies {
                 "Another version became active in the meantime. Load it and make the change again.",
             ));
         }
-        let unchanged = active.hash == checked.hash;
+        // Without settings in the request, those of the active version stay.
+        // An empty list takes them away.
+        let settings = match settings {
+            Some(settings) => Some(settings).filter(|s| !s.upstreams.is_empty()),
+            None => active.settings.clone(),
+        };
+        self.allowed(settings.as_ref())?;
+        let hash = content_hash(&checked.compiled, settings.as_ref())?;
+        let unchanged = active.hash == hash;
         if unchanged && self.text_of(base)? == text {
             return Err(Refusal::Conflict("This is the active policy already."));
         }
@@ -429,11 +482,12 @@ impl Policies {
             created: now(),
             summary: summary.trim().into(),
             base,
-            hash: checked.hash,
+            hash,
             state: State::Pending,
             decided_by: None,
             decided: None,
             note: String::new(),
+            settings,
             text: text.into(),
         };
         let (id, peer) = (proposal.id, Some(actor.peer));
@@ -468,26 +522,32 @@ impl Policies {
                 "The change was written for an older version. Its author has to propose it again.",
             ));
         }
-        if checked.hash != proposal.hash {
+        let hash = content_hash(&checked.compiled, proposal.settings.as_ref())?;
+        if hash != proposal.hash {
             return Err(Refusal::Conflict(
                 "A file that the policy refers to has changed. Its author has to propose it again.",
             ));
         }
+        // The networks of the file may have changed since the proposal.
+        self.allowed(proposal.settings.as_ref())?;
         note_fits(note)?;
         let sequence = active + 1;
-        let detail = format!("version {sequence}");
+        let before = inner.versions.last().and_then(|v| v.settings.as_ref());
+        let moved = moved(before, proposal.settings.as_ref());
+        let detail = format!("version {sequence}{moved}");
         journal.write(actor.name, Some(actor.peer), "approve", id, &detail)?;
         let published = self.publish(
             &mut inner,
             &checked,
             Version {
                 sequence,
-                hash: checked.hash.clone(),
+                hash,
                 summary: proposal.summary.clone(),
                 author: proposal.author.clone(),
                 approver: Some(actor.name.into()),
                 published: now(),
                 proposal: Some(id),
+                settings: proposal.settings.clone(),
                 text: proposal.text.clone(),
             },
         );
@@ -563,6 +623,38 @@ fn note_fits(note: &str) -> Outcome<()> {
         return Err(Refusal::Conflict("A note has at most 1000 characters."));
     }
     Ok(())
+}
+
+/// What an approval changes in the upstreams, for the audit log.
+fn moved(before: Option<&Settings>, after: Option<&Settings>) -> String {
+    fn list(settings: Option<&Settings>) -> &[arkgate_state::Upstream] {
+        settings.map_or(&[], |s| &s.upstreams)
+    }
+    let (before, after) = (list(before), list(after));
+    let kind = |honeypot| if honeypot { " (honeypot)" } else { "" };
+    let mut changes = Vec::new();
+    for new in after {
+        let old = before.iter().find(|u| u.name == new.name && u.honeypot == new.honeypot);
+        let (name, kind) = (&new.name, kind(new.honeypot));
+        match old {
+            Some(old) if old.address == new.address => {}
+            Some(old) => changes.push(format!("{name}{kind} {} to {}", old.address, new.address)),
+            None => changes.push(format!("{name}{kind} new at {}", new.address)),
+        }
+    }
+    for old in before {
+        if !after.iter().any(|u| u.name == old.name && u.honeypot == old.honeypot) {
+            changes.push(format!("{}{} removed from {}", old.name, kind(old.honeypot), old.address));
+        }
+    }
+    if changes.is_empty() {
+        return String::new();
+    }
+    // The log line stays short. The version holds the whole list.
+    let more = changes.len().saturating_sub(8);
+    changes.truncate(8);
+    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+    format!(", upstreams: {}{more}", changes.join(", "))
 }
 
 fn diagnostics(error: PolicyError) -> Refusal {
