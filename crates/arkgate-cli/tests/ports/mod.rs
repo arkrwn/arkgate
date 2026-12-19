@@ -6,17 +6,42 @@
 //! ephemeral ranges of Linux (32768 and up) and macOS (49152 and up), and
 //! every candidate is bound before it is returned.
 
+use std::fs::File;
 use std::net::TcpListener;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 const FIRST: u16 = 20_000;
 const COUNT: u16 = 12_000;
 
 /// One loopback port that no client connection can take in between.
+/// One 200 port block per process, held by a lock file until it exits.
+fn block() -> u16 {
+    static BLOCK: OnceLock<(u16, File)> = OnceLock::new();
+    BLOCK
+        .get_or_init(|| {
+            let dir = std::env::temp_dir();
+            for number in 0..60u16 {
+                let path = dir.join(format!("arkgate-test-ports-{number}.lock"));
+                let Ok(file) = File::create(path) else {
+                    continue;
+                };
+                if file.try_lock().is_ok() {
+                    return (number, file);
+                }
+            }
+            // Every block is taken: share block zero and accept the risk.
+            (
+                0,
+                File::create(dir.join("arkgate-test-ports-0.lock")).unwrap(),
+            )
+        })
+        .0
+}
+
 pub fn bind() -> TcpListener {
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    // A wide shift per process, so two test processes rarely meet.
-    let own = (std::process::id() as u16 % 60) * 200;
+    let own = block() * 200;
     loop {
         let port = FIRST + (own + NEXT.fetch_add(1, Ordering::Relaxed)) % COUNT;
         if port == 8443 || port == 9443 {
