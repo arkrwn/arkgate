@@ -50,6 +50,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- A `request-header` edit of a name that Arkgate writes itself, or of `Content-Length` and the other refused names, is now also refused when the name is written with underscores, as in `x_arkgate_client_ip`
 - A path that upstreams read in more than one way is refused with `400`: with a backslash, also as `%5C`, with a dot segment written as `%2E`, and with `..` together with `%2F`, or with an empty segment or a segment of path parameters alone before it. Before, the proxy took one reading, and a route or rule for a place could miss a request that an upstream with the other reading serves there. See [ADR 0047](docs/adr/0047-ambiguous-dot-segments-are-refused.md)
 - At most 8 Analytics questions run or wait at the same time. One more gets a `503`. Before, somebody who may only read could pile them up until no thread was left
 - Only the newest 50 withdrawn proposals of an author are kept. Before, whoever may propose could fill the disk with proposals that they withdrew again. The audit log keeps the record of every one
@@ -83,7 +84,6 @@ The third release candidate. It is for tests, not for production.
 
 ### Fixed
 
-- A `request-header` edit of a name that Arkgate writes itself, or of `Content-Length` and the other refused names, is now also refused when the name is written with underscores, as in `x_arkgate_client_ip`
 - A KDL policy with many paths such as `/group/app/-/jobs`, which GitLab uses, was refused as a document with too many hidden blocks. `/-` in strings and comment lines no longer counts
 - An inspection that waited for a worker until its `max-inspect-time` was over could still start when the proxy was very busy. It is now dropped and counts as a timeout
 - A proxy that refuses a changed policy file says so in its log, and it also names each new version that becomes active. Only the metric `arkgate_reload_total` showed it before
