@@ -162,11 +162,19 @@ impl Mock {
                         "ok",
                         "Vary: Accept-Encoding\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Old\r\n",
                     )
-                } else if raw.starts_with("POST /json") || raw.starts_with("POST /small") {
+                } else if raw.starts_with("POST /json")
+                    || raw.starts_with("POST /small")
+                    || raw.starts_with("GET /json")
+                    || raw.starts_with("GET /small")
+                    || raw.starts_with("GET /interim")
+                {
                     (r#"{"a":1,"secret":2}"#, "")
                 } else {
                     ("ok", "")
                 };
+                if raw.starts_with("GET /interim ") {
+                    let _ = write!(socket, "HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n");
+                }
                 seen.lock().unwrap().push(raw);
                 let _ = write!(
                     socket,
@@ -1444,5 +1452,84 @@ upstream name="app" address="{}"
         log.contains("\"transform\":\"applied\"")
             && log.contains("\"transform\":\"refused:too-large\"")
             && log.contains("\"transform\":\"refused:parse\"")
+    });
+}
+
+#[test]
+fn a_transform_on_the_fetch_path_answers_502_or_transforms() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let app = Mock::start();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        r#"schema-version 1
+route "small" {
+    match path-prefix="/small"
+    upstream "app"
+    on-engine-error "fail-closed"
+    transform-response {
+        max-bytes 4
+        json { remove "/secret" }
+    }
+}
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    transform-response {
+        max-bytes 1024
+        json { remove "/secret" }
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            r#"policy "policy.kdl"
+state "state"
+metrics "{metrics}"
+listener bind="{gateway}" mode="gateway"
+upstream name="app" address="{}"
+"#,
+            app.addr
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    let get = |path: &str| {
+        send(
+            gateway,
+            &format!("GET {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
+        )
+    };
+
+    let ok = get("/json");
+    assert!(ok.contains(r#"{"a":1}"#), "{ok}");
+    assert!(!ok.contains("secret"), "{ok}");
+    let lower = ok.to_ascii_lowercase();
+    assert!(lower.contains("content-length: 7"), "{ok}");
+    assert!(!lower.contains("transfer-encoding"), "{ok}");
+
+    // A 103 before the answer must not decide anything.
+    let interim = get("/interim");
+    assert!(interim.contains(r#"{"a":1}"#), "{interim}");
+
+    let refused = get("/small");
+    assert!(refused.starts_with("HTTP/1.1 502"), "{refused}");
+    assert!(
+        refused.contains(r#"{"error":"response transformation refused"}"#),
+        "{refused}"
+    );
+    assert!(!refused.contains("secret"), "{refused}");
+
+    eventually(|| {
+        let log = fs::read_to_string(root.join("out")).unwrap_or_default();
+        log.contains("\"transform\":\"applied\"")
+            && log.contains("\"transform\":\"refused:too-large\"")
     });
 }
