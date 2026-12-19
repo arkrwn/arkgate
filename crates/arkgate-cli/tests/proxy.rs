@@ -1555,3 +1555,60 @@ upstream name="app" address="{}"
             && log.contains("\"transform\":\"refused:too-large\"")
     });
 }
+
+#[test]
+fn a_route_without_transform_is_unchanged() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let (app, _seen) = json_upstream();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        "schema-version 1\nroute \"app\" {\n    match path-prefix=\"/\"\n    upstream \"app\"\n    on-engine-error \"fail-closed\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"gateway\"\nupstream name=\"app\" address=\"{app}\"\n"
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    let ask = |method: &str, path: &str| {
+        let mut socket = TcpStream::connect(gateway).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(
+            socket,
+            "{method} {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        let _ = socket.read_to_end(&mut response);
+        response
+    };
+    let body = r#"{"a":1,"secret":2}"#;
+    let get = String::from_utf8(ask("GET", "/plain")).unwrap();
+    assert!(get.ends_with(body), "{get}");
+    let lower = get.to_ascii_lowercase();
+    for field in ["etag", "digest", "last-modified"] {
+        assert!(lower.contains(field), "{get}");
+    }
+    assert!(
+        lower.contains(&format!("content-length: {}", body.len())),
+        "{get}"
+    );
+    let head = String::from_utf8(ask("HEAD", "/plain")).unwrap();
+    assert!(head.contains(" 200 "), "{head}");
+    assert!(!head.contains(body), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains(&format!("content-length: {}", body.len())),
+        "{head}"
+    );
+    let empty = String::from_utf8(ask("GET", "/empty")).unwrap();
+    assert!(empty.contains(" 204 "), "{empty}");
+    assert!(empty.to_ascii_lowercase().contains("etag"), "{empty}");
+}
