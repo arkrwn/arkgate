@@ -47,6 +47,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- A route or rule for a place also takes the spellings of it that common upstreams accept: with a slash at the end, with path parameters and in another case of ASCII letters. Before, `/admin/`, `/admin;x` and `/Admin` missed a route or rule for `/admin`. A request with a segment such as `..;x` is refused with `400` ([ADR 0046](docs/adr/0046-places-are-matched-leniently.md))
 - A policy with a character that hides a line break or reorders text is refused, also in a comment, and so is such a note on a proposal. Before, a proposal could show a rule to its approver as a part of a comment line. Found in a review of the code, not reported from use
 
 ### Changed

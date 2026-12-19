@@ -9,8 +9,9 @@ use crate::error::EngineError;
 /// repeated slashes. The result always starts with `/`.
 ///
 /// A slash produced by decoding `%2F` is treated as a separator, because a
-/// backend that decodes the path would see it that way. A trailing slash is
-/// kept, so `/a/` and `/a` stay distinct.
+/// backend that decodes the path would see it that way. A trailing slash
+/// and path parameters are kept in the result. A dot segment with a path
+/// parameter, such as `..;x`, is rejected.
 pub fn path(raw: &str) -> Result<String, EngineError> {
     if !raw.starts_with('/') {
         return Err(EngineError::Rejected("path does not start with a slash"));
@@ -25,6 +26,12 @@ pub fn path(raw: &str) -> Result<String, EngineError> {
             ".." => {
                 segments.pop();
                 trailing_slash = true;
+            }
+            // An upstream that drops path parameters first reads `..;x`
+            // as `..` and leaves the place that the proxy saw. No client
+            // has a use for such a segment.
+            other if matches!(other.split(';').next(), Some("." | "..")) => {
+                return Err(EngineError::Rejected("dot segment with a path parameter"));
             }
             other => {
                 segments.push(other);
@@ -146,6 +153,26 @@ mod tests {
         assert_eq!(path("/a%2520b").as_deref(), Ok("/a%20b"));
         assert_eq!(path("/%252e%252e/etc").as_deref(), Ok("/%2e%2e/etc"));
         assert_eq!(path("/100%25").as_deref(), Ok("/100%"));
+    }
+
+    /// An upstream that drops path parameters before it resolves dot
+    /// segments would leave the place that the proxy matched.
+    #[test]
+    fn a_dot_segment_with_a_path_parameter_is_rejected() {
+        for raw in [
+            "/public/..;/admin",
+            "/public/..;x=1/admin",
+            "/public/.;/admin",
+            "/public/..%3B/admin",
+            "/..;",
+            "/a/%2e%2e;x/b",
+        ] {
+            assert!(rejected(path(raw)), "{raw}");
+        }
+        // Path parameters elsewhere, and dots in a name, stay.
+        assert_eq!(path("/a;x/b;y=1").unwrap(), "/a;x/b;y=1");
+        assert_eq!(path("/a/...;x/b").unwrap(), "/a/...;x/b");
+        assert_eq!(path("/a/.b;x").unwrap(), "/a/.b;x");
     }
 
     #[test]
