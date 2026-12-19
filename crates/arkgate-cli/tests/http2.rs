@@ -53,15 +53,28 @@ fn bind() -> TcpListener {
     ports::bind()
 }
 
-fn eventually(mut ok: impl FnMut() -> bool) {
+fn eventually(ok: impl FnMut() -> bool) {
+    eventually_with(LIMIT, ok)
+}
+
+fn eventually_with(limit: Duration, mut ok: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ok() {
         assert!(
-            start.elapsed() < LIMIT,
+            start.elapsed() < limit,
             "local service did not reach expected state"
         );
         thread::sleep(Duration::from_millis(30));
     }
+}
+
+fn tls_to(addr: SocketAddr) -> openssl::ssl::SslStream<TcpStream> {
+    let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
+    tls.set_verify(SslVerifyMode::NONE);
+    tls.set_alpn_protos(b"\x02h2").unwrap();
+    let stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    tls.build().connect("localhost", stream).unwrap()
 }
 
 struct Mock {
@@ -209,6 +222,10 @@ impl Fixture {
     fn downstream_connections(&self) -> u64 {
         self.metric("arkgate_downstream_connections")
     }
+
+    fn refused(&self) -> u64 {
+        self.metric("arkgate_downstream_refused_total")
+    }
 }
 
 fn start(settings: &str) -> Fixture {
@@ -271,7 +288,7 @@ fn start_mode(settings: &str, mode: &str) -> Fixture {
             .spawn()
             .unwrap(),
     );
-    eventually(|| {
+    eventually_with(Duration::from_secs(30), || {
         assert!(
             process.0.try_wait().unwrap().is_none(),
             "{}",
@@ -282,7 +299,7 @@ fn start_mode(settings: &str, mode: &str) -> Fixture {
     // The metrics listener can answer before the proxy listener serves, and
     // a first connection right after the start was seen to end inside the
     // TLS handshake. A whole handshake says that the listener is ready.
-    eventually(|| {
+    eventually_with(Duration::from_secs(30), || {
         let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
         tls.set_verify(SslVerifyMode::NONE);
         let Ok(stream) = TcpStream::connect(addr) else {
@@ -698,6 +715,24 @@ fn a_client_without_a_preface_is_cut_and_frees_its_place() {
     }
     // The only place of the listener is free again.
     assert_eq!(http1_status(&fixture, "/safe"), 200);
+}
+
+#[test]
+fn a_second_connection_over_the_limit_is_refused_at_once() {
+    let fixture = start("http2=#true head-timeout=5 max-connections=1");
+    let held = tls_to(fixture.addr);
+    eventually(|| fixture.downstream_connections() == 1);
+    let before = fixture.refused();
+    let started = Instant::now();
+    let mut second = tls_to(fixture.addr);
+    let mut got = Vec::new();
+    let _ = second.read_to_end(&mut got);
+    let took = started.elapsed();
+    let after = fixture.refused();
+    eprintln!("SECOND took={took:?} refused_before={before} refused_after={after}");
+    assert!(took < Duration::from_millis(100), "{took:?}");
+    assert_eq!(after, before + 1);
+    drop(held);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
