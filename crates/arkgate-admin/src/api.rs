@@ -530,9 +530,17 @@ impl Api {
             ("GET", ["policy"]) => {
                 let version = self.policies.active()?;
                 let model = self.policies.check(&version.text).map(|c| c.policy).ok();
+                // Says whether a proposal can carry upstreams, to everybody
+                // who can read the policy.
+                let networks: Vec<String> = self
+                    .policies
+                    .networks()
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect();
                 Ok(Reply::new(
                     200,
-                    json!({ "version": version, "model": model }),
+                    json!({ "version": version, "model": model, "upstream_networks": networks }),
                 ))
             }
             ("POST", ["policy", "check"]) => {
@@ -1687,6 +1695,8 @@ mod tests {
         );
         assert_eq!(reply.status, 422);
         assert_eq!(reply.body["problems"][0]["location"], "settings.upstreams");
+        let shown = closed.send(&ada, "GET", "policy", json!({})).body;
+        assert_eq!(shown["upstream_networks"], json!([]));
 
         let networks = "upstream-network \"10.0.0.0/8\"\n";
         let admin = admin_with(networks);
