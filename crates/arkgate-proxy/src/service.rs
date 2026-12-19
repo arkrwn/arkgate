@@ -269,9 +269,38 @@ impl Proxy {
             && !no_body
             && crate::cache::storable(route, status, &head.headers, 0).is_err()
         {
-            (cache, plain) = (None, None);
-            if settings.is_none() && transform.is_none() {
-                return pass_on(s, header, Vec::new(), upstream).await;
+            // A client of HTTP/1.0 cannot read chunks, so an answer
+            // without a length is held for it as before.
+            let framed = declared.is_some() || s.req_header().version != http::Version::HTTP_10;
+            if settings.is_some() || transform.is_some() {
+                (cache, plain) = (None, None);
+            } else if framed {
+                // The answer keeps the length that the upstream gave it.
+                if declared.is_some() {
+                    header.remove_header("transfer-encoding");
+                } else {
+                    header.insert_header("transfer-encoding", "chunked")?;
+                }
+                for name in ["connection", "keep-alive"] {
+                    header.remove_header(name);
+                }
+                s.write_response_header(Box::new(header), false).await?;
+                while let Some(chunk) =
+                    tokio::time::timeout_at(until, upstream.read_response_body())
+                        .await
+                        .map_err(|_| late())??
+                {
+                    s.write_response_body(Some(chunk), false).await?;
+                }
+                s.write_response_body(None, true).await?;
+                if upstream.response_done() {
+                    self.connector
+                        .release_http_session(upstream, &peer, Some(UPSTREAM_IDLE))
+                        .await;
+                } else {
+                    upstream.shutdown().await;
+                }
+                return Ok(());
             }
         }
         let mut record = |reason: &'static str| {
@@ -609,7 +638,11 @@ impl ProxyHttp for Proxy {
                 .as_ref()
                 .filter(|_| mode != crate::ListenerMode::Waf)
             {
-                let whole = s.is_body_done() || s.is_body_empty();
+                // A body that was read for inspection goes to the upstream
+                // and is not in the key. Over HTTP/2 it needs no header
+                // that would say so.
+                let read = s.get_retry_buffer().is_some_and(|body| !body.is_empty());
+                let whole = !read && (s.is_body_done() || s.is_body_empty());
                 let req = s.req_header();
                 match crate::cache::bypass(req, &cache.vary, cors.is_some()) {
                     Some(cause) => a.cache = Some(format!("bypass:{cause}")),

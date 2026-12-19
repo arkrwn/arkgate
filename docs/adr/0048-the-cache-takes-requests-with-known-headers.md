@@ -29,14 +29,19 @@ This adds to ADR 0045 and takes nothing from it.
    has: `Host`, `Accept`, `Accept-Encoding`, `Accept-Language`,
    `User-Agent`, `Referer`, `Cache-Control`, `Pragma`, `Connection`,
    `Content-Length`, `DNT`, `Priority`, `Upgrade-Insecure-Requests`, `Via`,
-   `Traceparent`, `Tracestate`, names that start with `Sec-`, and the four
-   that the proxy writes itself from the address of the client. `Origin`
+   `Traceparent`, `Tracestate`, `TE`, `Keep-Alive`, `Proxy-Connection`,
+   the `Sec-Fetch-` headers, `Sec-CH-UA`, `Sec-CH-UA-Mobile`,
+   `Sec-CH-UA-Platform`, `Sec-GPC`, `Sec-Purpose`, and the four that the
+   proxy writes itself from the address of the client. `Origin`
    is in the list on a route with a `cors` block. Any other header is a
    bypass with the cause `header`.
-2. A `GET` with a body, by a `Content-Length` other than `0` or by
-   `Transfer-Encoding`, is a bypass with the cause `body`.
-3. An answer is stored only when it has `Content-Length` or is chunked, so
-   that its end is known. An answer with `Content-Range`, with `private`,
+2. A `GET` with a body is a bypass with the cause `body`: by a
+   `Content-Length` other than `0`, by `Transfer-Encoding`, or by a body
+   that was read, which over HTTP/2 needs neither header.
+3. An answer is stored only when its end is known: one `Content-Length`
+   that is a number, or chunks as the last transfer encoding. A directive
+   of `Cache-Control` that is not written as the standard says, such as
+   `no-cache; no-store`, keeps an answer out. An answer with `Content-Range`, with `private`,
    `no-store` or `no-cache` in `Surrogate-Control` or `CDN-Cache-Control`,
    or with a quote in `Cache-Control` is not stored.
 4. An answer that its head keeps out of the cache is not held in memory
@@ -49,6 +54,9 @@ This adds to ADR 0045 and takes nothing from it.
   upstream.
 - Behind an ingress that adds headers to every request, such as
   `X-Forwarded-Proto`, the cache does nothing until those are in `vary`.
+- An upstream that refuses a request by a header of the fixed list, such
+  as `Sec-Fetch-Site`, does not see a hit. A route with such an upstream
+  lists that header in `vary`.
 - Still a matter of the upstream: an answer that depends on the address of
   the client or on a header of the fixed list without saying so in `Vary`.
   `vary "x-arkgate-client-ip"` makes the address part of the key.

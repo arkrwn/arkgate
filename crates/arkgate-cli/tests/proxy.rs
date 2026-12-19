@@ -1520,6 +1520,22 @@ route "app" {
             );
         }
     }
+    // An answer that is not kept goes on with the length that the
+    // upstream gave it, also to a client that cannot read chunks.
+    for target in ["/never", "/missing", "/session"] {
+        let lower = get(target, "").to_ascii_lowercase();
+        assert!(lower.contains("\r\ncontent-length: "), "{lower}");
+        assert!(!lower.contains("transfer-encoding"), "{lower}");
+    }
+    let mut socket = TcpStream::connect(gateway).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(socket, "GET /never HTTP/1.0\r\nHost: example.com\r\n\r\n").unwrap();
+    let mut old = String::new();
+    let _ = socket.read_to_string(&mut old);
+    assert!(
+        old.contains("\"n\":") && !old.to_ascii_lowercase().contains("chunked"),
+        "{old}"
+    );
     // A cookie that an upstream sets never reaches a second client.
     assert!(get("/session", "").contains("sid=secret"));
 

@@ -67,7 +67,7 @@ pub fn bypass(req: &RequestHeader, vary: &[String], cors: bool) -> Option<&'stat
     for name in req.headers.keys() {
         let name = name.as_str();
         let plain = PLAIN.contains(&name)
-            || name.starts_with("sec-")
+            || FETCH.contains(&name)
             || (name == "origin" && cors)
             || vary.iter().any(|v| v == name);
         if !plain {
@@ -77,10 +77,28 @@ pub fn bypass(req: &RequestHeader, vary: &[String], cors: bool) -> Option<&'stat
     None
 }
 
+/// What a browser says about a fetch. Other names that start with `sec-`
+/// are not known and keep a request out.
+const FETCH: [&str; 9] = [
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "sec-fetch-dest",
+    "sec-fetch-mode",
+    "sec-fetch-site",
+    "sec-fetch-user",
+    "sec-gpc",
+    "sec-purpose",
+];
+
 /// Request headers that do not keep a request out of the cache, though
-/// they are not in the key. The last four are written by the proxy itself,
-/// from the address of the client.
-const PLAIN: [&str; 20] = [
+/// they are not in the key. Those of one connection never reach the
+/// upstream. The last four are written by the proxy itself, from the
+/// address of the client.
+const PLAIN: [&str; 23] = [
+    "te",
+    "keep-alive",
+    "proxy-connection",
     "host",
     "accept",
     "accept-encoding",
@@ -154,7 +172,19 @@ pub fn storable(
     }
     // Without a length and without chunks, the end of the connection is
     // the end of the body, and an answer that was cut off looks whole.
-    if !headers.contains_key("content-length") && !headers.contains_key("transfer-encoding") {
+    // Only these two say where it ends: chunks as the last encoding, or
+    // one length that is a number.
+    let chunked = listed(headers, "transfer-encoding").ok_or("framing")?;
+    let mut lengths = headers.get_all("content-length").iter();
+    let sure = match (chunked.last(), lengths.next(), lengths.next()) {
+        (Some(last), None, _) => last == "chunked",
+        (None, Some(length), None) => {
+            let length = length.to_str().ok();
+            length.is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+        }
+        _ => false,
+    };
+    if !sure {
         return Err("framing");
     }
     // An answer of another kind under the same address is the mark of
@@ -239,6 +269,11 @@ pub fn storable(
                 .and_then(|v| v.parse::<u64>().ok())
                 .ok_or("cache-control")
         };
+        // `no-cache; no-store` is one directive with a name that nobody
+        // knows. What is not written as the standard says is not read.
+        if name.contains([';', ' ', '\t']) {
+            return Err("cache-control");
+        }
         match name {
             "private" | "no-store" | "no-cache" => return Err("cache-control"),
             // Said twice with two values, the shorter one counts.
@@ -499,6 +534,7 @@ mod tests {
             "x-http-method-override",
             "cf-access-jwt-assertion",
             "origin",
+            "sec-token",
             "x-anything",
         ] {
             let req = request("GET", "/a", &[(name, "1")]);
@@ -509,6 +545,7 @@ mod tests {
             ("accept-language", "de"),
             ("user-agent", "x"),
             ("sec-fetch-mode", "cors"),
+            ("te", "trailers"),
             ("x-arkgate-client-ip", "192.0.2.1"),
             ("content-length", "0"),
             ("x-tenant", "a"),
@@ -530,10 +567,24 @@ mod tests {
         assert_eq!(storable(&route(), 200, &bare(&[JSON]), 0), Err("framing"));
         let chunked = bare(&[JSON, ("transfer-encoding", "chunked")]);
         assert!(storable(&route(), 200, &chunked, 0).is_ok());
+        for other in ["identity", "gzip", "chunked, gzip"] {
+            let head = bare(&[JSON, ("transfer-encoding", other)]);
+            assert_eq!(storable(&route(), 200, &head, 0), Err("framing"), "{other}");
+        }
+        for lengths in [
+            &[("content-length", "+2")][..],
+            &[("content-length", "2"); 2],
+        ] {
+            let head = bare(&[&[JSON], lengths].concat());
+            assert_eq!(storable(&route(), 200, &head, 0), Err("framing"));
+        }
         for (name, value, cause) in [
             ("content-range", "bytes 0-1/2", "status"),
             ("surrogate-control", "no-store", "cache-control"),
             ("cdn-cache-control", "private", "cache-control"),
+            ("cache-control", "no-cache; no-store", "cache-control"),
+            ("cache-control", "private; max-age=0", "cache-control"),
+            ("cache-control", "no-store max-age=0", "cache-control"),
             (
                 "cache-control",
                 "ext=\"a, s-maxage=3600\", max-age=0",
