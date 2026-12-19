@@ -53,6 +53,10 @@ pub struct Config {
     /// the internet are receivers.
     #[serde(default)]
     pub webhook_private: bool,
+    /// The networks that an upstream in a proposal may be in. Without one,
+    /// no proposal can carry upstreams. Each proxy has its own list too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_networks: Vec<ipnet::IpNet>,
     /// Extra certificate authorities for the receivers of webhooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_ca: Option<PathBuf>,
@@ -105,6 +109,7 @@ fn kdl_config(text: &str) -> Result<Config> {
     let mut names = Vec::new();
     let mut proxies = Vec::new();
     let mut maps = Vec::new();
+    let mut networks = Vec::new();
     for node in kdl::KdlDocument::parse_v2(text)?.nodes() {
         if node.ty().is_some() || node.children().is_some() {
             return Err("unexpected node type or children".into());
@@ -133,6 +138,8 @@ fn kdl_config(text: &str) -> Result<Config> {
                 let value = fields.remove("").ok_or("expected a positional value")?;
                 if name == "name" {
                     names.push(value);
+                } else if name == "upstream-network" {
+                    networks.push(value);
                 } else if object.insert(name.into(), value).is_some() {
                     return Err("repeated setting".into());
                 }
@@ -145,6 +152,10 @@ fn kdl_config(text: &str) -> Result<Config> {
         let oidc = oidc.ok_or("oidc-group needs the oidc setting")?;
         oidc.insert("groups".into(), Value::Array(maps));
     }
+    if networks.len() > 64 {
+        return Err("at most 64 upstream networks".into());
+    }
+    object.insert("upstream-networks".into(), Value::Array(networks));
     object.insert("names".into(), Value::Array(names));
     object.insert("proxies".into(), Value::Array(proxies));
     Ok(serde_json::from_value(Value::Object(object))?)

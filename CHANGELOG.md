@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- A proposal can carry upstreams of the proxies, inside the networks that `upstream-network` in the file of the admin role allows. They are published with the policy as one version
 - A proxy uses the upstreams of a snapshot inside the networks that `upstream_network` in its process file allows, and refuses such a snapshot without that setting, see [ADR 0037](docs/adr/0037-proxy-settings-in-the-snapshot.md)
 - The signed snapshot can carry upstreams of the proxies beside the policy, see [ADR 0037](docs/adr/0037-proxy-settings-in-the-snapshot.md). Nothing publishes them yet
 - `oidc-group` in the file of the admin role maps a value of the claim of a sign-in provider to a group. A mapping to `admin` is refused
