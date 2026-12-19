@@ -409,7 +409,7 @@ A receiver with a private address is refused unless the process file has
 ## Groups
 
 An account has the permissions of its roles. An admin can add to that with
-groups of their own making, over the API for now:
+groups of their own making, on the Settings page or over the API:
 
 | Call | Meaning |
 | --- | --- |
@@ -423,7 +423,13 @@ The rules are those of accounts: each change takes the password of the
 admin, is in the audit log with the old and the new permissions, and nobody
 changes a group that they are in themselves. No group holds the permission
 over accounts. That stays with the role `admin`. There are at most 64
-groups. See [ADR 0042](adr/0042-groups-and-permissions.md).
+groups.
+
+The web UI shows what the permissions of an account allow. An account with
+`notify` and without the role `admin` sees Settings with the webhooks and
+the alerts only, and one with `settings` sees the settings of the process.
+
+See [ADR 0042](adr/0042-groups-and-permissions.md).
 
 ## Settings of the process
 

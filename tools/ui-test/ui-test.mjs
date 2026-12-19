@@ -729,6 +729,44 @@ async function main() {
       await page.js(`document.getElementById("role-editor").click(); document.getElementById("role-approver").click()`);
       await confirm({});
       await page.waitFor("the new role", `${line}?.children[1].innerText === "approver"`);
+
+      // A group of the operator's own making, given to the account and taken away again.
+      const group = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "oncall")`;
+      await page.click("New group", "main button");
+      await page.js(`document.getElementById("permission-notify").click()`);
+      await confirm({ "#group-name": "oncall" });
+      await page.waitFor("the new group", `${group}?.children[1].innerText === "notify" && ${group}.children[2].innerText === "0 accounts"`);
+      assert((await page.js(`[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "admin")?.children[3].innerText`)) === "Built in", "the built-in groups are not shown");
+      await page.js(`${line}.querySelectorAll("button")[0].click()`);
+      await page.js(`document.getElementById("group-oncall").click()`);
+      await confirm({});
+      await page.waitFor("the account in the group", `${line}?.children[2].innerText === "oncall" && ${group}.children[2].innerText === "1 account"`);
+      assert(await page.js(`${group}.querySelectorAll("button")[1].disabled`), "a group in use can be removed");
+
+      // The member sees the part of the settings that the group gives, and no more.
+      const titles = `[...document.querySelectorAll("main h2")].map((one) => one.innerText)`;
+      await page.click("Sign out", "button");
+      await signIn(page, "newcomer", first);
+      await page.click("Settings", "nav a");
+      await page.waitFor("the webhooks of a member", `${titles}.includes("Webhooks")`);
+      const seen = await page.js(titles);
+      assert(!seen.includes("Accounts") && !seen.includes("Groups") && !seen.includes("Process"), `a member of the group sees ${seen}`);
+      await page.click("Sign out", "button");
+      await signIn(page, "root", passwords.root);
+      await page.click("Settings", "nav a");
+      await page.waitFor("the accounts again", `${line}?.children[2].innerText === "oncall"`);
+      await page.js(`${group}.querySelectorAll("button")[0].click()`);
+      await page.js(`document.getElementById("permission-settings").click()`);
+      await confirm({});
+      await page.waitFor("the new permissions", `${group}?.children[1].innerText === "notify, settings"`);
+      await page.js(`${line}.querySelectorAll("button")[0].click()`);
+      await page.js(`document.getElementById("group-oncall").click()`);
+      await confirm({});
+      await page.waitFor("the account out of the group", `${group}?.children[2].innerText === "0 accounts"`);
+      await page.js(`${group}.querySelectorAll("button")[1].click()`);
+      await confirm({});
+      await page.waitFor("the group to go", `!${group}`);
+
       await page.js(`${line}.querySelectorAll("button")[2].click()`);
       await confirm({});
       await page.waitFor("the account to go", `!${line}`);

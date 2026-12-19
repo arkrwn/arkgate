@@ -36,7 +36,8 @@ let session = null;
 let leave = null;
 let visit = 0;
 
-export const can = (role) => session?.roles.includes(role) ?? false;
+// What the account may do, from its roles and its groups.
+export const may = (permission) => session?.permissions?.includes(permission) ?? false;
 export const me = () => session?.name;
 export const account = () => session;
 export const DRAFT_KEY = "arkgate:draft";
@@ -212,11 +213,11 @@ const PAGES = [
   ["reference", "API", "Protect"],
   ["tokens", "Access tokens", "Protect"],
   ["audit", "Audit log", "Protect"],
-  ["settings", "Settings", "Manage", "admin"],
+  ["settings", "Settings", "Manage", ["accounts", "notify", "settings"]],
   // Opens from the name at the top.
   ["profile", "Profile", null],
 ];
-const open = (page) => !page[3] || can(page[3]);
+const open = (page) => !page[3] || page[3].some(may);
 
 export function waiting(count) {
   const badge = document.getElementById("waiting");
@@ -250,7 +251,7 @@ function shell() {
   const link = ([path, label]) =>
     el("a", { href: `#/${path}`, "data-page": path, title: label, onclick: () => drawer(false) }, icon(path), el("span", {}, label), path === "changes" && el("span", { id: "waiting", class: "count", hidden: true }));
   const groups = [...new Set(PAGES.map((page) => page[2]).filter(Boolean))].map((group) => [group, PAGES.filter((page) => page[2] === group && open(page))]).filter(([, pages]) => pages.length).map(([group, pages]) => el("div", { class: "group" }, el("p", {}, group), pages.map(link)));
-  const roles = session.roles.length ? session.roles.join(", ") : "viewer";
+  const roles = [...session.roles, ...(session.groups ?? [])].join(", ") || "viewer";
   const narrow = el("button", {
     type: "button", class: "quiet", "aria-label": "Narrow navigation", "aria-pressed": String(remembered()),
     onclick: () => {
