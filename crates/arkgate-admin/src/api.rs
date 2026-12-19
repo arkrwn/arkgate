@@ -805,25 +805,45 @@ impl Api {
     }
 
     /// Whether the caller knows their own password. Guessing it here is as
-    /// slow as at the sign-in.
+    /// slow as at the sign-in, and a right one clears the count as there.
     fn proves(&self, caller: &Caller, password: &str) -> std::result::Result<bool, Reply> {
-        let (name, peer) = (caller.name.as_str(), caller.peer);
-        let wait = self.attempts.wait(name, peer, now());
-        if wait > 0 {
-            let message = format!("Too many attempts. Try again in {wait} seconds.");
-            return Err(Reply::error(429, &message));
+        // An account of the sign-in provider has no password here. Asking
+        // must not count as a wrong password for its name.
+        if caller.credential.is_none() {
+            let message = "Only an account with a password of its own can do this.";
+            return Err(Reply::error(403, message));
         }
-        let busy = self.sign_ins.fetch_add(1, Ordering::Relaxed) >= MAX_SIGN_INS;
-        let checked = (!busy).then(|| self.accounts.verify(name, password));
-        self.sign_ins.fetch_sub(1, Ordering::Relaxed);
-        let Some(checked) = checked else {
+        let account = self.check(&caller.name, password, caller.peer)?;
+        Ok(account.is_some())
+    }
+
+    /// The account, if the password is right for the name.
+    ///
+    /// The attempt counts as a wrong password before the slow check
+    /// starts. Otherwise requests at the same moment would all see no
+    /// pause and each have a guess. A right password takes it back.
+    fn check(
+        &self,
+        name: &str,
+        password: &str,
+        peer: IpAddr,
+    ) -> std::result::Result<Option<crate::accounts::Account>, Reply> {
+        if self.sign_ins.fetch_add(1, Ordering::Relaxed) >= MAX_SIGN_INS {
+            self.sign_ins.fetch_sub(1, Ordering::Relaxed);
             return Err(Reply::error(503, "Busy. Try again in a moment."));
-        };
-        let right = checked.map_err(failed)?.is_some();
-        if !right {
-            self.attempts.failed(name, peer, now());
         }
-        Ok(right)
+        let reserved = self.attempts.attempt(name, peer, now());
+        let checked = reserved.map(|reserved| (reserved, self.accounts.verify(name, password)));
+        self.sign_ins.fetch_sub(1, Ordering::Relaxed);
+        let (reserved, account) = checked.map_err(|wait| {
+            let message = format!("Too many attempts. Try again in {wait} seconds.");
+            Reply::error(429, &message)
+        })?;
+        let account = account.map_err(failed)?;
+        if account.is_some() {
+            self.attempts.succeeded(name, peer, now(), &reserved);
+        }
+        Ok(account)
     }
 
     /// An admin creates, changes or removes an alert. The webhooks that ask
@@ -1243,25 +1263,7 @@ impl Api {
         if name.len() > 64 {
             return Err(Reply::error(401, "The name or the password is wrong."));
         }
-        let wait = self.attempts.wait(&name, peer, now());
-        if wait > 0 {
-            return Err(Reply::error(
-                429,
-                &format!("Too many attempts. Try again in {wait} seconds."),
-            ));
-        }
-        let busy = self.sign_ins.fetch_add(1, Ordering::Relaxed) >= MAX_SIGN_INS;
-        let account = if busy {
-            None
-        } else {
-            Some(self.accounts.verify(&name, &password))
-        };
-        self.sign_ins.fetch_sub(1, Ordering::Relaxed);
-        let Some(account) = account else {
-            return Err(Reply::error(503, "Busy. Try again in a moment."));
-        };
-        let Some(account) = account.map_err(failed)? else {
-            self.attempts.failed(&name, peer, now());
+        let Some(account) = self.check(&name, &password, peer)? else {
             // People type passwords into the name field. Only a name that
             // exists goes into the log.
             let known = self.accounts.find(&name).map_err(failed)?.is_some();
@@ -1272,7 +1274,6 @@ impl Api {
             logged.map_err(failed)?;
             return Err(Reply::error(401, "The name or the password is wrong."));
         };
-        self.attempts.succeeded(&name, peer, now());
         let logged = self.journal.write(&name, Some(peer), "sign-in", "", "");
         logged.map_err(failed)?;
         let started = self.sessions.start(&account, Some(peer), now());
@@ -2582,5 +2583,86 @@ mod tests {
         config.initial = Some(dir.path().join("policy.json"));
         let api = Api::open(&config, Fleet::new(&[])).unwrap();
         assert!(api.policies.active().unwrap().text.contains("route"));
+    }
+
+    /// Requests at the same moment do not share one turn. With one wrong
+    /// password left before the pause, only one of four is checked.
+    #[test]
+    fn sign_ins_at_the_same_moment_count_one_by_one() {
+        let admin = admin();
+        let wrong = || {
+            let body = json!({"name": "ada", "password": "wrong-password-1"});
+            admin.api.handle(&request("POST", "session", body)).status
+        };
+        for _ in 0..4 {
+            assert_eq!(wrong(), 401);
+        }
+        let start = std::sync::Barrier::new(4);
+        let replies: Vec<u16> = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        wrong()
+                    })
+                })
+                .collect();
+            all.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        let count = |status| replies.iter().filter(|s| **s == status).count();
+        assert_eq!((count(401), count(429)), (1, 3), "{replies:?}");
+    }
+
+    /// A typo in a password confirmation is forgotten after the right
+    /// password, as it is at the sign-in.
+    #[test]
+    fn a_right_confirmation_clears_the_wrong_ones() {
+        let admin = admin();
+        admin
+            .api
+            .accounts
+            .set("root", &[Role::Admin], PASSWORD)
+            .unwrap();
+        let root = admin.sign_in("root");
+        let set = |password: &str| {
+            let body = json!({"password": password, "days": 7});
+            admin
+                .send(&root, "POST", "settings/history-days", body)
+                .status
+        };
+        for _ in 0..3 {
+            for _ in 0..4 {
+                assert_eq!(set("wrong-password-1"), 403);
+            }
+            assert_eq!(set(PASSWORD), 200);
+        }
+    }
+
+    /// An account of the sign-in provider has no password to confirm. It
+    /// is refused, and that never counts as a wrong password.
+    #[test]
+    fn a_confirmation_without_a_password_of_its_own_is_not_an_attempt() {
+        let admin = admin();
+        let sessions = &admin.api.sessions;
+        let started = sessions
+            .create(
+                "oidc:test",
+                "",
+                Some(vec![Role::Admin]),
+                Vec::new(),
+                None,
+                now(),
+            )
+            .unwrap();
+        let mut req = request("GET", "session", json!({}));
+        req.cookie = format!("{COOKIE}={}", started.token);
+        let caller = admin.api.caller(&req, req.peer.unwrap()).unwrap();
+        for _ in 0..8 {
+            let status = match admin.api.proves(&caller, PASSWORD) {
+                Ok(right) => panic!("checked a password: {right}"),
+                Err(reply) => reply.status,
+            };
+            assert_eq!(status, 403);
+        }
     }
 }
