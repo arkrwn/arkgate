@@ -18,6 +18,13 @@ merges slashes and `/a/b` to one that follows RFC 3986 to the letter.
 and a place under `/a/` to one that reads it as a letter. A backslash is a
 border to some upstreams as well.
 
+A first version of this decision refused three forms next to the `..`
+itself. A search over three million paths against models of five kinds of
+upstream showed that this is not enough: in `/a//x/../..` the empty segment
+is far from the `..` whose meaning it changes, `/a/%2E/..` is `/` to an
+upstream that decodes first and `/a/` to one that resolves dots first, and
+`/\a` is `/a` to an upstream that reads a backslash as a slash.
+
 No client has a use for these forms.
 
 ## Decision
@@ -27,20 +34,23 @@ ADR 0046 stands.
 
 A request is refused with `400` when its path has
 
-1. `..` right after a segment that starts with `;`, written or
-   percent-encoded,
-2. `..` right after an empty segment, with nothing but `.` segments
-   between, or
-3. a `..` segment together with a percent-encoded slash, a percent-encoded
-   backslash or a backslash anywhere in the path. For this check a
-   backslash and an encoded slash count as borders of a segment.
+1. a backslash, written or percent-encoded,
+2. a segment that is `.` or `..` only after percent-decoding, such as
+   `%2E` or `.%2e`, or
+3. a `..` segment together with a percent-encoded slash anywhere, or with
+   an empty segment or a segment that starts with `;` anywhere before the
+   last `..`.
 
 ## Consequences
 
 - For these forms the proxy no longer picks a reading that some upstreams
-  do not share.
+  do not share. In the search named above, no path was left that the proxy
+  takes for another place than an upstream of the models that merge
+  slashes, drop path parameters, decode `%2F` or not, or follow RFC 3986
+  to the letter.
 - A client that sends such a path gets `400`. Paths with `..` between
-  plain segments, with `//`, or with `%2F` and no `..`, pass as before.
+  plain segments, with `//` and no `..` before it, or with `%2F` and no
+  `..`, pass as before. A path with a backslash no longer passes.
 - Not covered, and still a matter of the upstream: an upstream that
-  decodes a path twice, one that reads `%2E%2E` as a name, and one that
-  reads a backslash as a border in a path without `..`.
+  decodes a path twice, and one that treats names as equal that differ by
+  a dot or a space at the end or by Unicode case.

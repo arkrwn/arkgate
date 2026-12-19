@@ -12,10 +12,11 @@ use crate::error::EngineError;
 /// backend that decodes the path would see it that way. A trailing slash
 /// and path parameters are kept in the result.
 ///
-/// Rejected, because upstreams read them in more than one way: a dot
-/// segment with a path parameter such as `..;x`, `..` after an empty
-/// segment or after a segment of path parameters alone, and `..` in a path
-/// that has an encoded slash, an encoded backslash or a backslash.
+/// Rejected, because upstreams read them in more than one way: a
+/// backslash, written or encoded, a dot segment that is percent-encoded
+/// or has a path parameter such as `..;x`, and `..` in a path that also
+/// has an encoded slash, or before its last `..` an empty segment or a
+/// segment of path parameters alone.
 pub fn path(raw: &str) -> Result<String, EngineError> {
     if !raw.starts_with('/') {
         return Err(EngineError::Rejected("path does not start with a slash"));
@@ -32,42 +33,45 @@ pub fn path(raw: &str) -> Result<String, EngineError> {
     {
         return Err(EngineError::Rejected("encoded slash in a path parameter"));
     }
-    let decoded = percent_decode(raw.as_bytes(), false)?;
-    // A slash or a backslash that came encoded, or a backslash, is a
-    // border to some upstreams and a letter to others. Next to `..` the
-    // two readings end in different places.
+    // A backslash is a border to some upstreams and a letter to others.
     let lower = raw.to_ascii_lowercase();
-    if (lower.contains("%2f") || lower.contains("%5c") || decoded.contains('\\'))
-        && decoded.split(['/', '\\']).any(|segment| segment == "..")
-    {
-        return Err(EngineError::Rejected(
-            "dot segment in a path with an encoded slash or a backslash",
-        ));
+    if raw.contains('\\') || lower.contains("%5c") {
+        return Err(EngineError::Rejected("backslash in the path"));
+    }
+    // `%2E` is a dot to an upstream that decodes first and a name to one
+    // that resolves dots first: `/a/%2E/..` is `/` here and `/a/` there.
+    for segment in raw.split('/').filter(|segment| segment.contains('%')) {
+        let segment = percent_decode(segment.as_bytes(), false)?;
+        if matches!(segment.split(';').next(), Some("." | "..")) {
+            return Err(EngineError::Rejected("percent-encoded dot segment"));
+        }
+    }
+    let decoded = percent_decode(raw.as_bytes(), false)?;
+    // What `..` takes away depends on how an upstream reads the rest: with
+    // or without merged slashes, with or without path parameters, with
+    // `%2F` as a border or as a letter. The fate of one `..` can turn on a
+    // segment far from it, as in `/a//x/../..`. So a path with `..` has
+    // none of these before its last `..`. After it nothing is taken away.
+    let parts: Vec<&str> = decoded.split('/').skip(1).collect();
+    if let Some(last) = parts.iter().rposition(|segment| *segment == "..") {
+        let before = &parts[..last];
+        if lower.contains("%2f")
+            || before
+                .iter()
+                .any(|segment| segment.is_empty() || segment.starts_with(';'))
+        {
+            return Err(EngineError::Rejected(
+                "dot segment in a path that upstreams read in more than one way",
+            ));
+        }
     }
 
     let mut segments: Vec<&str> = Vec::new();
     let mut trailing_slash = false;
-    // The last segment was empty, with nothing but `.` since.
-    let mut empty = false;
-    for segment in decoded.split('/').skip(1) {
+    for segment in parts {
         match segment {
-            "" => {
-                empty = true;
-                trailing_slash = true;
-            }
-            "." => trailing_slash = true,
+            "" | "." => trailing_slash = true,
             ".." => {
-                // `/a//..` is `/` to an upstream that merges slashes and
-                // `/a/` to one that does not. `/a/;x/..` is `/` to one
-                // that drops path parameters and `/a/` to the others.
-                if empty {
-                    return Err(EngineError::Rejected("dot segment after an empty segment"));
-                }
-                if segments.last().is_some_and(|s| s.starts_with(';')) {
-                    return Err(EngineError::Rejected(
-                        "dot segment after a segment of path parameters",
-                    ));
-                }
                 segments.pop();
                 trailing_slash = true;
             }
@@ -80,7 +84,6 @@ pub fn path(raw: &str) -> Result<String, EngineError> {
             other => {
                 segments.push(other);
                 trailing_slash = false;
-                empty = false;
             }
         }
     }
@@ -182,8 +185,6 @@ mod tests {
             ("/a%20b", "/a b"),
             ("/%61dmin", "/admin"),
             ("/a%2Fb", "/a/b"),
-            ("/%2e%2e/%2e%2e/etc", "/etc"),
-            ("/a/%2E/b", "/a/b"),
             ("/caf%C3%A9", "/caf\u{e9}"),
             ("/a...b/...", "/a...b/..."),
         ];
@@ -256,6 +257,28 @@ mod tests {
             "/public%5C..%5Cadmin",
             "/public%5c../admin",
             "/a/..%5Cb",
+            // Far from the `..` that they change.
+            "/admin//x/../..",
+            "/admin//x/../../public",
+            "//a/../b",
+            "/admin//a;x/public/../%2e%2e/..",
+            // A dot that came encoded.
+            "/admin/%2E/..",
+            "/admin/%2e%2e/..",
+            "/admin/%2e%2e/../users",
+            "//admin/%2E/..",
+            "/a/%2E/b",
+            "/a/.%2e/b",
+            "/%2e%2e/%2e%2e/etc",
+            // A backslash, with or without dots.
+            "/\\admin",
+            "/%5Cadmin",
+            "/.\\admin",
+            "/;/\\admin",
+            "/admin\\",
+            "/admin%5C",
+            "/admin\\/x",
+            "/a%5Cb",
         ] {
             assert!(rejected(path(raw)), "{raw}");
         }
@@ -265,8 +288,11 @@ mod tests {
         assert_eq!(path("/../a").unwrap(), "/a");
         assert_eq!(path("/a/b;x/../c").unwrap(), "/a/c");
         assert_eq!(path("/a//b").unwrap(), "/a/b");
+        assert_eq!(path("/a/b/../").unwrap(), "/a/");
+        assert_eq!(path("/a/../;x/b").unwrap(), "/;x/b");
+        assert_eq!(path("/public/..//admin/x").unwrap(), "/admin/x");
+        assert_eq!(path("/a/b/../../c/d/..").unwrap(), "/c/");
         assert_eq!(path("/a%2Fb").unwrap(), "/a/b");
-        assert_eq!(path("/a%5Cb").unwrap(), "/a\\b");
         assert_eq!(path("/a/;x/b").unwrap(), "/a/;x/b");
         assert_eq!(path("/a/..b/c%2Fd").unwrap(), "/a/..b/c/d");
     }
@@ -282,7 +308,7 @@ mod tests {
 
     #[test]
     fn path_is_idempotent_without_percent() {
-        for raw in ["/", "/a/b/", "//a/./b/../c", "/a%2Fb/c", "/a%20b/"] {
+        for raw in ["/", "/a/b/", "/a/./b/../c", "/a%2Fb/c", "/a%20b/"] {
             let once = path(raw).unwrap();
             assert!(!once.contains('%'));
             assert_eq!(path(&once).as_deref(), Ok(once.as_str()), "{raw}");
@@ -291,7 +317,7 @@ mod tests {
 
     #[test]
     fn path_never_escapes_the_root() {
-        for raw in ["/../a", "/a/../../..", "/%2e%2e/%2e%2e"] {
+        for raw in ["/../a", "/a/../../..", "/a/b/../../../c/"] {
             let out = path(raw).unwrap();
             assert!(out.starts_with('/'), "{raw}");
             assert!(!out.split('/').any(|s| s == ".."), "{raw}");
