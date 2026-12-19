@@ -47,6 +47,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- A route or rule for a place also takes the spellings of it that common upstreams accept: with a slash at the end, with path parameters and in another case of ASCII letters. Before, `/admin/`, `/admin;x` and `/Admin` missed a route or rule for `/admin`. A request with a segment such as `..;x` is refused with `400` ([ADR 0046](docs/adr/0046-places-are-matched-leniently.md))
 - One address can no longer keep everybody else from signing in to the admin role. Wrong passwords are also counted per address, with an IPv6 /64 as one address, a full table drops its oldest entry in place of making newcomers wait, an account has at most 16 sessions, and a session of an account that is gone gives its place back
 - CRS rules see the content of a multipart part with an empty file name as a field. Before, `filename=""` alone made the part a file, whose content is not inspected, while many applications read such a part as a field
 - Changes of accounts and groups happen one at a time. Before, a change of the own password that ran while an admin took roles away or removed the account could write the old roles back
