@@ -344,6 +344,33 @@ fn http1_status(fixture: &Fixture, path: &str) -> u16 {
     response.split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
+/// A probe that returns false while the listener refuses or cannot answer.
+fn http1_serves(fixture: &Fixture, path: &str) -> bool {
+    let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
+    tls.set_verify(SslVerifyMode::NONE);
+    tls.set_alpn_protos(b"\x08http/1.1").unwrap();
+    let Ok(stream) = TcpStream::connect(fixture.addr) else {
+        return false;
+    };
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    let Ok(mut stream) = tls.build().connect("localhost", stream) else {
+        return false;
+    };
+    if write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let mut response = String::new();
+    if stream.read_to_string(&mut response).is_err() {
+        return false;
+    }
+    response.split_whitespace().nth(1) == Some("200")
+}
+
 fn get<'a>(authority: &'a str, path: &'a str) -> [(&'a str, &'a str); 4] {
     [
         (":method", "GET"),
@@ -691,7 +718,7 @@ fn a_client_without_a_preface_is_cut_and_frees_its_place() {
         // The readiness handshake and the connection of the previous round
         // must have freed the only place, or the listener refuses this one
         // at once and the test would measure that instead of the deadline.
-        eventually(|| fixture.downstream_connections() == 0);
+        eventually(|| http1_serves(&fixture, "/safe"));
         let before = fixture.head_timeouts();
         let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
         tls.set_verify(SslVerifyMode::NONE);
@@ -710,7 +737,7 @@ fn a_client_without_a_preface_is_cut_and_frees_its_place() {
         let took = started.elapsed();
         assert!(took >= Duration::from_millis(900), "{took:?}");
         assert!(took < Duration::from_secs(3), "{took:?}");
-        eventually(|| fixture.downstream_connections() == 0);
+        eventually(|| http1_serves(&fixture, "/safe"));
         eventually(|| fixture.head_timeouts() == before + 1);
     }
     // The only place of the listener is free again.
@@ -719,7 +746,7 @@ fn a_client_without_a_preface_is_cut_and_frees_its_place() {
 
 #[test]
 fn a_second_connection_over_the_limit_is_refused_at_once() {
-    let fixture = start("http2=#true head-timeout=5 max-connections=1");
+    let fixture = start("http2=#true head-timeout=60 max-connections=1");
     let held = tls_to(fixture.addr);
     eventually(|| fixture.downstream_connections() == 1);
     let before = fixture.refused();
