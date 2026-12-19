@@ -428,8 +428,8 @@ A receiver with a private address is refused unless the process file has
 A proposal can carry the addresses of upstreams beside the policy text, so
 that a new address needs no edit on a host, has a version and takes the
 approval of a second person. See
-[ADR 0037](adr/0037-proxy-settings-in-the-snapshot.md). Over the API for
-now:
+[ADR 0037](adr/0037-proxy-settings-in-the-snapshot.md). The body of
+`POST /api/v1/proposals`:
 
 ```json
 {"base": 4, "summary": "Move the app", "text": "...", "settings": {"upstreams": [{"name": "app", "address": "10.20.0.7:8080"}]}}
@@ -444,8 +444,13 @@ now:
 - A proposal without `settings` keeps the upstreams of the active version.
   One with an empty list takes them away, and the files of the proxies have
   their say again.
-- A version holds the policy and the upstreams. To go back to an older
-  version, propose its text and its `settings` together.
+- A version holds the policy and the upstreams. "Propose this version
+  again" on the page of an older version brings back both, and the editor
+  shows which addresses that changes. Over the API, propose its text and its
+  `settings` together.
+- The pages show the upstreams of a version, and a change shows each address
+  that it adds, moves or takes away, above the buttons of the approver. The
+  pages cannot write upstreams yet. That goes over the API.
 - An upstream with `"honeypot": true` is one that a `divert` action names.
 - The audit entry of the approval names each address that changed.
 - A proxy that does not allow the network keeps its last good snapshot,

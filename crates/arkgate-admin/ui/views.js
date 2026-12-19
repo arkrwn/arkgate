@@ -117,6 +117,7 @@ export async function policy(parts) {
     head(`Version ${active.sequence} is active`, [`"${active.summary}", by ${active.author}${active.approver ? `, approved by ${active.approver}` : ""}, `, when(active.published), "."], ...(edit ? [edit] : [])),
     ...(model ? [routes(model), rules(model, day)] : []),
     model ? null : problem(new Error("The active policy no longer compiles here. Check the files that it refers to.")),
+    upstreamList(active),
     panel("Policy text", {}, code(active.text)),
     panel("Versions", { note: "Open a version to see what it changed, or to propose it again." }, table(["Version", "Change", "Author", "Approved by", "Active since"], rows, "Versions")),
   ].filter(Boolean);
@@ -185,6 +186,41 @@ function routes(model) {
   );
 }
 
+/** The upstreams that a version sends to the proxies, as a panel. */
+function upstreamList(holder) {
+  const list = upstreamsOf(holder);
+  if (!list.length) return null;
+  const rows = list.map((one) => row(mono(upstreamName(one)), mono(one.address)));
+  return panel("Upstreams of the proxies", { note: "These addresses come with this version and go before the file of a proxy. A proxy uses them only inside the networks that its own file allows." }, table(["Upstream", "Address"], rows, "Upstreams of the proxies"));
+}
+
+/** The upstreams of the proxies that a version or a proposal carries. */
+const upstreamsOf = (holder) => holder?.settings?.upstreams ?? [];
+const sameUpstreams = (a, b) => JSON.stringify(upstreamsOf(a)) === JSON.stringify(upstreamsOf(b));
+const upstreamName = (one) => (one.honeypot ? `${one.name} (honeypot)` : one.name);
+
+/**
+ * What changes in the upstreams between two holders, as a panel. Nothing
+ * when neither has upstreams, so that an installation without them sees no
+ * difference.
+ */
+function upstreamChanges(title, before, after, warning) {
+  const [old, next] = [upstreamsOf(before), upstreamsOf(after)];
+  if (!old.length && !next.length) return null;
+  const key = (one) => `${one.honeypot ? "h" : "a"}:${one.name}`;
+  const was = new Map(old.map((one) => [key(one), one]));
+  const rows = [];
+  for (const one of next) {
+    const found = was.get(key(one));
+    was.delete(key(one));
+    if (!found) rows.push(row(mono(upstreamName(one)), "From the file of each proxy", mono(one.address)));
+    else if (found.address !== one.address) rows.push(row(mono(upstreamName(one)), mono(found.address), mono(one.address)));
+  }
+  for (const one of was.values()) rows.push(row(mono(upstreamName(one)), mono(one.address), "From the file of each proxy"));
+  if (!rows.length) return panel(title, {}, el("p", { class: "soft" }, `The ${plural(next.length, "upstream")} of the proxies stay as they are.`));
+  return panel(title, { note: warning }, table(["Upstream", "Was", "Becomes"], rows, title));
+}
+
 async function version(number) {
   const { version: shown } = await api("GET", `versions/${number}`);
   const [before, { version: active }] = await Promise.all([number > 1 ? api("GET", `versions/${number - 1}`) : null, api("GET", "policy")]);
@@ -203,6 +239,8 @@ async function version(number) {
             return;
           }
           draft = { author: me(), base: active.sequence, from: active.text, text: shown.text, summary: `Return to version ${shown.sequence}`, changed: true };
+          // A version is the policy and its upstreams. Going back brings both.
+          if (!sameUpstreams(shown, active)) draft.settings = { upstreams: upstreamsOf(shown) };
           saveDraft();
           go("policy/edit");
         },
@@ -213,6 +251,8 @@ async function version(number) {
     el("a", { href: "#/policy" }, "All versions"),
     head(`Version ${shown.sequence}: ${shown.summary}`, [`By ${shown.author}${shown.approver ? `, approved by ${shown.approver}` : ""}, `, when(shown.published), old ? "." : ". This version is active."], ...(again ? [again] : [])),
     before ? panel(`Changes since version ${number - 1}`, {}, difference(before.version.text, shown.text)) : null,
+    before ? upstreamChanges(`Upstreams since version ${number - 1}`, before.version, shown) : null,
+    upstreamList(shown),
     panel("Full text", {}, code(shown.text)),
   ].filter(Boolean);
 }
@@ -312,8 +352,9 @@ async function editor() {
       summary.focus();
       return;
     }
-    const { base, summary: title, text } = draft;
-    const { proposal } = await api("POST", "proposals", { base, summary: title.trim(), text });
+    const { base, summary: title, text, settings } = draft;
+    // Without settings the upstreams of the active version stay.
+    const { proposal } = await api("POST", "proposals", { base, summary: title.trim(), text, ...(settings ? { settings } : {}) });
     if (draft && (draft.text !== text || draft.summary !== title)) {
       result.replaceChildren(el("p", { class: "hint" }, "The change is waiting for approval. What you typed after that is still here as a draft."));
       return;
@@ -343,6 +384,7 @@ async function editor() {
     result,
     el("div", { class: "row" }, propose, check, discard),
     panel(`Compared with version ${draft.base}`, {}, changes),
+    draft.settings ? upstreamChanges("Upstreams of the proxies", active, draft, "This draft also brings back the upstreams of the version it came from. Discard the draft to leave them as they are.") : null,
   ].filter(Boolean);
 }
 
@@ -374,7 +416,8 @@ async function change(id) {
       ["Note", p.note],
     ]),
     panel("What changes", {}, difference(base.text, p.text)),
-  ];
+    upstreamChanges("Upstreams of the proxies", base, p, "Approving this change moves the traffic of the proxies to these addresses."),
+  ].filter(Boolean);
   if (p.state !== "pending") return parts;
   if (stale) parts.push(el("p", { class: "hint" }, `Version ${active.sequence} became active after this was written, so it cannot be approved. Its author has to propose it again.`));
   const done = (text) => {
