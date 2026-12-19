@@ -47,6 +47,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- CRS rules see the content of a multipart part with an empty file name as a field. Before, `filename=""` alone made the part a file, whose content is not inspected, while many applications read such a part as a field
 - A policy with a character that hides a line break or reorders text is refused, also in a comment, and so is such a note on a proposal. Before, a proposal could show a rule to its approver as a part of a comment line. Found in a review of the code, not reported from use
 
 ### Changed
