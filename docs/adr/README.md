@@ -48,6 +48,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0044](0044-settings-changed-at-run-time.md) | Settings of the admin role that change at run time | Accepted |
 | [0045](0045-response-cache.md) | Response cache | Accepted |
 | [0046](0046-places-are-matched-leniently.md) | A place is matched as a lenient upstream reads it | Accepted |
+| [0047](0047-ambiguous-dot-segments-are-refused.md) | A dot segment that upstreams read differently is refused | Accepted |
 
 ## Template
 
