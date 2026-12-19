@@ -279,6 +279,11 @@ fn published(
     if active.is_some_and(|s| s.sequence > release.sequence) {
         return Err("the published snapshot is older than the active one".into());
     }
+    // This release does not use settings yet. Taking the policy alone would
+    // run it against upstreams that the people who approved it did not mean.
+    if release.settings.is_some() {
+        return Err("the snapshot carries settings that this proxy cannot use".into());
+    }
     let inputs = Inputs::new(release.policy, check)?;
     // One number names one policy. A second policy with the same number means
     // that the admin role lost a version.
@@ -494,9 +499,30 @@ mod tests {
             assert!(restarted.recovered);
             assert_eq!(restarted.get().version, third);
         }
+        // Settings of the proxies are not used by this release. A policy
+        // that comes with them is not taken alone, and the next snapshot
+        // without them is taken again.
+        fs::remove_file(at("store").join(ACTIVE)).unwrap();
+        let upstream = arkgate_state::Upstream {
+            name: "app".into(),
+            address: "10.0.0.5:8080".parse().unwrap(),
+            honeypot: false,
+        };
+        let settings = arkgate_state::Settings {
+            upstreams: vec![upstream],
+        };
+        let with = publisher.publish_with(4, &compiled(FIRST), Some(&settings));
+        with.unwrap();
+        let refused = live.reload().unwrap_err().to_string();
+        assert!(refused.contains("settings"), "{refused}");
+        assert_eq!(live.get().version, third);
+        publisher.publish(5, &compiled(SECOND)).unwrap();
+        assert!(live.reload().unwrap());
+        let third = live.get().version.clone();
+        assert!(third.starts_with("5-"));
         // Another policy with the number of the active one.
         fs::remove_file(at("store").join(ACTIVE)).unwrap();
-        publisher.publish(3, &compiled(FIRST)).unwrap();
+        publisher.publish(5, &compiled(FIRST)).unwrap();
         assert!(live.reload().is_err());
         assert_eq!(live.get().version, third);
         // The store is gone and the proxy starts from its own cache.
