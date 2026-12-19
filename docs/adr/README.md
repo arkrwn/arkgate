@@ -41,6 +41,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0034](0034-experimental-http2-to-clients.md) | Experimental HTTP/2 to clients | Accepted |
 | [0039](0039-optional-clickhouse-analytics.md) | Optional ClickHouse storage for analytics | Accepted |
 | [0040](0040-route-rewrite.md) | Request header and path rewrite on a gateway route | Accepted |
+| [0042](0042-groups-and-permissions.md) | Groups of the operator's own making, from a fixed list of permissions | Accepted |
 
 ## Template
 
