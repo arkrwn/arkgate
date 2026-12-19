@@ -204,6 +204,9 @@ impl Proxy {
         if cache.is_some() {
             // Stored as it is and given to clients that asked for no encoding.
             request.insert_header("accept-encoding", "identity")?;
+            // An upstream that writes the ID of a request into its answer
+            // would have the ID of one client stored for all.
+            request.remove_header(crate::trace::HEADER);
         }
         upstream.write_request_header(Box::new(request)).await?;
         match body {
@@ -287,6 +290,7 @@ impl Proxy {
                 for name in ["connection", "keep-alive"] {
                     header.remove_header(name);
                 }
+                crate::trace::stamp(s, &mut header);
                 s.write_response_header(Box::new(header), false).await?;
                 // No limit on the whole: this answer is not held, and a
                 // route without a cache has none either. Each read has
@@ -328,6 +332,7 @@ impl Proxy {
             for name in ["transfer-encoding", "connection", "keep-alive"] {
                 header.remove_header(name);
             }
+            crate::trace::stamp(s, &mut header);
             s.write_response_header(Box::new(header), true).await?;
             return Ok(());
         }
@@ -394,7 +399,7 @@ impl Proxy {
             // transformation too.
             if block && record(REASON_CRS_RESPONSE_INCOMPLETE) {
                 upstream.shutdown().await;
-                return s.respond_error(STATUS_RESPONSE_REFUSED).await;
+                return crate::trace::error(s, STATUS_RESPONSE_REFUSED, bytes::Bytes::new()).await;
             }
             if transform.is_none() {
                 // Pass the held part and the rest without inspection.
@@ -415,7 +420,12 @@ impl Proxy {
                 Ok(Some(verdict)) => {
                     audit.matched.extend(verdict.matched);
                     if verdict.over_threshold && record(REASON_CRS_RESPONSE_SCORE) {
-                        return s.respond_error(STATUS_RESPONSE_REFUSED).await;
+                        return crate::trace::error(
+                            s,
+                            STATUS_RESPONSE_REFUSED,
+                            bytes::Bytes::new(),
+                        )
+                        .await;
                     }
                 }
                 Ok(None) => {}
@@ -423,7 +433,8 @@ impl Proxy {
                 Err(_) => {
                     audit.decision = "block";
                     audit.reasons.push("ENGINE_ERROR".into());
-                    return s.respond_error(STATUS_RESPONSE_REFUSED).await;
+                    return crate::trace::error(s, STATUS_RESPONSE_REFUSED, bytes::Bytes::new())
+                        .await;
                 }
             }
         }
@@ -477,6 +488,7 @@ impl Proxy {
                 audit.cache = Some("stored".into());
             }
         }
+        crate::trace::stamp(s, &mut header);
         s.write_response_header(Box::new(header), false).await?;
         s.write_response_body(Some(body), true).await
     }
@@ -497,6 +509,7 @@ impl Proxy {
         if let Some(c) = cors {
             crate::cors::decorate(c, &s.req_header().headers, &mut header)?;
         }
+        crate::trace::stamp(s, &mut header);
         s.write_response_header(Box::new(header), false).await?;
         s.write_response_body(Some(found.body.clone()), true).await
     }
@@ -513,6 +526,7 @@ async fn pass_on(
     for name in ["content-length", "connection", "keep-alive"] {
         header.remove_header(name);
     }
+    crate::trace::stamp(s, &mut header);
     s.write_response_header(Box::new(header), false).await?;
     s.write_response_body(Some(held.into()), false).await?;
     while let Some(chunk) = upstream.read_response_body().await? {
@@ -530,6 +544,7 @@ async fn refuse(s: &mut Session) -> Result<()> {
     let mut header = ResponseHeader::build(STATUS_RESPONSE_REFUSED, None)?;
     header.insert_header("content-type", "application/json")?;
     header.insert_header("content-length", REFUSED_BODY.len().to_string())?;
+    crate::trace::stamp(s, &mut header);
     s.write_response_header(Box::new(header), false).await?;
     s.write_response_body(Some(REFUSED_BODY.into()), true).await
 }
@@ -565,8 +580,9 @@ impl ProxyHttp for Proxy {
             s.set_keepalive(None);
             return Ok(true);
         }
+        let trace = crate::trace::begin(s);
         let Some(peer) = s.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()) else {
-            s.respond_error(400).await?;
+            crate::trace::error(s, 400, bytes::Bytes::new()).await?;
             return Ok(true);
         };
         let snapshot = self.live.get();
@@ -574,6 +590,7 @@ impl ProxyHttp for Proxy {
         let a = ctx
             .audit
             .insert(AuditRecord::start(mode, peer, snapshot.version.clone()));
+        a.trace = trace;
         a.describe(
             s.req_header(),
             self.config.log_details,
@@ -737,6 +754,7 @@ impl ProxyHttp for Proxy {
         response: &mut ResponseHeader,
         ctx: &mut Context,
     ) -> Result<()> {
+        crate::trace::stamp(s, response);
         // An interim answer such as 103 is not the answer. It must not
         // decide anything about the one that follows.
         if let Some(held) = ctx
@@ -923,9 +941,11 @@ impl ProxyHttp for Proxy {
                 a.reasons.push("PROXY_ERROR".into());
             }
         } else {
+            // The request failed before it got an ID.
             status = 400;
+            crate::trace::forget(s);
         }
-        let _ = s.respond_error(status).await;
+        let _ = crate::trace::error(s, status, bytes::Bytes::new()).await;
         FailToProxy {
             error_code: status,
             can_reuse_downstream: false,

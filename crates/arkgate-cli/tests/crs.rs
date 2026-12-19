@@ -406,9 +406,14 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
             .collect();
         names.sort();
         let expected: &[&str] = if path == "/held" {
-            &["host", "x-arkgate-client-ip", "x-rewritten"]
+            &[
+                "host",
+                "x-arkgate-client-ip",
+                "x-arkgate-trace",
+                "x-rewritten",
+            ]
         } else {
-            &["host", "x-arkgate-client-ip"]
+            &["host", "x-arkgate-client-ip", "x-arkgate-trace"]
         };
         assert_eq!(names, expected, "{path}");
     }
