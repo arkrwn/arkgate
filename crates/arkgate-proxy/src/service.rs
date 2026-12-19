@@ -211,7 +211,7 @@ impl Proxy {
         let head = s.req_header().method == http::Method::HEAD;
         let declared = header.headers.get("content-length").cloned();
         let status = header.status.as_u16();
-        let no_body = head || status == 101 || status == 204 || status == 304 || status < 200;
+        let no_body = head || status == 101 || status == 204 || status == 304;
         let mut record = |reason: &'static str| {
             let enforce = settings.is_some_and(|settings| settings.mode == Mode::Enforce);
             if enforce {
@@ -222,22 +222,18 @@ impl Proxy {
             }
             enforce
         };
-        if no_body {
-            if transform.is_some() {
+        // Nothing to transform. The response rules still see the status and
+        // the headers, on the path below, as they did before.
+        let transform = match transform {
+            Some(_) if no_body => {
                 audit.transform = Some("skipped".into());
+                None
             }
-            if settings.is_some() {
-                let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    engine.evaluate_response(status, &headers, None)
-                }));
-                if verdict.is_err() {
-                    audit.decision = "block";
-                    audit.reasons.push("ENGINE_ERROR".into());
-                    return refuse(s).await;
-                }
-            }
-            if head && let Some(length) = declared {
-                header.insert_header("content-length", length)?;
+            other => other,
+        };
+        if no_body && settings.is_none() {
+            for name in ["transfer-encoding", "connection", "keep-alive"] {
+                header.remove_header(name);
             }
             s.write_response_header(Box::new(header), true).await?;
             return Ok(());
@@ -285,9 +281,11 @@ impl Proxy {
         {
             crs_oversize = true;
             let block = matches!(settings.on_incomplete, BodyFailure::Block { .. });
-            if block && transform.is_none() && record(REASON_CRS_RESPONSE_INCOMPLETE) {
+            // A route that blocks what it cannot inspect blocks it with a
+            // transformation too.
+            if block && record(REASON_CRS_RESPONSE_INCOMPLETE) {
                 upstream.shutdown().await;
-                return refuse(s).await;
+                return s.respond_error(STATUS_RESPONSE_REFUSED).await;
             }
             if transform.is_none() {
                 // Pass the held part and the rest without inspection.
@@ -319,14 +317,15 @@ impl Proxy {
                 Ok(Some(verdict)) => {
                     audit.matched.extend(verdict.matched);
                     if verdict.over_threshold && record(REASON_CRS_RESPONSE_SCORE) {
-                        return refuse(s).await;
+                        return s.respond_error(STATUS_RESPONSE_REFUSED).await;
                     }
                 }
                 Ok(None) => {}
+                // A failing engine never releases a body it did not inspect.
                 Err(_) => {
                     audit.decision = "block";
                     audit.reasons.push("ENGINE_ERROR".into());
-                    return refuse(s).await;
+                    return s.respond_error(STATUS_RESPONSE_REFUSED).await;
                 }
             }
         }
@@ -353,7 +352,11 @@ impl Proxy {
         ] {
             header.remove_header(name);
         }
-        header.insert_header("content-length", held.len().to_string())?;
+        // A response to HEAD has no body and keeps the length it declares.
+        match declared.filter(|_| head) {
+            Some(length) => header.insert_header("content-length", length)?,
+            None => header.insert_header("content-length", held.len().to_string())?,
+        };
         s.write_response_header(Box::new(header), false).await?;
         s.write_response_body(Some(held.into()), true).await
     }
@@ -463,7 +466,15 @@ impl ProxyHttp for Proxy {
                 .as_ref()
                 .filter(|settings| settings.inspect_responses)
                 .cloned();
+            // With the whole request in hand the response is fetched here,
+            // so that a refused response gets a status of its own. A request
+            // body that is still arriving goes through the proxy flow, where
+            // a refused response can only be cut off. So does a request for
+            // another protocol on a route that only transforms: the fetch
+            // cannot carry what follows a 101.
+            let tunnel = settings.is_none() && s.is_upgrade_req();
             if (settings.is_some() || transform.is_some())
+                && !tunnel
                 && (s.is_body_done() || s.is_body_empty())
             {
                 self.fetch(

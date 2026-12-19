@@ -1313,10 +1313,16 @@ route "app" {
         "{error}"
     );
     assert!(!error.contains("secret"), "{error}");
+    // These requests are whole, so a refusal has a status and a body of its own.
     for path in ["/gzip", "/partial"] {
         let refused = ask("GET", path);
         assert!(
             !refused.contains("secret") && !refused.contains(r#"{"a""#),
+            "{refused}"
+        );
+        assert!(refused.starts_with("HTTP/1.1 502 "), "{refused}");
+        assert!(
+            refused.ends_with(r#"{"error":"response transformation refused"}"#),
             "{refused}"
         );
     }
@@ -1327,6 +1333,22 @@ route "app" {
     );
     let head = ask("HEAD", "/plain");
     assert!(head.contains(" 200 ") && !head.contains("secret"), "{head}");
+    assert!(
+        head.to_ascii_lowercase().contains("content-length: 18"),
+        "{head}"
+    );
+    // A request for another protocol is not fetched, so a 101 could be carried.
+    let mut socket = TcpStream::connect(gateway).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(socket, "GET /plain HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").unwrap();
+    let mut tunnel = [0; 512];
+    let count = socket.read(&mut tunnel).unwrap_or(0);
+    let tunnel = String::from_utf8_lossy(&tunnel[..count]).to_ascii_lowercase();
+    assert!(
+        tunnel.contains("transfer-encoding: chunked") && !tunnel.contains("secret"),
+        "{tunnel}"
+    );
+    drop(socket);
 
     for raw in seen.lock().unwrap().iter() {
         let raw = raw.to_ascii_lowercase();
@@ -1339,7 +1361,7 @@ route "app" {
     eventually(|| {
         let log = fs::read_to_string(root.join("out")).unwrap_or_default();
         let count = |what: &str| log.matches(what).count();
-        count("\"transform\":\"applied\"") == 3
+        count("\"transform\":\"applied\"") == 4
             && count("\"transform\":\"refused:encoding\"") == 1
             && count("\"transform\":\"refused:range\"") == 1
             && count("\"transform\":\"skipped\"") == 2

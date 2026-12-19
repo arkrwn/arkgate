@@ -434,7 +434,7 @@ async function main() {
     writeFileSync(join(dir, "files/policy.kdl"), POLICY);
     writeFileSync(
       join(dir, "admin.kdl"),
-      `state "admin"\nstore "store"\nfiles "files"\ninitial "files/policy.kdl"\nbind "127.0.0.1:${adminPort}"\nproxy name="proxy-a" metrics="127.0.0.1:${aMetrics}"\nproxy name="proxy-b" metrics="127.0.0.1:${bMetrics}"\n`,
+      `state "admin"\nstore "store"\nfiles "files"\ninitial "files/policy.kdl"\nbind "127.0.0.1:${adminPort}"\nproxy name="proxy-a" metrics="127.0.0.1:${aMetrics}"\nproxy name="proxy-b" metrics="127.0.0.1:${bMetrics}"\nupstream-network "127.0.0.0/8"\n`,
     );
     for (const [name, port, metrics] of [
       ["a", aPort, aMetrics],
@@ -442,7 +442,7 @@ async function main() {
     ]) {
       writeFileSync(
         join(dir, `proxy-${name}.kdl`),
-        `managed store="store" key="admin/signing.pub"\nstate "state-${name}"\nmetrics "127.0.0.1:${metrics}"\nlog_header "x-app-version"\nthreads 1\nlistener bind="127.0.0.1:${port}" mode="waf" fixed="app"\nupstream name="app" address="127.0.0.1:${app}"\n`,
+        `managed store="store" key="admin/signing.pub"\nstate "state-${name}"\nmetrics "127.0.0.1:${metrics}"\nlog_header "x-app-version"\nthreads 1\nlistener bind="127.0.0.1:${port}" mode="waf" fixed="app"\nupstream name="app" address="127.0.0.1:${app}"\nupstream_network "127.0.0.0/8"\n`,
       );
     }
 
@@ -705,6 +705,7 @@ async function main() {
       // The session of this browser goes on, and the new password signs in.
       await page.click("Sign out", "button");
       await signIn(page, "approver", next);
+      passwords.approver = next;
       await page.waitFor("the pages", `!!document.querySelector("nav a")`);
     });
 
@@ -839,6 +840,33 @@ async function main() {
       await page.waitFor("the rule in the form", `document.querySelector("dialog .condition input.wide")?.value === "/admin" && document.getElementById("rule-reason").value === "FROM_THE_FORM"`);
       await page.click("Cancel", "dialog button");
       await page.click("Discard draft", "main button");
+    });
+
+    await step("upstreams in a change are shown, approved and brought back with a version", async () => {
+      // The pages cannot write upstreams yet, so the change comes over the API of the page.
+      const address = `127.0.0.1:${app}`;
+      const [id, base] = await page.js(`(async () => { const { api } = await import("/app.js"); const { version } = await api("GET", "policy"); const { proposal } = await api("POST", "proposals", { base: version.sequence, summary: "Move the app", text: version.text, settings: { upstreams: [{ name: "app", address: ${JSON.stringify(address)} }] } }); location.hash = "#/changes/" + proposal.id; return [proposal.id, version.sequence]; })()`);
+      const shows = (...texts) => `(() => { const text = document.querySelector("main")?.innerText ?? ""; return ${JSON.stringify(texts)}.every((one) => text.includes(one)); })()`;
+      await page.waitFor("the upstreams of the change", shows("Move the app", "Upstreams of the proxies", "From the file of each proxy", address, "moves the traffic"));
+      await signOut(page);
+      await signIn(page, "approver", passwords.approver);
+      await page.js(`location.hash = "#/changes/${id}"`);
+      await page.waitFor("the approve button", `[...document.querySelectorAll("button")].some((one) => one.textContent.trim() === "Approve and activate version ${base + 1}")`);
+      await page.click(`Approve and activate version ${base + 1}`, "button");
+      await page.waitFor("the approved state", `[...document.querySelectorAll(".state")].some((one) => one.textContent.trim() === "Approved")`);
+      await page.js(`location.hash = "#/policy"`);
+      await page.waitFor("the upstreams of the active version", shows(`Version ${base + 1} is active`, "Upstreams of the proxies", address));
+      await waitFor("a proxy that still answers", async () => (await get(aPort, "/")).status === 200, FLEET_WAIT);
+      // Going back to the version before brings its upstreams, which are none.
+      await signOut(page);
+      await signIn(page, "editor", passwords.editor);
+      await page.js(`location.hash = "#/policy/version/${base}"`);
+      await page.waitFor("the older version", `[...document.querySelectorAll("main button")].some((one) => one.textContent.trim() === "Propose this version again")`);
+      assert(!(await page.js(shows("Upstreams of the proxies"))), "a version without upstreams shows a list of them");
+      await page.click("Propose this version again", "main button");
+      await page.waitFor("the draft with the upstreams", shows("This draft also brings back the upstreams", "From the file of each proxy", address));
+      await page.click("Propose change", "main button");
+      await page.waitFor("the change that takes them away", shows(`Return to version ${base}`, "Upstreams of the proxies", address, "From the file of each proxy"));
     });
 
     await step("no console error and no policy violation", async () => {
