@@ -15,6 +15,7 @@ pub mod service;
 pub mod snapshot;
 pub mod strict;
 pub mod sync;
+pub mod transform;
 
 // contract
 use arkgate_engine::{Decision, EngineError, RequestView};
