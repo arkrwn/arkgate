@@ -83,6 +83,7 @@ The third release candidate. It is for tests, not for production.
 
 ### Fixed
 
+- A `request-header` edit of a name that Arkgate writes itself, or of `Content-Length` and the other refused names, is now also refused when the name is written with underscores, as in `x_arkgate_client_ip`
 - A KDL policy with many paths such as `/group/app/-/jobs`, which GitLab uses, was refused as a document with too many hidden blocks. `/-` in strings and comment lines no longer counts
 - An inspection that waited for a worker until its `max-inspect-time` was over could still start when the proxy was very busy. It is now dropped and counts as a timeout
 - A proxy that refuses a changed policy file says so in its log, and it also names each new version that becomes active. Only the metric `arkgate_reload_total` showed it before
