@@ -345,6 +345,39 @@ rejected, and strict validation, routing and audit use the same host value.
 Missing, duplicate and misordered pseudo headers are rejected on the wire.
 Connection-specific fields are rejected, while `te: trailers` is accepted.
 
+## Upstreams from a snapshot
+
+A proxy that follows the admin role can take the addresses of its upstreams
+from the signed snapshot, see
+[ADR 0037](adr/0037-proxy-settings-in-the-snapshot.md). It does so only for
+addresses inside the networks that its own process file names:
+
+```kdl
+upstream_network "10.20.0.0/16"
+upstream_network "fd00:20::/48"
+```
+
+JSON and TOML use a list `upstream_networks`. There are at most 64.
+
+- Without such a line the proxy refuses every snapshot that carries
+  upstreams and keeps its last good one. This is the default, so nothing
+  changes until somebody with access to the host allows a network.
+- An upstream of the snapshot replaces the address of the upstream with the
+  same name and kind in the file, or adds a name. The file cannot lose one.
+- Refused inside an allowed network too: an address and port that this proxy
+  listens on, its metrics address included, and an address that another
+  upstream has. The proxy does not know every address of its host, so keep
+  the networks narrow.
+- A refusal counts for the whole snapshot. The policy in it is not taken
+  alone.
+- Whoever can approve a policy in the admin role can then move traffic
+  inside these networks.
+- A proxy that restarts after the networks were taken away does not take a
+  cached snapshot with upstreams either. It then starts only when the admin
+  role publishes a snapshot that it can use.
+
+No release of the admin role publishes upstreams yet.
+
 ## Global limit synchronization
 
 The optional process settings `store "127.0.0.1:6379"` and `replicas 2` select a
