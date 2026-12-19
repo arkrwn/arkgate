@@ -272,6 +272,8 @@ action "divert" to="honeypot" strip-credentials=#true reason="REASON_CODE"
 
 ## Rate limit
 
+A rate limit belongs to the WAF engine. A listener in `gateway` mode does not apply it.
+
 ```kdl
 schema-version 1
 route "app" {
@@ -345,6 +347,13 @@ The design document sketched KDL before the model existed. The model is the sour
 | `test` inside a `route` | `test` at the top level | Tests exercise the whole policy |
 
 ## Process listeners
+
+A `listener` has one of three modes. `waf` inspects and sends every request to
+one fixed upstream. `waf+gateway` inspects and lets the route choose the
+upstream. `gateway` only routes: the WAF engine is off there, so rules, rate
+limits, body checks and CRS of the policy are not applied, and the proxy says
+so at start when the policy has any. The strict HTTP checks, identity headers
+and the JWT check of a route hold in every mode.
 
 A `listener` in the process file can offer experimental HTTP/2 over TLS. It is
 off by default. Cleartext listeners remain HTTP/1.1 and do not offer h2c.

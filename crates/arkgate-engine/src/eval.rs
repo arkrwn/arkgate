@@ -444,7 +444,9 @@ fn reason_code(code: &'static str) -> ReasonCode {
     ReasonCode::new(code).expect("built-in reason codes are valid")
 }
 
-/// Lowercases a host and removes a trailing port.
+/// Lowercases a host and removes a trailing port and the dot at the end of
+/// a full name: `example.com.` is `example.com` to DNS and to servers, so a
+/// route for a host must not be passed by that dot.
 fn normalize_host(host: &str) -> Cow<'_, str> {
     let without_port = match host.rfind(':') {
         Some(index) => {
@@ -460,6 +462,7 @@ fn normalize_host(host: &str) -> Cow<'_, str> {
         }
         None => host,
     };
+    let without_port = without_port.strip_suffix('.').unwrap_or(without_port);
     if without_port.bytes().any(|b| b.is_ascii_uppercase()) {
         Cow::Owned(without_port.to_ascii_lowercase())
     } else {
@@ -588,6 +591,8 @@ mod tests {
             ("api.example.com", "api.example.com"),
             ("API.Example.com", "api.example.com"),
             ("api.example.com:8443", "api.example.com"),
+            ("api.example.com.", "api.example.com"),
+            ("API.example.com.:8443", "api.example.com"),
             ("api.example.com:", "api.example.com:"),
             ("[2001:db8::1]:443", "[2001:db8::1]"),
             ("[2001:db8::1]", "[2001:db8::1]"),

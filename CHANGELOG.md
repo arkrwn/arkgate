@@ -47,6 +47,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- A `Host` with a dot at its end, as in `example.com.`, is the same host to a route and a rule. Before, it missed a route for that host
+- A request header that spells an identity header with underscores, such as `X_Forwarded_For`, is removed. Servers that hand headers to an application as CGI variables read it as the real name
+- A number from an upstream with an exponent at the edge of 64 bits is refused by the response transformation without an overflow
+- The proxy says at start when a listener in `gateway` mode serves a policy with rules, rate limits, body checks or CRS, which that mode does not apply
 - A policy with a character that hides a line break or reorders text is refused, also in a comment, and so is such a note on a proposal. Before, a proposal could show a rule to its approver as a part of a comment line. Found in a review of the code, not reported from use
 
 ### Changed

@@ -50,7 +50,7 @@ pub fn resolve(
     let client = ingress.and_then(|i| address(req, i));
     let accepted = ingress.filter(|_| client.is_some()).map(|i| source(i).0);
     let mut discarded = false;
-    for name in [
+    const NAMES: [&str; 8] = [
         "x-forwarded-for",
         "forwarded",
         "x-real-ip",
@@ -59,10 +59,26 @@ pub fn resolve(
         "cf-connecting-ipv6",
         "x-client-ip",
         "x-arkgate-client-ip",
-    ]
-    .into_iter()
-    .chain(trust.iter().map(|i| source(i).0))
-    {
+    ];
+    let names = || NAMES.into_iter().chain(trust.iter().map(|i| source(i).0));
+    // Servers that hand headers to an application as CGI variables read
+    // `X_Real_IP` as `X-Real-IP`. Such a spelling of a name above would be
+    // a second value of it at the upstream, so it goes too.
+    let aliases: Vec<_> = req
+        .headers
+        .keys()
+        .filter(|field| {
+            let field = field.as_str();
+            field.contains('_')
+                && names().any(|name| name.len() == field.len() && same_name(name, field))
+        })
+        .cloned()
+        .collect();
+    for alias in aliases {
+        req.remove_header(&alias);
+        discarded = true;
+    }
+    for name in names() {
         if req.remove_header(name).is_some() && accepted != Some(name) {
             discarded = true
         }
@@ -76,9 +92,40 @@ pub fn resolve(
     })
 }
 
+/// Whether two header names are one name to a server that reads an
+/// underscore as a dash and ignores case.
+fn same_name(a: &str, b: &str) -> bool {
+    let plain = |byte: u8| match byte {
+        b'_' => b'-',
+        other => other.to_ascii_lowercase(),
+    };
+    a.bytes().map(plain).eq(b.bytes().map(plain))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client must not get a second value of an identity header to the
+    /// upstream under a spelling that the upstream reads as the same name.
+    #[test]
+    fn an_underscore_spelling_of_an_identity_header_is_removed() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        for name in [
+            "x_arkgate_client_ip",
+            "X_Forwarded-For",
+            "x_edge_ip",
+            "x_other",
+        ] {
+            req.insert_header(name.to_owned(), "198.51.100.1").unwrap();
+        }
+        let result = resolve(&mut req, "203.0.113.1".parse().unwrap(), false, &[edge()]).unwrap();
+        assert!(result.discarded);
+        assert_eq!(req.headers.len(), 2);
+        assert_eq!(req.headers["x-arkgate-client-ip"], "203.0.113.1");
+        assert_eq!(req.headers["x_other"], "198.51.100.1");
+    }
+
     fn edge() -> Ingress {
         Ingress {
             id: "edge".into(),
