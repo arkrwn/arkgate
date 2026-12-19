@@ -21,6 +21,12 @@ pub struct Group {
 }
 
 /// Says why a group cannot be, if it cannot.
+/// Says why a name cannot be the name of a group of the operator's own
+/// making.
+pub fn refuse_name(name: &str) -> Option<&'static str> {
+    refuse(name, &[Permission::Notify])
+}
+
 pub fn refuse(name: &str, permissions: &[Permission]) -> Option<&'static str> {
     let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_".contains(c);
     if name.is_empty() || name.len() > 64 || !name.chars().all(allowed) {
