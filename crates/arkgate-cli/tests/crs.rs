@@ -585,6 +585,14 @@ fn response_rules_and_transformation_share_one_held_answer() {
     assert!(shadow.contains("\"msg\""), "{shadow}");
     assert!(!shadow.contains("secret"), "{shadow}");
 
+    // The audit line of a request can be written after its answer.
+    eventually(|| {
+        fs::read_to_string(root.join("out"))
+            .unwrap_or_default()
+            .matches("\"transform\":\"applied\"")
+            .count()
+            >= 5
+    });
     let log = fs::read_to_string(root.join("out")).unwrap();
     let events: Vec<serde_json::Value> = log
         .lines()
