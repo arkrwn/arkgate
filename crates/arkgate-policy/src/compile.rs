@@ -107,6 +107,7 @@ pub fn compile(policy: &m::Policy, base_dir: &Path) -> Result<CompiledPolicy, Po
             "cf-connecting-ipv6",
             "x-client-ip",
             "x-arkgate-client-ip",
+            "x-arkgate-trace",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -804,6 +805,10 @@ impl Compiler<'_> {
                 for name in &c.vary {
                     if !token(name) {
                         self.error(&format!("{field}.vary"), "is not the name of a header");
+                    }
+                    // Different for every request, so nothing would be found again.
+                    if name.eq_ignore_ascii_case("x-arkgate-trace") {
+                        self.error(&format!("{field}.vary"), "the trace ID is never part of a key");
                     }
                     // A request with one of them never takes part.
                     if ["authorization", "cookie"].contains(&name.to_ascii_lowercase().as_str()) {

@@ -1185,6 +1185,16 @@ upstream name="trap" address="{}" honeypot=#true
     let raw = decoys[0].to_lowercase();
     assert!(raw.contains("host: honeypot.invalid"), "{raw}");
     assert!(!raw.contains("x-added:"), "{raw}");
+    // The answer of a decoy has a trace ID like every other answer, or
+    // its absence would give the decoy away.
+    let lower = diverted.to_ascii_lowercase();
+    let id = lower
+        .lines()
+        .find_map(|line| line.strip_prefix("x-arkgate-trace:"))
+        .unwrap_or_else(|| panic!("{diverted}"))
+        .trim();
+    assert!(arkgate_proxy::trace::valid(id), "{id}");
+    assert!(raw.contains(&format!("x-arkgate-trace: {id}")), "{raw}");
 }
 
 /// An upstream for the transformation: the path picks the answer, and
@@ -1340,6 +1350,94 @@ fn counting_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
         }
     });
     (addr, seen)
+}
+
+/// Every answer carries the trace ID of its request, the upstream and the
+/// audit record have the same one, and a client cannot choose it.
+#[test]
+fn a_request_has_one_trace_id_for_client_upstream_and_audit() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let (app, seen) = counting_upstream();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        "schema-version 1\nroute \"app\" {\n    match path-prefix=\"/app\"\n    upstream \"app\"\n    on-engine-error \"fail-closed\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"gateway\"\nupstream name=\"app\" address=\"{app}\"\n"
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    let get = |path: &str, headers: &str| {
+        let mut socket = TcpStream::connect(gateway).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: example.com\r\n{headers}Connection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        let _ = socket.read_to_string(&mut response);
+        response
+    };
+    let trace = |response: &str| {
+        let lower = response.to_ascii_lowercase();
+        let mut found = lower
+            .lines()
+            .filter_map(|line| line.strip_prefix("x-arkgate-trace:"))
+            .map(|value| value.trim().to_owned());
+        let id = found.next().unwrap_or_else(|| panic!("{response}"));
+        assert!(found.next().is_none(), "{response}");
+        assert!(arkgate_proxy::trace::valid(&id), "{id}");
+        id
+    };
+
+    // An answer of the upstream.
+    let first = get("/app", "");
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    let id = trace(&first);
+    let head = seen.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(
+        head.contains(&format!("x-arkgate-trace: {id}\r\n")),
+        "{head}"
+    );
+
+    // What a client sends under the name, in any spelling, does not count.
+    let chosen = get(
+        "/app",
+        "X-Arkgate-Trace: a00000000000002b\r\nX_Arkgate_Trace: mine\r\nx-arkgate_trace: mine\r\n",
+    );
+    let other = trace(&chosen);
+    assert!(other != id && other != "a00000000000002b", "{other}");
+    let head = seen.lock().unwrap()[1].to_ascii_lowercase();
+    assert!(
+        head.contains(&format!("x-arkgate-trace: {other}\r\n")),
+        "{head}"
+    );
+    assert!(
+        !head.contains("mine") && !head.contains("a00000000000002b"),
+        "{head}"
+    );
+
+    // An answer of the proxy itself has one too.
+    let refused = get("/elsewhere", "");
+    assert!(refused.starts_with("HTTP/1.1 404"), "{refused}");
+    let third = trace(&refused);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+
+    eventually(|| {
+        let audit = fs::read_to_string(root.join("out")).unwrap();
+        [&id, &other, &third]
+            .iter()
+            .all(|id| audit.matches(&format!("\"trace\":\"{id}\"")).count() == 1)
+    });
 }
 
 /// The response cache end to end, with the requests of somebody who wants

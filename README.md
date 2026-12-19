@@ -314,7 +314,7 @@ limits. Importing a CRS file does not activate it.
   signing key in its state directory. Restrict access to that directory.
   Geographic rules require matching operator-supplied MMDB files.
 - **Observability.** JSON audit records on stdout include the request ID,
-  policy generation, decision, matched rules, reasons and timing. The
+  the trace ID that the client got in `x-arkgate-trace`, policy generation, decision, matched rules, reasons and timing. The
   Prometheus listener binds to loopback. The dev container uses port 9090.
 
 ## CRS coverage and verification
