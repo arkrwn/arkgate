@@ -47,6 +47,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- A `Host` with a dot at its end, as in `example.com.`, is the same host to a route and a rule. Before, it missed a route for that host. A `Host` with a port that is empty or not a number is refused with `400`
+- A request header that spells an identity header with underscores, such as `X_Forwarded_For`, is removed. Servers that hand headers to an application as CGI variables read it as the real name
+- A number from an upstream with an exponent at the edge of 64 bits is refused by the response transformation without an overflow
+- The proxy says at start when a listener in `gateway` mode serves a policy with rules, rate limits, body checks or CRS, which that mode does not apply
 - A route or rule for a place also takes the spellings of it that common upstreams accept: with a slash at the end, with path parameters and in another case of ASCII letters. Before, `/admin/`, `/admin;x` and `/Admin` missed a route or rule for `/admin`. A request with a segment such as `..;x` is refused with `400` ([ADR 0046](docs/adr/0046-places-are-matched-leniently.md))
 - One address can no longer keep everybody else from signing in to the admin role. Wrong passwords are also counted per address, with an IPv6 /64 as one address, a full table drops its oldest entry in place of making newcomers wait, an account has at most 16 sessions, and a session of an account that is gone gives its place back
 - CRS rules see the content of a multipart part with an empty file name as a field. Before, `filename=""` alone made the part a file, whose content is not inspected, while many applications read such a part as a field

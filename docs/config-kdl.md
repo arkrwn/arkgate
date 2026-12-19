@@ -72,6 +72,7 @@ route "auth-login" {
 ```
 
 - `match` takes `host`, `method`, `path`, and `path-prefix`. For several methods, use a block: `match path="/x" { methods "GET" "POST" }`.
+- A host is compared in lower case, without its port and without a dot at its end. A rule that tests the host sees it that way, so write `example.com` and not `example.com.`. A `Host` with a port that is empty or not a number is refused with `400`.
 - `path` and `path-prefix` name a place and are matched as a lenient upstream reads it: without path parameters (`/a;x` is `/a`), without regard to upper and lower case of ASCII letters, and for `path` without regard to a slash at the end. `path-prefix="/a/"` also takes `/a`. The same holds for `exact` and `prefix` on the path in a rule. See [ADR 0046](adr/0046-places-are-matched-leniently.md).
 - A request with a segment such as `..;x` is refused with `400`.
 - `on-engine-error` is `"fail-open"` or `"fail-closed"`.
@@ -275,6 +276,8 @@ action "divert" to="honeypot" strip-credentials=#true reason="REASON_CODE"
 
 ## Rate limit
 
+A rate limit belongs to the WAF engine. A listener in `gateway` mode does not apply it.
+
 ```kdl
 schema-version 1
 route "app" {
@@ -348,6 +351,13 @@ The design document sketched KDL before the model existed. The model is the sour
 | `test` inside a `route` | `test` at the top level | Tests exercise the whole policy |
 
 ## Process listeners
+
+A `listener` has one of three modes. `waf` inspects and sends every request to
+one fixed upstream. `waf+gateway` inspects and lets the route choose the
+upstream. `gateway` only routes: the WAF engine is off there, so rules, rate
+limits, body checks and CRS of the policy are not applied, and the proxy says
+so at start when the policy has any. The strict HTTP checks, identity headers
+and the JWT check of a route hold in every mode.
 
 A `listener` in the process file can offer experimental HTTP/2 over TLS. It is
 off by default. Cleartext listeners remain HTTP/1.1 and do not offer h2c.

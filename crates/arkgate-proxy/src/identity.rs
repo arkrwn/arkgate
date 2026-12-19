@@ -50,7 +50,7 @@ pub fn resolve(
     let client = ingress.and_then(|i| address(req, i));
     let accepted = ingress.filter(|_| client.is_some()).map(|i| source(i).0);
     let mut discarded = false;
-    for name in [
+    const NAMES: [&str; 8] = [
         "x-forwarded-for",
         "forwarded",
         "x-real-ip",
@@ -59,10 +59,27 @@ pub fn resolve(
         "cf-connecting-ipv6",
         "x-client-ip",
         "x-arkgate-client-ip",
-    ]
-    .into_iter()
-    .chain(trust.iter().map(|i| source(i).0))
-    {
+    ];
+    let names = || NAMES.into_iter().chain(trust.iter().map(|i| source(i).0));
+    // Servers that hand headers to an application as CGI variables read
+    // `X_Real_IP` as `X-Real-IP`. Such a spelling of a name above would be
+    // a second value of it at the upstream, so it goes too.
+    let aliases: Vec<_> = req
+        .headers
+        .keys()
+        .filter(|field| {
+            // Another spelling of a name, in either direction: the name of
+            // a trusted header can have an underscore itself.
+            let field = field.as_str();
+            names().any(|name| name != field && same_name(name, field))
+        })
+        .cloned()
+        .collect();
+    for alias in aliases {
+        req.remove_header(&alias);
+        discarded = true;
+    }
+    for name in names() {
         if req.remove_header(name).is_some() && accepted != Some(name) {
             discarded = true
         }
@@ -76,9 +93,64 @@ pub fn resolve(
     })
 }
 
+/// Whether two header names are one name to a server that reads an
+/// underscore as a dash and ignores case.
+fn same_name(a: &str, b: &str) -> bool {
+    let plain = |byte: u8| match byte {
+        b'_' => b'-',
+        other => other.to_ascii_lowercase(),
+    };
+    a.bytes().map(plain).eq(b.bytes().map(plain))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client must not get a second value of an identity header to the
+    /// upstream under a spelling that the upstream reads as the same name.
+    #[test]
+    fn an_underscore_spelling_of_an_identity_header_is_removed() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        for name in [
+            "x_arkgate_client_ip",
+            "X_Forwarded-For",
+            "x_edge_ip",
+            "x_other",
+        ] {
+            req.insert_header(name.to_owned(), "198.51.100.1").unwrap();
+        }
+        let result = resolve(&mut req, "203.0.113.1".parse().unwrap(), false, &[edge()]).unwrap();
+        assert!(result.discarded);
+        assert_eq!(req.headers.len(), 2);
+        assert_eq!(req.headers["x-arkgate-client-ip"], "203.0.113.1");
+        assert_eq!(req.headers["x_other"], "198.51.100.1");
+
+        // A trusted header that is written with underscores: the spelling
+        // with dashes is the alias, and the real one is not counted as one.
+        let mut edge = edge();
+        edge.mtls_required = false;
+        edge.client_ip = ClientIpSource::Header {
+            name: "my_edge_ip".into(),
+        };
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header("my_edge_ip", "198.51.100.9").unwrap();
+        let result = resolve(
+            &mut req,
+            "192.0.2.1".parse().unwrap(),
+            false,
+            &[edge.clone()],
+        )
+        .unwrap();
+        assert!(!result.discarded);
+        assert_eq!(req.headers["x-arkgate-client-ip"], "198.51.100.9");
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header("my-edge-ip", "198.51.100.1").unwrap();
+        let result = resolve(&mut req, "203.0.113.1".parse().unwrap(), false, &[edge]).unwrap();
+        assert!(result.discarded);
+        assert_eq!(req.headers.len(), 1);
+    }
+
     fn edge() -> Ingress {
         Ingress {
             id: "edge".into(),
