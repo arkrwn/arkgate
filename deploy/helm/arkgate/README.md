@@ -78,6 +78,18 @@ kubectl -n waf exec -i waf-arkgate-admin-0 -- arkgate account /config/admin.kdl 
 kubectl -n waf port-forward service/waf-arkgate-admin 8444:443
 ```
 
+To let an approved change move an upstream, name the networks it may point
+into, such as the service range of the cluster. The chart writes them into the
+files of the admin role and of the proxies. Without the value, upstreams come
+from `upstreams` only. See
+[Upstreams of the proxies](../../../docs/admin.md#upstreams-of-the-proxies).
+
+```yaml
+admin:
+  upstreamNetworks:
+    - 10.96.0.0/12
+```
+
 Back up the volume. Without it the key is lost, and a new key needs the two
 steps again. Removing the release keeps the volume.
 
