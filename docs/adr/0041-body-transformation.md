@@ -40,8 +40,17 @@ There are three declarative operations, applied in the order written:
 | `rename "<pointer>" to="<name>"` | Moves the value to a member of the same parent with the new name. It fails if the target already exists. |
 | `keep "<pointer>" ...` | Removes every object member that is not on the path to a listed pointer or under one. Array elements keep their index. |
 
-Pointers follow RFC 6901 and are at most 512 bytes. There are no wildcards in
-this step. Arrays are addressed by index. A later record can add wildcards.
+Pointers follow RFC 6901 and are at most 512 bytes. A segment `*` means
+every element of an array. It never means every member of an object. Arrays
+are otherwise addressed by index.
+
+- One pointer visits at most 1000 array elements, and one operation visits at
+  most 10000 nodes. Above that the answer is refused with `502`.
+- When the value at a `*` position is not an array, the pointer matches
+  nothing. `remove` and `keep` then do nothing, and `rename` renames nothing.
+  This is not an error: a heterogeneous answer is common.
+- `keep` with a `*` keeps every element that is under the listed pointers and
+  still removes the other object members.
 
 KDL:
 
@@ -82,10 +91,11 @@ stores a body.
 | Limit | Value | Where |
 |---|---|---|
 | Upstream body | `max-bytes` per route, default 262144, hard cap 1 MiB | Compile |
-| Decompressed body | Same `max-bytes` | Runtime |
 | JSON depth | 32 | Runtime |
 | Operations per route | 16 | Compile |
 | Pointer | 512 bytes | Compile |
+| `*` elements per pointer | 1000 | Runtime |
+| Nodes per operation | 10000 | Runtime |
 | Member name of a rename target | 128 bytes, a valid JSON member name | Compile |
 
 Above a limit the response is **refused** with `502`, not passed through.
@@ -105,14 +115,14 @@ streaming on that route:
   transformation adds parse and write time.
 - `Content-Length` is recomputed from the transformed body.
 - `Transfer-Encoding` is removed, because the answer has a known length.
-- `Content-Encoding` other than identity is decoded first, within the same
-  byte bound. If the proxy has no decoder for it, the answer is refused with
-  `502`. The answer is sent as identity with `Content-Encoding` removed.
+- On a route with this block the upstream request carries
+  `Accept-Encoding: identity`. If the upstream answers with a
+  `Content-Encoding` other than identity, the answer is refused with `502`.
+  Nothing is decompressed in this step, so a decompression bomb is not
+  possible. The client's own `Accept-Encoding` is not sent upstream.
 - `ETag`, `Content-MD5`, `Digest` and other body validators are removed,
   because the body changed. `Last-Modified` is kept, and the answer is not
   marked cacheable by this feature.
-- The upstream request is sent with the client's `Accept-Encoding`, so a
-  compressed upstream answer is a normal case, not an error.
 
 ### Parse failure
 
@@ -123,6 +133,41 @@ fail-open switch in this step. A malformed upstream answer is an error, and
 passing it through after promising a transformation is worse than a clear
 failure.
 
+### Responses without a body, statuses and Range
+
+- `HEAD`, `1xx`, `204` and `304` pass untouched, because they have no body
+  to transform.
+- Every status with a JSON body is transformed, including 4xx and 5xx. An
+  error answer can carry internal names, stack traces or identifiers, and it
+  is the answer most worth hiding.
+- A body that is not JSON is refused with `502`. Consequence: an HTML error
+  page from the upstream becomes a `502`. The operator chose this block for
+  a JSON API, and a silent pass-through would leak the page.
+- If the client sends `Range`, the proxy removes it before the upstream
+  request. A `206` answer is refused with `502`, because a partial body
+  cannot be transformed as one JSON document.
+
+### Numbers, duplicate keys and key order
+
+`serde_json::Value` without `arbitrary_precision` does not keep every number
+token: an integer above `u64`, a long decimal and a large exponent change
+value. Enabling that feature for the workspace would change every crate that
+uses serde_json through feature unification, so this step does not do it.
+Instead the raw body is scanned before parsing and the answer is refused with
+`502` when a number cannot be kept exactly:
+
+- Integers outside the `i64` and `u64` range.
+- Decimal or exponent tokens that differ from the shortest round trip form of
+  their `f64` value. Examples that are refused: `9007199254740993`,
+  `123456789012345678901234567890`, `0.1000000000000000000001` and `1e400`.
+  Examples accepted: `0`, `-1`, `1.5`, `0.1` and `1e10`.
+
+A duplicate member name is refused with `502`, because two parsers can read
+it differently and serde_json silently keeps the last one. Key order is not
+kept: serde_json's map sorts members, so the transformed answer has sorted
+keys. JSON objects have no order, and this is documented as the visible
+change.
+
 ### The fetch path
 
 When a route inspects response bodies, the proxy already fetches the upstream
@@ -130,6 +175,31 @@ itself and holds the body. The transformation runs on that held body after
 the response rules allow it, before it is released to the client. It uses the
 same code as the streaming path, so both paths have the same limits and the
 same failure behavior.
+
+### Audit
+
+`AuditRecord` (the contract type in `arkgate-proxy`) gets one new field:
+
+```text
+transform: Option<String>
+```
+
+Values: `None` when the route has no block, `applied`, `skipped` (HEAD, 1xx,
+204, 304), and one of `refused:too-large`, `refused:parse`,
+`refused:encoding`, `refused:number`, `refused:duplicate-key`,
+`refused:range`, `refused:pointer` or `refused:depth`.
+
+The field never holds a body excerpt, a JSON pointer or a header value. The
+implementation PR must add the column to the table in ADR 0039 and update
+`crates/arkgate-cli/tests/clickhouse.rs`, which compares the audit fields
+with that table.
+
+### The client error answer
+
+A refusal answers `502` with a fixed body such as
+`{"error":"response transformation refused"}`. It never contains a piece of
+the upstream body, a JSON pointer from the policy, a header value or a parser
+message. The reason goes to the audit record only.
 
 ### Implementation plan, each pull request under 400 lines
 
@@ -149,14 +219,17 @@ same failure behavior.
 - Compile rejects: an empty block, more than 16 operations, a pointer over 512
   bytes that does not start with `/`, an invalid rename target, a keep list
   that is empty, and `max-bytes` of zero or above 1 MiB.
-- Unit: nested remove, rename, keep with arrays, a missing pointer, a rename
-  onto an existing member, a body over the limit, depth over 32, and invalid
-  JSON.
+- Unit: nested remove, rename, keep with arrays, `*` over an array of objects and over a non-array, a missing pointer, a rename onto an existing member, a body over the limit, depth over 32, invalid JSON, a big integer, a long decimal, and a duplicate key.
 - Listener: the client receives the transformed body and the corrected
   headers, the CRS response rules see the original body (a blocked answer is
   not transformed), a blocked or diverted request gets no transformation, the
-  fetch path transforms, an over-limit answer becomes 502, and a gzip answer
-  is decoded and sent as identity.
+  fetch path transforms, an over-limit answer becomes 502, and HEAD, 204 and
+  304 pass untouched.
+- Listener, compression: the upstream sees `Accept-Encoding: identity`, and
+  an upstream answer with `Content-Encoding: gzip` becomes 502.
+- Listener, shape: a `Range` request reaches the upstream without Range, a
+  206 becomes 502, a non-JSON body becomes 502, and the 502 body contains
+  neither an upstream fragment nor a policy pointer.
 
 ### Alternatives rejected
 
@@ -168,17 +241,14 @@ same failure behavior.
   it is complete, and partial output would break the length and validators.
 - **Pass through above a limit or on a parse error:** it defeats the purpose
   of the block and can leak the fields it was meant to hide.
-- **Wildcards in pointers:** more parser and matching surface. Arrays by
-  index are enough for the first step.
+- **A wildcard over object members:** a `*` that also walks objects would hide fields by position and break the pointer model. Only array elements are matched.
 - **A per route fail-open switch:** it invites a silent leak. It can be added
   later with a clear name if operators need it.
 
 ### Dependencies
 
-No new external crate. `serde_json` is already used by the policy and proxy.
-Gzip decoding reuses the `flate2` crate that the workspace already pins, if
-the captain agrees to add it to `arkgate-proxy`. Otherwise this step refuses
-compressed upstream answers with 502.
+No new external crate. `serde_json` is already used by the policy and proxy,
+and this step adds no compression handling and no serde_json feature.
 
 ## Consequences
 
@@ -190,3 +260,7 @@ feature stays experimental until the checks of #175 are met.
 
 No performance claim is made. A benchmark of a policy without the block
 belongs to the implementation record, measured as ADR 0028 was.
+
+Two visible consequences are accepted on purpose: an upstream HTML error page
+on an enabled route reaches the client as `502`, and object members come back
+sorted by name.
