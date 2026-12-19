@@ -120,7 +120,7 @@ fn message(sequence: u64, hash: &str, settings: bool) -> Vec<u8> {
 
 /// The hash of a snapshot: that of the policy, or with settings that of the
 /// policy hash and the settings together.
-fn content_hash(policy: &CompiledPolicy, settings: Option<&Settings>) -> Result<String> {
+pub fn content_hash(policy: &CompiledPolicy, settings: Option<&Settings>) -> Result<String> {
     let policy = policy_hash(policy)?;
     let Some(settings) = settings else {
         return Ok(policy);

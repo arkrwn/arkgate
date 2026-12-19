@@ -8,7 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- The signed snapshot can carry upstreams of the proxies beside the policy, see [ADR 0037](docs/adr/0037-proxy-settings-in-the-snapshot.md). Nothing publishes them yet, and a proxy of this release refuses a snapshot that has them
+- A proxy uses the upstreams of a snapshot inside the networks that `upstream_network` in its process file allows, and refuses such a snapshot without that setting, see [ADR 0037](docs/adr/0037-proxy-settings-in-the-snapshot.md)
+- The signed snapshot can carry upstreams of the proxies beside the policy, see [ADR 0037](docs/adr/0037-proxy-settings-in-the-snapshot.md). Nothing publishes them yet
 - `oidc-group` in the file of the admin role maps a value of the claim of a sign-in provider to a group. A mapping to `admin` is refused
 - An admin makes groups from the permissions `propose`, `approve`, `notify` and `settings` over the API and puts accounts into them, see [ADR 0042](docs/adr/0042-groups-and-permissions.md). The Settings page has a panel for the groups, and the web UI shows each account what its permissions allow
 - Experimental response transformation configuration: declarative JSON operations (remove, rename, keep) with array wildcards and bounded sizes. This release only reads and checks it, the proxy does not apply it yet. See [ADR 0041](docs/adr/0041-body-transformation.md)

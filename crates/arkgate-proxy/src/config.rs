@@ -10,6 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// An upstream that came with a snapshot.
+pub type Added = arkgate_state::Upstream;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -42,6 +45,10 @@ pub struct Config {
     pub threads: Option<u32>,
     pub listeners: Vec<Listener>,
     pub upstreams: Vec<Upstream>,
+    /// The networks that an upstream of a snapshot may be in. Without one,
+    /// a snapshot with upstreams is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_networks: Vec<ipnet::IpNet>,
 }
 
 fn yes() -> bool {
@@ -145,6 +152,7 @@ fn kdl_config(text: &str) -> Result<Config> {
     let mut jwt = Vec::new();
     let mut listeners = Vec::new();
     let mut upstreams = Vec::new();
+    let mut networks = Vec::new();
     for node in kdl::KdlDocument::parse_v2(text)?.nodes() {
         if node.ty().is_some() || node.children().is_some() {
             return Err("unexpected node type or children".into());
@@ -184,6 +192,9 @@ fn kdl_config(text: &str) -> Result<Config> {
             "jwt" => jwt.push(Value::Object(fields)),
             "listener" => listeners.push(Value::Object(fields)),
             "upstream" => upstreams.push(Value::Object(fields)),
+            "upstream_network" if fields.len() == 1 => {
+                networks.push(fields.remove("").ok_or("expected a network")?);
+            }
             "replicas" | "threads"
                 if node.entries().len() == 1 && node.entries()[0].name().is_none() =>
             {
@@ -209,6 +220,7 @@ fn kdl_config(text: &str) -> Result<Config> {
     object.insert("jwt".into(), Value::Array(jwt));
     object.insert("listeners".into(), Value::Array(listeners));
     object.insert("upstreams".into(), Value::Array(upstreams));
+    object.insert("upstream_networks".into(), Value::Array(networks));
     Ok(serde_json::from_value(Value::Object(object))?)
 }
 
@@ -337,6 +349,9 @@ impl Config {
                 return Err("invalid or repeated upstream".into());
             }
         }
+        if cfg.upstream_networks.len() > 64 {
+            return Err("at most 64 upstream networks".into());
+        }
         for l in &cfg.listeners {
             if !addresses.insert(l.bind) || l.bind.port() == 0 {
                 return Err("invalid listener address".into());
@@ -393,7 +408,74 @@ impl Config {
             .map(|u| u.address)
     }
 
-    pub fn check_policy(&self, p: &CompiledPolicy) -> Result<()> {
+    /// The address of an upstream, with those of the snapshot before those
+    /// of the file.
+    pub fn peer_with(&self, added: &[Added], name: &str, honeypot: bool) -> Option<SocketAddr> {
+        let found = added
+            .iter()
+            .find(|u| u.name == name && u.honeypot == honeypot);
+        found
+            .map(|u| u.address)
+            .or_else(|| self.peer(name, honeypot))
+    }
+
+    /// Whether this host lets the upstreams of a snapshot be used. The host
+    /// decides where traffic may go, see ADR 0037.
+    pub fn check_upstreams(&self, added: &[Added]) -> Result<()> {
+        if added.is_empty() {
+            return Ok(());
+        }
+        if self.upstream_networks.is_empty() {
+            return Err("the snapshot carries upstreams and this proxy allows no network".into());
+        }
+        // The addresses that the proxy itself listens on. A listener on
+        // every address is also reached over loopback.
+        let own = self.listeners.iter().map(|l| l.bind).chain([self.metrics]);
+        let own: Vec<SocketAddr> = own.collect();
+        let mine = |address: &SocketAddr| {
+            own.iter().any(|bind| {
+                let everywhere = bind.ip().is_unspecified() && address.ip().is_loopback();
+                bind.port() == address.port() && (bind.ip() == address.ip() || everywhere)
+            })
+        };
+        for upstream in added {
+            let address = &upstream.address;
+            if !self
+                .upstream_networks
+                .iter()
+                .any(|n| n.contains(&address.ip()))
+            {
+                return Err(format!(
+                    "the upstream {} is outside the allowed networks",
+                    upstream.name
+                )
+                .into());
+            }
+            if mine(address) || address.port() == 0 || address.ip().is_unspecified() {
+                return Err(format!("the upstream {} points at this proxy", upstream.name).into());
+            }
+        }
+        // As in the file, no two upstreams share an address, so that a
+        // honeypot is never the application.
+        let kept = self.upstreams.iter().filter(|u| {
+            self.peer_with(added, &u.name, u.honeypot) == Some(u.address)
+                && !added
+                    .iter()
+                    .any(|a| a.name == u.name && a.honeypot == u.honeypot)
+        });
+        let mut addresses = HashSet::new();
+        if !kept
+            .map(|u| u.address)
+            .chain(added.iter().map(|u| u.address))
+            .all(|a| addresses.insert(a))
+        {
+            return Err("two upstreams share an address".into());
+        }
+        Ok(())
+    }
+
+    pub fn check_policy(&self, p: &CompiledPolicy, added: &[Added]) -> Result<()> {
+        self.check_upstreams(added)?;
         if self
             .jwt
             .iter()
@@ -404,13 +486,13 @@ impl Config {
         if self.listeners.iter().any(|l| l.mode != ListenerMode::Waf)
             && p.routes
                 .iter()
-                .any(|r| self.peer(&r.upstream, false).is_none())
+                .any(|r| self.peer_with(added, &r.upstream, false).is_none())
         {
             return Err("unknown route upstream".into());
         }
         for rule in p.rules.iter().chain(p.routes.iter().flat_map(|r| &r.rules)) {
             if let Action::Divert { upstream, .. } = &rule.action
-                && self.peer(upstream, true).is_none()
+                && self.peer_with(added, upstream, true).is_none()
             {
                 return Err("divert requires a distinct honeypot".into());
             }
@@ -448,6 +530,72 @@ metrics "127.0.0.1:9000"
 listener bind="127.0.0.1:8080" mode="waf" fixed="app"
 upstream name="app" address="192.0.2.1:80" honeypot=#false
 "#;
+    #[test]
+    fn the_host_decides_where_upstreams_of_a_snapshot_may_point() {
+        let added = |name: &str, address: &str, honeypot| Added {
+            name: name.into(),
+            address: address.parse().unwrap(),
+            honeypot,
+        };
+        let app = [added("app", "10.1.2.3:8080", false)];
+        // Without a network nothing of a snapshot is used.
+        let closed = Config::parse(Format::Kdl, KDL).unwrap();
+        assert!(closed.check_upstreams(&[]).is_ok());
+        assert!(closed.check_upstreams(&app).is_err());
+
+        let networks = "upstream_network \"10.0.0.0/8\"\nupstream_network \"127.0.0.0/8\"\nupstream name=\"trap\" address=\"192.0.2.9:80\" honeypot=#true\n";
+        let open = Config::parse(Format::Kdl, &format!("{KDL}{networks}")).unwrap();
+        assert_eq!(
+            open,
+            Config::parse(Format::Json, &serde_json::to_string(&open).unwrap()).unwrap()
+        );
+        assert!(open.check_upstreams(&app).is_ok());
+        assert_eq!(
+            open.peer_with(&app, "app", false),
+            Some("10.1.2.3:8080".parse().unwrap())
+        );
+        assert_eq!(
+            open.peer_with(&[], "app", false),
+            Some("192.0.2.1:80".parse().unwrap())
+        );
+        assert_eq!(
+            open.peer_with(&app, "trap", true),
+            Some("192.0.2.9:80".parse().unwrap())
+        );
+        assert!(
+            open.check_upstreams(&[added("new", "10.9.9.9:443", false)])
+                .is_ok()
+        );
+        for refused in [
+            // Outside of the networks, such as a metadata service.
+            added("app", "169.254.169.254:80", false),
+            added("app", "192.0.2.50:80", false),
+            // The listener and the metrics address of this proxy.
+            added("app", "127.0.0.1:8080", false),
+            added("app", "127.0.0.1:9000", false),
+            // The address that another upstream already has.
+            added("other", "10.1.2.3:8080", false),
+        ] {
+            let mut list = app.to_vec();
+            if refused.name == "app" {
+                list.clear();
+            }
+            list.push(refused.clone());
+            assert!(open.check_upstreams(&list).is_err(), "{refused:?}");
+        }
+        // A honeypot of the snapshot cannot be the application of the file.
+        let same = [added("trap", "192.0.2.1:80", true)];
+        let wide = Config::parse(
+            Format::Kdl,
+            &format!("{KDL}{networks}upstream_network \"192.0.2.0/24\"\n"),
+        );
+        assert!(wide.unwrap().check_upstreams(&same).is_err());
+        let many = (0..65).map(|n| format!("upstream_network \"10.{n}.0.0/16\"\n"));
+        let many: String = many.collect();
+        assert!(Config::parse(Format::Kdl, &format!("{KDL}{many}")).is_err());
+        assert!(Config::parse(Format::Kdl, &format!("{KDL}upstream_network \"ten\"\n")).is_err());
+    }
+
     #[test]
     fn formats_agree() {
         let cfg = Config::parse(
