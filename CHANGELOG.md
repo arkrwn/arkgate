@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- The answer of `GET /api/v1/session` and of a sign-in lists the permissions of the account next to its roles. The admin API checks these permissions, with the same result as the roles gave
 - Experimental request rewrite per route: set or remove request headers, change Host explicitly, and strip or prepend an upstream path prefix. The WAF, JWT check and route selection see the original request, and the audit record keeps it. See ADR 0040
 - Experimental HTTP/2 can be enabled per TLS listener with ALPN and bounds on streams, pending resets, header size and idle time, see [ADR 0034](docs/adr/0034-experimental-http2-to-clients.md)
 - HTTP/2 request heads have independent deadlines. An incomplete head receives GOAWAY with `ENHANCE_YOUR_CALM` before the connection closes, and `arkgate_head_timeout_total` counts it
