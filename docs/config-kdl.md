@@ -186,9 +186,32 @@ transform-response {
 
 ### Response cache
 
-Experimental and off by default. **The proxy reads and checks this setting
-and does not cache yet.** The rules that it will follow are in
-[ADR 0045](adr/0045-response-cache.md).
+Experimental and off by default. A route on a `gateway` or `waf+gateway`
+listener can keep answers of its upstream in the memory of the proxy and give
+them again. The rules are in [ADR 0045](adr/0045-response-cache.md) and [ADR 0048](adr/0048-the-cache-takes-requests-with-known-headers.md). In short:
+
+- Every request is checked first, as without a cache: the strict HTTP checks, the identity, the WAF and the rate limits. A hit saves the upstream, not the inspection.
+- Only a `GET` without a body, without `Authorization`, `Cookie`, `Range`, `Upgrade` and without a condition such as `If-None-Match` looks into the cache. Every header of it must be in `vary` or be one that a plain fetch of a public address has, such as `Accept` or `User-Agent`. A request with any other header, for example `X-API-Key` or `X-Forwarded-Host`, goes to the upstream: the proxy cannot know whether your upstream tells clients apart by it. `Cache-Control` of a request is not looked at: a client cannot ask for a fresh answer.
+- An answer is kept only with status `200`, one of the media types below, no `Set-Cookie`, no `Cache-Control` of `private`, `no-store` or `no-cache`, no `Vary` beyond the headers below, no encoding, a known end (`Content-Length` or chunks), and no `Access-Control-Allow-Origin` for one origin unless `origin` is in `vary`. It lives for `ttl`, or shorter when it says so with `s-maxage` or `max-age`.
+- Path and query are part of the key as the bytes that came. `/a` and `/a/` are two entries.
+- A new version of the policy starts with an empty cache. There is no other way to empty it, apart from a restart.
+- The audit record has a field `cache` with `hit`, `stored`, `miss` or `bypass:<cause>`, and `arkgate_cache_total` counts them by result.
+
+An answer that the cache may keep is read whole, up to `max-bytes`, before
+the client gets its first byte, and the upstream is asked for no encoding.
+Do not put `cache-response` on a route with answers that come in pieces
+over time. Somebody who asks for many addresses that nobody else asks for
+can push other entries out, which costs the saving and nothing else.
+
+**List every request header that changes the answer of your upstream in
+`vary`,** also `x-arkgate-client-ip` when the answer depends on the address
+of the client. Two requests that differ only in a header outside the key get the
+same answer. An upstream that answers by such a header and does not name it
+in `Vary` can have a wrong answer stored for everybody.
+
+`cache-memory 64` in the process file bounds all entries of a proxy together,
+in mebibytes from 1 to 4096. The default is 64. When it is full, the entry
+that was used longest ago goes.
 
 ```kdl
 cache-response {

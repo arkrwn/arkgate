@@ -22,6 +22,7 @@ pub struct Metrics {
     store_up: prometheus::IntGauge,
     evicted: prometheus::IntGauge,
     decisions: IntCounterVec,
+    cache: IntCounterVec,
     dropped: IntCounterVec,
     reloads: IntCounterVec,
     abandoned: prometheus::IntCounter,
@@ -43,6 +44,13 @@ impl Metrics {
         let dropped = IntCounterVec::new(
             Opts::new("arkgate_audit_dropped_total", "Unwritten events"),
             &["decision"],
+        )?;
+        let cache = IntCounterVec::new(
+            Opts::new(
+                "arkgate_cache_total",
+                "Requests on routes with a response cache",
+            ),
+            &["result"],
         )?;
         let reloads = IntCounterVec::new(
             Opts::new("arkgate_reload_total", "Policy updates"),
@@ -97,7 +105,7 @@ impl Metrics {
             "arkgate_request_seconds",
             "End to end request latency",
         ))?;
-        for metric in [&decisions, &dropped, &reloads] {
+        for metric in [&decisions, &dropped, &reloads, &cache] {
             registry.register(Box::new(metric.clone()))?
         }
         registry.register(Box::new(active.clone()))?;
@@ -123,6 +131,7 @@ impl Metrics {
             decisions,
             dropped,
             reloads,
+            cache,
             abandoned,
             active,
             connections,
@@ -200,6 +209,12 @@ impl Metrics {
                 reason,
             ])
             .inc();
+        // The cause of a bypass stays in the audit record. As a label it
+        // would be one more series per cause.
+        if let Some(result) = event.cache.as_deref() {
+            let result = result.split(':').next().unwrap_or(result);
+            self.cache.with_label_values(&[result]).inc();
+        }
         if event.engine_us > 0 {
             self.engine.observe(event.engine_us as f64 / 1e6);
         }

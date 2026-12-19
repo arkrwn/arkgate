@@ -58,6 +58,8 @@ struct Proxy {
     /// Upstream connections for responses that are fetched whole before
     /// anything is sent to the client.
     connector: Arc<pingora::connectors::http::Connector>,
+    /// The response cache of this process, shared by its listeners.
+    cache: Arc<crate::cache::Store>,
     open: Open,
 }
 
@@ -141,6 +143,9 @@ struct Held {
 struct ResponseRules<'a> {
     settings: Option<&'a arkgate_engine::ir::CrsRoute>,
     transform: Option<&'a arkgate_engine::ir::TransformRoute>,
+    /// The request looked into the cache and found nothing: its answer is
+    /// stored under this key when the rules of the cache allow it.
+    cache: Option<(&'a arkgate_engine::ir::CacheRoute, crate::cache::Key)>,
 }
 
 fn stop(reason: &'static str) -> Box<Error> {
@@ -162,6 +167,7 @@ impl Proxy {
         use arkgate_engine::eval::{REASON_CRS_RESPONSE_INCOMPLETE, REASON_CRS_RESPONSE_SCORE};
         use arkgate_engine::{Mode, ir::BodyFailure};
         let (settings, transform) = (rules.settings, rules.transform);
+        let mut cache = rules.cache;
         let peer = plain_peer(addr);
         let (mut upstream, _) = self.connector.get_http_session(&peer).await?;
         let mut request = s.req_header().clone();
@@ -193,6 +199,10 @@ impl Proxy {
             // Whole and as it is: a transformed answer is parsed, not streamed.
             request.remove_header("range");
             request.remove_header("if-range");
+            request.insert_header("accept-encoding", "identity")?;
+        }
+        if cache.is_some() {
+            // Stored as it is and given to clients that asked for no encoding.
             request.insert_header("accept-encoding", "identity")?;
         }
         upstream.write_request_header(Box::new(request)).await?;
@@ -232,13 +242,69 @@ impl Proxy {
             .iter()
             .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
             .collect();
+        // What is stored is the answer before it was fitted to the origin
+        // of this one request. A hit is fitted to its own.
+        let mut plain = cache.is_some().then(|| header.clone());
         if let Some(c) = cors {
             crate::cors::decorate(c, &s.req_header().headers, &mut header)?;
+            if let Some(plain) = plain.as_mut() {
+                let named: Vec<_> = plain
+                    .headers
+                    .keys()
+                    .filter(|name| name.as_str().starts_with("access-control-"))
+                    .cloned()
+                    .collect();
+                for name in named {
+                    plain.remove_header(&name);
+                }
+            }
         }
         let head = s.req_header().method == http::Method::HEAD;
         let declared = header.headers.get("content-length").cloned();
         let status = header.status.as_u16();
         let no_body = head || status == 101 || status == 204 || status == 304;
+        // An answer that its head already keeps out of the cache is not
+        // held for it. On a route that only caches it goes on as it comes.
+        if let (Some((route, _)), Some(head)) = (&cache, &plain)
+            && !no_body
+            && crate::cache::storable(route, status, &head.headers, 0).is_err()
+        {
+            // A client of HTTP/1.0 cannot read chunks, so an answer
+            // without a length is held for it as before.
+            let framed = declared.is_some() || s.req_header().version != http::Version::HTTP_10;
+            if settings.is_some() || transform.is_some() {
+                (cache, plain) = (None, None);
+            } else if framed {
+                // The answer keeps the length that the upstream gave it.
+                if declared.is_some() {
+                    header.remove_header("transfer-encoding");
+                } else {
+                    header.insert_header("transfer-encoding", "chunked")?;
+                    // Chunks are of HTTP/1.1, also when the upstream
+                    // answered as HTTP/1.0.
+                    header.set_version(http::Version::HTTP_11);
+                }
+                for name in ["connection", "keep-alive"] {
+                    header.remove_header(name);
+                }
+                s.write_response_header(Box::new(header), false).await?;
+                // No limit on the whole: this answer is not held, and a
+                // route without a cache has none either. Each read has
+                // the limit of the connection.
+                while let Some(chunk) = upstream.read_response_body().await? {
+                    s.write_response_body(Some(chunk), false).await?;
+                }
+                s.write_response_body(None, true).await?;
+                if upstream.response_done() {
+                    self.connector
+                        .release_http_session(upstream, &peer, Some(UPSTREAM_IDLE))
+                        .await;
+                } else {
+                    upstream.shutdown().await;
+                }
+                return Ok(());
+            }
+        }
         let mut record = |reason: &'static str| {
             let enforce = settings.is_some_and(|settings| settings.mode == Mode::Enforce);
             if enforce {
@@ -279,15 +345,15 @@ impl Proxy {
                 return refuse(s).await;
             }
         }
-        let limit = match (
+        let limit = [
             settings.map(|s| s.max_bytes),
             transform.map(|t| t.max_bytes),
-        ) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => 0,
-        };
+            cache.as_ref().map(|(c, _)| c.max_bytes),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0);
         let mut held = Vec::new();
         while let Some(chunk) = tokio::time::timeout_at(until, upstream.read_response_body())
             .await
@@ -296,6 +362,17 @@ impl Proxy {
             held.extend_from_slice(&chunk);
             if held.len() as u64 > limit {
                 break;
+            }
+        }
+        // Too large to store. On a route that only caches, the part that
+        // was held and the rest go to the client as they come.
+        if cache
+            .as_ref()
+            .is_some_and(|(c, _)| held.len() as u64 > c.max_bytes)
+        {
+            cache = None;
+            if settings.is_none() && transform.is_none() {
+                return pass_on(s, header, held, upstream).await;
             }
         }
         if let Some(transform) = transform
@@ -310,6 +387,8 @@ impl Proxy {
             && held.len() as u64 > settings.max_bytes
         {
             crs_oversize = true;
+            // What the response rules did not see is not kept.
+            cache = None;
             let block = matches!(settings.on_incomplete, BodyFailure::Block { .. });
             // A route that blocks what it cannot inspect blocks it with a
             // transformation too.
@@ -319,18 +398,7 @@ impl Proxy {
             }
             if transform.is_none() {
                 // Pass the held part and the rest without inspection.
-                header.insert_header("transfer-encoding", "chunked")?;
-                for name in ["content-length", "connection", "keep-alive"] {
-                    header.remove_header(name);
-                }
-                s.write_response_header(Box::new(header), false).await?;
-                s.write_response_body(Some(held.into()), false).await?;
-                while let Some(chunk) = upstream.read_response_body().await? {
-                    s.write_response_body(Some(chunk), false).await?;
-                }
-                s.write_response_body(None, true).await?;
-                upstream.shutdown().await;
-                return Ok(());
+                return pass_on(s, header, held, upstream).await;
             }
         }
         let done = upstream.response_done();
@@ -372,6 +440,9 @@ impl Proxy {
             }
             for name in ["etag", "content-md5", "digest"] {
                 header.remove_header(name);
+                if let Some(plain) = plain.as_mut() {
+                    plain.remove_header(name);
+                }
             }
         }
         for name in [
@@ -387,9 +458,69 @@ impl Proxy {
             Some(length) => header.insert_header("content-length", length)?,
             None => header.insert_header("content-length", held.len().to_string())?,
         };
+        let body = bytes::Bytes::from(held);
+        let now = Instant::now();
+        // Only here: the answer passed the response rules and is what the
+        // client gets. A blocked or refused answer returned above.
+        if let (Some((route, key)), Some(plain)) = (cache, plain)
+            && let Ok(life) = crate::cache::storable(route, status, &plain.headers, body.len())
+        {
+            let stored = crate::cache::Stored {
+                headers: crate::cache::kept(&plain.headers),
+                // A copy without the spare room of the buffer it grew in.
+                body: bytes::Bytes::copy_from_slice(&body),
+                since: now
+                    .checked_sub(Duration::from_secs(crate::cache::age(&plain.headers)))
+                    .unwrap_or(now),
+            };
+            if self.cache.put(key, stored, life, now) {
+                audit.cache = Some("stored".into());
+            }
+        }
         s.write_response_header(Box::new(header), false).await?;
-        s.write_response_body(Some(held.into()), true).await
+        s.write_response_body(Some(body), true).await
     }
+
+    /// Answers from the cache.
+    async fn hit(
+        &self,
+        s: &mut Session,
+        found: &crate::cache::Stored,
+        cors: Option<&arkgate_engine::ir::Cors>,
+    ) -> Result<()> {
+        let mut header = pingora::http::ResponseHeader::build(200, Some(found.headers.len() + 2))?;
+        for (name, value) in &found.headers {
+            header.append_header(name.clone(), value.clone())?;
+        }
+        header.insert_header("age", found.since.elapsed().as_secs().to_string())?;
+        header.insert_header("content-length", found.body.len().to_string())?;
+        if let Some(c) = cors {
+            crate::cors::decorate(c, &s.req_header().headers, &mut header)?;
+        }
+        s.write_response_header(Box::new(header), false).await?;
+        s.write_response_body(Some(found.body.clone()), true).await
+    }
+}
+
+/// Sends a held part of an answer and then the rest as it comes.
+async fn pass_on(
+    s: &mut Session,
+    mut header: pingora::http::ResponseHeader,
+    held: Vec<u8>,
+    mut upstream: pingora::protocols::http::client::HttpSession,
+) -> Result<()> {
+    header.insert_header("transfer-encoding", "chunked")?;
+    for name in ["content-length", "connection", "keep-alive"] {
+        header.remove_header(name);
+    }
+    s.write_response_header(Box::new(header), false).await?;
+    s.write_response_body(Some(held.into()), false).await?;
+    while let Some(chunk) = upstream.read_response_body().await? {
+        s.write_response_body(Some(chunk), false).await?;
+    }
+    s.write_response_body(None, true).await?;
+    upstream.shutdown().await;
+    Ok(())
 }
 
 /// The fixed answer to a refused transformation, without upstream detail.
@@ -502,8 +633,40 @@ impl ProxyHttp for Proxy {
             // a refused response can only be cut off. So does a request for
             // another protocol on a route that only transforms: the fetch
             // cannot carry what follows a 101.
+            // The cache, after everything that can refuse the request.
+            let mut store = None;
+            if let Some(cache) = route
+                .cache
+                .as_ref()
+                .filter(|_| mode != crate::ListenerMode::Waf)
+            {
+                // A body that was read for inspection goes to the upstream
+                // and is not in the key. Over HTTP/2 it needs no header
+                // that would say so.
+                let read = s.get_retry_buffer().is_some_and(|body| !body.is_empty());
+                let whole = !read && (s.is_body_done() || s.is_body_empty());
+                let req = s.req_header();
+                match crate::cache::bypass(req, &cache.vary, cors.is_some()) {
+                    Some(cause) => a.cache = Some(format!("bypass:{cause}")),
+                    None if !whole => {
+                        a.cache = Some("bypass:body".into());
+                    }
+                    None => {
+                        let host = crate::strict::request_host(req).unwrap_or("");
+                        let version = inspection.snapshot.version.as_bytes();
+                        let key = crate::cache::key(version, &route.id, host, req, &cache.vary);
+                        if let Some(found) = self.cache.get(&key, Instant::now()) {
+                            a.cache = Some("hit".into());
+                            self.hit(s, &found, cors).await?;
+                            return Ok(true);
+                        }
+                        a.cache = Some("miss".into());
+                        store = Some((cache, key));
+                    }
+                }
+            }
             let tunnel = settings.is_none() && s.is_upgrade_req();
-            if (settings.is_some() || transform.is_some())
+            if (settings.is_some() || transform.is_some() || store.is_some())
                 && !tunnel
                 && (s.is_body_done() || s.is_body_empty())
             {
@@ -514,6 +677,7 @@ impl ProxyHttp for Proxy {
                     ResponseRules {
                         settings: settings.as_ref(),
                         transform: transform.as_ref(),
+                        cache: store,
                     },
                     &inspection.snapshot.engine,
                     cors,
@@ -954,6 +1118,9 @@ pub fn serve(config: Config) -> Startup<()> {
     exporter.add_tcp(&cfg.metrics.to_string());
     server.add_service(exporter);
     let open = Open::default();
+    let cache = Arc::new(crate::cache::Store::new(
+        cfg.cache_memory.unwrap_or(64) as usize * (1 << 20),
+    ));
     for l in &cfg.listeners {
         let proxy = Proxy {
             config: cfg.clone(),
@@ -964,6 +1131,7 @@ pub fn serve(config: Config) -> Startup<()> {
             keys: keys.clone(),
             governor: governor.clone(),
             connector: connector.clone(),
+            cache: cache.clone(),
             open: open.clone(),
         };
         let bind = l.bind.to_string();
