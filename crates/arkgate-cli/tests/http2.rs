@@ -69,15 +69,28 @@ fn bind() -> TcpListener {
     ports::bind()
 }
 
-fn eventually(mut ok: impl FnMut() -> bool) {
+fn eventually(ok: impl FnMut() -> bool) {
+    eventually_with(LIMIT, ok)
+}
+
+fn eventually_with(limit: Duration, mut ok: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ok() {
         assert!(
-            start.elapsed() < LIMIT,
+            start.elapsed() < limit,
             "local service did not reach expected state"
         );
         thread::sleep(Duration::from_millis(30));
     }
+}
+
+fn tls_to(addr: SocketAddr) -> openssl::ssl::SslStream<TcpStream> {
+    let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
+    tls.set_verify(SslVerifyMode::NONE);
+    tls.set_alpn_protos(b"\x02h2").unwrap();
+    let stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    tls.build().connect("localhost", stream).unwrap()
 }
 
 struct Mock {
@@ -242,7 +255,7 @@ impl Fixture {
             .collect()
     }
 
-    fn head_timeouts(&self) -> u64 {
+    fn metric(&self, name: &str) -> u64 {
         let mut stream = TcpStream::connect(self.metrics).unwrap();
         stream.set_read_timeout(Some(LIMIT)).unwrap();
         write!(
@@ -252,10 +265,22 @@ impl Fixture {
         .unwrap();
         let mut text = String::new();
         stream.read_to_string(&mut text).unwrap();
-        let prefix = format!("arkgate_head_timeout_total{{listener=\"{}\"}}", self.addr);
+        let prefix = format!("{name}{{listener=\"{}\"}}", self.addr);
         text.lines()
             .find(|line| line.starts_with(&prefix))
             .map_or(0, |line| line.rsplit(' ').next().unwrap().parse().unwrap())
+    }
+
+    fn head_timeouts(&self) -> u64 {
+        self.metric("arkgate_head_timeout_total")
+    }
+
+    fn downstream_connections(&self) -> u64 {
+        self.metric("arkgate_downstream_connections")
+    }
+
+    fn refused(&self) -> u64 {
+        self.metric("arkgate_downstream_refused_total")
     }
 }
 
@@ -319,26 +344,39 @@ fn start_mode(settings: &str, mode: &str) -> Fixture {
             .spawn()
             .unwrap(),
     );
-    eventually(|| {
-        assert!(
-            process.0.try_wait().unwrap().is_none(),
-            "{}",
-            fs::read_to_string(base.join("error.log")).unwrap()
-        );
-        TcpStream::connect(metrics).is_ok()
-    });
     // The metrics listener can answer before the proxy listener serves, and
     // a first connection right after the start was seen to end inside the
     // TLS handshake. A whole handshake says that the listener is ready.
-    eventually(|| {
-        let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
-        tls.set_verify(SslVerifyMode::NONE);
-        let Ok(stream) = TcpStream::connect(addr) else {
-            return false;
-        };
-        stream.set_read_timeout(Some(LIMIT)).unwrap();
-        tls.build().connect("localhost", stream).is_ok()
-    });
+    let started = Instant::now();
+    loop {
+        let alive = process.0.try_wait().unwrap().is_none();
+        let metrics_ok = TcpStream::connect(metrics).is_ok();
+        let tls_ok = TcpStream::connect(addr).ok().is_some_and(|stream| {
+            stream.set_read_timeout(Some(LIMIT)).unwrap();
+            let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
+            tls.set_verify(SslVerifyMode::NONE);
+            tls.build().connect("localhost", stream).is_ok()
+        });
+        if !alive {
+            panic!("{}", fs::read_to_string(base.join("error.log")).unwrap());
+        }
+        if metrics_ok && tls_ok {
+            break;
+        }
+        if started.elapsed() >= Duration::from_secs(30) {
+            let error = fs::read_to_string(base.join("error.log")).unwrap_or_default();
+            let load = fs::read_to_string("/proc/loadavg").unwrap_or_default();
+            let count = Command::new("pgrep")
+                .args(["-c", "arkgate"])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                .unwrap_or_default();
+            panic!(
+                "fixture not ready after 30 s: metrics_ok={metrics_ok} tls_ok={tls_ok} arkgate_processes={count} load={load} stderr={error}"
+            );
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
     Fixture {
         _process: process,
         mock,
@@ -373,6 +411,33 @@ fn http1_status(fixture: &Fixture, path: &str) -> u16 {
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     response.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// A probe that returns false while the listener refuses or cannot answer.
+fn http1_serves(fixture: &Fixture, path: &str) -> bool {
+    let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
+    tls.set_verify(SslVerifyMode::NONE);
+    tls.set_alpn_protos(b"\x08http/1.1").unwrap();
+    let Ok(stream) = TcpStream::connect(fixture.addr) else {
+        return false;
+    };
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    let Ok(mut stream) = tls.build().connect("localhost", stream) else {
+        return false;
+    };
+    if write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let mut response = String::new();
+    if stream.read_to_string(&mut response).is_err() {
+        return false;
+    }
+    response.split_whitespace().nth(1) == Some("200")
 }
 
 fn get<'a>(authority: &'a str, path: &'a str) -> [(&'a str, &'a str); 4] {
@@ -719,6 +784,10 @@ async fn rapid_reset_is_bounded_per_connection() {
 fn a_client_without_a_preface_is_cut_and_frees_its_place() {
     let fixture = start("http2=#true head-timeout=1 max-connections=1");
     for sent in [&b""[..], &b"PRI * HTTP/2.0\r\n"[..]] {
+        // The readiness handshake and the connection of the previous round
+        // must have freed the only place, or the listener refuses this one
+        // at once and the test would measure that instead of the deadline.
+        eventually(|| http1_serves(&fixture, "/safe"));
         let before = fixture.head_timeouts();
         let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
         tls.set_verify(SslVerifyMode::NONE);
@@ -728,6 +797,7 @@ fn a_client_without_a_preface_is_cut_and_frees_its_place() {
             .set_read_timeout(Some(Duration::from_secs(4)))
             .unwrap();
         let mut stream = tls.build().connect("localhost", stream).unwrap();
+        eventually(|| fixture.downstream_connections() == 1);
         stream.write_all(sent).unwrap();
         let started = Instant::now();
         // The end of the connection ends this read. A connection that stays
@@ -736,10 +806,30 @@ fn a_client_without_a_preface_is_cut_and_frees_its_place() {
         let took = started.elapsed();
         assert!(took >= Duration::from_millis(900), "{took:?}");
         assert!(took < Duration::from_secs(3), "{took:?}");
+        eventually(|| http1_serves(&fixture, "/safe"));
         eventually(|| fixture.head_timeouts() == before + 1);
     }
     // The only place of the listener is free again.
     assert_eq!(http1_status(&fixture, "/safe"), 200);
+}
+
+#[test]
+fn a_second_connection_over_the_limit_is_refused_at_once() {
+    let fixture = start("http2=#true head-timeout=60 max-connections=1");
+    let held = tls_to(fixture.addr);
+    eventually(|| fixture.downstream_connections() == 1);
+    let before = fixture.refused();
+    let started = Instant::now();
+    let mut second = tls_to(fixture.addr);
+    let mut got = Vec::new();
+    let _ = second.read_to_end(&mut got);
+    let took = started.elapsed();
+    let after = fixture.refused();
+    // The refusal must be quick, but a busy machine can be slow. Ten
+    // seconds is still far below the 60 s head-timeout of this fixture.
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(after, before + 1);
+    drop(held);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
