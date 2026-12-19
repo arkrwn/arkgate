@@ -45,6 +45,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Audit records have the method, protocol, host, path without its query and user agent, and the country and network when the operator databases are there. `log_details #false` leaves out host, path and user agent, see [ADR 0030](docs/adr/0030-request-details-in-the-audit-log.md)
 - The policy page lists each rule and rate limit with the requests that it acted on in the last day
 
+### Security
+
+- A request over HTTP/2 on a route that holds the answer whole, for response rules or a transformation, reached the upstream with a request line of HTTP/2 and without a Host field. It now goes out as HTTP/1.1 with the host of the request. Such an answer also has 60 seconds and at most 16 interim answers
+
 ### Changed
 
 - New design of the web UI with a navigation at the side, on small screens as a drawer
