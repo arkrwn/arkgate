@@ -218,12 +218,17 @@ impl Transaction {
                                 self.part_headers.push(item(&part.name, line));
                             }
                             match &part.filename {
-                                // File content is not an argument and is not inspected.
-                                Some(filename) => {
+                                // File content is not an argument and is not
+                                // inspected. A part is a file only with a name
+                                // of a file: with an empty one, applications
+                                // such as those on Go's `mime/multipart` read
+                                // the part as a field, so its content must be
+                                // seen as one.
+                                Some(filename) if !filename.is_empty() => {
                                     self.files.push(item(&part.name, filename));
                                     self.files_size += part.data.len();
                                 }
-                                None => self.args_post.push(item(&part.name, &part.data)),
+                                _ => self.args_post.push(item(&part.name, &part.data)),
                             }
                         }
                     }
@@ -516,6 +521,25 @@ mod tests {
             assert_eq!(values(&tx, Variable::Args), ["v"], "{media}");
             assert_eq!(values(&tx, Variable::ReqbodyProcessor), ["JSON"]);
         }
+    }
+
+    /// A part with an empty file name is a field to many applications. Its
+    /// content must not slip past the rules as the content of a file.
+    #[test]
+    fn a_part_with_an_empty_file_name_is_inspected_as_a_field() {
+        let body = "--b\r\nContent-Disposition: form-data; name=\"q\"; filename=\"\"\r\n\r\n\
+                    ' OR 1=1--\r\n--b\r\nContent-Disposition: form-data; name=\"up\"; filename=\"a.txt\"\r\n\r\n\
+                    file\r\n--b--\r\n";
+        let tx = request(
+            "/",
+            &[("Content-Type", "multipart/form-data; boundary=b")],
+            Some(body),
+        );
+        assert!(tx.incomplete().is_none());
+        let pair = |n: &str, v: &str| (n.to_string(), v.to_string());
+        assert_eq!(collect(&tx, Variable::Args), [pair("q", "' OR 1=1--")]);
+        assert_eq!(collect(&tx, Variable::Files), [pair("up", "a.txt")]);
+        assert_eq!(values(&tx, Variable::FilesCombinedSize), ["4"]);
     }
 
     #[test]
