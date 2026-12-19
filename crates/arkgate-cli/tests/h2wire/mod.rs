@@ -64,6 +64,34 @@ impl Client {
         Ok(response)
     }
 
+    pub fn start_get(&mut self, path: &str) -> Result<h2::client::ResponseFuture, h2::Error> {
+        self.request(path, &[])
+    }
+
+    pub async fn post_split(&mut self, path: &str, body: &[u8], delay: Duration) -> Answer {
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(format!("https://{}{}", self.authority, path))
+            .version(http::Version::HTTP_2)
+            .header("content-length", body.len())
+            .body(())
+            .unwrap();
+        let (response, mut send) = self.sender.send_request(request, false).unwrap();
+        tokio::time::sleep(delay).await;
+        let sent = send.send_data(bytes::Bytes::copy_from_slice(body), true);
+        let mut answer = read(response).await;
+        if let Err(error) = sent
+            && answer.body.is_ok()
+        {
+            answer.body = Err(error);
+        }
+        answer
+    }
+
+    pub async fn get_answer(&mut self, path: &str) -> Answer {
+        read(self.request(path, &[]).unwrap()).await
+    }
+
     pub async fn status(&mut self, path: &str, headers: &[(&str, &str)]) -> u16 {
         let response = self.request(path, headers).unwrap();
         let mut response = timeout(LIMIT, response).await.unwrap().unwrap();
@@ -72,6 +100,39 @@ impl Client {
             chunk.unwrap();
         }
         status
+    }
+}
+
+pub struct Answer {
+    pub status: u16,
+    pub body: Result<Vec<u8>, h2::Error>,
+}
+
+pub async fn read(response: h2::client::ResponseFuture) -> Answer {
+    match timeout(LIMIT, response).await.unwrap() {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let mut body = Vec::new();
+            let mut stream = response.into_body();
+            let mut settled = Ok(());
+            while let Some(chunk) = stream.data().await {
+                match chunk {
+                    Ok(chunk) => body.extend_from_slice(&chunk),
+                    Err(error) => {
+                        settled = Err(error);
+                        break;
+                    }
+                }
+            }
+            Answer {
+                status,
+                body: settled.map(|()| body),
+            }
+        }
+        Err(error) => Answer {
+            status: 0,
+            body: Err(error),
+        },
     }
 }
 
