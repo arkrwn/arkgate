@@ -31,8 +31,8 @@ This adds to ADR 0045 and takes nothing from it.
    `Content-Length`, `DNT`, `Priority`, `Upgrade-Insecure-Requests`, `Via`,
    `Traceparent`, `Tracestate`, `TE`, `Keep-Alive`, `Proxy-Connection`,
    the `Sec-Fetch-` headers, `Sec-CH-UA`, `Sec-CH-UA-Mobile`,
-   `Sec-CH-UA-Platform`, `Sec-GPC`, `Sec-Purpose`, and the four that the
-   proxy writes itself from the address of the client. `Origin`
+   `Sec-CH-UA-Platform`, `Sec-GPC`, `Sec-Purpose`, and the four about
+   the address of the client, which the proxy removes or writes itself. `Origin`
    is in the list on a route with a `cors` block. Any other header is a
    bypass with the cause `header`.
 2. A `GET` with a body is a bypass with the cause `body`: by a

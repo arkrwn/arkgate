@@ -93,8 +93,8 @@ const FETCH: [&str; 9] = [
 
 /// Request headers that do not keep a request out of the cache, though
 /// they are not in the key. Those of one connection never reach the
-/// upstream. The last four are written by the proxy itself, from the
-/// address of the client.
+/// upstream. The last four are removed by the proxy or written by it
+/// from the address of the client, so no value of a client is in them.
 const PLAIN: [&str; 23] = [
     "te",
     "keep-alive",
@@ -174,10 +174,21 @@ pub fn storable(
     // the end of the body, and an answer that was cut off looks whole.
     // Only these two say where it ends: chunks as the last encoding, or
     // one length that is a number.
-    let chunked = listed(headers, "transfer-encoding").ok_or("framing")?;
+    // The last item as it is written, also when it is empty: that is
+    // what the reader of the upstream connection goes by.
+    let encodings = headers.get_all("transfer-encoding").iter().next_back();
+    let last = match encodings.map(|line| line.to_str()) {
+        Some(line) => Some(
+            line.map_err(|_| "framing")?
+                .rsplit(',')
+                .next()
+                .unwrap_or(""),
+        ),
+        None => None,
+    };
     let mut lengths = headers.get_all("content-length").iter();
-    let sure = match (chunked.last(), lengths.next(), lengths.next()) {
-        (Some(last), None, _) => last == "chunked",
+    let sure = match (last, lengths.next(), lengths.next()) {
+        (Some(last), None, _) => last.trim().eq_ignore_ascii_case("chunked"),
         (None, Some(length), None) => {
             let length = length.to_str().ok();
             length.is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
@@ -567,7 +578,7 @@ mod tests {
         assert_eq!(storable(&route(), 200, &bare(&[JSON]), 0), Err("framing"));
         let chunked = bare(&[JSON, ("transfer-encoding", "chunked")]);
         assert!(storable(&route(), 200, &chunked, 0).is_ok());
-        for other in ["identity", "gzip", "chunked, gzip"] {
+        for other in ["identity", "gzip", "chunked, gzip", "chunked,", "chunked, "] {
             let head = bare(&[JSON, ("transfer-encoding", other)]);
             assert_eq!(storable(&route(), 200, &head, 0), Err("framing"), "{other}");
         }

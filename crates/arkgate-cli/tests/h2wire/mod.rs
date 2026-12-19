@@ -88,6 +88,41 @@ impl Client {
         answer
     }
 
+    /// A GET whose body, when there is one, goes in a DATA frame without a
+    /// `content-length` header.
+    pub async fn get_with_body(
+        &mut self,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Full {
+        let mut builder = http::Request::builder()
+            .method("GET")
+            .uri(format!("https://{}{}", self.authority, path))
+            .version(http::Version::HTTP_2);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder.body(()).unwrap();
+        let (response, mut send) = self.sender.send_request(request, body.is_empty()).unwrap();
+        if !body.is_empty() {
+            send.send_data(Bytes::copy_from_slice(body), true).unwrap();
+        }
+        let response = timeout(LIMIT, response).await.unwrap().unwrap();
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let mut stream = response.into_body();
+        let mut body = Vec::new();
+        while let Some(chunk) = timeout(LIMIT, stream.data()).await.unwrap() {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        Full {
+            status,
+            headers,
+            body,
+        }
+    }
+
     pub async fn get_answer(&mut self, path: &str) -> Answer {
         read(self.request(path, &[]).unwrap()).await
     }
@@ -106,6 +141,12 @@ impl Client {
 pub struct Answer {
     pub status: u16,
     pub body: Result<Vec<u8>, h2::Error>,
+}
+
+pub struct Full {
+    pub status: u16,
+    pub headers: http::HeaderMap,
+    pub body: Vec<u8>,
 }
 
 pub async fn read(response: h2::client::ResponseFuture) -> Answer {

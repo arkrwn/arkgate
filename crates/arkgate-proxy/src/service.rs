@@ -280,16 +280,18 @@ impl Proxy {
                     header.remove_header("transfer-encoding");
                 } else {
                     header.insert_header("transfer-encoding", "chunked")?;
+                    // Chunks are of HTTP/1.1, also when the upstream
+                    // answered as HTTP/1.0.
+                    header.set_version(http::Version::HTTP_11);
                 }
                 for name in ["connection", "keep-alive"] {
                     header.remove_header(name);
                 }
                 s.write_response_header(Box::new(header), false).await?;
-                while let Some(chunk) =
-                    tokio::time::timeout_at(until, upstream.read_response_body())
-                        .await
-                        .map_err(|_| late())??
-                {
+                // No limit on the whole: this answer is not held, and a
+                // route without a cache has none either. Each read has
+                // the limit of the connection.
+                while let Some(chunk) = upstream.read_response_body().await? {
                     s.write_response_body(Some(chunk), false).await?;
                 }
                 s.write_response_body(None, true).await?;
