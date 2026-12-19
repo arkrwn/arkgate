@@ -1923,6 +1923,12 @@ mod tests {
         assert_eq!(ask(json!({"last": 60})).body["storage"], "files");
         assert_eq!(ask(json!({"last": 60})).body["degraded"], false);
         assert_eq!(ask(json!({"last": 60, "group": "body"})).status, 422);
+        let trace = |id: &str| json!({"last": 60, "filters": [{"field": "trace", "op": "is", "values": [id]}]});
+        assert_eq!(ask(trace("a3f09c1b7e24d5c8")).status, 200);
+        let refused = ask(trace("a3f09c1b' OR 1=1 --"));
+        assert_eq!(refused.status, 422);
+        // The answer does not repeat what was sent.
+        assert!(!refused.body.to_string().contains("OR 1=1"));
         assert_eq!(ask(json!({"last": 60, "surprise": 1})).status, 400);
         // A role that is taken away counts for a session that is open.
         let accounts = &admin.api.accounts;

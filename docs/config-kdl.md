@@ -460,7 +460,7 @@ Every request gets a trace ID: 16 hex digits such as `a3f09c1b7e24d5c8`.
 - The upstream gets the same header on the request, for its own logs. The exception is a request that looks into the response cache: an upstream that writes the ID into its answer would have the ID of one client stored for all.
 - The audit record has it in the field `trace`.
 
-Somebody who was blocked can give this one value, and the record of that request is found by it in the audit log. The web UI does not search by it yet, and the ClickHouse table has no column for it yet.
+Somebody who was blocked can give this one value, and the record of that request is found by it in the audit log. In the web UI, the filter **Trace ID** on the Events page finds it, see [Find a request by its trace ID](admin.md#find-a-request-by-its-trace-id). A ClickHouse table needs the column `trace` for it, see [ClickHouse](admin.md#clickhouse).
 
 No ID is on the answers that are written before a request is read: `408` for a head that did not come in time, `400` for a head that cannot be parsed, `100 Continue`.
 
