@@ -295,6 +295,23 @@ grants editor access. Each omitted mapping defaults to its role name.
 Unknown values are ignored. Sign-in requires at least one match. Everyone
 signed in can read. Sessions expire after 30 minutes even with activity.
 
+A value of the claim can also give a group of your own making, one line
+for each value, after the `oidc` line:
+
+```kdl
+oidc-group claim="sec-oncall" group="oncall"
+```
+
+JSON and TOML use a list `groups` of objects with `claim` and `group`
+inside `oidc`. A mapping to `viewer`, `editor` or `approver` gives that
+role. A mapping to `admin` is refused when the file is read, so the power
+over accounts never comes from the provider. There are at most 64 mappings.
+A mapping to a group that does not exist gives nothing, and the settings of
+the process on the Settings page say so. A sign-in whose only matches are
+such groups is refused. The groups of a session are those of the sign-in.
+What a group allows is read at every call, so a changed or removed group
+counts at once.
+
 At most 16 sign-ins per source address and 256 in total can wait for
 callbacks for five minutes. Password sign-in has its own capacity.
 For a failed exchange, check the admin process stderr. Only consumed
@@ -424,6 +441,9 @@ admin, is in the audit log with the old and the new permissions, and nobody
 changes a group that they are in themselves. No group holds the permission
 over accounts. That stays with the role `admin`. There are at most 64
 groups.
+
+A sign-in provider can put people into groups, see
+[OpenID Connect](#openid-connect).
 
 The web UI shows what the permissions of an account allow. An account with
 `notify` and without the role `admin` sees Settings with the webhooks and

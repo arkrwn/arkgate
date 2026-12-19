@@ -20,6 +20,8 @@ struct Session {
     name: String,
     credential: String,
     roles: Option<Vec<Role>>,
+    /// The groups that a sign-in provider gave, by name.
+    groups: Vec<String>,
     csrf: String,
     /// Where the person signed in from.
     peer: Option<IpAddr>,
@@ -62,12 +64,20 @@ pub struct Current {
     pub name: String,
     pub credential: String,
     pub roles: Option<Vec<Role>>,
+    pub groups: Vec<String>,
     pub csrf: String,
 }
 
 impl Sessions {
     pub fn start(&self, account: &Account, peer: Option<IpAddr>, now: u64) -> Result<Started> {
-        self.create(&account.name, &account.credential, None, peer, now)
+        self.create(
+            &account.name,
+            &account.credential,
+            None,
+            Vec::new(),
+            peer,
+            now,
+        )
     }
 
     pub(crate) fn create(
@@ -75,6 +85,7 @@ impl Sessions {
         name: &str,
         credential: &str,
         roles: Option<Vec<Role>>,
+        groups: Vec<String>,
         peer: Option<IpAddr>,
         now: u64,
     ) -> Result<Started> {
@@ -89,6 +100,7 @@ impl Sessions {
             Session {
                 name: name.into(),
                 roles,
+                groups,
                 credential: credential.into(),
                 csrf: csrf.clone(),
                 peer,
@@ -114,6 +126,7 @@ impl Sessions {
             name: session.name.clone(),
             credential: session.credential.clone(),
             roles: session.roles.clone(),
+            groups: session.groups.clone(),
             csrf: session.csrf.clone(),
         })
     }
@@ -287,7 +300,14 @@ mod tests {
     fn oidc_activity_cannot_extend_the_role_grant() {
         let sessions = Sessions::default();
         let s = sessions
-            .create("oidc:test", "", Some(vec![Role::Editor]), None, 10)
+            .create(
+                "oidc:test",
+                "",
+                Some(vec![Role::Editor]),
+                Vec::new(),
+                None,
+                10,
+            )
             .unwrap();
         assert!(sessions.find(&s.token, 10 + IDLE - 1, true).is_some());
         assert!(sessions.find(&s.token, 10 + IDLE, true).is_none());
