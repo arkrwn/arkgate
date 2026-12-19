@@ -385,7 +385,8 @@ JSON and TOML use a list `upstream_networks`. There are at most 64.
   cached snapshot with upstreams either. It then starts only when the admin
   role publishes a snapshot that it can use.
 
-No release of the admin role publishes upstreams yet.
+The admin role publishes upstreams from a proposal, see
+[Upstreams of the proxies](admin.md#upstreams-of-the-proxies).
 
 ## Global limit synchronization
 

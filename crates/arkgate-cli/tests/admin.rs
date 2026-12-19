@@ -52,6 +52,11 @@ fn free() -> SocketAddr {
 }
 
 fn upstream() -> SocketAddr {
+    upstream_named("")
+}
+
+/// An upstream that says who it is in a header of its answer.
+fn upstream_named(name: &'static str) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
@@ -60,9 +65,10 @@ fn upstream() -> SocketAddr {
                 let mut stream = stream;
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = stream.read(&mut [0; 4096]);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nX-Upstream: {name}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
+                let _ = stream.write_all(answer.as_bytes());
             });
         }
     });
@@ -330,6 +336,106 @@ fn a_change_in_the_admin_role_reaches_two_proxies_that_outlive_it() {
     drop(running);
     assert!(admin.send(&nobody, "GET", "/", &empty).is_none());
     assert!(all(" 403 "));
+}
+
+#[test]
+fn an_approved_upstream_moves_the_traffic_of_a_proxy_that_allows_its_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    fs::create_dir(dir.join("files")).unwrap();
+    fs::write(dir.join("files/policy.kdl"), POLICY).unwrap();
+    let (old, new) = (upstream_named("old"), upstream_named("new"));
+    // The first proxy allows loopback for upstreams of a snapshot, the
+    // second allows nothing.
+    let proxies = [(free(), free()), (free(), free())];
+    let list: String = proxies
+        .iter()
+        .enumerate()
+        .map(|(at, (_, metrics))| format!("proxy name=\"p{at}\" metrics=\"{metrics}\"\n"))
+        .collect();
+    let addr = free();
+    admin_file(
+        dir,
+        addr,
+        &format!("{list}upstream-network \"127.0.0.0/8\"\n"),
+    );
+    assert!(account(dir, "ada", "editor", PASSWORD));
+    assert!(account(dir, "ben", "approver", PASSWORD));
+    let running = start(&["serve", "--role", "admin", "admin.kdl"], dir);
+    let admin = Admin {
+        addr,
+        cert: dir.join("admin/tls/self-signed.crt"),
+    };
+    let (nobody, empty) = (Person::default(), json!({}));
+    eventually(|| admin.send(&nobody, "GET", "/", &empty).is_some());
+    let mut children = Vec::new();
+    for (at, (listen, metrics)) in proxies.iter().enumerate() {
+        let name = format!("proxy{at}.kdl");
+        let allow = if at == 0 {
+            "upstream_network \"127.0.0.0/8\"\n"
+        } else {
+            ""
+        };
+        let text = format!(
+            "managed store=\"store\" key=\"admin/signing.pub\"\nstate \"state{at}\"\nmetrics \"{metrics}\"\nthreads 1\nlistener bind=\"{listen}\" mode=\"waf\" fixed=\"app\"\nupstream name=\"app\" address=\"{old}\"\n{allow}"
+        );
+        fs::write(dir.join(&name), text).unwrap();
+        children.push(start(&["serve", &name], dir));
+    }
+    let from =
+        |at: usize, name: &str| plain(proxies[at].0, "/").contains(&format!("X-Upstream: {name}"));
+    eventually(|| from(0, "old") && from(1, "old"));
+
+    let (ada, ben) = (admin.sign_in("ada"), admin.sign_in("ben"));
+    let settings =
+        |address: SocketAddr| json!({"upstreams": [{"name": "app", "address": address}]});
+    // An address outside the networks of the admin role is not even proposed.
+    let outside = json!({"base": 1, "summary": "Move", "text": POLICY, "settings": settings("192.0.2.1:80".parse().unwrap())});
+    assert_eq!(admin.api(&ada, "POST", "proposals", &outside).0, 422);
+    let change =
+        json!({"base": 1, "summary": "Move the app", "text": POLICY, "settings": settings(new)});
+    assert_eq!(admin.api(&ada, "POST", "proposals", &change).0, 201);
+    assert!(from(0, "old"));
+    assert_eq!(
+        admin.api(&ben, "POST", "proposals/1/approve", &empty).0,
+        200
+    );
+    eventually(|| from(0, "new"));
+    // The proxy that allows no network keeps its last good snapshot, and
+    // the admin role shows it as behind.
+    let sequence = |name: &str| {
+        let view = admin.api(&ben, "GET", "overview", &empty).1;
+        let replicas = view["replicas"].as_array().unwrap().clone();
+        let found = replicas.into_iter().find(|r| r["name"] == name);
+        found.map(|r| r["sequence"].clone())
+    };
+    eventually(|| sequence("p0") == Some(json!(2)));
+    assert!(from(1, "old"));
+    assert_eq!(sequence("p1"), Some(json!(1)));
+
+    // A proposal without settings keeps the upstream, and one with an
+    // empty list gives the file its say again, for both proxies.
+    let text = POLICY.replace("mode=\"shadow\"", "mode=\"enforce\"");
+    let change = json!({"base": 2, "summary": "Enforce", "text": text});
+    assert_eq!(admin.api(&ada, "POST", "proposals", &change).0, 201);
+    assert_eq!(
+        admin.api(&ben, "POST", "proposals/2/approve", &empty).0,
+        200
+    );
+    eventually(|| plain(proxies[0].0, "/deny").contains(" 403 "));
+    assert!(from(0, "new") && from(1, "old"));
+    assert!(
+        plain(proxies[1].0, "/deny").contains(" 200 "),
+        "the policy came without its upstreams"
+    );
+    let change = json!({"base": 3, "summary": "Back", "text": text, "settings": {"upstreams": []}});
+    assert_eq!(admin.api(&ada, "POST", "proposals", &change).0, 201);
+    assert_eq!(
+        admin.api(&ben, "POST", "proposals/3/approve", &empty).0,
+        200
+    );
+    eventually(|| from(0, "old") && plain(proxies[1].0, "/deny").contains(" 403 "));
+    drop(running);
 }
 
 #[test]
