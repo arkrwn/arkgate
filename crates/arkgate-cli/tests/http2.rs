@@ -186,7 +186,7 @@ impl Fixture {
             .collect()
     }
 
-    fn head_timeouts(&self) -> u64 {
+    fn metric(&self, name: &str) -> u64 {
         let mut stream = TcpStream::connect(self.metrics).unwrap();
         stream.set_read_timeout(Some(LIMIT)).unwrap();
         write!(
@@ -196,10 +196,18 @@ impl Fixture {
         .unwrap();
         let mut text = String::new();
         stream.read_to_string(&mut text).unwrap();
-        let prefix = format!("arkgate_head_timeout_total{{listener=\"{}\"}}", self.addr);
+        let prefix = format!("{name}{{listener=\"{}\"}}", self.addr);
         text.lines()
             .find(|line| line.starts_with(&prefix))
             .map_or(0, |line| line.rsplit(' ').next().unwrap().parse().unwrap())
+    }
+
+    fn head_timeouts(&self) -> u64 {
+        self.metric("arkgate_head_timeout_total")
+    }
+
+    fn downstream_connections(&self) -> u64 {
+        self.metric("arkgate_downstream_connections")
     }
 }
 
@@ -663,6 +671,10 @@ async fn rapid_reset_is_bounded_per_connection() {
 fn a_client_without_a_preface_is_cut_and_frees_its_place() {
     let fixture = start("http2=#true head-timeout=1 max-connections=1");
     for sent in [&b""[..], &b"PRI * HTTP/2.0\r\n"[..]] {
+        // The readiness handshake and the connection of the previous round
+        // must have freed the only place, or the listener refuses this one
+        // at once and the test would measure that instead of the deadline.
+        eventually(|| fixture.downstream_connections() == 0);
         let before = fixture.head_timeouts();
         let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
         tls.set_verify(SslVerifyMode::NONE);
@@ -680,6 +692,7 @@ fn a_client_without_a_preface_is_cut_and_frees_its_place() {
         let took = started.elapsed();
         assert!(took >= Duration::from_millis(900), "{took:?}");
         assert!(took < Duration::from_secs(3), "{took:?}");
+        eventually(|| fixture.downstream_connections() == 0);
         eventually(|| fixture.head_timeouts() == before + 1);
     }
     // The only place of the listener is free again.
