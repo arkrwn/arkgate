@@ -235,6 +235,18 @@ fn start(settings: &str) -> Fixture {
         );
         TcpStream::connect(metrics).is_ok()
     });
+    // The metrics listener can answer before the proxy listener serves, and
+    // a first connection right after the start was seen to end inside the
+    // TLS handshake. A whole handshake says that the listener is ready.
+    eventually(|| {
+        let mut tls = SslConnector::builder(SslMethod::tls()).unwrap();
+        tls.set_verify(SslVerifyMode::NONE);
+        let Ok(stream) = TcpStream::connect(addr) else {
+            return false;
+        };
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        tls.build().connect("localhost", stream).is_ok()
+    });
     Fixture {
         _process: process,
         mock,
