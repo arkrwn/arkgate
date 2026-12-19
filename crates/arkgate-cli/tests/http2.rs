@@ -1,5 +1,6 @@
 //! HTTP/2 wire tests use synthetic certificates and ephemeral loopback sockets.
 mod h2wire;
+mod ports;
 
 use h2wire::{Client, Event, RawClient};
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
@@ -49,23 +50,7 @@ route "all" {
 "#;
 
 fn bind() -> TcpListener {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    // Ports come from below the ephemeral ranges of Linux (32768 and up) and
-    // macOS (49152 and up), so a client connection cannot take one between
-    // the bind here and the proxy start. Each process starts at its own
-    // offset, and every candidate is tried before it is returned.
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let base = (std::process::id() as u16 % 500) * 20;
-    loop {
-        let offset = NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = 20_000 + (base + offset) % 12_000;
-        if port == 8443 || port == 9443 {
-            continue;
-        }
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
-            return listener;
-        }
-    }
+    ports::bind()
 }
 
 fn eventually(mut ok: impl FnMut() -> bool) {
@@ -140,6 +125,21 @@ impl Mock {
                     } else {
                         "ok"
                     };
+                    // As a strict server: a request line of HTTP/1.1 and
+                    // exactly one Host field, or no answer worth having.
+                    let first = raw.lines().next().unwrap_or("");
+                    let hosts = raw
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+                        .count();
+                    if !first.ends_with(" HTTP/1.1") || hosts != 1 {
+                        let _ = write!(
+                            socket,
+                            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        return;
+                    }
                     write!(
                         socket,
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

@@ -266,8 +266,8 @@ impl Engine {
                         .any(|m| m.eq_ignore_ascii_case(method)))
                 && match &matcher.path {
                     ir::PathMatch::Any => true,
-                    ir::PathMatch::Exact(expected) => expected == path,
-                    ir::PathMatch::Prefix(prefix) => path.starts_with(prefix.as_str()),
+                    ir::PathMatch::Exact(expected) => crate::matcher::path_is(expected, path),
+                    ir::PathMatch::Prefix(prefix) => crate::matcher::path_under(prefix, path),
                 }
         })
     }
@@ -540,7 +540,7 @@ impl Cond {
                 .is_some_and(|country| codes.iter().any(|code| code.eq_ignore_ascii_case(country))),
             Cond::Asn(numbers) => request.client.asn.is_some_and(|asn| numbers.contains(&asn)),
             Cond::Host(matcher) => matcher.is_match(ctx.host),
-            Cond::Path(matcher) => matcher.is_match(request.path),
+            Cond::Path(matcher) => matcher.is_path_match(request.path),
             Cond::Method(methods) => methods
                 .iter()
                 .any(|method| method.eq_ignore_ascii_case(request.method)),

@@ -73,6 +73,8 @@ route "auth-login" {
 
 - `match` takes `host`, `method`, `path`, and `path-prefix`. For several methods, use a block: `match path="/x" { methods "GET" "POST" }`.
 - A host is compared in lower case, without its port and without a dot at its end. A rule that tests the host sees it that way, so write `example.com` and not `example.com.`. A `Host` with a port that is empty or not a number is refused with `400`.
+- `path` and `path-prefix` name a place and are matched as a lenient upstream reads it: without path parameters (`/a;x` is `/a`), without regard to upper and lower case of ASCII letters, and for `path` without regard to a slash at the end. `path-prefix="/a/"` also takes `/a`. The same holds for `exact` and `prefix` on the path in a rule. See [ADR 0046](adr/0046-places-are-matched-leniently.md).
+- A request with a segment such as `..;x` is refused with `400`.
 - `on-engine-error` is `"fail-open"` or `"fail-closed"`.
 - `on-oversize` and `on-unparseable` are `"block" status=<code>` or `"pass"`.
 - `max-depth`, `max-keys` and `schema` are optional. The default key budget is 1024 across all nested objects, including objects in arrays.
@@ -177,6 +179,7 @@ transform-response {
 - `ETag`, `Content-MD5` and `Digest` are removed, because the body changed.
 - A refusal never sends a byte of the upstream body. A request that the proxy holds whole, such as a `GET` or a small body, gets a `502` with the fixed body `{"error":"response transformation refused"}`. A request whose body is still arriving gets a `502` without a body, or, when the status and the headers of the upstream are already out, a cut connection and an incomplete answer. See [ADR 0043](adr/0043-refused-transformation-on-a-running-request.md). The field `transform` of the audit record says which: `applied`, `skipped`, or `refused:` with the cause.
 - A request that the proxy holds whole gets the transformed body with its `Content-Length`. Otherwise the answer is sent with chunked encoding. A request for another protocol, such as a WebSocket, takes the second way.
+- An answer that the proxy holds whole has 60 seconds to arrive from the upstream, and at most 16 interim answers before it. Past either, the client gets a `502`.
 - On a route that also has response rules with `on-incomplete "block"`, a body too large for those rules is blocked as before, transformation or not.
 - With response rules on the same route, those decide first, on the body as the upstream sent it. A body over their limit that they pass unseen is still transformed, up to `max-bytes` of this block.
 - A rename target is a member name of at most 128 bytes.
@@ -238,7 +241,7 @@ Two or more conditions directly under `when` must all be true.
 | `json "<pointer>"` | One string operator, `absent=#true`, `present=#true`, `gt=<number>`, `lt=<number>`, or a block `{ in <values...> }` |
 | `json-key-anywhere` | One or more keys |
 
-String operators: `exact`, `prefix`, `suffix`, `contains`, `regex`. Each condition takes exactly one operator.
+String operators: `exact`, `prefix`, `suffix`, `contains`, `regex`. Each condition takes exactly one operator. On the path, `exact` and `prefix` name a place and are matched as described under `match` above. `suffix`, `contains` and `regex` see the normalized path as it is.
 
 ```kdl
 schema-version 1

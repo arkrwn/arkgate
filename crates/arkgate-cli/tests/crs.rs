@@ -2,10 +2,12 @@
 //!
 //! Uses only ephemeral loopback sockets, a local recording upstream and
 //! synthetic requests.
+mod ports;
+
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     process::{Child, Command},
     sync::{Arc, Mutex},
     thread,
@@ -103,7 +105,7 @@ fn upstream(
     headers: Arc<Mutex<String>>,
     paths: Arc<Mutex<Vec<String>>>,
 ) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = ports::bind();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
         for conn in listener.incoming() {
@@ -214,7 +216,7 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
     let headers = Arc::new(Mutex::new(String::new()));
     let paths = Arc::new(Mutex::new(Vec::new()));
     let app = upstream(seen.clone(), headers.clone(), paths.clone());
-    let sockets = [(); 2].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let sockets = [(); 2].map(|_| ports::bind());
     let [waf, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
     fs::write(
         root.join("arkgate.kdl"),
@@ -499,7 +501,7 @@ fn response_rules_and_transformation_share_one_held_answer() {
     let headers = Arc::new(Mutex::new(String::new()));
     let paths = Arc::new(Mutex::new(Vec::new()));
     let app = upstream(seen.clone(), headers.clone(), paths.clone());
-    let sockets = [(); 2].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let sockets = [(); 2].map(|_| ports::bind());
     let [listener, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
     fs::write(
         root.join("arkgate.kdl"),

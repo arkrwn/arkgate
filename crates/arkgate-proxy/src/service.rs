@@ -34,6 +34,11 @@ use tokio::sync::broadcast::error::RecvError;
 /// minutes, and the next request on such a connection would fail.
 const UPSTREAM_IDLE: Duration = Duration::from_secs(60);
 
+/// How long an answer that the proxy holds whole may take from its upstream.
+const FETCH_LIMIT: Duration = Duration::from_secs(60);
+/// Interim answers before the final one. An upstream has no use for more.
+const MAX_INTERIM: usize = 16;
+
 fn plain_peer(addr: SocketAddr) -> HttpPeer {
     let mut peer = HttpPeer::new(addr, false, String::new());
     peer.options.connection_timeout = Some(Duration::from_secs(3));
@@ -160,6 +165,16 @@ impl Proxy {
         let peer = plain_peer(addr);
         let (mut upstream, _) = self.connector.get_http_session(&peer).await?;
         let mut request = s.req_header().clone();
+        // The upstream speaks HTTP/1.1. A request of HTTP/2 names its host
+        // in its target and may have no Host field, and a strict upstream
+        // refuses a request without one. Pingora does the same on its own
+        // way to an upstream.
+        if !request.headers.contains_key(http::header::HOST)
+            && let Some(authority) = request.uri.authority().map(|a| a.as_str().to_owned())
+        {
+            request.insert_header(http::header::HOST, authority)?;
+        }
+        request.set_version(http::Version::HTTP_11);
         let body = s.get_retry_buffer().filter(|body| !body.is_empty());
         // The body is sent in one piece with its length.
         for name in crate::strict::HOP_BY_HOP {
@@ -185,9 +200,21 @@ impl Proxy {
             Some(body) => upstream.write_request_body(body, true).await?,
             None => upstream.finish_request_body().await?,
         }
+        // The whole answer has this long. Each read has its own limit too,
+        // and an upstream that sends a byte now and then would pass that one
+        // for ever.
+        let until = tokio::time::Instant::now() + FETCH_LIMIT;
+        let late = || Error::explain(ErrorType::ReadTimedout, "the upstream answer took too long");
         // An interim answer such as 103 is not the answer. 101 is final.
+        let mut interim = 0;
         loop {
-            upstream.read_response_header().await?;
+            tokio::time::timeout_at(until, upstream.read_response_header())
+                .await
+                .map_err(|_| late())??;
+            interim += 1;
+            if interim > MAX_INTERIM {
+                return Error::e_explain(ErrorType::ReadError, "too many interim answers");
+            }
             let status = upstream
                 .response_header()
                 .map(|header| header.status.as_u16())
@@ -262,7 +289,10 @@ impl Proxy {
             (None, None) => 0,
         };
         let mut held = Vec::new();
-        while let Some(chunk) = upstream.read_response_body().await? {
+        while let Some(chunk) = tokio::time::timeout_at(until, upstream.read_response_body())
+            .await
+            .map_err(|_| late())??
+        {
             held.extend_from_slice(&chunk);
             if held.len() as u64 > limit {
                 break;
