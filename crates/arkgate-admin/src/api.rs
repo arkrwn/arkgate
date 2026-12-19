@@ -754,6 +754,11 @@ impl Api {
             None => {
                 let account = self.accounts.find(&session.name).map_err(failed)?;
                 let account = account.filter(|a| a.credential == session.credential);
+                // A session of an account that is gone or changed is over.
+                // It must not keep its place in the table by asking again.
+                if account.is_none() {
+                    self.sessions.end(token);
+                }
                 let account = account.ok_or_else(refused)?;
                 (account.roles, account.groups)
             }
@@ -1896,7 +1901,10 @@ mod tests {
         let reply = admin.send(&ben, "POST", "proposals/1/approve", json!({}));
         assert_eq!(reply.status, 401);
         accounts.remove("cleo").unwrap();
+        let before = admin.api.sessions.count();
         assert_eq!(admin.send(&cleo, "GET", "policy", json!({})).status, 401);
+        // The session of the removed account gave its place back.
+        assert_eq!(admin.api.sessions.count(), before - 1);
     }
 
     #[test]

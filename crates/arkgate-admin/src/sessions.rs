@@ -49,6 +49,9 @@ impl Session {
     }
 }
 
+/// Sessions that one account can have at the same time.
+const MAX_PER_NAME: usize = 16;
+
 #[derive(Default)]
 pub struct Sessions {
     /// Keyed by the hash of the token, so memory never holds a usable one.
@@ -69,6 +72,11 @@ pub struct Current {
 }
 
 impl Sessions {
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.entries.lock().unwrap().len()
+    }
+
     pub fn start(&self, account: &Account, peer: Option<IpAddr>, now: u64) -> Result<Started> {
         self.create(
             &account.name,
@@ -92,6 +100,14 @@ impl Sessions {
         let (token, csrf) = (random_hex(32)?, random_hex(32)?);
         let mut entries = self.entries.lock().map_err(|_| "session table failed")?;
         entries.retain(|_, s| s.alive(now));
+        // One account cannot take the places of all the others: past its
+        // share, its own session that was used longest ago ends.
+        let own = || entries.iter().filter(|(_, s)| s.name == name);
+        if own().count() >= MAX_PER_NAME
+            && let Some(oldest) = own().min_by_key(|(_, s)| s.seen).map(|(key, _)| *key)
+        {
+            entries.remove(&oldest);
+        }
         if entries.len() >= MAX_SESSIONS {
             return Err("too many sessions".into());
         }
@@ -193,6 +209,11 @@ const FREE_ATTEMPTS: u32 = 5;
 const FIRST_PAUSE: u64 = 30;
 const LONGEST_PAUSE: u64 = 15 * 60;
 const MAX_TRACKED: usize = 4096;
+/// Wrong passwords from one address, for any names, before that address
+/// pauses. Above what people behind one address need in half an hour.
+const FREE_PER_ADDRESS: u32 = 20;
+/// Names that one address can hold in the table.
+const NAMES_PER_ADDRESS: usize = 32;
 
 #[derive(Default)]
 struct Failures {
@@ -201,42 +222,107 @@ struct Failures {
     last: u64,
 }
 
-/// Slows down password guessing per name and client address.
+impl Failures {
+    fn add(&mut self, free: u32, now: u64) {
+        self.count = self.count.saturating_add(1);
+        self.last = now;
+        if let Some(over) = self.count.checked_sub(free) {
+            self.until = now + (FIRST_PAUSE << over.min(10)).min(LONGEST_PAUSE);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Tracked {
+    pairs: HashMap<(String, IpAddr), Failures>,
+    addresses: HashMap<IpAddr, Failures>,
+}
+
+/// Room for one more entry: the one that failed longest ago goes.
+fn room<K: Clone + Eq + std::hash::Hash>(entries: &mut HashMap<K, Failures>) {
+    if entries.len() >= MAX_TRACKED
+        && let Some(oldest) = entries
+            .iter()
+            .min_by_key(|(_, f)| f.last)
+            .map(|(k, _)| k.clone())
+    {
+        entries.remove(&oldest);
+    }
+}
+
+/// An address as the limit sees it. Whoever has one IPv6 address has the
+/// whole /64 around it, so that counts as one.
+fn source(peer: IpAddr) -> IpAddr {
+    match peer.to_canonical() {
+        IpAddr::V6(address) => {
+            let mut parts = address.segments();
+            parts[4..].fill(0);
+            IpAddr::V6(parts.into())
+        }
+        other => other,
+    }
+}
+
+/// Slows down password guessing: per name and client address, and per
+/// address for all names together.
+///
+/// What one address does must not shut out another one. So a full table
+/// drops its oldest entry and never makes a newcomer wait, and one address
+/// can fill only a small part of it.
 #[derive(Default)]
 pub struct Attempts {
-    entries: Mutex<HashMap<(String, IpAddr), Failures>>,
+    entries: Mutex<Tracked>,
 }
 
 impl Attempts {
     /// Seconds to wait before the next attempt, or zero.
     pub fn wait(&self, name: &str, peer: IpAddr, now: u64) -> u64 {
+        let peer = source(peer);
         let Ok(entries) = self.entries.lock() else {
             return LONGEST_PAUSE;
         };
-        match entries.get(&(name.to_owned(), peer)) {
-            Some(failures) => failures.until.saturating_sub(now),
-            // With a full table a new pair waits, so it is not a way around.
-            None if entries.len() >= MAX_TRACKED => FIRST_PAUSE,
-            None => 0,
-        }
+        let left = |found: Option<&Failures>| found.map_or(0, |f| f.until.saturating_sub(now));
+        left(entries.pairs.get(&(name.to_owned(), peer))).max(left(entries.addresses.get(&peer)))
     }
 
     pub fn failed(&self, name: &str, peer: IpAddr, now: u64) {
+        let peer = source(peer);
         let Ok(mut entries) = self.entries.lock() else {
             return;
         };
-        entries.retain(|_, f| now < f.last + 2 * LONGEST_PAUSE);
-        let failures = entries.entry((name.to_owned(), peer)).or_default();
-        failures.count += 1;
-        failures.last = now;
-        if let Some(over) = failures.count.checked_sub(FREE_ATTEMPTS) {
-            failures.until = now + (FIRST_PAUSE << over.min(10)).min(LONGEST_PAUSE);
+        let fresh = |f: &Failures| now < f.last + 2 * LONGEST_PAUSE;
+        entries.pairs.retain(|_, f| fresh(f));
+        entries.addresses.retain(|_, f| fresh(f));
+        if !entries.addresses.contains_key(&peer) {
+            room(&mut entries.addresses);
         }
+        entries
+            .addresses
+            .entry(peer)
+            .or_default()
+            .add(FREE_PER_ADDRESS, now);
+        let key = (name.to_owned(), peer);
+        if !entries.pairs.contains_key(&key) {
+            // More names than this from one address are covered by the
+            // limit of the address.
+            let held = entries.pairs.keys().filter(|(_, p)| *p == peer).count();
+            if held >= NAMES_PER_ADDRESS {
+                return;
+            }
+            room(&mut entries.pairs);
+        }
+        entries
+            .pairs
+            .entry(key)
+            .or_default()
+            .add(FREE_ATTEMPTS, now);
     }
 
+    /// A right password clears the count of its name. The count of the
+    /// address stays, or one account would be a way to try many others.
     pub fn succeeded(&self, name: &str, peer: IpAddr) {
         if let Ok(mut entries) = self.entries.lock() {
-            entries.remove(&(name.to_owned(), peer));
+            entries.pairs.remove(&(name.to_owned(), source(peer)));
         }
     }
 }
@@ -326,11 +412,101 @@ mod tests {
         attempts.failed("ada", here, 200);
         assert_eq!(attempts.wait("ada", here, 200), 2 * FIRST_PAUSE);
         assert_eq!(attempts.wait("ada", there, 200), 0);
-        for _ in 0..50 {
+        for _ in 0..10 {
             attempts.failed("ada", here, 300);
         }
         assert_eq!(attempts.wait("ada", here, 300), LONGEST_PAUSE);
         attempts.succeeded("ada", here);
         assert_eq!(attempts.wait("ada", here, 300), 0);
+    }
+
+    #[test]
+    fn one_account_has_a_share_of_the_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts::open(dir.path());
+        accounts.set("ada", &[], "synthetic-password-1").unwrap();
+        accounts.set("ben", &[], "synthetic-password-1").unwrap();
+        let (ada, ben) = (
+            accounts.find("ada").unwrap().unwrap(),
+            accounts.find("ben").unwrap().unwrap(),
+        );
+        let sessions = Sessions::default();
+        let started: Vec<Started> = (0..MAX_PER_NAME as u64 + 4)
+            .map(|n| sessions.start(&ada, None, 100 + n).unwrap())
+            .collect();
+        assert_eq!(sessions.entries.lock().unwrap().len(), MAX_PER_NAME);
+        // The oldest four ended, the newest ones live.
+        assert!(sessions.find(&started[3].token, 200, true).is_none());
+        assert!(sessions.find(&started[4].token, 200, true).is_some());
+        assert!(
+            sessions
+                .find(&started.last().unwrap().token, 200, true)
+                .is_some()
+        );
+        sessions.start(&ben, None, 200).unwrap();
+        assert_eq!(sessions.entries.lock().unwrap().len(), MAX_PER_NAME + 1);
+    }
+
+    /// Wrong passwords for many names from one address slow down that
+    /// address, and nobody else: not another address, and not a name that
+    /// the table has never seen.
+    #[test]
+    fn one_address_cannot_shut_out_the_others() {
+        let attempts = Attempts::default();
+        let flood: IpAddr = "198.51.100.7".parse().unwrap();
+        let other: IpAddr = "192.0.2.1".parse().unwrap();
+        for n in 0..FREE_PER_ADDRESS - 1 {
+            attempts.failed(&format!("name{n}"), flood, 100);
+        }
+        assert_eq!(attempts.wait("fresh", flood, 100), 0);
+        attempts.failed("last", flood, 100);
+        assert_eq!(attempts.wait("fresh", flood, 100), FIRST_PAUSE);
+        // The address goes on anyway, with far more names than the table holds.
+        for n in 0..3 * MAX_TRACKED {
+            attempts.failed(&format!("more{n}"), flood, 100);
+        }
+        assert_eq!(attempts.wait("fresh", flood, 100), LONGEST_PAUSE);
+        assert_eq!(attempts.wait("ada", other, 100), 0);
+        assert_eq!(attempts.wait("more1", other, 100), 0);
+        let held = attempts.entries.lock().unwrap().pairs.len();
+        assert_eq!(held, NAMES_PER_ADDRESS);
+        // A success of one name does not clear the address.
+        attempts.succeeded("name0", flood);
+        assert_eq!(attempts.wait("name0", flood, 100), LONGEST_PAUSE);
+        // An IPv6 address is its /64, and a mapped IPv4 address is itself.
+        let (a, b): (IpAddr, IpAddr) = (
+            "2001:db8:1:2::1".parse().unwrap(),
+            "2001:db8:1:2:ffff::9".parse().unwrap(),
+        );
+        for _ in 0..FREE_PER_ADDRESS {
+            attempts.failed("x", a, 100);
+        }
+        assert!(attempts.wait("y", b, 100) > 0);
+        assert_eq!(
+            attempts.wait("y", "2001:db8:1:3::1".parse().unwrap(), 100),
+            0
+        );
+        assert!(attempts.wait("y", "::ffff:198.51.100.7".parse().unwrap(), 100) > 0);
+    }
+
+    /// Many addresses fill the table. The oldest entry goes, the table keeps
+    /// its size, and a newcomer does not wait.
+    #[test]
+    fn a_full_table_drops_its_oldest_entry() {
+        let attempts = Attempts::default();
+        for n in 0..MAX_TRACKED as u32 + 100 {
+            let peer = IpAddr::V4((0x0a00_0000 + n).into());
+            attempts.failed("ada", peer, 100 + u64::from(n) / 100);
+        }
+        let entries = attempts.entries.lock().unwrap();
+        assert_eq!(entries.pairs.len(), MAX_TRACKED);
+        assert_eq!(entries.addresses.len(), MAX_TRACKED);
+        assert!(
+            !entries
+                .addresses
+                .contains_key(&IpAddr::V4(0x0a00_0000.into()))
+        );
+        drop(entries);
+        assert_eq!(attempts.wait("ada", "192.0.2.1".parse().unwrap(), 200), 0);
     }
 }

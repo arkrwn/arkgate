@@ -265,7 +265,11 @@ arkgate account admin.kdl set root --role admin < password-file
 
 A local session ends after 30 minutes without use and after 12 hours in any case.
 After five wrong passwords for a name from one address there is a pause
-that grows up to 15 minutes.
+that grows up to 15 minutes. After twenty wrong passwords from one address,
+for any names, that address pauses the same way. An IPv6 address counts as
+its /64. What one address does never makes another address wait. An account
+has at most 16 sessions at a time: one more ends the one that was used
+longest ago.
 
 ## OpenID Connect
 
