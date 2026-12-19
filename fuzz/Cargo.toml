@@ -58,6 +58,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "transform_apply"
+path = "fuzz_targets/transform_apply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "transform_raw"
 path = "fuzz_targets/transform_raw.rs"
 test = false
