@@ -107,6 +107,7 @@ pub fn compile(policy: &m::Policy, base_dir: &Path) -> Result<CompiledPolicy, Po
             "cf-connecting-ipv6",
             "x-client-ip",
             "x-arkgate-client-ip",
+            "x-arkgate-trace",
         ]
         .into_iter()
         .map(str::to_owned)

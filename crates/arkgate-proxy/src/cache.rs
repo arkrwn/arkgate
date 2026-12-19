@@ -95,7 +95,7 @@ const FETCH: [&str; 9] = [
 /// they are not in the key. Those of one connection never reach the
 /// upstream. The last four are removed by the proxy or written by it
 /// from the address of the client, so no value of a client is in them.
-const PLAIN: [&str; 23] = [
+const PLAIN: [&str; 24] = [
     "te",
     "keep-alive",
     "proxy-connection",
@@ -116,6 +116,7 @@ const PLAIN: [&str; 23] = [
     "traceparent",
     "tracestate",
     "x-arkgate-client-ip",
+    crate::trace::HEADER,
     "x-forwarded-for",
     "forwarded",
     "x-real-ip",
@@ -317,8 +318,9 @@ pub fn storable(
 /// The headers of an answer that are kept. Those of one connection are
 /// not, and neither are the length and the age, which a hit sets itself.
 pub fn kept(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
-    const NEVER: [&str; 17] = [
+    const NEVER: [&str; 18] = [
         // Said to one client about one request.
+        crate::trace::HEADER,
         "set-cookie",
         "set-cookie2",
         "authentication-info",

@@ -16,6 +16,7 @@ pub mod service;
 pub mod snapshot;
 pub mod strict;
 pub mod sync;
+pub mod trace;
 pub mod transform;
 
 // contract
@@ -65,6 +66,9 @@ pub(crate) fn protocol(version: pingora::http::Version) -> &'static str {
 pub struct AuditRecord {
     pub timestamp: u64,
     pub request_id: u64,
+    /// The ID that the client and the upstream got for this request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<String>,
     pub policy: String,
     pub mode: ListenerMode,
     pub method: String,

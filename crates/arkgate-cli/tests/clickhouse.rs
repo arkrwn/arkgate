@@ -16,6 +16,7 @@ fn record() -> AuditRecord {
         referer: None,
         origin: None,
         transform: None,
+        trace: None,
         cache: None,
         headers: [("accept".to_string(), "*/*".to_string())].into(),
         country: None,

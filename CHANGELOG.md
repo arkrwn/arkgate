@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Every request has a trace ID of 16 hex digits. The client gets it in `x-arkgate-trace` on every answer, also on a block, the upstream gets it on the request, and the audit record has it as `trace`. It is random and says nothing about the request, the time or the proxy, see [the configuration reference](docs/config-kdl.md#trace-id)
 - Experimental: `cache-response` on a route keeps answers of the upstream in the memory of the proxy and gives them again, under the rules of [ADR 0045](docs/adr/0045-response-cache.md) and [ADR 0048](docs/adr/0048-the-cache-takes-requests-with-known-headers.md). `cache-memory` in the process file bounds it, the audit record gets a field `cache`, and `arkgate_cache_total` counts the results
 - `hsts=#true` on the `tls` setting of the admin role sends `Strict-Transport-Security` for a year
 - Experimental: the admin role can also write its request history to a ClickHouse table of the operator, and Analytics then asks ClickHouse first and falls back to the files. Off by default, see [ClickHouse](docs/admin.md#clickhouse)

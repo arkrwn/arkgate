@@ -143,7 +143,7 @@ rewrite {
 - Experimental and off by default. The WAF, JWT check and route selection see the request as the client sent it. The rewrite runs only when the request continues to an upstream, and the audit record keeps the original request.
 - `request-header` needs exactly one of `set` or `remove`. `set` replaces every value with one value, and `remove` deletes the header. Both also delete the same name written with underscores, which some upstreams read as the same header.
 - `host` is the only way to change the Host header.
-- Refused names: hop-by-hop headers, `Content-Length`, `Host` in `request-header`, and pseudo headers. Names that Arkgate writes itself are also refused: `x-arkgate-client-ip`, `x-forwarded-for`, `forwarded`, `x-real-ip`, `true-client-ip`, `cf-connecting-ip`, `cf-connecting-ipv6`, `x-client-ip` and the source header of each configured ingress.
+- Refused names: hop-by-hop headers, `Content-Length`, `Host` in `request-header`, and pseudo headers. Names that Arkgate writes itself are also refused: `x-arkgate-client-ip`, `x-arkgate-trace`, `x-forwarded-for`, `forwarded`, `x-real-ip`, `true-client-ip`, `cf-connecting-ip`, `cf-connecting-ipv6`, `x-client-ip` and the source header of each configured ingress.
 - The rewrite runs after identity resolution, so those headers keep the value Arkgate decided on.
 - Values are stored in plain text in the policy. Every viewer of the web UI, the version history, a proposal and the snapshot sent to proxies sees them. Do not put credentials or other secrets in a rewrite.
 - `path` strips an exact prefix and then prepends another. The query string is not changed. The result goes through the same strict path checks as a path from the client, and it is refused when it leaves the prepended prefix or does not start with the stripped one.
@@ -451,6 +451,20 @@ JSON and TOML use a list `upstream_networks`. There are at most 64.
 
 The admin role publishes upstreams from a proposal, see
 [Upstreams of the proxies](admin.md#upstreams-of-the-proxies).
+
+## Trace ID
+
+Every request gets a trace ID: 16 hex digits such as `a3f09c1b7e24d5c8`.
+
+- The client gets it in the header `x-arkgate-trace` of every answer, also of an answer that the proxy gives itself: a block, an error, a hit of the response cache.
+- The upstream gets the same header on the request, for its own logs.
+- The audit record has it in the field `trace`.
+
+Somebody who was blocked can give this one value, and the record of that request is found by it.
+
+An ID tells nothing. It is `a`, then 13 digits from the random source of the system, then two digits computed from the first 14. It has no time, no counter, no name of a proxy and nothing of the client or the request in it, so two IDs do not say which request came first or how many came between them. The `a` and the last two digits let a tool tell an ID that was copied wrong from a real one. They do not prove that Arkgate made it: the rule is public, and anybody can write a text of this form.
+
+What a client sends as `x-arkgate-trace`, also written with underscores, is removed, and an upstream cannot set the header on an answer. IDs are not unique for ever: with 52 random bits, two requests among many millions can get the same one. Look for an ID together with the time.
 
 ## Global limit synchronization
 
