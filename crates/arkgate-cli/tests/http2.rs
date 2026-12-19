@@ -125,6 +125,21 @@ impl Mock {
                     } else {
                         "ok"
                     };
+                    // As a strict server: a request line of HTTP/1.1 and
+                    // exactly one Host field, or no answer worth having.
+                    let first = raw.lines().next().unwrap_or("");
+                    let hosts = raw
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+                        .count();
+                    if !first.ends_with(" HTTP/1.1") || hosts != 1 {
+                        let _ = write!(
+                            socket,
+                            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        return;
+                    }
                     write!(
                         socket,
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
