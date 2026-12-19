@@ -263,6 +263,17 @@ impl Proxy {
         let declared = header.headers.get("content-length").cloned();
         let status = header.status.as_u16();
         let no_body = head || status == 101 || status == 204 || status == 304;
+        // An answer that its head already keeps out of the cache is not
+        // held for it. On a route that only caches it goes on as it comes.
+        if let (Some((route, _)), Some(head)) = (&cache, &plain)
+            && !no_body
+            && crate::cache::storable(route, status, &head.headers, 0).is_err()
+        {
+            (cache, plain) = (None, None);
+            if settings.is_none() && transform.is_none() {
+                return pass_on(s, header, Vec::new(), upstream).await;
+            }
+        }
         let mut record = |reason: &'static str| {
             let enforce = settings.is_some_and(|settings| settings.mode == Mode::Enforce);
             if enforce {
@@ -345,6 +356,8 @@ impl Proxy {
             && held.len() as u64 > settings.max_bytes
         {
             crs_oversize = true;
+            // What the response rules did not see is not kept.
+            cache = None;
             let block = matches!(settings.on_incomplete, BodyFailure::Block { .. });
             // A route that blocks what it cannot inspect blocks it with a
             // transformation too.
@@ -415,6 +428,7 @@ impl Proxy {
             None => header.insert_header("content-length", held.len().to_string())?,
         };
         let body = bytes::Bytes::from(held);
+        let now = Instant::now();
         // Only here: the answer passed the response rules and is what the
         // client gets. A blocked or refused answer returned above.
         if let (Some((route, key)), Some(plain)) = (cache, plain)
@@ -422,10 +436,13 @@ impl Proxy {
         {
             let stored = crate::cache::Stored {
                 headers: crate::cache::kept(&plain.headers),
-                body: body.clone(),
-                since: Instant::now(),
+                // A copy without the spare room of the buffer it grew in.
+                body: bytes::Bytes::copy_from_slice(&body),
+                since: now
+                    .checked_sub(Duration::from_secs(crate::cache::age(&plain.headers)))
+                    .unwrap_or(now),
             };
-            if self.cache.put(key, stored, life, Instant::now()) {
+            if self.cache.put(key, stored, life, now) {
                 audit.cache = Some("stored".into());
             }
         }
@@ -594,7 +611,7 @@ impl ProxyHttp for Proxy {
             {
                 let whole = s.is_body_done() || s.is_body_empty();
                 let req = s.req_header();
-                match crate::cache::bypass(req) {
+                match crate::cache::bypass(req, &cache.vary, cors.is_some()) {
                     Some(cause) => a.cache = Some(format!("bypass:{cause}")),
                     None if !whole => {
                         a.cache = Some("bypass:body".into());

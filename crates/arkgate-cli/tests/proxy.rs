@@ -1,4 +1,6 @@
 //! Wire tests use only ephemeral loopback sockets and synthetic requests.
+mod ports;
+
 use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
@@ -7,7 +9,7 @@ use std::{
     process::{Child, Command},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -77,17 +79,7 @@ route "api" {
 /// talks to the proxy of another one. So the ports come from below that
 /// range, each one only once, starting at a place of this process.
 fn bind() -> TcpListener {
-    const FIRST: u16 = 20_000;
-    const COUNT: u16 = 12_000;
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let own = (std::process::id() % u32::from(COUNT / 100)) as u16 * 100;
-    loop {
-        let port = FIRST + (own + NEXT.fetch_add(1, Ordering::Relaxed)) % COUNT;
-        // Taken by another program: the next one.
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
-            return listener;
-        }
-    }
+    ports::bind()
 }
 fn eventually(mut ok: impl FnMut() -> bool) {
     let start = Instant::now();
@@ -1460,6 +1452,39 @@ route "app" {
         assert_eq!(upstream(), before + 1, "{headers}");
     }
     assert_eq!(number(&get("/pub", "")), number(&first));
+    // The same holds for a key, a token or a word about the request in a
+    // header that the proxy does not know, and for a body on a GET.
+    for headers in [
+        "X-Api-Key: k\r\n",
+        "X-Forwarded-Host: evil.example\r\n",
+        "X-Original-URL: /other\r\n",
+        "X-HTTP-Method-Override: DELETE\r\n",
+        "Origin: https://a.example\r\n",
+        "Content-Length: 3\r\n\r\nabc",
+    ] {
+        let before = upstream();
+        let own = if headers.ends_with("abc") {
+            // The body follows the head, so the head ends before it.
+            let mut socket = TcpStream::connect(gateway).unwrap();
+            socket.set_read_timeout(Some(LIMIT)).unwrap();
+            write!(
+                socket,
+                "GET /pub HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n{headers}"
+            )
+            .unwrap();
+            let mut response = String::new();
+            let _ = socket.read_to_string(&mut response);
+            response
+        } else {
+            get("/pub", headers)
+        };
+        // The upstream of this test does not read a body, so that
+        // request may end without an answer. It must not end in the cache.
+        assert!(!own.to_ascii_lowercase().contains("\r\nage:"), "{own}");
+        assert_eq!(upstream(), before + 1, "{headers}");
+    }
+    let plain = get("/pub", "Accept: */*\r\nUser-Agent: x\r\n");
+    assert_eq!(number(&plain), number(&first));
 
     // Deception: the page of an account under a name that looks public.
     // The victim asks first, the attacker second.
@@ -1549,6 +1574,8 @@ route "app" {
             "\"cache\":\"bypass:method\"",
             "\"cache\":\"bypass:range\"",
             "\"cache\":\"bypass:conditional\"",
+            "\"cache\":\"bypass:header\"",
+            "\"cache\":\"bypass:body\"",
         ]
         .iter()
         .all(|text| audit.contains(text))

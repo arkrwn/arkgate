@@ -72,6 +72,8 @@ route "auth-login" {
 ```
 
 - `match` takes `host`, `method`, `path`, and `path-prefix`. For several methods, use a block: `match path="/x" { methods "GET" "POST" }`.
+- `path` and `path-prefix` name a place and are matched as a lenient upstream reads it: without path parameters (`/a;x` is `/a`), without regard to upper and lower case of ASCII letters, and for `path` without regard to a slash at the end. `path-prefix="/a/"` also takes `/a`. The same holds for `exact` and `prefix` on the path in a rule. See [ADR 0046](adr/0046-places-are-matched-leniently.md).
+- A request with a segment such as `..;x` is refused with `400`.
 - `on-engine-error` is `"fail-open"` or `"fail-closed"`.
 - `on-oversize` and `on-unparseable` are `"block" status=<code>` or `"pass"`.
 - `max-depth`, `max-keys` and `schema` are optional. The default key budget is 1024 across all nested objects, including objects in arrays.
@@ -185,17 +187,24 @@ transform-response {
 
 Experimental and off by default. A route on a `gateway` or `waf+gateway`
 listener can keep answers of its upstream in the memory of the proxy and give
-them again. The rules are in [ADR 0045](adr/0045-response-cache.md). In short:
+them again. The rules are in [ADR 0045](adr/0045-response-cache.md) and [ADR 0048](adr/0048-the-cache-takes-requests-with-known-headers.md). In short:
 
 - Every request is checked first, as without a cache: the strict HTTP checks, the identity, the WAF and the rate limits. A hit saves the upstream, not the inspection.
-- Only a `GET` without `Authorization`, `Cookie`, `Range`, `Upgrade` and without a condition such as `If-None-Match` looks into the cache. `Cache-Control` of a request is not looked at: a client cannot ask for a fresh answer.
-- An answer is kept only with status `200`, one of the media types below, no `Set-Cookie`, no `Cache-Control` of `private`, `no-store` or `no-cache`, no `Vary` beyond the headers below, no encoding, and no `Access-Control-Allow-Origin` for one origin unless `origin` is in `vary`. It lives for `ttl`, or shorter when it says so with `s-maxage` or `max-age`.
+- Only a `GET` without a body, without `Authorization`, `Cookie`, `Range`, `Upgrade` and without a condition such as `If-None-Match` looks into the cache. Every header of it must be in `vary` or be one that a plain fetch of a public address has, such as `Accept` or `User-Agent`. A request with any other header, for example `X-API-Key` or `X-Forwarded-Host`, goes to the upstream: the proxy cannot know whether your upstream tells clients apart by it. `Cache-Control` of a request is not looked at: a client cannot ask for a fresh answer.
+- An answer is kept only with status `200`, one of the media types below, no `Set-Cookie`, no `Cache-Control` of `private`, `no-store` or `no-cache`, no `Vary` beyond the headers below, no encoding, a known end (`Content-Length` or chunks), and no `Access-Control-Allow-Origin` for one origin unless `origin` is in `vary`. It lives for `ttl`, or shorter when it says so with `s-maxage` or `max-age`.
 - Path and query are part of the key as the bytes that came. `/a` and `/a/` are two entries.
 - A new version of the policy starts with an empty cache. There is no other way to empty it, apart from a restart.
 - The audit record has a field `cache` with `hit`, `stored`, `miss` or `bypass:<cause>`, and `arkgate_cache_total` counts them by result.
 
+An answer that the cache may keep is read whole, up to `max-bytes`, before
+the client gets its first byte, and the upstream is asked for no encoding.
+Do not put `cache-response` on a route with answers that come in pieces
+over time. Somebody who asks for many addresses that nobody else asks for
+can push other entries out, which costs the saving and nothing else.
+
 **List every request header that changes the answer of your upstream in
-`vary`.** Two requests that differ only in a header outside the key get the
+`vary`,** also `x-arkgate-client-ip` when the answer depends on the address
+of the client. Two requests that differ only in a header outside the key get the
 same answer. An upstream that answers by such a header and does not name it
 in `Vary` can have a wrong answer stored for everybody.
 
@@ -254,7 +263,7 @@ Two or more conditions directly under `when` must all be true.
 | `json "<pointer>"` | One string operator, `absent=#true`, `present=#true`, `gt=<number>`, `lt=<number>`, or a block `{ in <values...> }` |
 | `json-key-anywhere` | One or more keys |
 
-String operators: `exact`, `prefix`, `suffix`, `contains`, `regex`. Each condition takes exactly one operator.
+String operators: `exact`, `prefix`, `suffix`, `contains`, `regex`. Each condition takes exactly one operator. On the path, `exact` and `prefix` name a place and are matched as described under `match` above. `suffix`, `contains` and `regex` see the normalized path as it is.
 
 ```kdl
 schema-version 1

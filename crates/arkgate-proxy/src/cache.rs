@@ -25,9 +25,19 @@ const MAX_TARGET: usize = 8192;
 ///
 /// `Cache-Control` and `Pragma` of a request are not looked at: a client
 /// cannot ask for a fresh answer.
-pub fn bypass(req: &RequestHeader) -> Option<&'static str> {
+///
+/// `vary` are the headers in the key of the route. `cors` says that the
+/// proxy answers for the origin itself.
+pub fn bypass(req: &RequestHeader, vary: &[String], cors: bool) -> Option<&'static str> {
     if req.method != Method::GET {
         return Some("method");
+    }
+    // A body is not in the key, and some upstreams answer from it.
+    let empty = |value: &HeaderValue| value.as_bytes() == b"0";
+    if req.headers.contains_key("transfer-encoding")
+        || !req.headers.get_all("content-length").iter().all(empty)
+    {
+        return Some("body");
     }
     // An answer for somebody who is signed in is theirs alone.
     for (name, cause) in [
@@ -49,8 +59,49 @@ pub fn bypass(req: &RequestHeader) -> Option<&'static str> {
     if req.raw_path().len() > MAX_TARGET {
         return Some("length");
     }
+    // The proxy cannot know by which header an upstream tells one client
+    // from another, or lets a client change its answer: an API key, a
+    // forwarded host, an override of the method. So a request takes part
+    // only when every header of it is in the key or is one of those that
+    // a plain fetch of a public address has.
+    for name in req.headers.keys() {
+        let name = name.as_str();
+        let plain = PLAIN.contains(&name)
+            || name.starts_with("sec-")
+            || (name == "origin" && cors)
+            || vary.iter().any(|v| v == name);
+        if !plain {
+            return Some("header");
+        }
+    }
     None
 }
+
+/// Request headers that do not keep a request out of the cache, though
+/// they are not in the key. The last four are written by the proxy itself,
+/// from the address of the client.
+const PLAIN: [&str; 20] = [
+    "host",
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "user-agent",
+    "referer",
+    "cache-control",
+    "pragma",
+    "connection",
+    "content-length",
+    "dnt",
+    "priority",
+    "upgrade-insecure-requests",
+    "via",
+    "traceparent",
+    "tracestate",
+    "x-arkgate-client-ip",
+    "x-forwarded-for",
+    "forwarded",
+    "x-real-ip",
+];
 
 /// The key of a request. Path and query go in as the bytes that came, so
 /// two spellings that an upstream may tell apart are never one entry.
@@ -98,8 +149,13 @@ pub fn storable(
     headers: &HeaderMap,
     body: usize,
 ) -> Result<Duration, &'static str> {
-    if status != 200 {
+    if status != 200 || headers.contains_key("content-range") {
         return Err("status");
+    }
+    // Without a length and without chunks, the end of the connection is
+    // the end of the body, and an answer that was cut off looks whole.
+    if !headers.contains_key("content-length") && !headers.contains_key("transfer-encoding") {
+        return Err("framing");
     }
     // An answer of another kind under the same address is the mark of
     // deception: the application gave a page of its own for a path that
@@ -154,8 +210,25 @@ pub fn storable(
     {
         return Err("cache-control");
     }
+    // What an upstream says to the caches in front of it holds here too.
+    for name in ["surrogate-control", "cdn-cache-control"] {
+        let said = listed(headers, name).ok_or("cache-control")?;
+        if said.iter().any(|d| {
+            ["private", "no-store", "no-cache"]
+                .iter()
+                .any(|no| d.starts_with(no))
+        }) {
+            return Err("cache-control");
+        }
+    }
     let mut life = route.ttl;
     let (mut shared, mut own) = (None, None);
+    // A comma inside quotes is no border, and `listed` splits there. No
+    // directive that lets an answer live needs quotes.
+    let quoted = |value: &HeaderValue| value.as_bytes().contains(&b'"');
+    if headers.get_all("cache-control").iter().any(quoted) {
+        return Err("cache-control");
+    }
     for directive in listed(headers, "cache-control").ok_or("cache-control")? {
         let (name, value) = match directive.split_once('=') {
             Some((name, value)) => (name.trim(), Some(value.trim().trim_matches('"'))),
@@ -198,7 +271,14 @@ pub fn storable(
 /// The headers of an answer that are kept. Those of one connection are
 /// not, and neither are the length and the age, which a hit sets itself.
 pub fn kept(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
-    const NEVER: [&str; 11] = [
+    const NEVER: [&str; 17] = [
+        // Said to one client about one request.
+        "set-cookie",
+        "set-cookie2",
+        "authentication-info",
+        "www-authenticate",
+        "clear-site-data",
+        "server-timing",
         "connection",
         "keep-alive",
         "proxy-authenticate",
@@ -218,12 +298,26 @@ pub fn kept(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
             let name = name.as_str();
             !NEVER.contains(&name) && !named.iter().any(|n| n == name)
         })
-        .map(|(name, value)| (name.clone(), value.clone()))
+        // A copy of its own. A value as it was read is a piece of the
+        // whole buffer of the upstream connection and would keep all of
+        // it in memory.
+        .filter_map(|(name, value)| {
+            let value = HeaderValue::from_bytes(value.as_bytes()).ok()?;
+            Some((name.clone(), value))
+        })
         .collect()
+}
+
+/// The seconds that an answer was held by caches before this one.
+pub fn age(headers: &HeaderMap) -> u64 {
+    let age = headers.get("age").and_then(|age| age.to_str().ok());
+    age.and_then(|age| age.trim().parse().ok()).unwrap_or(0)
 }
 
 /// What every entry costs besides its bytes, counted against the bound.
 const OVERHEAD: usize = 256;
+/// What every stored header costs besides its bytes.
+const PER_HEADER: usize = 96;
 
 /// A key that two requests share only when every part of them is the same.
 ///
@@ -315,7 +409,7 @@ impl Store {
         let headers: usize = stored
             .headers
             .iter()
-            .map(|(name, value)| name.as_str().len() + value.len())
+            .map(|(name, value)| PER_HEADER + name.as_str().len() + value.len())
             .sum();
         let size = OVERHEAD + key.0.len() + headers + stored.body.len();
         if life.is_zero() || size > self.budget {
@@ -371,7 +465,14 @@ mod tests {
         }
     }
 
+    /// The head of an answer with a length, as nearly every answer has.
     fn head(headers: &[(&str, &str)]) -> HeaderMap {
+        let mut map = bare(headers);
+        map.insert("content-length", HeaderValue::from_static("2"));
+        map
+    }
+
+    fn bare(headers: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
         for (name, value) in headers {
             map.append(
@@ -384,14 +485,77 @@ mod tests {
 
     const JSON: (&str, &str) = ("content-type", "application/json");
 
+    /// A header that the proxy does not know may be how the upstream tells
+    /// clients apart, or how a client changes the answer for all.
+    #[test]
+    fn a_request_with_a_header_outside_the_key_does_not_take_part() {
+        let vary = vec!["x-tenant".to_owned()];
+        for name in [
+            "x-api-key",
+            "x-auth-token",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-original-url",
+            "x-http-method-override",
+            "cf-access-jwt-assertion",
+            "origin",
+            "x-anything",
+        ] {
+            let req = request("GET", "/a", &[(name, "1")]);
+            assert_eq!(bypass(&req, &vary, false), Some("header"), "{name}");
+        }
+        let plain = [
+            ("accept", "*/*"),
+            ("accept-language", "de"),
+            ("user-agent", "x"),
+            ("sec-fetch-mode", "cors"),
+            ("x-arkgate-client-ip", "192.0.2.1"),
+            ("content-length", "0"),
+            ("x-tenant", "a"),
+        ];
+        assert_eq!(bypass(&request("GET", "/a", &plain), &vary, false), None);
+        // The origin is the proxy's own matter on a route with CORS.
+        let origin = [("origin", "https://a.example")];
+        assert_eq!(bypass(&request("GET", "/a", &origin), &[], true), None);
+        // A body is not in the key.
+        for body in [("content-length", "5"), ("transfer-encoding", "chunked")] {
+            let req = request("GET", "/a", &[body]);
+            assert_eq!(bypass(&req, &[], false), Some("body"), "{body:?}");
+        }
+    }
+
+    /// What says less than a whole answer, or says no in another header.
+    #[test]
+    fn an_answer_without_a_sure_end_is_not_stored() {
+        assert_eq!(storable(&route(), 200, &bare(&[JSON]), 0), Err("framing"));
+        let chunked = bare(&[JSON, ("transfer-encoding", "chunked")]);
+        assert!(storable(&route(), 200, &chunked, 0).is_ok());
+        for (name, value, cause) in [
+            ("content-range", "bytes 0-1/2", "status"),
+            ("surrogate-control", "no-store", "cache-control"),
+            ("cdn-cache-control", "private", "cache-control"),
+            (
+                "cache-control",
+                "ext=\"a, s-maxage=3600\", max-age=0",
+                "cache-control",
+            ),
+        ] {
+            let head = head(&[JSON, (name, value)]);
+            assert_eq!(storable(&route(), 200, &head, 0), Err(cause), "{name}");
+        }
+    }
+
     #[test]
     fn only_an_anonymous_plain_get_takes_part() {
-        assert_eq!(bypass(&request("GET", "/a?b=1", &[])), None);
+        assert_eq!(bypass(&request("GET", "/a?b=1", &[]), &[], false), None);
         // What a client says about caching changes nothing.
         let fresh = [("cache-control", "no-cache"), ("pragma", "no-cache")];
-        assert_eq!(bypass(&request("GET", "/a", &fresh)), None);
+        assert_eq!(bypass(&request("GET", "/a", &fresh), &[], false), None);
         for method in ["HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"] {
-            assert_eq!(bypass(&request(method, "/a", &[])), Some("method"));
+            assert_eq!(
+                bypass(&request(method, "/a", &[]), &[], false),
+                Some("method")
+            );
         }
         for (name, cause) in [
             ("Authorization", "authorization"),
@@ -407,12 +571,18 @@ mod tests {
             // An empty value is a header all the same.
             for value in ["x", ""] {
                 let req = request("GET", "/a", &[(name, value)]);
-                assert_eq!(bypass(&req), Some(cause), "{name}");
+                assert_eq!(bypass(&req, &[], false), Some(cause), "{name}");
             }
         }
         let long = format!("/{}", "a".repeat(MAX_TARGET));
-        assert_eq!(bypass(&request("GET", &long, &[])), Some("length"));
-        assert_eq!(bypass(&request("GET", &long[..MAX_TARGET], &[])), None);
+        assert_eq!(
+            bypass(&request("GET", &long, &[]), &[], false),
+            Some("length")
+        );
+        assert_eq!(
+            bypass(&request("GET", &long[..MAX_TARGET], &[]), &[], false),
+            None
+        );
     }
 
     #[test]
@@ -615,7 +785,11 @@ mod tests {
             life(&[JSON, ("cache-control", "max-age=5, s-maxage=20")]),
             Ok(20)
         );
-        assert_eq!(life(&[JSON, ("cache-control", "s-maxage=\"7\"")]), Ok(7));
+        // Quotes are refused whole: a comma inside them is no border.
+        assert_eq!(
+            life(&[JSON, ("cache-control", "s-maxage=\"7\"")]),
+            Err("cache-control")
+        );
         assert_eq!(
             life(&[JSON, ("cache-control", "max-age=30, max-age=10")]),
             Ok(10)
@@ -731,7 +905,8 @@ mod tests {
 
     #[test]
     fn a_full_store_drops_what_was_used_longest_ago() {
-        let one = OVERHEAD + 8 + 1 + "content-type".len() + "application/json".len() + 3;
+        let one =
+            OVERHEAD + 8 + 1 + PER_HEADER + "content-type".len() + "application/json".len() + 3;
         let store = Store::new(3 * one);
         let now = Instant::now();
         for name in ["a", "b", "c"] {

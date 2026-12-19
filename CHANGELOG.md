@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Experimental: `cache-response` on a route keeps answers of the upstream in the memory of the proxy and gives them again, under the rules of [ADR 0045](docs/adr/0045-response-cache.md). `cache-memory` in the process file bounds it, the audit record gets a field `cache`, and `arkgate_cache_total` counts the results
+- Experimental: `cache-response` on a route keeps answers of the upstream in the memory of the proxy and gives them again, under the rules of [ADR 0045](docs/adr/0045-response-cache.md) and [ADR 0048](docs/adr/0048-the-cache-takes-requests-with-known-headers.md). `cache-memory` in the process file bounds it, the audit record gets a field `cache`, and `arkgate_cache_total` counts the results
 - Experimental: the admin role can also write its request history to a ClickHouse table of the operator, and Analytics then asks ClickHouse first and falls back to the files. Off by default, see [ClickHouse](docs/admin.md#clickhouse)
 - The Helm chart has `admin.upstreamNetworks`, the networks in which an approved change may place an upstream
 - The editor of the web UI writes the upstreams of the proxies, inside the networks that the admin role allows
@@ -47,6 +47,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- A route or rule for a place also takes the spellings of it that common upstreams accept: with a slash at the end, with path parameters and in another case of ASCII letters. Before, `/admin/`, `/admin;x` and `/Admin` missed a route or rule for `/admin`. A request with a segment such as `..;x` is refused with `400` ([ADR 0046](docs/adr/0046-places-are-matched-leniently.md))
+- One address can no longer keep everybody else from signing in to the admin role. Wrong passwords are also counted per address, with an IPv6 /64 as one address, a full table drops its oldest entry in place of making newcomers wait, an account has at most 16 sessions, and a session of an account that is gone gives its place back
+- CRS rules see the content of a multipart part with an empty file name as a field. Before, `filename=""` alone made the part a file, whose content is not inspected, while many applications read such a part as a field
 - Changes of accounts and groups happen one at a time. Before, a change of the own password that ran while an admin took roles away or removed the account could write the old roles back
 - A request over HTTP/2 on a route that holds the answer whole, for response rules or a transformation, reached the upstream with a request line of HTTP/2 and without a Host field. It now goes out as HTTP/1.1 with the host of the request. Such an answer also has 60 seconds and at most 16 interim answers
 - A policy with a character that hides a line break or reorders text is refused, also in a comment, and so is such a note on a proposal. Before, a proposal could show a rule to its approver as a part of a comment line. Found in a review of the code, not reported from use
