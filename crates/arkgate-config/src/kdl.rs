@@ -269,6 +269,18 @@ fn write_route(route: &Route) -> KdlNode {
     if let Some(transform) = &route.transform_response {
         push_child(&mut node, write_transform_response(transform));
     }
+    if let Some(cache) = &route.cache_response {
+        let mut child = KdlNode::new("cache-response");
+        push_child(&mut child, leaf("ttl", int(cache.ttl)));
+        if let Some(max_bytes) = cache.max_bytes {
+            push_child(&mut child, leaf("max-bytes", int(max_bytes)));
+        }
+        push_child(&mut child, list("content-type", &cache.content_types));
+        if !cache.vary.is_empty() {
+            push_child(&mut child, list("vary", &cache.vary));
+        }
+        push_child(&mut node, child);
+    }
     if let Some(crs) = &route.crs {
         let mut child = KdlNode::new("crs");
         write_crs(&mut child, crs);
@@ -1001,6 +1013,7 @@ impl Reader<'_> {
         let mut crs = None;
         let mut rewrite = None;
         let mut transform = None;
+        let mut cache = None;
         for child in self.children(node)? {
             match child.name().value() {
                 "cors" => {
@@ -1061,6 +1074,10 @@ impl Reader<'_> {
                     let value = self.transform_response(child)?;
                     self.set_once(&mut transform, child, value)?;
                 }
+                "cache-response" => {
+                    let value = self.cache_response(child)?;
+                    self.set_once(&mut cache, child, value)?;
+                }
                 _ => return self.unknown(child, "route"),
             }
         }
@@ -1077,6 +1094,43 @@ impl Reader<'_> {
             crs: crs.flatten(),
             rewrite,
             transform_response: transform,
+            cache_response: cache,
+        })
+    }
+
+    fn cache_response(&self, node: &KdlNode) -> Res<CacheResponse> {
+        self.entries(node, 0, 0, &[])?;
+        let (mut ttl, mut max_bytes, mut content_types, mut vary) = (None, None, None, None);
+        for child in self.children(node)? {
+            let name = child.name().value();
+            let many = matches!(name, "content-type" | "vary");
+            let entries = self.entries(child, 1, if many { usize::MAX } else { 1 }, &[])?;
+            self.no_children(child)?;
+            match name {
+                "ttl" => {
+                    let value = self.integer::<u64>(entries.args[0])?;
+                    self.set_once(&mut ttl, child, value)?;
+                }
+                "max-bytes" => {
+                    let value = self.integer::<u64>(entries.args[0])?;
+                    self.set_once(&mut max_bytes, child, value)?;
+                }
+                "content-type" => {
+                    let value = self.strings(&entries.args)?;
+                    self.set_once(&mut content_types, child, value)?;
+                }
+                "vary" => {
+                    let value = self.strings(&entries.args)?;
+                    self.set_once(&mut vary, child, value)?;
+                }
+                _ => return self.unknown(child, "cache-response"),
+            }
+        }
+        Ok(CacheResponse {
+            ttl: self.require(ttl, node, "ttl")?,
+            max_bytes,
+            content_types: self.require(content_types, node, "content-type")?,
+            vary: vary.unwrap_or_default(),
         })
     }
 

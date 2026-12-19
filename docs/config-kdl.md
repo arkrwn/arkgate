@@ -174,6 +174,27 @@ transform-response {
 - With response rules on the same route, those decide first, on the body as the upstream sent it. A body over their limit that they pass unseen is still transformed, up to `max-bytes` of this block.
 - A rename target is a member name of at most 128 bytes.
 
+### Response cache
+
+Experimental and off by default. **The proxy reads and checks this setting
+and does not cache yet.** The rules that it will follow are in
+[ADR 0045](adr/0045-response-cache.md).
+
+```kdl
+cache-response {
+    ttl 60
+    max-bytes 262144
+    content-type "application/json"
+    vary "accept-language"
+}
+```
+
+- `ttl` is required: the longest life of an entry in seconds, from 1 to 3600.
+- `content-type` is required: 1 to 8 media types without parameters. An answer of another type is not stored.
+- `max-bytes` is the largest stored body. It defaults to 262144 and is at most 1048576.
+- `vary` names up to 8 request headers whose values are part of the key. `Authorization` and `Cookie` are refused, because a request with one of them is never cached.
+- Names of media types and headers are compared in lower case.
+
 ## Rule
 
 ```kdl
