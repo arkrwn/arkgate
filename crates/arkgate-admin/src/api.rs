@@ -1324,6 +1324,42 @@ mod tests {
         admin_with("")
     }
 
+    /// A ClickHouse that is away does not take Analytics with it: the files
+    /// answer, and the answer says so.
+    #[test]
+    fn analytics_fall_back_to_the_files_when_clickhouse_is_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("policy.kdl"), FIRST).unwrap();
+        fs::create_dir(dir.path().join("files")).unwrap();
+        let secret = dir.path().join("ch.pass");
+        fs::write(&secret, "synthetic").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        // A port that nothing listens on.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let more = format!(
+            "clickhouse url=\"http://127.0.0.1:{port}/\" user=\"arkgate\" password-file=\"ch.pass\"\n"
+        );
+        let api = Api::open(&config_with(dir.path(), &more), Fleet::new(&[])).unwrap();
+        api.accounts.set("cleo", &[Role::Viewer], PASSWORD).unwrap();
+        let admin = Admin { dir, api };
+        let cleo = admin.sign_in("cleo");
+        let event = json!({"timestamp": now() - 5, "request_id": 1, "weight": 1.0, "replica": "a",
+            "decision": "allow", "reasons": [], "shadow_reasons": [], "matched": []});
+        admin.api.history.add(&[event], now());
+        for _ in 0..2 {
+            let reply = admin.send(&cleo, "POST", "analytics", json!({"last": 60}));
+            assert_eq!(reply.status, 200);
+            assert_eq!(reply.body["total"], 1);
+            assert_eq!(reply.body["storage"], "files");
+            assert_eq!(reply.body["degraded"], true);
+        }
+    }
+
     /// An admin role with more lines in its file.
     fn admin_with(more: &str) -> Admin {
         let dir = tempfile::tempdir().unwrap();
@@ -1850,6 +1886,8 @@ mod tests {
         }
         let ask = |query| admin.send(&cleo, "POST", "analytics", query);
         assert_eq!(ask(json!({"last": 60})).body["total"], 0);
+        assert_eq!(ask(json!({"last": 60})).body["storage"], "files");
+        assert_eq!(ask(json!({"last": 60})).body["degraded"], false);
         assert_eq!(ask(json!({"last": 60, "group": "body"})).status, 422);
         assert_eq!(ask(json!({"last": 60, "surprise": 1})).status, 400);
         // A role that is taken away counts for a session that is open.

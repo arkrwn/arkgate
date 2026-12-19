@@ -53,6 +53,15 @@ fn response(example: &Value) -> Value {
                         json!("Matching stored records before the rows limit.")
                 }
                 "sampled" => fields[name]["description"] = json!("True when total exceeds stored."),
+                "storage" => {
+                    fields[name]["description"] =
+                        json!("Where the answer comes from: files or clickhouse.")
+                }
+                "degraded" => {
+                    fields[name]["description"] = json!(
+                        "True when ClickHouse is set up and did not answer, so the files did."
+                    )
+                }
                 _ => (),
             }
             if matches!(
@@ -539,7 +548,7 @@ pub fn document() -> Value {
             &[],
             json!({"last":3600,"rows":20}),
         ),
-        json!({"step":30,"first":0,"last":3570,"from":0,"to":3600,"total":0,"stored":0,"sampled":false,"oldest":null,"decisions":[],"groups":[],"top":{},"inspection_ms":null,"rows":[]}),
+        json!({"step":30,"first":0,"last":3570,"from":0,"to":3600,"total":0,"stored":0,"sampled":false,"oldest":null,"decisions":[],"groups":[],"top":{},"inspection_ms":null,"rows":[],"storage":"files","degraded":false}),
     );
     add(
         "get",
