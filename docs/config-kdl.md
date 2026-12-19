@@ -143,9 +143,9 @@ rewrite {
 
 ### Response transformation
 
-Experimental and off by default. **The proxy does not apply this block yet.**
-This release only reads and checks the configuration, so an enabled block has
-no effect on traffic until a later release says so.
+Experimental and off by default. The proxy applies the block on gateway and
+combined listeners after the WAF has decided, and it never changes what the
+WAF, JWT check, routing or the audit record saw.
 
 ```kdl
 transform-response {
@@ -161,9 +161,14 @@ transform-response {
 - `json` is required, and at least one operation. At most 16 operations.
 - `remove` deletes the value at a pointer. `rename` moves it to a member of the same object with the name `to`. `keep` removes every object member that is not on the way to one of its pointers or under one.
 - Pointers follow RFC 6901, start with `/`, are at most 512 bytes, and may use `*` as a whole segment to mean every element of an array. `*` never means every member of an object. A `*` on a value that is not an array matches nothing.
-- `max-bytes` is the largest upstream body that a later release would transform. It defaults to 262144 and is at most 1048576.
+- `max-bytes` is the largest upstream body that is transformed. It defaults to 262144 and is at most 1048576.
 - `keep` never shortens an array. An element that keeps nothing stays in its place as `{}`, `[]` or `null`, so the elements after it keep their index.
 - Object members come back in serde_json order, which is sorted by name, so the answer can differ in key order from the upstream.
+- Only JSON answers are transformed. `HEAD`, `1xx`, `204` and `304` pass untouched. Every status with a JSON body is transformed, including 4xx and 5xx. A non-JSON body is refused.
+- The client's `Range` is removed before the upstream request, and a `206` answer is refused.
+- The upstream request carries `Accept-Encoding: identity`. An answer with another `Content-Encoding` is refused.
+- `ETag`, `Content-MD5` and `Digest` are removed, because the body changed.
+- When the request is already in hand, a refusal answers `502` with a fixed body. When the request body is still arriving, the answer is sent with the upstream status and headers, no byte of the upstream body is sent, and the connection is cut.
 - A rename target is a member name of at most 128 bytes.
 
 ## Rule

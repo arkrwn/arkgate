@@ -157,15 +157,21 @@ impl Mock {
                 }
                 raw.push_str(std::str::from_utf8(&body).unwrap());
                 thread::sleep(delay);
-                let extra = if raw.starts_with("GET /cors ") {
-                    "Vary: Accept-Encoding\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Old\r\n"
+                let (payload, extra) = if raw.starts_with("GET /cors ") {
+                    (
+                        "ok",
+                        "Vary: Accept-Encoding\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Old\r\n",
+                    )
+                } else if raw.starts_with("POST /json") || raw.starts_with("POST /small") {
+                    (r#"{"a":1,"secret":2}"#, "")
                 } else {
-                    ""
+                    ("ok", "")
                 };
                 seen.lock().unwrap().push(raw);
                 let _ = write!(
                     socket,
-                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n{extra}Set-Cookie: {MARK}\r\n\r\nok"
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n{extra}Set-Cookie: {MARK}\r\n\r\n{payload}",
+                    payload.len()
                 );
             }
         }));
@@ -1179,4 +1185,110 @@ upstream name="trap" address="{}" honeypot=#true
     let raw = decoys[0].to_lowercase();
     assert!(raw.contains("host: honeypot.invalid"), "{raw}");
     assert!(!raw.contains("x-added:"), "{raw}");
+}
+
+#[test]
+fn a_transform_buffers_and_cuts_on_refusal() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let app = Mock::start();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        r#"schema-version 1
+route "small" {
+    match path-prefix="/small"
+    upstream "app"
+    on-engine-error "fail-closed"
+    transform-response {
+        max-bytes 4
+        json { remove "/secret" }
+    }
+}
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    transform-response {
+        max-bytes 1024
+        json { remove "/secret" }
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            r#"policy "policy.kdl"
+state "state"
+metrics "{metrics}"
+listener bind="{gateway}" mode="gateway"
+upstream name="app" address="{}"
+"#,
+            app.addr
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+
+    let slow = |path: &str| {
+        let mut socket = TcpStream::connect(gateway).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(
+            socket,
+            "POST {path} HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        socket.flush().unwrap();
+        thread::sleep(Duration::from_millis(150));
+        socket.write_all(b"hello").unwrap();
+        let mut response = String::new();
+        let _ = socket.read_to_string(&mut response);
+        response
+    };
+
+    let applied = slow("/json");
+    assert!(applied.contains(r#"{"a":1}"#), "{applied}");
+    assert!(!applied.contains("secret"), "{applied}");
+    assert!(
+        applied
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"),
+        "{applied}"
+    );
+
+    let refused = slow("/small");
+    assert!(!refused.contains(r#"{"a"#), "{refused}");
+    assert!(!refused.contains("secret"), "{refused}");
+
+    let not_json = slow("/text");
+    assert!(!not_json.contains("secret"), "{not_json}");
+
+    let mut socket = TcpStream::connect(gateway).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(
+        socket,
+        "POST /json HTTP/1.1\r\nHost: example.com\r\nRange: bytes=0-1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+    )
+    .unwrap();
+    let mut ranged = String::new();
+    let _ = socket.read_to_string(&mut ranged);
+    assert!(
+        !app.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|raw| raw.to_lowercase().contains("range:")),
+        "Range reached the upstream"
+    );
+
+    eventually(|| {
+        let log = fs::read_to_string(root.join("out")).unwrap_or_default();
+        log.contains("\"transform\":\"applied\"")
+            && log.contains("\"transform\":\"refused:too-large\"")
+            && log.contains("\"transform\":\"refused:parse\"")
+    });
 }

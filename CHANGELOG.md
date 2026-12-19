@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Experimental response transformation now runs in the proxy on gateway routes: JSON bodies are reshaped by declarative operations after the WAF decision, with fixed limits and a refusal that never passes the upstream body through. See [ADR 0041](docs/adr/0041-body-transformation.md)
 - The signed snapshot can carry upstreams of the proxies beside the policy, see [ADR 0037](docs/adr/0037-proxy-settings-in-the-snapshot.md). Nothing publishes them yet, and a proxy of this release refuses a snapshot that has them
 - `oidc-group` in the file of the admin role maps a value of the claim of a sign-in provider to a group. A mapping to `admin` is refused
 - An admin makes groups from the permissions `propose`, `approve`, `notify` and `settings` over the API and puts accounts into them, see [ADR 0042](docs/adr/0042-groups-and-permissions.md). The Settings page has a panel for the groups, and the web UI shows each account what its permissions allow
