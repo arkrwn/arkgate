@@ -94,6 +94,7 @@ impl AuditRecord {
             user_agent: None,
             referer: None,
             origin: None,
+            transform: None,
             headers: Default::default(),
             country: None,
             asn: None,
