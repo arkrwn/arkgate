@@ -236,7 +236,17 @@ impl Failures {
 struct Tracked {
     pairs: HashMap<(String, IpAddr), Failures>,
     addresses: HashMap<IpAddr, Failures>,
+    /// Wrong passwords for a name from all addresses together.
+    names: HashMap<String, Failures>,
+    /// Where a name signed in with the right password, and when.
+    known: HashMap<(String, IpAddr), u64>,
 }
+
+/// Wrong passwords for one name, from all addresses together, before the
+/// name is slowed down for addresses that it never signed in from.
+const FREE_PER_NAME: u32 = 20;
+/// Seconds between two attempts for such a name: about 17,000 a day.
+const NAME_PACE: u64 = 5;
 
 /// Room for one more entry: the one that failed longest ago goes.
 fn room<K: Clone + Eq + std::hash::Hash>(entries: &mut HashMap<K, Failures>) {
@@ -276,13 +286,24 @@ pub struct Attempts {
 
 impl Attempts {
     /// Seconds to wait before the next attempt, or zero.
+    ///
+    /// Somebody who signed in from an address before is held only by the
+    /// count of their own name at that address. Otherwise a neighbour at a
+    /// shared address, or guesses for the name from elsewhere, would keep
+    /// them out.
     pub fn wait(&self, name: &str, peer: IpAddr, now: u64) -> u64 {
         let peer = source(peer);
         let Ok(entries) = self.entries.lock() else {
             return LONGEST_PAUSE;
         };
         let left = |found: Option<&Failures>| found.map_or(0, |f| f.until.saturating_sub(now));
-        left(entries.pairs.get(&(name.to_owned(), peer))).max(left(entries.addresses.get(&peer)))
+        let pair = (name.to_owned(), peer);
+        let own = left(entries.pairs.get(&pair));
+        if entries.known.contains_key(&pair) {
+            return own;
+        }
+        own.max(left(entries.addresses.get(&peer)))
+            .max(left(entries.names.get(name)))
     }
 
     pub fn failed(&self, name: &str, peer: IpAddr, now: u64) {
@@ -293,6 +314,19 @@ impl Attempts {
         let fresh = |f: &Failures| now < f.last + 2 * LONGEST_PAUSE;
         entries.pairs.retain(|_, f| fresh(f));
         entries.addresses.retain(|_, f| fresh(f));
+        entries.names.retain(|_, f| fresh(f));
+        // Many addresses with a few guesses each are held by the name. An
+        // address that is new to the table has free attempts of its own,
+        // so the count per address alone would never end them.
+        if !entries.names.contains_key(name) {
+            room(&mut entries.names);
+        }
+        let named = entries.names.entry(name.to_owned()).or_default();
+        named.count = named.count.saturating_add(1);
+        named.last = now;
+        if named.count >= FREE_PER_NAME {
+            named.until = now + NAME_PACE;
+        }
         if !entries.addresses.contains_key(&peer) {
             room(&mut entries.addresses);
         }
@@ -306,7 +340,9 @@ impl Attempts {
             // More names than this from one address are covered by the
             // limit of the address.
             let held = entries.pairs.keys().filter(|(_, p)| *p == peer).count();
-            if held >= NAMES_PER_ADDRESS {
+            // A known place is held by this count alone, so it has one
+            // in any case.
+            if held >= NAMES_PER_ADDRESS && !entries.known.contains_key(&key) {
                 return;
             }
             room(&mut entries.pairs);
@@ -320,9 +356,17 @@ impl Attempts {
 
     /// A right password clears the count of its name. The count of the
     /// address stays, or one account would be a way to try many others.
-    pub fn succeeded(&self, name: &str, peer: IpAddr) {
+    pub fn succeeded(&self, name: &str, peer: IpAddr, now: u64) {
         if let Ok(mut entries) = self.entries.lock() {
-            entries.pairs.remove(&(name.to_owned(), source(peer)));
+            let pair = (name.to_owned(), source(peer));
+            entries.pairs.remove(&pair);
+            if !entries.known.contains_key(&pair) && entries.known.len() >= MAX_TRACKED {
+                let oldest = entries.known.iter().min_by_key(|(_, at)| **at);
+                if let Some(oldest) = oldest.map(|(key, _)| key.clone()) {
+                    entries.known.remove(&oldest);
+                }
+            }
+            entries.known.insert(pair, now);
         }
     }
 }
@@ -416,7 +460,7 @@ mod tests {
             attempts.failed("ada", here, 300);
         }
         assert_eq!(attempts.wait("ada", here, 300), LONGEST_PAUSE);
-        attempts.succeeded("ada", here);
+        attempts.succeeded("ada", here, 300);
         assert_eq!(attempts.wait("ada", here, 300), 0);
     }
 
@@ -471,8 +515,8 @@ mod tests {
         let held = attempts.entries.lock().unwrap().pairs.len();
         assert_eq!(held, NAMES_PER_ADDRESS);
         // A success of one name does not clear the address.
-        attempts.succeeded("name0", flood);
-        assert_eq!(attempts.wait("name0", flood, 100), LONGEST_PAUSE);
+        attempts.succeeded("name0", flood, 100);
+        assert_eq!(attempts.wait("name1", flood, 100), LONGEST_PAUSE);
         // An IPv6 address is its /64, and a mapped IPv4 address is itself.
         let (a, b): (IpAddr, IpAddr) = (
             "2001:db8:1:2::1".parse().unwrap(),
@@ -487,6 +531,49 @@ mod tests {
             0
         );
         assert!(attempts.wait("y", "::ffff:198.51.100.7".parse().unwrap(), 100) > 0);
+    }
+
+    /// More addresses than the table holds, each with a few guesses for one
+    /// name: the name slows them down, and its owner still gets in from
+    /// where they signed in before.
+    #[test]
+    fn many_addresses_cannot_guess_one_name_without_end() {
+        let attempts = Attempts::default();
+        let home: IpAddr = "192.0.2.1".parse().unwrap();
+        attempts.succeeded("ada", home, 50);
+        let mut tried = 0;
+        for n in 0..3 * MAX_TRACKED as u32 {
+            let peer = IpAddr::V4((0x0a00_0000 + n).into());
+            if attempts.wait("ada", peer, 100) == 0 {
+                attempts.failed("ada", peer, 100);
+                tried += 1;
+            }
+        }
+        assert_eq!(tried, FREE_PER_NAME);
+        let stranger: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(attempts.wait("ada", stranger, 100), NAME_PACE);
+        assert_eq!(attempts.wait("ada", stranger, 100 + NAME_PACE), 0);
+        assert_eq!(attempts.wait("ben", stranger, 100), 0);
+        assert_eq!(attempts.wait("ada", home, 100), 0);
+    }
+
+    /// Somebody at a shared address who floods it does not keep out a
+    /// person who signed in from there before. Their own wrong passwords
+    /// still count.
+    #[test]
+    fn a_known_place_is_held_only_by_its_own_count() {
+        let attempts = Attempts::default();
+        let shared: IpAddr = "198.51.100.7".parse().unwrap();
+        attempts.succeeded("ada", shared, 50);
+        for n in 0..100 {
+            attempts.failed(&format!("guess{n}"), shared, 100);
+        }
+        assert_eq!(attempts.wait("ben", shared, 100), LONGEST_PAUSE);
+        assert_eq!(attempts.wait("ada", shared, 100), 0);
+        for _ in 0..FREE_ATTEMPTS {
+            attempts.failed("ada", shared, 100);
+        }
+        assert_eq!(attempts.wait("ada", shared, 100), FIRST_PAUSE);
     }
 
     /// Many addresses fill the table. The oldest entry goes, the table keeps

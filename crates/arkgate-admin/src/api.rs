@@ -1272,7 +1272,7 @@ impl Api {
             logged.map_err(failed)?;
             return Err(Reply::error(401, "The name or the password is wrong."));
         };
-        self.attempts.succeeded(&name, peer);
+        self.attempts.succeeded(&name, peer, now());
         let logged = self.journal.write(&name, Some(peer), "sign-in", "", "");
         logged.map_err(failed)?;
         let started = self.sessions.start(&account, Some(peer), now());
