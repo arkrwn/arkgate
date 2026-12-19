@@ -18,7 +18,7 @@ use std::{
     net::IpAddr,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -278,6 +278,8 @@ pub struct Api {
     fleet: Fleet,
     pub(crate) history: Arc<History>,
     clickhouse: Option<(crate::clickhouse::Worker, crate::clickhouse::Queue)>,
+    /// Where Analytics asks first, and when that failed last, in seconds.
+    reads: Option<(crate::clickhouse::Settings, AtomicU64)>,
     pub(crate) hooks: Arc<crate::hooks::Hooks>,
     /// What the process file says, without the content of any secret.
     process: Value,
@@ -367,6 +369,10 @@ impl Api {
             history,
             process: process(config),
             clickhouse,
+            reads: config
+                .clickhouse
+                .clone()
+                .map(|settings| (settings, AtomicU64::new(0))),
             groups: crate::groups::Groups::open(&config.state),
             runtime,
             file_history_days: config.history_days,
@@ -378,6 +384,32 @@ impl Api {
             sign_ins: AtomicUsize::new(0),
             oidc_sign_ins: AtomicUsize::new(0),
         })
+    }
+
+    /// The answer of ClickHouse, when it is set up and answers. After a
+    /// failure the files answer for a while, so that a server that is away
+    /// does not make every question wait for it.
+    fn ask_clickhouse(&self, plan: &crate::history::Plan) -> Option<crate::history::Answer> {
+        const PAUSE: u64 = 30;
+        let (settings, failed) = self.reads.as_ref()?;
+        let last = failed.load(Ordering::Relaxed);
+        if last > 0 && now() < last + PAUSE {
+            return None;
+        }
+        match (crate::history::sql::Reader { settings }).read(plan) {
+            Ok(answer) => {
+                if failed.swap(0, Ordering::Relaxed) > 0 {
+                    eprintln!("admin: ClickHouse answers Analytics again");
+                }
+                Some(answer)
+            }
+            Err(error) => {
+                if failed.swap(now().max(1), Ordering::Relaxed) == 0 {
+                    eprintln!("admin: ClickHouse does not answer Analytics, the files do: {error}");
+                }
+                None
+            }
+        }
     }
 
     pub(crate) fn clickhouse_queue(&self) -> Option<crate::clickhouse::Queue> {
@@ -553,9 +585,16 @@ impl Api {
             // belong into a URL, where logs and histories keep it.
             ("POST", ["analytics"]) => {
                 let query: Query = body(request)?;
-                let found = self.history.search(&query, now());
-                let view = found.map_err(|mistake| Reply::error(422, &mistake))?;
-                let answer = view.map_err(failed)?;
+                let plan = self.history.plan(&query, now());
+                let plan = plan.map_err(|mistake| Reply::error(422, &mistake))?;
+                let answer = match self.ask_clickhouse(&plan) {
+                    Some(answer) => answer,
+                    None => {
+                        let mut answer = self.history.read(&plan).map_err(failed)?;
+                        answer.degraded = self.reads.is_some();
+                        answer
+                    }
+                };
                 let mut view = serde_json::to_value(&answer).map_err(failed)?;
                 view["sampled"] = json!(answer.total > answer.stored);
                 Ok(Reply::new(200, view))
