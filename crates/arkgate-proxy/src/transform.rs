@@ -2,6 +2,8 @@
 //!
 //! Pure: bytes in, a fixed refusal reason out. It never touches Pingora, the
 //! filesystem or the network.
+use arkgate_engine::ir::{TransformOp, TransformRoute};
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 
 /// The most a body or a pointer can make this module do.
@@ -353,6 +355,317 @@ fn number_is_exact(token: &str, float: bool) -> bool {
     value.is_finite() && same_decimal(token, &format!("{value}"))
 }
 
+// ---------------------------------------------------------------------------
+// Operations
+// ---------------------------------------------------------------------------
+
+const MAX_NODES: usize = 10_000;
+const MAX_ELEMENTS: usize = 1_000;
+
+/// Applies the operations of the route to a JSON body.
+///
+/// The raw checks in [`check`] run first, so a duplicate key or a number that
+/// would change value never reaches the operations.
+pub fn apply(body: &[u8], route: &TransformRoute) -> Result<Vec<u8>, Refused> {
+    check(body, route.max_bytes)?;
+    let mut value: Value = serde_json::from_slice(body).map_err(|_| Refused::Parse)?;
+    for operation in &route.operations {
+        let mut budget = Budget::new(match operation {
+            TransformOp::Keep { pointers } => pointers.len(),
+            _ => 1,
+        });
+        match operation {
+            TransformOp::Remove { pointer } => {
+                remove(&mut value, &segments(pointer), &mut budget, 0)?;
+            }
+            TransformOp::Rename { pointer, to } => {
+                rename(&mut value, &segments(pointer), to, &mut budget, 0)?;
+            }
+            TransformOp::Keep { pointers } => {
+                let pointers: Vec<Vec<Segment>> = pointers.iter().map(|p| segments(p)).collect();
+                let active: Vec<(usize, usize)> = (0..pointers.len()).map(|i| (i, 0)).collect();
+                if !keep(&mut value, &pointers, &active, &mut budget, 0)? {
+                    blank(&mut value);
+                }
+            }
+        }
+    }
+    serde_json::to_vec(&value).map_err(|_| Refused::Parse)
+}
+
+/// Takes everything out of a value that `keep` did not list and leaves
+/// its place.
+fn blank(value: &mut Value) {
+    *value = match value {
+        Value::Object(_) => Value::Object(Map::new()),
+        Value::Array(_) => Value::Array(Vec::new()),
+        _ => Value::Null,
+    };
+}
+
+#[derive(PartialEq)]
+enum Segment {
+    Token(String),
+    Star,
+}
+
+fn segments(pointer: &str) -> Vec<Segment> {
+    pointer
+        .split('/')
+        .skip(1)
+        .map(|raw| {
+            let text = raw.replace("~1", "/").replace("~0", "~");
+            if text == "*" {
+                Segment::Star
+            } else {
+                Segment::Token(text)
+            }
+        })
+        .collect()
+}
+
+fn array_index(text: &str) -> Option<usize> {
+    if text == "0" {
+        return Some(0);
+    }
+    if text.starts_with(['1', '2', '3', '4', '5', '6', '7', '8', '9'])
+        && text.bytes().all(|b| b.is_ascii_digit())
+    {
+        text.parse().ok()
+    } else {
+        None
+    }
+}
+
+struct Budget {
+    nodes: usize,
+    elements: Vec<usize>,
+}
+
+impl Budget {
+    fn new(pointers: usize) -> Self {
+        Self {
+            nodes: 0,
+            elements: vec![0; pointers.max(1)],
+        }
+    }
+
+    fn node(&mut self) -> Result<(), Refused> {
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return Err(Refused::Pointer);
+        }
+        Ok(())
+    }
+
+    fn element(&mut self, pointer: usize) -> Result<(), Refused> {
+        let count = self.elements.get_mut(pointer).ok_or(Refused::Pointer)?;
+        *count += 1;
+        if *count > MAX_ELEMENTS {
+            return Err(Refused::Pointer);
+        }
+        Ok(())
+    }
+}
+
+fn remove(
+    value: &mut Value,
+    segments: &[Segment],
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<usize, Refused> {
+    if depth > MAX_DEPTH {
+        return Err(Refused::Depth);
+    }
+    budget.node()?;
+    let Some(first) = segments.first() else {
+        return Err(Refused::Pointer);
+    };
+    match value {
+        Value::Object(map) => match first {
+            Segment::Star => Ok(0),
+            Segment::Token(key) => {
+                if segments.len() == 1 {
+                    Ok(usize::from(map.remove(key).is_some()))
+                } else if let Some(child) = map.get_mut(key) {
+                    remove(child, &segments[1..], budget, depth + 1)
+                } else {
+                    Ok(0)
+                }
+            }
+        },
+        Value::Array(items) => match first {
+            Segment::Star => {
+                if segments.len() == 1 {
+                    let count = items.len();
+                    items.clear();
+                    Ok(count)
+                } else {
+                    let mut count = 0;
+                    for item in items.iter_mut() {
+                        budget.element(0)?;
+                        count += remove(item, &segments[1..], budget, depth + 1)?;
+                    }
+                    Ok(count)
+                }
+            }
+            Segment::Token(text) => {
+                let Some(index) = array_index(text) else {
+                    return Ok(0);
+                };
+                if segments.len() == 1 {
+                    if index < items.len() {
+                        items.remove(index);
+                        Ok(1)
+                    } else {
+                        Ok(0)
+                    }
+                } else if let Some(child) = items.get_mut(index) {
+                    remove(child, &segments[1..], budget, depth + 1)
+                } else {
+                    Ok(0)
+                }
+            }
+        },
+        _ => Ok(0),
+    }
+}
+
+fn rename(
+    value: &mut Value,
+    segments: &[Segment],
+    to: &str,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<(), Refused> {
+    if depth > MAX_DEPTH {
+        return Err(Refused::Depth);
+    }
+    budget.node()?;
+    let Some(first) = segments.first() else {
+        return Err(Refused::Pointer);
+    };
+    match value {
+        Value::Object(map) => match first {
+            Segment::Star => Ok(()),
+            Segment::Token(key) => {
+                if segments.len() == 1 {
+                    if let Some(value) = map.remove(key) {
+                        if map.contains_key(to) {
+                            map.insert(key.clone(), value);
+                            return Err(Refused::Pointer);
+                        }
+                        map.insert(to.to_owned(), value);
+                    }
+                    Ok(())
+                } else if let Some(child) = map.get_mut(key) {
+                    rename(child, &segments[1..], to, budget, depth + 1)
+                } else {
+                    Ok(())
+                }
+            }
+        },
+        Value::Array(items) => {
+            if segments.len() == 1 {
+                return Ok(());
+            }
+            match first {
+                Segment::Star => {
+                    for item in items.iter_mut() {
+                        budget.element(0)?;
+                        rename(item, &segments[1..], to, budget, depth + 1)?;
+                    }
+                    Ok(())
+                }
+                Segment::Token(text) => {
+                    if let Some(index) = array_index(text)
+                        && let Some(child) = items.get_mut(index)
+                    {
+                        rename(child, &segments[1..], to, budget, depth + 1)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn keep(
+    value: &mut Value,
+    pointers: &[Vec<Segment>],
+    active: &[(usize, usize)],
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<bool, Refused> {
+    if depth > MAX_DEPTH {
+        return Err(Refused::Depth);
+    }
+    budget.node()?;
+    if active
+        .iter()
+        .any(|(pointer, at)| pointers[*pointer].len() == *at)
+    {
+        return Ok(true);
+    }
+    match value {
+        Value::Object(map) => {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            let mut kept = false;
+            for key in keys {
+                let next: Vec<(usize, usize)> = active
+                    .iter()
+                    .filter(|(pointer, at)| {
+                        matches!(pointers[*pointer].get(*at), Some(Segment::Token(name)) if name == &key)
+                    })
+                    .map(|(pointer, at)| (*pointer, at + 1))
+                    .collect();
+                if next.is_empty() {
+                    map.remove(&key);
+                    continue;
+                }
+                let survives = match map.get_mut(&key) {
+                    Some(child) => keep(child, pointers, &next, budget, depth + 1)?,
+                    None => false,
+                };
+                if survives {
+                    kept = true;
+                } else {
+                    map.remove(&key);
+                }
+            }
+            Ok(kept)
+        }
+        Value::Array(items) => {
+            // An element that keeps nothing stays in its place without its
+            // content, so that the elements after it keep their index.
+            let mut kept = false;
+            for (index, item) in items.iter_mut().enumerate() {
+                let mut next = Vec::new();
+                for (pointer, at) in active {
+                    match pointers[*pointer].get(*at) {
+                        Some(Segment::Star) => {
+                            budget.element(*pointer)?;
+                            next.push((*pointer, at + 1));
+                        }
+                        Some(Segment::Token(text)) if array_index(text) == Some(index) => {
+                            next.push((*pointer, at + 1));
+                        }
+                        _ => {}
+                    }
+                }
+                if !next.is_empty() && keep(item, pointers, &next, budget, depth + 1)? {
+                    kept = true;
+                } else {
+                    blank(item);
+                }
+            }
+            Ok(kept)
+        }
+        _ => Ok(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,5 +762,205 @@ mod tests {
     fn the_size_limit_comes_first() {
         assert_eq!(check(br#"{"a":1}"#, 5).unwrap_err(), Refused::TooLarge);
         assert!(check(br#"{"a":1}"#, 7).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod ops_tests {
+    use super::*;
+
+    fn route(operations: Vec<TransformOp>) -> TransformRoute {
+        TransformRoute {
+            max_bytes: 1 << 20,
+            operations,
+        }
+    }
+
+    fn remove(pointer: &str) -> TransformOp {
+        TransformOp::Remove {
+            pointer: pointer.into(),
+        }
+    }
+
+    fn rename(pointer: &str, to: &str) -> TransformOp {
+        TransformOp::Rename {
+            pointer: pointer.into(),
+            to: to.into(),
+        }
+    }
+
+    fn keep(pointers: &[&str]) -> TransformOp {
+        TransformOp::Keep {
+            pointers: pointers.iter().map(|p| (*p).into()).collect(),
+        }
+    }
+
+    fn out(body: &str, operations: Vec<TransformOp>) -> Value {
+        let bytes = apply(body.as_bytes(), &route(operations)).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn reason(body: &str, operations: Vec<TransformOp>) -> Refused {
+        apply(body.as_bytes(), &route(operations)).unwrap_err()
+    }
+
+    #[test]
+    fn remove_and_rename_nested() {
+        let value = out(
+            r#"{"a":{"b":1,"c":2},"d":3}"#,
+            vec![remove("/a/b"), rename("/a/c", "e")],
+        );
+        assert_eq!(value, serde_json::json!({"a":{"e":2},"d":3}));
+    }
+
+    #[test]
+    fn keep_with_arrays_and_star() {
+        let value = out(
+            r#"{"data":{"items":[{"id":1,"name":"a","secret":"x"},{"id":2,"name":"b","secret":"y"}],"other":1},"top":2}"#,
+            vec![keep(&["/data/items/*/id"])],
+        );
+        assert_eq!(
+            value,
+            serde_json::json!({"data":{"items":[{"id":1},{"id":2}]}})
+        );
+    }
+
+    #[test]
+    fn keep_leaves_array_elements_at_their_index() {
+        let body = r#"{"items":[{"id":1,"secret":"x"},"plain",{"id":3},[7],{"secret":"y"}]}"#;
+        let value = out(body, vec![keep(&["/items/2/id"])]);
+        let expected = serde_json::json!({"items":[{},null,{"id":3},[],{}]});
+        assert_eq!(value, expected);
+        // With `*`, an element without the member stays as an empty one.
+        let value = out(body, vec![keep(&["/items/*/id"])]);
+        let expected = serde_json::json!({"items":[{"id":1},null,{"id":3},[],{}]});
+        assert_eq!(value, expected);
+        // Nothing of the array is listed, so its member goes.
+        let value = out(body, vec![keep(&["/items/*/absent", "/other"])]);
+        assert_eq!(value, serde_json::json!({}));
+    }
+
+    #[test]
+    fn the_output_passes_the_checks_of_the_input() {
+        let body = r#"{"n":[10.50,1.0E3,-0.0,-0,1e300,5e-324,18446744073709551615,-9223372036854775808,0.1],"s":"é\u0000\ud83d\ude00\"\\","a":[{"b":1,"c":[[]]}]}"#;
+        for operation in [remove("/a/*/b"), rename("/s", "t"), keep(&["/n", "/a/*/c"])] {
+            let bytes = apply(body.as_bytes(), &route(vec![operation])).unwrap();
+            assert_eq!(
+                check(&bytes, u64::MAX),
+                Ok(()),
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let again: Value = serde_json::from_slice(&bytes).unwrap();
+            let first: Value = serde_json::from_slice(body.as_bytes()).unwrap();
+            assert_eq!(again["n"], first["n"]);
+        }
+    }
+
+    #[test]
+    fn star_matches_array_elements_only() {
+        let value = out(r#"{"a":{"b":1}}"#, vec![remove("/a/*/b")]);
+        assert_eq!(value, serde_json::json!({"a":{"b":1}}));
+        let value = out(r#"{"a":{"b":1}}"#, vec![remove("/a/*")]);
+        assert_eq!(value, serde_json::json!({"a":{"b":1}}));
+    }
+
+    #[test]
+    fn missing_pointer_is_a_no_op() {
+        let value = out(r#"{"a":1}"#, vec![remove("/x/y")]);
+        assert_eq!(value, serde_json::json!({"a":1}));
+    }
+
+    #[test]
+    fn rename_onto_an_existing_member_is_refused() {
+        assert_eq!(
+            reason(r#"{"a":1,"b":2}"#, vec![rename("/a", "b")]),
+            Refused::Pointer
+        );
+    }
+
+    #[test]
+    fn operations_run_in_the_configured_order() {
+        let body = r#"{"a":1,"b":2}"#;
+        assert_eq!(
+            out(body, vec![rename("/a", "c"), remove("/c")]),
+            serde_json::json!({"b":2})
+        );
+        assert_eq!(
+            out(body, vec![remove("/c"), rename("/a", "c")]),
+            serde_json::json!({"b":2,"c":1})
+        );
+    }
+
+    #[test]
+    fn a_respelled_number_keeps_its_value() {
+        let value = out(r#"{"a":10.50,"b":1.0E3}"#, vec![remove("/x")]);
+        assert_eq!(value["a"], serde_json::json!(10.5));
+        assert_eq!(value["b"], serde_json::json!(1000.0));
+    }
+
+    #[test]
+    fn a_unicode_string_is_intact() {
+        let value = out(r#"{"a":"日本語 😀 é"}"#, vec![remove("/x")]);
+        assert_eq!(value["a"], "日本語 😀 é");
+    }
+
+    #[test]
+    fn output_keys_are_sorted() {
+        let bytes = apply(br#"{"z":1,"a":2,"m":3}"#, &route(vec![remove("/x")])).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), r#"{"a":2,"m":3,"z":1}"#);
+    }
+
+    #[test]
+    fn a_thousand_and_one_elements_are_refused() {
+        let items: Vec<Value> = (0..1001).map(|id| serde_json::json!({"id": id})).collect();
+        let body = serde_json::json!({"a": items}).to_string();
+        assert_eq!(reason(&body, vec![keep(&["/a/*/id"])]), Refused::Pointer);
+    }
+
+    #[test]
+    fn keep_with_many_pointers_stays_within_the_node_budget() {
+        let fields: Vec<String> = (0..16).map(|i| format!(r#""f{i}":{i}"#)).collect();
+        let object = format!("{{{}}}", fields.join(","));
+        let items = format!("[{}]", vec![object.as_str(); 100].join(","));
+        let body = format!(r#"{{"items":{items}}}"#);
+        let pointers: Vec<String> = (0..16).map(|i| format!("/items/*/f{i}")).collect();
+        let pointers: Vec<&str> = pointers.iter().map(String::as_str).collect();
+        let value = out(&body, vec![keep(&pointers)]);
+        assert_eq!(value["items"].as_array().unwrap().len(), 100);
+    }
+
+    #[test]
+    fn the_worst_case_within_the_limits_finishes_quickly() {
+        let items: Vec<Value> = (0..20000)
+            .map(|id| serde_json::json!({"id": id, "name": "x", "secret": "y"}))
+            .collect();
+        let body = serde_json::json!({"items": items}).to_string();
+        assert!(body.len() <= (1 << 20), "body is {} bytes", body.len());
+        let operations = (0..16)
+            .map(|i| match i % 4 {
+                0 => keep(&["/items/*/id", "/items/*/name"]),
+                1 => remove("/items/*/secret"),
+                2 => rename("/items/*/name", "label"),
+                _ => remove("/missing/*/field"),
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let _ = apply(body.as_bytes(), &route(operations));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn invalid_json_and_a_large_body_are_refused() {
+        assert_eq!(reason("{", vec![remove("/a")]), Refused::Parse);
+        let route = TransformRoute {
+            max_bytes: 5,
+            operations: vec![remove("/a")],
+        };
+        assert_eq!(apply(br#"{"a":1}"#, &route).unwrap_err(), Refused::TooLarge);
     }
 }
