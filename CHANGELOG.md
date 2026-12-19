@@ -47,6 +47,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- One address can no longer keep everybody else from signing in to the admin role. Wrong passwords are also counted per address, with an IPv6 /64 as one address, a full table drops its oldest entry in place of making newcomers wait, an account has at most 16 sessions, and a session of an account that is gone gives its place back
 - CRS rules see the content of a multipart part with an empty file name as a field. Before, `filename=""` alone made the part a file, whose content is not inspected, while many applications read such a part as a field
 - Changes of accounts and groups happen one at a time. Before, a change of the own password that ran while an admin took roles away or removed the account could write the old roles back
 - A request over HTTP/2 on a route that holds the answer whole, for response rules or a transformation, reached the upstream with a request line of HTTP/2 and without a Host field. It now goes out as HTTP/1.1 with the host of the request. Such an answer also has 60 seconds and at most 16 interim answers
