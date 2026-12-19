@@ -79,6 +79,11 @@ admin:
   tokenSecretName: ""
   # Days that requests stay in the history for analytics and events, 1 to 366.
   historyDays: 31
+  # Networks in which a change from the web UI or the API may place an
+  # upstream, such as the service range of the cluster. Empty means that
+  # upstreams come from this file only. Whoever can approve a policy can
+  # send traffic to any address in these networks.
+  upstreamNetworks: []
   # Holds the signing key, accounts, versions, the admin audit log and up to
   # 512 MiB of request history.
   storage:

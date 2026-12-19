@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- The Helm chart has `admin.upstreamNetworks`, the networks in which an approved change may place an upstream
 - The editor of the web UI writes the upstreams of the proxies, inside the networks that the admin role allows
 - An admin changes the days of history on the Settings page, with their password and an entry in the audit log. See [ADR 0044](docs/adr/0044-settings-changed-at-run-time.md)
 - The pages show the upstreams of a version and what a change does to them, and going back to an older version brings its upstreams back

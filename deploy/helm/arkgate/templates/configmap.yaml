@@ -44,6 +44,11 @@ data:
     {{- range .Values.upstreams }}
     upstream name={{ .name | quote }} address={{ .address | quote }} honeypot=#{{ .honeypot | default false }}
     {{- end }}
+    {{- if .Values.admin.enabled }}
+    {{- range .Values.admin.upstreamNetworks }}
+    upstream_network {{ . | quote }}
+    {{- end }}
+    {{- end }}
   policy.kdl: |
     {{- .Values.policy | nindent 4 }}
   {{- range $name, $content := .Values.policyFiles }}

@@ -19,6 +19,9 @@ data:
     bind "0.0.0.0:8443"
     any-address #true
     history-days {{ .Values.admin.historyDays }}
+    {{- range .Values.admin.upstreamNetworks }}
+    upstream-network {{ . | quote }}
+    {{- end }}
     tls cert="/tls/tls.crt" key="/tls/tls.key"
     proxy name="proxy" find="{{ include "arkgate.name" . }}-metrics:9090"
 ---
