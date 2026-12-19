@@ -132,6 +132,12 @@ struct Held {
     refused: Option<&'static str>,
 }
 
+/// The optional policies that make the proxy hold an upstream answer.
+struct ResponseRules<'a> {
+    settings: Option<&'a arkgate_engine::ir::CrsRoute>,
+    transform: Option<&'a arkgate_engine::ir::TransformRoute>,
+}
+
 fn stop(reason: &'static str) -> Box<Error> {
     Error::explain(ErrorType::Custom(reason), "response withheld")
 }
@@ -144,13 +150,13 @@ impl Proxy {
         s: &mut Session,
         audit: &mut AuditRecord,
         addr: SocketAddr,
-        settings: &arkgate_engine::ir::CrsRoute,
+        rules: ResponseRules<'_>,
         engine: &arkgate_engine::Engine,
         cors: Option<&arkgate_engine::ir::Cors>,
     ) -> Result<()> {
         use arkgate_engine::eval::{REASON_CRS_RESPONSE_INCOMPLETE, REASON_CRS_RESPONSE_SCORE};
         use arkgate_engine::{Mode, ir::BodyFailure};
-        let enforce = settings.mode == Mode::Enforce;
+        let (settings, transform) = (rules.settings, rules.transform);
         let peer = plain_peer(addr);
         let (mut upstream, _) = self.connector.get_http_session(&peer).await?;
         let mut request = s.req_header().clone();
@@ -168,12 +174,28 @@ impl Proxy {
         {
             crate::rewrite::apply(&mut request, rewrite)?;
         }
+        if transform.is_some() {
+            // Whole and as it is: a transformed answer is parsed, not streamed.
+            request.remove_header("range");
+            request.remove_header("if-range");
+            request.insert_header("accept-encoding", "identity")?;
+        }
         upstream.write_request_header(Box::new(request)).await?;
         match body {
             Some(body) => upstream.write_request_body(body, true).await?,
             None => upstream.finish_request_body().await?,
         }
-        upstream.read_response_header().await?;
+        // An interim answer such as 103 is not the answer. 101 is final.
+        loop {
+            upstream.read_response_header().await?;
+            let status = upstream
+                .response_header()
+                .map(|header| header.status.as_u16())
+                .unwrap_or(0);
+            if !(100..200).contains(&status) || status == 101 {
+                break;
+            }
+        }
         let mut header = upstream
             .response_header()
             .cloned()
@@ -186,28 +208,12 @@ impl Proxy {
         if let Some(c) = cors {
             crate::cors::decorate(c, &s.req_header().headers, &mut header)?;
         }
-        // A response to HEAD has no body and keeps the length it declares.
         let head = s.req_header().method == http::Method::HEAD;
         let declared = header.headers.get("content-length").cloned();
-        // The length of what is sent on is only known at the end.
-        for name in [
-            "content-length",
-            "transfer-encoding",
-            "connection",
-            "keep-alive",
-        ] {
-            header.remove_header(name);
-        }
-        let mut held = Vec::new();
-        let mut oversize = false;
-        while let Some(chunk) = upstream.read_response_body().await? {
-            held.extend_from_slice(&chunk);
-            if held.len() as u64 > settings.max_bytes {
-                oversize = true;
-                break;
-            }
-        }
+        let status = header.status.as_u16();
+        let no_body = head || status == 101 || status == 204 || status == 304;
         let mut record = |reason: &'static str| {
+            let enforce = settings.is_some_and(|settings| settings.mode == Mode::Enforce);
             if enforce {
                 audit.decision = "block";
                 audit.reasons.push(reason.into());
@@ -216,22 +222,86 @@ impl Proxy {
             }
             enforce
         };
-        if oversize {
+        // Nothing to transform. The response rules still see the status and
+        // the headers, on the path below, as they did before.
+        let transform = match transform {
+            Some(_) if no_body => {
+                audit.transform = Some("skipped".into());
+                None
+            }
+            other => other,
+        };
+        if no_body && settings.is_none() {
+            for name in ["transfer-encoding", "connection", "keep-alive"] {
+                header.remove_header(name);
+            }
+            s.write_response_header(Box::new(header), true).await?;
+            return Ok(());
+        }
+        if transform.is_some() {
+            if status == 206 {
+                audit.transform = Some("refused:range".into());
+                return refuse(s).await;
+            }
+            if header
+                .headers
+                .get("content-encoding")
+                .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+            {
+                audit.transform = Some("refused:encoding".into());
+                return refuse(s).await;
+            }
+        }
+        let limit = match (
+            settings.map(|s| s.max_bytes),
+            transform.map(|t| t.max_bytes),
+        ) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => 0,
+        };
+        let mut held = Vec::new();
+        while let Some(chunk) = upstream.read_response_body().await? {
+            held.extend_from_slice(&chunk);
+            if held.len() as u64 > limit {
+                break;
+            }
+        }
+        if let Some(transform) = transform
+            && held.len() as u64 > transform.max_bytes
+        {
+            audit.transform = Some("refused:too-large".into());
+            upstream.shutdown().await;
+            return refuse(s).await;
+        }
+        let mut crs_oversize = false;
+        if let Some(settings) = settings
+            && held.len() as u64 > settings.max_bytes
+        {
+            crs_oversize = true;
             let block = matches!(settings.on_incomplete, BodyFailure::Block { .. });
+            // A route that blocks what it cannot inspect blocks it with a
+            // transformation too.
             if block && record(REASON_CRS_RESPONSE_INCOMPLETE) {
                 upstream.shutdown().await;
                 return s.respond_error(STATUS_RESPONSE_REFUSED).await;
             }
-            // Pass the part that was held and the rest without inspection.
-            header.insert_header("transfer-encoding", "chunked")?;
-            s.write_response_header(Box::new(header), false).await?;
-            s.write_response_body(Some(held.into()), false).await?;
-            while let Some(chunk) = upstream.read_response_body().await? {
-                s.write_response_body(Some(chunk), false).await?;
+            if transform.is_none() {
+                // Pass the held part and the rest without inspection.
+                header.insert_header("transfer-encoding", "chunked")?;
+                for name in ["content-length", "connection", "keep-alive"] {
+                    header.remove_header(name);
+                }
+                s.write_response_header(Box::new(header), false).await?;
+                s.write_response_body(Some(held.into()), false).await?;
+                while let Some(chunk) = upstream.read_response_body().await? {
+                    s.write_response_body(Some(chunk), false).await?;
+                }
+                s.write_response_body(None, true).await?;
+                upstream.shutdown().await;
+                return Ok(());
             }
-            s.write_response_body(None, true).await?;
-            upstream.shutdown().await;
-            return Ok(());
         }
         let done = upstream.response_done();
         if done {
@@ -239,25 +309,50 @@ impl Proxy {
                 .release_http_session(upstream, &peer, Some(UPSTREAM_IDLE))
                 .await;
         }
-        let status = header.status.as_u16();
-        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            engine.evaluate_response(status, &headers, Some(&held))
-        }));
-        match verdict {
-            Ok(Some(verdict)) => {
-                audit.matched.extend(verdict.matched);
-                if verdict.over_threshold && record(REASON_CRS_RESPONSE_SCORE) {
+        if settings.is_some() && !crs_oversize {
+            let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.evaluate_response(status, &headers, Some(&held))
+            }));
+            match verdict {
+                Ok(Some(verdict)) => {
+                    audit.matched.extend(verdict.matched);
+                    if verdict.over_threshold && record(REASON_CRS_RESPONSE_SCORE) {
+                        return s.respond_error(STATUS_RESPONSE_REFUSED).await;
+                    }
+                }
+                Ok(None) => {}
+                // A failing engine never releases a body it did not inspect.
+                Err(_) => {
+                    audit.decision = "block";
+                    audit.reasons.push("ENGINE_ERROR".into());
                     return s.respond_error(STATUS_RESPONSE_REFUSED).await;
                 }
             }
-            Ok(None) => {}
-            // A failing engine never releases a body it did not inspect.
-            Err(_) => {
-                audit.decision = "block";
-                audit.reasons.push("ENGINE_ERROR".into());
-                return s.respond_error(STATUS_RESPONSE_REFUSED).await;
+        }
+        if let Some(transform) = transform {
+            match crate::transform::apply(&held, transform) {
+                Ok(out) => {
+                    held = out;
+                    audit.transform = Some("applied".into());
+                }
+                Err(reason) => {
+                    audit.transform = Some(format!("refused:{}", reason.as_str()));
+                    return refuse(s).await;
+                }
+            }
+            for name in ["etag", "content-md5", "digest"] {
+                header.remove_header(name);
             }
         }
+        for name in [
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "keep-alive",
+        ] {
+            header.remove_header(name);
+        }
+        // A response to HEAD has no body and keeps the length it declares.
         match declared.filter(|_| head) {
             Some(length) => header.insert_header("content-length", length)?,
             None => header.insert_header("content-length", held.len().to_string())?,
@@ -265,6 +360,17 @@ impl Proxy {
         s.write_response_header(Box::new(header), false).await?;
         s.write_response_body(Some(held.into()), true).await
     }
+}
+
+/// The fixed answer to a refused transformation, without upstream detail.
+const REFUSED_BODY: &str = r#"{"error":"response transformation refused"}"#;
+
+async fn refuse(s: &mut Session) -> Result<()> {
+    let mut header = ResponseHeader::build(STATUS_RESPONSE_REFUSED, None)?;
+    header.insert_header("content-type", "application/json")?;
+    header.insert_header("content-length", REFUSED_BODY.len().to_string())?;
+    s.write_response_header(Box::new(header), false).await?;
+    s.write_response_body(Some(REFUSED_BODY.into()), true).await
 }
 
 /// Status sent to the client in place of a response that the response rules
@@ -355,26 +461,36 @@ impl ProxyHttp for Proxy {
                 .transform
                 .clone()
                 .filter(|_| mode != crate::ListenerMode::Waf);
-            if let Some(settings) = route
-                .crs
-                .as_ref()
-                .filter(|settings| settings.inspect_responses)
-            {
-                // With the whole request in hand the response is fetched here,
-                // so that a rejected response gets a status of its own. A
-                // request body that is still arriving goes through the proxy
-                // flow, where a rejected response can only be cut off.
-                if transform.is_none() && (s.is_body_done() || s.is_body_empty()) {
-                    self.fetch(s, a, peer, settings, &inspection.snapshot.engine, cors)
-                        .await?;
-                    return Ok(true);
-                }
-            }
             let settings = route
                 .crs
                 .as_ref()
                 .filter(|settings| settings.inspect_responses)
                 .cloned();
+            // With the whole request in hand the response is fetched here,
+            // so that a refused response gets a status of its own. A request
+            // body that is still arriving goes through the proxy flow, where
+            // a refused response can only be cut off. So does a request for
+            // another protocol on a route that only transforms: the fetch
+            // cannot carry what follows a 101.
+            let tunnel = settings.is_none() && s.is_upgrade_req();
+            if (settings.is_some() || transform.is_some())
+                && !tunnel
+                && (s.is_body_done() || s.is_body_empty())
+            {
+                self.fetch(
+                    s,
+                    a,
+                    peer,
+                    ResponseRules {
+                        settings: settings.as_ref(),
+                        transform: transform.as_ref(),
+                    },
+                    &inspection.snapshot.engine,
+                    cors,
+                )
+                .await?;
+                return Ok(true);
+            }
             if settings.is_some() || transform.is_some() {
                 ctx.response = Some(Held {
                     settings,

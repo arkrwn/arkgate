@@ -168,8 +168,9 @@ transform-response {
 - The client's `Range` is removed before the upstream request, and a `206` answer is refused.
 - The upstream request carries `Accept-Encoding: identity`. An answer with another `Content-Encoding` is refused.
 - `ETag`, `Content-MD5` and `Digest` are removed, because the body changed.
-- A refusal never sends a byte of the upstream body. The client gets a `502` without a body when the proxy has not started its answer yet. When the status and the headers of the upstream are already out, the connection is cut, and the client sees an incomplete answer. See [ADR 0043](adr/0043-refused-transformation-on-a-running-request.md). The field `transform` of the audit record says which: `applied`, `skipped`, or `refused:` with the cause.
-- An answer is sent with chunked encoding, without `Content-Length`.
+- A refusal never sends a byte of the upstream body. A request that the proxy holds whole, such as a `GET` or a small body, gets a `502` with the fixed body `{"error":"response transformation refused"}`. A request whose body is still arriving gets a `502` without a body, or, when the status and the headers of the upstream are already out, a cut connection and an incomplete answer. See [ADR 0043](adr/0043-refused-transformation-on-a-running-request.md). The field `transform` of the audit record says which: `applied`, `skipped`, or `refused:` with the cause.
+- A request that the proxy holds whole gets the transformed body with its `Content-Length`. Otherwise the answer is sent with chunked encoding. A request for another protocol, such as a WebSocket, takes the second way.
+- On a route that also has response rules with `on-incomplete "block"`, a body too large for those rules is blocked as before, transformation or not.
 - With response rules on the same route, those decide first, on the body as the upstream sent it. A body over their limit that they pass unseen is still transformed, up to `max-bytes` of this block.
 - A rename target is a member name of at most 128 bytes.
 

@@ -194,6 +194,80 @@ function upstreamList(holder) {
   return panel("Upstreams of the proxies", { note: "These addresses come with this version and go before the file of a proxy. A proxy uses them only inside the networks that its own file allows." }, table(["Upstream", "Address"], rows, "Upstreams of the proxies"));
 }
 
+/** Why an upstream cannot be proposed, as far as the page can tell. */
+function refuseUpstream(name, address) {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) return "A name has 1 to 64 letters, digits, underscores or hyphens.";
+  const found = /^(?:\[([0-9A-Fa-f:.]+)\]|(\d{1,3}(?:\.\d{1,3}){3})):(\d{1,5})$/.exec(address);
+  const port = Number(found?.[3]);
+  if (!found || port < 1 || port > 65535) return "An address is an IP address and a port, such as 10.0.0.5:8080 or [fd00::5]:8080. Names are not looked up.";
+  if (found[2] && found[2].split(".").some((part) => Number(part) > 255)) return "This is not an IP address.";
+  return null;
+}
+
+/**
+ * The upstreams of a draft, to write. Without a network in the file of the
+ * admin role nothing can be written, and the panel says how to open it.
+ */
+function upstreamForm(active, networks, changed) {
+  const title = "Upstreams of the proxies";
+  if (!networks.length) {
+    if (!upstreamsOf(active).length && !draft.settings) return null;
+    return panel(title, {}, el("p", { class: "soft" }, "This admin role allows no network for upstreams, so they come from the file of each proxy. A line such as upstream-network \"10.0.0.0/8\" in the file of the admin role opens this."));
+  }
+  const body = el("div");
+  const result = el("div", { role: "alert" });
+  const name = el("input", { id: "upstream-name", maxlength: 64, autocomplete: "off", spellcheck: "false", placeholder: "app" });
+  const address = el("input", { id: "upstream-address", maxlength: 64, autocomplete: "off", spellcheck: "false", placeholder: "10.0.0.5:8080" });
+  const trap = el("input", { id: "upstream-honeypot", type: "checkbox" });
+  const list = () => upstreamsOf(draft.settings ? draft : active);
+  const same = (one, other) => one.name === other.name && Boolean(one.honeypot) === Boolean(other.honeypot);
+  const write = (next) => {
+    // A list like the active one is no change, and the draft keeps quiet about it.
+    if (sameUpstreams({ settings: { upstreams: next } }, active)) delete draft.settings;
+    else draft.settings = { upstreams: next };
+    draft.changed = true;
+    saveDraft();
+    show();
+    changed();
+  };
+  const show = () => {
+    const rows = list().map((one) =>
+      row(
+        mono(upstreamName(one)),
+        mono(one.address),
+        el(
+          "div",
+          { class: "row tight" },
+          el("button", { type: "button", "aria-label": `Edit ${upstreamName(one)}`, onclick: () => ((name.value = one.name), (address.value = one.address), (trap.checked = Boolean(one.honeypot)), address.focus()) }, "Edit"),
+          el("button", { type: "button", "aria-label": `Remove ${upstreamName(one)}`, onclick: () => write(list().filter((other) => !same(one, other))) }, "Remove"),
+        ),
+      ),
+    );
+    body.replaceChildren(rows.length ? table(["Upstream", "Address", ""], rows, title) : el("p", { class: "soft" }, "No upstream comes with the policy. The file of each proxy decides."));
+  };
+  const form = el(
+    "form",
+    {
+      class: "row",
+      onsubmit: (event) => {
+        event.preventDefault();
+        const one = { name: name.value.trim(), address: address.value.trim(), honeypot: trap.checked };
+        const reason = refuseUpstream(one.name, one.address);
+        result.replaceChildren(...(reason ? [problem(new Error(reason))] : []));
+        if (reason) return;
+        write([...list().filter((other) => !same(one, other)), one]);
+        form.reset();
+      },
+    },
+    el("div", { class: "field" }, el("label", { for: "upstream-name" }, "Name"), name),
+    el("div", { class: "field" }, el("label", { for: "upstream-address" }, "IP address and port"), address),
+    el("div", { class: "checks one" }, el("label", { for: "upstream-honeypot" }, trap, el("span", {}, "Honeypot", el("small", {}, "For a divert action")))),
+    el("button", {}, "Set upstream"),
+  );
+  show();
+  return panel(title, { note: `An upstream here goes before the one with the same name in the file of a proxy, once the change is approved. Allowed networks: ${networks.join(", ")}. A proxy also checks the networks of its own file.` }, body, el("div", { class: "builder" }, form), result);
+}
+
 /** The upstreams of the proxies that a version or a proposal carries. */
 const upstreamsOf = (holder) => holder?.settings?.upstreams ?? [];
 const sameUpstreams = (a, b) => JSON.stringify(upstreamsOf(a)) === JSON.stringify(upstreamsOf(b));
@@ -259,8 +333,11 @@ async function version(number) {
 
 async function editor() {
   if (!may("propose")) return [head("Change the policy"), empty("Your account cannot propose changes.", "An administrator of the host can give it the editor role.")];
-  const { version: active } = await api("GET", "policy");
+  const { version: active, upstream_networks: networks = [] } = await api("GET", "policy");
   if (!currentDraft()?.changed) draft = { author: me(), base: active.sequence, from: active.text, text: active.text, summary: "", changed: false };
+  const moved = el("div");
+  const showMoved = () => moved.replaceChildren(...[draft.settings && upstreamChanges("What changes in the upstreams", active, draft, "Approving this draft moves the traffic of the proxies to these addresses. Discard the draft to leave them as they are.")].filter(Boolean));
+  showMoved();
   const gutter = el("pre", { "aria-hidden": "true" });
   const area = el("textarea", { id: "policy-text", spellcheck: "false", autocomplete: "off", autocapitalize: "off", wrap: "off", "aria-label": "Policy text", value: draft.text });
   const summary = el("input", { id: "summary", maxlength: 200, placeholder: "Put the login limit in shadow mode", value: draft.summary, oninput: () => ((draft.summary = summary.value), saveDraft()) });
@@ -384,7 +461,8 @@ async function editor() {
     result,
     el("div", { class: "row" }, propose, check, discard),
     panel(`Compared with version ${draft.base}`, {}, changes),
-    draft.settings ? upstreamChanges("Upstreams of the proxies", active, draft, "This draft also brings back the upstreams of the version it came from. Discard the draft to leave them as they are.") : null,
+    upstreamForm(active, networks, showMoved),
+    moved,
   ].filter(Boolean);
 }
 
@@ -749,9 +827,23 @@ async function accountsAndGroups() {
 
 async function processSettings() {
   const { settings } = await api("GET", "settings");
-  const rows = settings.map((one) => row(mono(one.name), one.value));
-  return panel("Process", { note: "What the admin role needs to start comes from its file on the host and is read at start. Change it there and start the process again. A file with a secret shows its path only." },
-    table(["Setting", "Value"], rows, "Settings of the process file"));
+  // Only the days of history change here, see ADR 0044.
+  const set = (text) => async ({ password, days }) => {
+    await api("POST", "settings/history-days", days === undefined ? { password } : { password, days });
+    say(text);
+    go("settings");
+  };
+  const tools = (one) => {
+    if (one.days === undefined) return "";
+    const days = el("input", { id: "history-days", "data-value": "days", type: "number", inputmode: "numeric", required: true, min: 1, max: 366, step: 1, value: one.days });
+    const field = el("div", { class: "field" }, el("label", { for: "history-days" }, "Days, 1 to 366"), days);
+    const change = el("button", { type: "button", onclick: () => confirmed("Days of history", "Requests older than this are removed for good and no longer show in Analytics and Events. More days bring nothing back.", field, "Change days", set("The days of history are changed.")) }, "Change");
+    const back = one.changed && el("button", { type: "button", onclick: () => confirmed("Days of history from the file", "The process file decides again. If it says fewer days, the older requests are removed for good.", null, "Use the file", set("The process file decides the days of history again.")) }, "Use the file");
+    return el("div", { class: "row tight" }, change, back);
+  };
+  const rows = settings.map((one) => row(mono(one.name), one.value, tools(one)));
+  return panel("Process", { note: "What the admin role needs to start comes from its file on the host and is read at start. Change it there and start the process again. A file with a secret shows its path only. The days of history can change here." },
+    table(["Setting", "Value", ""], rows, "Settings of the process"));
 }
 
 const KINDS = [

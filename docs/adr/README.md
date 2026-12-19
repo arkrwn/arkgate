@@ -45,6 +45,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0041](0041-body-transformation.md) | Declarative JSON transformation of a response | Accepted |
 | [0042](0042-groups-and-permissions.md) | Groups of the operator's own making, from a fixed list of permissions | Accepted |
 | [0043](0043-refused-transformation-on-a-running-request.md) | A refused transformation cuts a response whose header is already out | Accepted |
+| [0044](0044-settings-changed-at-run-time.md) | Settings of the admin role that change at run time | Accepted |
 
 ## Template
 
