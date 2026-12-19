@@ -44,13 +44,18 @@ A request is refused with `400` when its path has
 ## Consequences
 
 - For these forms the proxy no longer picks a reading that some upstreams
-  do not share. In the search named above, no path was left that the proxy
-  takes for another place than an upstream of the models that merge
-  slashes, drop path parameters, decode `%2F` or not, or follow RFC 3986
-  to the letter.
+  do not share. A second search over six million paths, against the same
+  models, found no accepted path that misses a route or rule for a place
+  while an upstream serves it there. This rests on a port of the function
+  to a script and on models of upstreams, not on real servers.
 - A client that sends such a path gets `400`. Paths with `..` between
   plain segments, with `//` and no `..` before it, or with `%2F` and no
   `..`, pass as before. A path with a backslash no longer passes.
+- A path with `%2F` and without `..` passes, and the proxy reads the
+  `%2F` as a border. An upstream that reads it as a letter serves
+  `/public%2Fx` as one name at the root, while a route for `/public/`
+  takes it. That cannot lead past the route or rule of a place. It can
+  give a request the demands of a looser route than its owner meant.
 - Not covered, and still a matter of the upstream: an upstream that
   decodes a path twice, and one that treats names as equal that differ by
   a dot or a space at the end or by Unicode case.
