@@ -425,7 +425,23 @@ impl Api {
             ("POST", ["password"]) => self.change_password(request, &caller),
             ("GET", ["settings"]) => {
                 caller.needs(Permission::Settings, "Only an admin can see the settings.")?;
-                Ok(Reply::new(200, json!({ "settings": self.process })))
+                // The mappings of the sign-in provider are checked against the
+                // groups of now, since a group can be made or removed later.
+                let mut settings = self.process.as_array().cloned().unwrap_or_default();
+                let maps = self.oidc.as_ref().map_or(&[][..], |oidc| oidc.maps());
+                let known = self.groups.list().map_err(failed)?;
+                for map in maps {
+                    let exists = crate::accounts::Role::parse(&map.group).is_some()
+                        || known.iter().any(|group| group.name == map.group);
+                    let note = if exists {
+                        ""
+                    } else {
+                        " (no such group, gives nothing)"
+                    };
+                    let value = format!("{} gives {}{note}", map.claim, map.group);
+                    settings.push(json!({"name": "oidc-group", "value": value}));
+                }
+                Ok(Reply::new(200, json!({ "settings": settings })))
             }
             ("GET", ["accounts"]) => {
                 caller.needs(Permission::Accounts, "Only an admin can see the accounts.")?;
@@ -596,7 +612,10 @@ impl Api {
             provider.finish(flow)
         };
         self.oidc_sign_ins.fetch_sub(1, Ordering::Relaxed);
-        let (name, roles, detail) = match result {
+        // A mapping to a group that does not exist gives nothing. Groups can
+        // be made after the process started, so this is read at each sign-in.
+        let result = result.and_then(|identity| self.known(identity));
+        let (name, roles, groups, detail) = match result {
             Ok(identity) => identity,
             Err(reason) => {
                 eprintln!("admin: OIDC sign-in failed: {reason}");
@@ -605,12 +624,30 @@ impl Api {
                 return Err("sign-in failed".into());
             }
         };
+        let detail = match groups.as_slice() {
+            [] => detail,
+            groups => format!("{detail}, groups {}", groups.join(", ")),
+        };
         self.journal
             .write(&name, Some(peer), "sign-in", "", &detail)?;
         let session = self
             .sessions
-            .create(&name, "", Some(roles), Some(peer), now())?;
+            .create(&name, "", Some(roles), groups, Some(peer), now())?;
         Ok(cookie(&session.token, 1800))
+    }
+
+    /// Keeps the groups of a sign-in that exist. A sign-in that is left
+    /// with nothing is refused.
+    fn known(
+        &self,
+        (name, roles, mut groups, detail): crate::oidc::Identity,
+    ) -> std::result::Result<crate::oidc::Identity, &'static str> {
+        let known = self.groups.list().map_err(|_| "groups unreadable")?;
+        groups.retain(|group| known.iter().any(|one| &one.name == group));
+        if roles.is_empty() && groups.is_empty() {
+            return Err("only groups that do not exist matched");
+        }
+        Ok((name, roles, groups, detail))
     }
 
     fn caller<'a>(
@@ -626,7 +663,7 @@ impl Api {
         // password counts from the next request on.
         let local = session.roles.is_none();
         let (roles, groups) = match session.roles {
-            Some(roles) => (roles, Vec::new()),
+            Some(roles) => (roles, session.groups),
             None => {
                 let account = self.accounts.find(&session.name).map_err(failed)?;
                 let account = account.filter(|a| a.credential == session.credential);
@@ -1898,6 +1935,42 @@ mod tests {
         }
         assert!(text.contains("notify, approve (was notify)"), "{text}");
         assert!(!text.contains(PASSWORD));
+    }
+
+    #[test]
+    fn a_sign_in_provider_gives_groups_that_exist() {
+        let admin = admin();
+        let identity = |groups: &[&str]| {
+            let groups = groups.iter().map(|group| group.to_string()).collect();
+            ("oidc:test".to_string(), Vec::new(), groups, String::new())
+        };
+        assert!(admin.api.known(identity(&["oncall"])).is_err());
+        admin
+            .api
+            .groups
+            .set("oncall", &[Permission::Notify])
+            .unwrap();
+        let (name, roles, groups, _) = admin.api.known(identity(&["oncall", "nobody"])).unwrap();
+        assert_eq!(groups, ["oncall"]);
+
+        let sessions = &admin.api.sessions;
+        let started = sessions
+            .create(&name, "", Some(roles), groups, None, now())
+            .unwrap();
+        let who = Person {
+            cookie: format!("{COOKIE}={}", started.token),
+            csrf: started.csrf,
+        };
+        let session = admin.send(&who, "GET", "session", json!({})).body;
+        assert_eq!(session["permissions"], json!(["read", "notify"]));
+        assert_eq!(session["groups"], json!(["oncall"]));
+        assert_eq!(session["local"], false);
+        assert_eq!(admin.send(&who, "GET", "webhooks", json!({})).status, 200);
+        assert_eq!(admin.send(&who, "GET", "accounts", json!({})).status, 403);
+
+        // The group is read at every call, so a change counts at once.
+        admin.api.groups.remove("oncall").unwrap();
+        assert_eq!(admin.send(&who, "GET", "webhooks", json!({})).status, 403);
     }
 
     #[test]

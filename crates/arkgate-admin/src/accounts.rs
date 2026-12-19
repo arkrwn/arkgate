@@ -77,6 +77,11 @@ pub struct Account {
 }
 
 impl Role {
+    /// The role of this name, as the files and the API write it.
+    pub fn parse(name: &str) -> Option<Self> {
+        serde_json::from_value(serde_json::Value::String(name.into())).ok()
+    }
+
     pub fn granted_by(self, roles: &[Role]) -> bool {
         self == Role::Viewer || roles.contains(&self)
     }
