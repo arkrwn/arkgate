@@ -3,7 +3,7 @@
 
 use crate::{
     Result,
-    accounts::{Accounts, MAX_PASSWORD, MIN_PASSWORD, Role},
+    accounts::{Accounts, MAX_PASSWORD, MIN_PASSWORD, Permission, Role},
     config::Config,
     fleet::Fleet,
     history::{History, Query},
@@ -272,8 +272,8 @@ struct Caller<'a> {
 }
 
 impl Caller<'_> {
-    fn needs(&self, role: Role, message: &str) -> std::result::Result<(), Reply> {
-        if role.granted_by(&self.roles) {
+    fn needs(&self, permission: Permission, message: &str) -> std::result::Result<(), Reply> {
+        if permission.granted_by(&self.roles) {
             Ok(())
         } else {
             Err(Reply::error(403, message))
@@ -385,6 +385,7 @@ impl Api {
             ("GET", ["session"]) => Ok(Reply::new(
                 200,
                 json!({"name":caller.name,"roles":caller.roles,"csrf":caller.csrf,
+                    "permissions":Permission::of(&caller.roles),
                     "local":caller.credential.is_some()}),
             )),
             ("GET", ["sessions"]) => {
@@ -405,11 +406,11 @@ impl Api {
             }
             ("POST", ["password"]) => self.change_password(request, &caller),
             ("GET", ["settings"]) => {
-                caller.needs(Role::Admin, "Only an admin can see the settings.")?;
+                caller.needs(Permission::Settings, "Only an admin can see the settings.")?;
                 Ok(Reply::new(200, json!({ "settings": self.process })))
             }
             ("GET", ["accounts"]) => {
-                caller.needs(Role::Admin, "Only an admin can see the accounts.")?;
+                caller.needs(Permission::Accounts, "Only an admin can see the accounts.")?;
                 let accounts = self.accounts.list().map_err(failed)?;
                 let accounts: Vec<Value> = accounts
                     .iter()
@@ -418,7 +419,7 @@ impl Api {
                 Ok(Reply::new(200, json!({ "accounts": accounts })))
             }
             ("GET", ["webhooks"]) => {
-                caller.needs(Role::Admin, "Only an admin can see the webhooks.")?;
+                caller.needs(Permission::Notify, "Only an admin can see the webhooks.")?;
                 Ok(Reply::new(200, self.hooks.list().map_err(failed)?))
             }
             ("POST", ["alerts"]) => self.change_alert(request, &caller, None, "create"),
@@ -479,7 +480,7 @@ impl Api {
                 ))
             }
             ("POST", ["policy", "check"]) => {
-                caller.needs(Role::Editor, "Only an editor can check a policy.")?;
+                caller.needs(Permission::Propose, "Only an editor can check a policy.")?;
                 let checked = self.policies.check(&body::<Check>(request)?.text)?;
                 Ok(Reply::new(
                     200,
@@ -499,7 +500,7 @@ impl Api {
                 json!({ "proposals": self.policies.proposals(100) }),
             )),
             ("POST", ["proposals"]) => {
-                caller.needs(Role::Editor, "Only an editor can propose a change.")?;
+                caller.needs(Permission::Propose, "Only an editor can propose a change.")?;
                 let Propose {
                     base,
                     summary,
@@ -520,7 +521,10 @@ impl Api {
                 ))
             }
             ("POST", ["proposals", number, "approve"]) => {
-                caller.needs(Role::Approver, "Only an approver can approve a change.")?;
+                caller.needs(
+                    Permission::Approve,
+                    "Only an approver can approve a change.",
+                )?;
                 let note = body::<Decision>(request)?.note;
                 let actor = caller.actor();
                 let sequence = self
@@ -529,7 +533,7 @@ impl Api {
                 Ok(Reply::new(200, json!({ "sequence": sequence })))
             }
             ("POST", ["proposals", number, "reject"]) => {
-                caller.needs(Role::Approver, "Only an approver can reject a change.")?;
+                caller.needs(Permission::Approve, "Only an approver can reject a change.")?;
                 let note = body::<Decision>(request)?.note;
                 self.policies
                     .reject(caller.actor(), id(number)?, &note, &self.journal)?;
@@ -668,7 +672,7 @@ impl Api {
         id: Option<&str>,
         action: &str,
     ) -> Answer {
-        caller.needs(Role::Admin, "Only an admin can change alerts.")?;
+        caller.needs(Permission::Notify, "Only an admin can change alerts.")?;
         if caller.credential.is_none() {
             let message = "Only an account with a password of its own can change alerts.";
             return Err(Reply::error(403, message));
@@ -744,7 +748,7 @@ impl Api {
         id: Option<&str>,
         action: &str,
     ) -> Answer {
-        caller.needs(Role::Admin, "Only an admin can change webhooks.")?;
+        caller.needs(Permission::Notify, "Only an admin can change webhooks.")?;
         if caller.credential.is_none() {
             let message = "Only an account with a password of its own can change webhooks.";
             return Err(Reply::error(403, message));
@@ -830,7 +834,7 @@ impl Api {
         target: Option<&str>,
         action: &str,
     ) -> Answer {
-        caller.needs(Role::Admin, "Only an admin can change accounts.")?;
+        caller.needs(Permission::Accounts, "Only an admin can change accounts.")?;
         if caller.credential.is_none() {
             let message = "Only an account with a password of its own can change accounts.";
             return Err(Reply::error(403, message));
@@ -944,7 +948,8 @@ impl Api {
         let started = started.map_err(failed)?;
         let mut reply = Reply::new(
             200,
-            json!({"name":account.name,"roles":account.roles,"csrf":started.csrf,"local":true}),
+            json!({"name":account.name,"roles":account.roles,"csrf":started.csrf,"local":true,
+                "permissions":Permission::of(&account.roles)}),
         );
         reply.cookie = Some(cookie(&started.token, 12 * 60 * 60));
         Ok(reply)
@@ -1380,7 +1385,32 @@ mod tests {
         let mut req = request("GET", "session", json!({}));
         req.cookie = editor.cookie;
         let caller = admin.api.caller(&req, req.peer.unwrap()).unwrap();
-        assert!(caller.needs(Role::Viewer, "read").is_ok());
+        assert!(caller.needs(Permission::Read, "read").is_ok());
+    }
+
+    #[test]
+    fn the_roles_give_the_permissions_of_the_decision_record() {
+        use Permission::*;
+        let table: [(Role, &[Permission]); 4] = [
+            (Role::Viewer, &[Read]),
+            (Role::Editor, &[Read, Propose]),
+            (Role::Approver, &[Read, Approve]),
+            (Role::Admin, &[Read, Notify, Settings, Accounts]),
+        ];
+        for (role, expected) in table {
+            assert_eq!(Permission::of(&[role]), expected, "{role}");
+        }
+        assert_eq!(Permission::of(&[]), [Read]);
+        let both = Permission::of(&[Role::Approver, Role::Editor]);
+        assert_eq!(both, [Read, Propose, Approve]);
+
+        let admin = admin();
+        let ada = admin.sign_in("ada");
+        let session = admin.send(&ada, "GET", "session", json!({})).body;
+        assert_eq!(
+            session["permissions"],
+            json!(["read", "propose", "approve"])
+        );
     }
 
     #[test]

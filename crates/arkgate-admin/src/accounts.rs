@@ -77,6 +77,58 @@ impl Role {
     pub fn granted_by(self, roles: &[Role]) -> bool {
         self == Role::Viewer || roles.contains(&self)
     }
+
+    /// What the role allows on top of reading.
+    pub fn permissions(self) -> &'static [Permission] {
+        match self {
+            Role::Viewer => &[],
+            Role::Editor => &[Permission::Propose],
+            Role::Approver => &[Permission::Approve],
+            Role::Admin => &[
+                Permission::Notify,
+                Permission::Settings,
+                Permission::Accounts,
+            ],
+        }
+    }
+}
+
+/// What the API checks, see ADR 0042. The list is fixed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permission {
+    /// Every account has it.
+    Read,
+    Propose,
+    /// Approve or reject the change of somebody else.
+    Approve,
+    /// Webhooks and alerts.
+    Notify,
+    /// Read the settings of the process.
+    Settings,
+    /// Accounts and what they may do.
+    Accounts,
+}
+
+impl Permission {
+    pub const ALL: [Permission; 6] = [
+        Permission::Read,
+        Permission::Propose,
+        Permission::Approve,
+        Permission::Notify,
+        Permission::Settings,
+        Permission::Accounts,
+    ];
+
+    pub fn granted_by(self, roles: &[Role]) -> bool {
+        self == Permission::Read || roles.iter().any(|role| role.permissions().contains(&self))
+    }
+
+    /// The permissions of an account with these roles, in the order of `ALL`.
+    pub fn of(roles: &[Role]) -> Vec<Permission> {
+        let held = |permission: &Permission| permission.granted_by(roles);
+        Self::ALL.into_iter().filter(held).collect()
+    }
 }
 
 impl Account {

@@ -186,7 +186,8 @@ pub fn document() -> Value {
     };
     let s = json!({"type":"string"});
     let n = json!({"type":"integer","minimum":0});
-    let session = json!({"name":"alex","roles":["editor"],"csrf":"example"});
+    let session =
+        json!({"name":"alex","roles":["editor"],"permissions":["read","propose"],"csrf":"example"});
     let version = json!({"sequence":1,"text":POLICY,"summary":"Initial","author":"operator","published":1800000000,"hash":"example","approver":null,"proposal":null});
     let proposal = json!({"id":1,"base":1,"summary":"Update","author":"alex","state":"pending","created":1800000010,"hash":"example","text":POLICY});
     let note = || {
@@ -214,7 +215,7 @@ pub fn document() -> Value {
         "Read your session and CSRF token",
         false,
         Value::Null,
-        json!({"name":"alex","roles":["editor"],"csrf":"example","local":true}),
+        json!({"name":"alex","roles":["editor"],"permissions":["read","propose"],"csrf":"example","local":true}),
     );
     add(
         "delete",
