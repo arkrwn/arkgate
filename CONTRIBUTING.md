@@ -2,6 +2,8 @@
 
 Thank you for considering a contribution. This document describes how work moves through this repository.
 
+Every change follows the [secure coding rules](docs/secure-coding.md). They come before everything else here.
+
 Automated contributors must follow [AGENTS.md](AGENTS.md), which defines how tasks are claimed and who merges.
 
 ## Before you start
