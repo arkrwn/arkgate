@@ -344,7 +344,9 @@ pub fn kept(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
         .iter()
         .filter(|(name, _)| {
             let name = name.as_str();
-            !NEVER.contains(&name) && !named.iter().any(|n| n == name)
+            !NEVER.contains(&name)
+                && !named.iter().any(|n| n == name)
+                && !crate::identity::same_name(name, crate::trace::HEADER)
         })
         // A copy of its own. A value as it was read is a piece of the
         // whole buffer of the upstream connection and would keep all of

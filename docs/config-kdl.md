@@ -456,11 +456,15 @@ The admin role publishes upstreams from a proposal, see
 
 Every request gets a trace ID: 16 hex digits such as `a3f09c1b7e24d5c8`.
 
-- The client gets it in the header `x-arkgate-trace` of every answer, also of an answer that the proxy gives itself: a block, an error, a hit of the response cache.
-- The upstream gets the same header on the request, for its own logs.
+- The client gets it in the header `x-arkgate-trace` of every answer to a request that the proxy has read, also of an answer that the proxy gives itself: a block, an error, a hit of the response cache, the answer of a decoy.
+- The upstream gets the same header on the request, for its own logs. The exception is a request that looks into the response cache: an upstream that writes the ID into its answer would have the ID of one client stored for all.
 - The audit record has it in the field `trace`.
 
-Somebody who was blocked can give this one value, and the record of that request is found by it.
+Somebody who was blocked can give this one value, and the record of that request is found by it in the audit log. The web UI does not search by it yet, and the ClickHouse table has no column for it yet.
+
+No ID is on the answers that are written before a request is read: `408` for a head that did not come in time, `400` for a head that cannot be parsed, `100 Continue`.
+
+The name of the header tells a client that Arkgate is in front, as `CF-Ray` does for another product.
 
 An ID tells nothing. It is `a`, then 13 digits from the random source of the system, then two digits computed from the first 14. It has no time, no counter, no name of a proxy and nothing of the client or the request in it, so two IDs do not say which request came first or how many came between them. The `a` and the last two digits let a tool tell an ID that was copied wrong from a real one. They do not prove that Arkgate made it: the rule is public, and anybody can write a text of this form.
 

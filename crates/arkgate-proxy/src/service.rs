@@ -204,6 +204,9 @@ impl Proxy {
         if cache.is_some() {
             // Stored as it is and given to clients that asked for no encoding.
             request.insert_header("accept-encoding", "identity")?;
+            // An upstream that writes the ID of a request into its answer
+            // would have the ID of one client stored for all.
+            request.remove_header(crate::trace::HEADER);
         }
         upstream.write_request_header(Box::new(request)).await?;
         match body {
@@ -938,7 +941,9 @@ impl ProxyHttp for Proxy {
                 a.reasons.push("PROXY_ERROR".into());
             }
         } else {
+            // The request failed before it got an ID.
             status = 400;
+            crate::trace::forget(s);
         }
         let _ = crate::trace::error(s, status, bytes::Bytes::new()).await;
         FailToProxy {

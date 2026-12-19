@@ -1185,6 +1185,16 @@ upstream name="trap" address="{}" honeypot=#true
     let raw = decoys[0].to_lowercase();
     assert!(raw.contains("host: honeypot.invalid"), "{raw}");
     assert!(!raw.contains("x-added:"), "{raw}");
+    // The answer of a decoy has a trace ID like every other answer, or
+    // its absence would give the decoy away.
+    let lower = diverted.to_ascii_lowercase();
+    let id = lower
+        .lines()
+        .find_map(|line| line.strip_prefix("x-arkgate-trace:"))
+        .unwrap_or_else(|| panic!("{diverted}"))
+        .trim();
+    assert!(arkgate_proxy::trace::valid(id), "{id}");
+    assert!(raw.contains(&format!("x-arkgate-trace: {id}")), "{raw}");
 }
 
 /// An upstream for the transformation: the path picks the answer, and

@@ -12,6 +12,11 @@ fn isolate(req: &mut RequestHeader) -> pingora::Result<()> {
     let path = req.uri.path().to_owned();
     let mut clean = RequestHeader::build(req.method.clone(), path.as_bytes(), None)?;
     clean.insert_header("host", "honeypot.invalid")?;
+    // The trace ID stays: it is the proxy's own, and an answer without
+    // one would tell the client that it came from a decoy.
+    if let Some(trace) = req.headers.get(crate::trace::HEADER).cloned() {
+        clean.insert_header(crate::trace::HEADER, trace)?;
+    }
     *req = clean;
     Ok(())
 }
@@ -137,9 +142,12 @@ fn divert_rebuilds_headers_without_credentials() {
     for name in ["authorization", "cookie", "x-custom", "proxy-authorization"] {
         req.insert_header(name, "private").unwrap();
     }
+    req.insert_header(crate::trace::HEADER, "a00000000000002b")
+        .unwrap();
     isolate(&mut req).unwrap();
-    assert_eq!(req.headers.len(), 1);
+    assert_eq!(req.headers.len(), 2);
     assert_eq!(req.headers["host"], "honeypot.invalid");
+    assert_eq!(req.headers[crate::trace::HEADER], "a00000000000002b");
     assert_eq!(req.uri, "/example");
 }
 

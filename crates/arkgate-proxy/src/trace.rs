@@ -77,9 +77,25 @@ pub fn begin(s: &mut Session) -> Option<String> {
     Some(id)
 }
 
-/// Writes the ID of the request into an answer. An upstream cannot set it.
+/// Takes away what a client sent under the name, without giving an ID.
+/// For a request that failed before `begin` ran: nothing of the client
+/// may come back as the ID of an answer.
+pub fn forget(s: &mut Session) {
+    s.req_header_mut().remove_header(HEADER);
+}
+
+/// Writes the ID of the request into an answer. An upstream cannot set
+/// it, in no spelling.
 pub fn stamp(s: &Session, header: &mut ResponseHeader) {
-    header.remove_header(HEADER);
+    let named: Vec<_> = header
+        .headers
+        .keys()
+        .filter(|name| crate::identity::same_name(name.as_str(), HEADER))
+        .cloned()
+        .collect();
+    for name in named {
+        header.remove_header(&name);
+    }
     if let Some(id) = s.req_header().headers.get(HEADER).cloned() {
         let _ = header.insert_header(HEADER, id);
     }
