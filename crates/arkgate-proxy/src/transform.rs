@@ -315,10 +315,12 @@ fn decimal(token: &str) -> Option<Decimal> {
             exponent: 0,
         });
     }
-    let mut exponent = exponent - fraction.len() as i64;
+    // The exponent comes from the upstream and can be at the edge of what
+    // the type holds. Past the edge the number has no reading here.
+    let mut exponent = exponent.checked_sub(i64::try_from(fraction.len()).ok()?)?;
     while digits.ends_with('0') {
         digits.pop();
-        exponent += 1;
+        exponent = exponent.checked_add(1)?;
     }
     Some(Decimal {
         negative,
@@ -679,6 +681,22 @@ mod tests {
         assert_eq!(reason(r#"{"a":1,"a":2}"#), Refused::DuplicateKey);
         assert_eq!(reason(r#"{"a":1,"\u0061":2}"#), Refused::DuplicateKey);
         assert!(check(br#"{"a":{"a":1}}"#, 1 << 20).is_ok());
+    }
+
+    /// An exponent at the edge of the type is refused and does not stop the
+    /// thread, in a debug build either.
+    #[test]
+    fn an_exponent_at_the_edge_is_refused() {
+        for token in [
+            "1.0e-9223372036854775808",
+            "10e9223372036854775807",
+            "1.5e-9223372036854775808",
+            "100e9223372036854775806",
+        ] {
+            assert!(decimal(token).is_none(), "{token}");
+            assert!(!number_is_exact(token, true), "{token}");
+        }
+        assert!(decimal("1e9223372036854775807").is_some());
     }
 
     #[test]

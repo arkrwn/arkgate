@@ -24,6 +24,21 @@ pub fn apply(req: &mut RequestHeader, rewrite: &RewriteRoute) -> pingora::Result
         req.insert_header("host", host.as_str())?;
     }
     for edit in &rewrite.request_headers {
+        let (HeaderEdit::Set { name: field, .. } | HeaderEdit::Remove { name: field }) = edit;
+        // An upstream that reads `_` as `-` takes `x_role` for `x-role`.
+        // A client must not get a value past a header that the route sets
+        // or takes away by writing it that way.
+        let aliases: Vec<_> = req
+            .headers
+            .keys()
+            .filter(|other| {
+                other.as_str() != field && crate::identity::same_name(other.as_str(), field)
+            })
+            .cloned()
+            .collect();
+        for alias in aliases {
+            req.remove_header(&alias);
+        }
         match edit {
             HeaderEdit::Set { name: field, value } => {
                 req.insert_header(name(field)?, value.as_str())?;
@@ -149,5 +164,37 @@ mod tests {
         assert_eq!(req.headers["x-keep"], "changed");
         assert!(!req.headers.contains_key("x-gone"));
         assert_eq!(req.headers["host"], "upstream.internal");
+    }
+
+    /// The same header written with an underscore goes with it.
+    #[test]
+    fn another_spelling_of_an_edited_header_is_removed() {
+        let rewrite = RewriteRoute {
+            request_headers: vec![
+                HeaderEdit::Set {
+                    name: "x-user-role".into(),
+                    value: "guest".into(),
+                },
+                HeaderEdit::Remove {
+                    name: "x-internal".into(),
+                },
+            ],
+            ..RewriteRoute::default()
+        };
+        let mut req = request();
+        for (field, value) in [
+            ("x_user_role", "admin"),
+            ("x_user-role", "admin"),
+            ("x_internal", "1"),
+            ("x-user-roles", "kept"),
+        ] {
+            req.insert_header(field, value).unwrap();
+        }
+        apply(&mut req, &rewrite).unwrap();
+        assert_eq!(req.headers["x-user-role"], "guest");
+        for gone in ["x_user_role", "x_user-role", "x_internal", "x-internal"] {
+            assert!(!req.headers.contains_key(gone), "{gone}");
+        }
+        assert_eq!(req.headers["x-user-roles"], "kept");
     }
 }

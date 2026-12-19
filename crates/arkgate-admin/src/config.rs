@@ -75,6 +75,10 @@ fn month() -> u16 {
 pub struct Tls {
     pub cert: PathBuf,
     pub key: PathBuf,
+    /// Tells browsers to use HTTPS only for this host name, for a year. It
+    /// binds every port of the name, so it is the operator's choice.
+    #[serde(default)]
+    pub hsts: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -257,7 +261,7 @@ webhook-private #true
 webhook-ca "trust/hooks.pem"
 bind "127.0.0.1:443"
 name "waf.example.com"
-tls cert="tls.crt" key="tls.key"
+tls cert="tls.crt" key="tls.key" hsts=#true
 proxy name="a" metrics="127.0.0.1:9090"
 proxy name="b" metrics="127.0.0.1:9091"
 proxy name="pod" find="arkgate-metrics.waf.svc:9090"
@@ -266,6 +270,15 @@ proxy name="pod" find="arkgate-metrics.waf.svc:9090"
     #[test]
     fn formats_agree_and_paths_are_relative_to_the_file() {
         let config = Config::parse(Format::Kdl, KDL).unwrap();
+        assert!(config.tls.as_ref().unwrap().hsts);
+        let plain = KDL.replace(" hsts=#true", "");
+        assert!(
+            !Config::parse(Format::Kdl, &plain)
+                .unwrap()
+                .tls
+                .unwrap()
+                .hsts
+        );
         let json = serde_json::to_string(&config).unwrap();
         let toml = toml::to_string(&config).unwrap();
         assert_eq!(config, Config::parse(Format::Json, &json).unwrap());

@@ -1063,9 +1063,23 @@ pub fn serve(config: Config) -> Startup<()> {
         .listeners
         .iter()
         .any(|l| l.mode == crate::ListenerMode::Waf);
+    let gateway = cfg
+        .listeners
+        .iter()
+        .any(|l| l.mode == crate::ListenerMode::Gateway);
     let warn_cors = move |p: &arkgate_engine::CompiledPolicy| {
         if waf && p.routes.iter().any(|r| r.cors.is_some()) {
             eprintln!("policy: listeners in waf mode ignore experimental CORS");
+        }
+        // The WAF engine is off there. A policy that asks for more must not
+        // leave its operator thinking that it is applied.
+        let inspects = |r: &arkgate_engine::ir::Route| {
+            !r.rules.is_empty() || !r.rate_limits.is_empty() || r.crs.is_some() || r.body.is_some()
+        };
+        if gateway && (!p.rules.is_empty() || p.routes.iter().any(inspects)) {
+            eprintln!(
+                "policy: listeners in gateway mode do not apply rules, rate limits, body checks or CRS"
+            );
         }
     };
     warn_cors(live.get().engine.policy());
