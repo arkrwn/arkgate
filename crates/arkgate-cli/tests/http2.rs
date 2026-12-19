@@ -23,6 +23,24 @@ rule "deny" {
     when { path exact="/deny" }
     action "block" status=403 reason="DENY"
 }
+route "tiny" {
+    match path-prefix="/tiny"
+    upstream "app"
+    on-engine-error "fail-closed"
+    transform-response {
+        max-bytes 4
+        json { remove "/secret" }
+    }
+}
+route "transform" {
+    match path-prefix="/transform"
+    upstream "app"
+    on-engine-error "fail-closed"
+    transform-response {
+        max-bytes 1024
+        json { remove "/secret" }
+    }
+}
 route "all" {
     match path-prefix="/"
     upstream "app"
@@ -96,9 +114,21 @@ impl Mock {
                     if raw.starts_with("GET /slow") {
                         thread::sleep(Duration::from_millis(300));
                     }
+                    let transformed = raw.starts_with("GET /tiny")
+                        || raw.starts_with("POST /tiny")
+                        || ((raw.starts_with("GET /transform")
+                            || raw.starts_with("POST /transform"))
+                            && !raw.contains("/text"));
+                    let body = if transformed {
+                        r#"{"a":1,"secret":2}"#
+                    } else {
+                        "ok"
+                    };
                     write!(
                         socket,
-                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
                     )
                     .unwrap();
                 });
@@ -173,6 +203,10 @@ impl Fixture {
 }
 
 fn start(settings: &str) -> Fixture {
+    start_mode(settings, "waf")
+}
+
+fn start_mode(settings: &str, mode: &str) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path();
     let mock = Mock::start();
@@ -208,11 +242,12 @@ fn start(settings: &str) -> Fixture {
         "{}",
         String::from_utf8_lossy(&made.stderr)
     );
+    let fixed = if mode == "waf" { " fixed=\"app\"" } else { "" };
     fs::write(
         base.join("arkgate.kdl"),
         format!(
             "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\n\
-             listener bind=\"{addr}\" mode=\"waf\" fixed=\"app\" cert=\"cert.pem\" key=\"key.pem\" {settings}\n\
+             listener bind=\"{addr}\" mode=\"{mode}\"{fixed} cert=\"cert.pem\" key=\"key.pem\" {settings}\n\
              upstream name=\"app\" address=\"{}\"\n",
             mock.addr
         ),
@@ -729,4 +764,53 @@ async fn complete_head_allows_a_slow_response() {
     let started = Instant::now();
     assert_eq!(client.status("/slow", &[]).await, 200);
     assert!(started.elapsed() >= Duration::from_millis(250));
+}
+
+#[tokio::test]
+async fn a_transformation_over_http2() {
+    let fixture = start_mode("http2=#true", "waf+gateway");
+    let mut client = Client::connect(fixture.addr).await;
+
+    let clean = client.get_answer("/transform/json").await;
+    assert_eq!(clean.status, 200);
+    assert_eq!(clean.body.unwrap(), br#"{"a":1}"#);
+
+    let tiny = client.get_answer("/tiny/json").await;
+    assert_eq!(tiny.status, 502);
+    assert_eq!(
+        tiny.body.unwrap(),
+        br#"{"error":"response transformation refused"}"#
+    );
+
+    let text = client.get_answer("/transform/text").await;
+    assert_eq!(text.status, 502);
+    assert_eq!(
+        text.body.unwrap(),
+        br#"{"error":"response transformation refused"}"#
+    );
+
+    let late = client
+        .post_split("/transform/json", b"{}", Duration::from_millis(150))
+        .await;
+    assert_eq!(late.status, 200);
+    assert_eq!(late.body.unwrap(), br#"{"a":1}"#);
+
+    let refused = client
+        .post_split("/tiny/json", b"{}", Duration::from_millis(150))
+        .await;
+    // No byte of the upstream body, whichever way the refusal ends: a 502
+    // without a body when the proxy had not answered yet, or the status of
+    // the upstream and a stream that ends in an error. See ADR 0043.
+    match refused.body {
+        Ok(body) => assert_eq!((refused.status, body.as_slice()), (502, &b""[..])),
+        Err(_) => assert_eq!(refused.status, 200),
+    }
+
+    let one = client.start_get("/tiny/json").unwrap();
+    let two = client.start_get("/transform/json").unwrap();
+    let one = h2wire::read(one).await;
+    let two = h2wire::read(two).await;
+    assert_eq!(one.status, 502);
+    assert_eq!(two.status, 200);
+    assert_eq!(two.body.unwrap(), br#"{"a":1}"#);
 }
