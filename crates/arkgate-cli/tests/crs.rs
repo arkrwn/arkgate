@@ -137,7 +137,13 @@ fn upstream(
                 seen.lock().unwrap().push(head);
             }
             // The path chooses the response, like a reflecting test backend.
-            let reply = if first.contains("leak") {
+            let reply = if first.contains("bigjson") {
+                format!(r#"{{"a":1,"secret":2,"pad":"{}"}}"#, "x".repeat(5000))
+            } else if first.contains("jsonleak") {
+                format!(r#"{{"msg":"stack trace {LEAK}"}}"#)
+            } else if first.contains("json") {
+                r#"{"a":1,"secret":2}"#.to_string()
+            } else if first.contains("leak") {
                 format!("stack trace {LEAK} at line 1")
             } else if first.contains("large") {
                 "x".repeat(6000)
@@ -446,4 +452,157 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
     );
     assert!(events.iter().any(|e| e["score"] == 5));
     assert!(!log.contains("script") && !log.contains("shell.php") && !log.contains(LEAK));
+}
+
+#[test]
+fn response_rules_and_transformation_share_one_held_answer() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let rules = format!(
+        "SecRule RESPONSE_BODY \"@contains {LEAK}\" \"id:950900,phase:4,block,t:none,\
+         tag:'paranoia-level/1',severity:'ERROR',\
+         setvar:'tx.outbound_anomaly_score_pl1=+%{{tx.error_anomaly_score}}'\"\n"
+    );
+    fs::write(root.join("rules.conf"), rules).unwrap();
+    let report = Command::new(env!("CARGO_BIN_EXE_arkgate"))
+        .args(["import-crs", "rules.conf"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(report.status.success());
+    fs::write(root.join("crs.json"), report.stdout).unwrap();
+    let crs = |extra: &str, mode: &str| {
+        format!(
+            "    crs{mode} {{\n        max-bytes 4096\n        max-inspect-time \"1000ms\"\n        on-incomplete {extra}\n        inspect-responses #true\n    }}\n    transform-response {{\n        max-bytes 8192\n        json {{ remove \"/secret\" }}\n    }}\n"
+        )
+    };
+    let route = |name: &str, prefix: &str, crs: String| {
+        format!(
+            "route \"{name}\" {{\n    match path-prefix=\"{prefix}\"\n    upstream \"app\"\n    on-engine-error \"fail-closed\"\n{crs}}}\n"
+        )
+    };
+    let policy = format!(
+        "schema-version 1\ncrs \"crs.json\"\n{}{}{}{}{}",
+        route("clean", "/clean", crs("\"block\" status=400", "")),
+        route("block", "/block", crs("\"block\" status=400", "")),
+        route("bigblock", "/bigblock", crs("\"block\" status=400", "")),
+        route("bigpass", "/bigpass", crs("\"pass\"", "")),
+        route(
+            "shadow",
+            "/shadow",
+            crs("\"block\" status=400", " mode=\"shadow\"")
+        ),
+    );
+    fs::write(root.join("policy.kdl"), policy).unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let headers = Arc::new(Mutex::new(String::new()));
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let app = upstream(seen.clone(), headers.clone(), paths.clone());
+    let sockets = [(); 2].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let [listener, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\n\
+             listener bind=\"{listener}\" mode=\"waf+gateway\"\n\
+             upstream name=\"app\" address=\"{app}\"\n"
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let mut process = Process(
+        Command::new(env!("CARGO_BIN_EXE_arkgate"))
+            .args(["serve", "--role", "all", "arkgate.kdl"])
+            .current_dir(root)
+            .stdout(File::create(root.join("out")).unwrap())
+            .stderr(File::create(root.join("err")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    eventually(|| {
+        assert!(
+            process.0.try_wait().unwrap().is_none(),
+            "{}{}",
+            fs::read_to_string(root.join("out")).unwrap(),
+            fs::read_to_string(root.join("err")).unwrap()
+        );
+        TcpStream::connect(listener).is_ok()
+    });
+
+    let get = |path: &str| {
+        let mut socket = TcpStream::connect(listener).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        let _ = socket.read_to_end(&mut response);
+        String::from_utf8_lossy(&response).into_owned()
+    };
+    // The request head goes first, the body 150 ms later.
+    let late = |path: &str| {
+        let mut socket = TcpStream::connect(listener).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(
+            socket,
+            "POST {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: 2\r\n\r\n"
+        )
+        .unwrap();
+        socket.flush().unwrap();
+        thread::sleep(Duration::from_millis(150));
+        socket.write_all(b"{}").unwrap();
+        let mut response = Vec::new();
+        let _ = socket.read_to_end(&mut response);
+        String::from_utf8_lossy(&response).into_owned()
+    };
+
+    for response in [get("/clean/json"), late("/clean/json")] {
+        assert!(response.contains(r#"{"a":1}"#), "{response}");
+        assert!(!response.contains("secret"), "{response}");
+    }
+    for response in [get("/block/jsonleak"), late("/block/jsonleak")] {
+        assert!(!response.contains(LEAK), "{response}");
+        assert!(!response.contains("\"msg\""), "{response}");
+    }
+    let blocked = get("/block/jsonleak");
+    assert!(blocked.starts_with("HTTP/1.1 502"), "{blocked}");
+    assert!(
+        !blocked.contains(r#"{"error":"response transformation refused"}"#),
+        "{blocked}"
+    );
+    for response in [get("/bigblock/bigjson"), late("/bigblock/bigjson")] {
+        assert!(!response.contains("\"pad\""), "{response}");
+    }
+    for response in [get("/bigpass/bigjson"), late("/bigpass/bigjson")] {
+        assert!(response.contains("\"pad\""), "{response}");
+        assert!(!response.contains("secret"), "{response}");
+    }
+    let shadow = get("/shadow/jsonleak");
+    assert!(shadow.contains("\"msg\""), "{shadow}");
+    assert!(!shadow.contains("secret"), "{shadow}");
+
+    let log = fs::read_to_string(root.join("out")).unwrap();
+    let events: Vec<serde_json::Value> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["transform"] == "applied")
+            .count(),
+        5,
+        "{log}"
+    );
+    assert!(
+        events.iter().any(|e| e["shadow_reasons"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|v| v == "CRS_RESPONSE_SCORE"))),
+        "{log}"
+    );
+    drop(process);
 }
