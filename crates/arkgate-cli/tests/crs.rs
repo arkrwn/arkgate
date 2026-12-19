@@ -433,7 +433,12 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
             })
             .count()
     };
-    assert_eq!(with("CRS_ANOMALY_SCORE", "reasons"), 5);
+    // The whole output, for the day that a record is missing.
+    let all = || {
+        let errors = fs::read_to_string(root.join("err")).unwrap_or_default();
+        format!("{} records\n{log}\nstderr:\n{errors}", events.len())
+    };
+    assert_eq!(with("CRS_ANOMALY_SCORE", "reasons"), 5, "{}", all());
     assert_eq!(with("CRS_INCOMPLETE", "reasons"), 3);
     assert_eq!(with("CRS_ANOMALY_SCORE", "shadow_reasons"), 1);
     assert_eq!(with("crs-942100", "matched"), 2);
