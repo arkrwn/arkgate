@@ -68,9 +68,10 @@ pub fn resolve(
         .headers
         .keys()
         .filter(|field| {
+            // Another spelling of a name, in either direction: the name of
+            // a trusted header can have an underscore itself.
             let field = field.as_str();
-            field.contains('_')
-                && names().any(|name| name.len() == field.len() && same_name(name, field))
+            names().any(|name| name != field && same_name(name, field))
         })
         .cloned()
         .collect();
@@ -124,6 +125,30 @@ mod tests {
         assert_eq!(req.headers.len(), 2);
         assert_eq!(req.headers["x-arkgate-client-ip"], "203.0.113.1");
         assert_eq!(req.headers["x_other"], "198.51.100.1");
+
+        // A trusted header that is written with underscores: the spelling
+        // with dashes is the alias, and the real one is not counted as one.
+        let mut edge = edge();
+        edge.mtls_required = false;
+        edge.client_ip = ClientIpSource::Header {
+            name: "my_edge_ip".into(),
+        };
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header("my_edge_ip", "198.51.100.9").unwrap();
+        let result = resolve(
+            &mut req,
+            "192.0.2.1".parse().unwrap(),
+            false,
+            &[edge.clone()],
+        )
+        .unwrap();
+        assert!(!result.discarded);
+        assert_eq!(req.headers["x-arkgate-client-ip"], "198.51.100.9");
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header("my-edge-ip", "198.51.100.1").unwrap();
+        let result = resolve(&mut req, "203.0.113.1".parse().unwrap(), false, &[edge]).unwrap();
+        assert!(result.discarded);
+        assert_eq!(req.headers.len(), 1);
     }
 
     fn edge() -> Ingress {

@@ -72,6 +72,7 @@ route "auth-login" {
 ```
 
 - `match` takes `host`, `method`, `path`, and `path-prefix`. For several methods, use a block: `match path="/x" { methods "GET" "POST" }`.
+- A host is compared in lower case, without its port and without a dot at its end. A rule that tests the host sees it that way, so write `example.com` and not `example.com.`. A `Host` with a port that is empty or not a number is refused with `400`.
 - `on-engine-error` is `"fail-open"` or `"fail-closed"`.
 - `on-oversize` and `on-unparseable` are `"block" status=<code>` or `"pass"`.
 - `max-depth`, `max-keys` and `schema` are optional. The default key budget is 1024 across all nested objects, including objects in arrays.
