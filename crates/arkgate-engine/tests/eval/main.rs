@@ -146,6 +146,7 @@ fn route(id: &str, method: &str, path: PathMatch) -> Route {
         cors: None,
         crs: None,
         rewrite: None,
+        transform: None,
     }
 }
 

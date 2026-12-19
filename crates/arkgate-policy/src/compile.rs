@@ -709,7 +709,91 @@ impl Compiler<'_> {
                         .map(|prefix| self.path_prefix(prefix, &field)),
                 }
             }),
+            transform: route.transform_response.as_ref().map(|t| {
+                let field = format!("{location}.transform-response");
+                let max_bytes = t.max_bytes.unwrap_or(262144);
+                if max_bytes == 0 || max_bytes > (1 << 20) {
+                    self.error(
+                        &format!("{field}.max-bytes"),
+                        "must be between 1 and 1048576",
+                    );
+                }
+                if t.json.operations.is_empty() {
+                    self.error(&format!("{field}.json"), "needs at least one operation");
+                }
+                if t.json.operations.len() > 16 {
+                    self.error(&format!("{field}.json"), "at most 16 operations");
+                }
+                let operations = t
+                    .json
+                    .operations
+                    .iter()
+                    .map(|operation| match operation {
+                        m::TransformOp::Remove { pointer } => ir::TransformOp::Remove {
+                            pointer: self.json_pointer(pointer, &field),
+                        },
+                        m::TransformOp::Rename { pointer, to } => {
+                            if to.is_empty()
+                                || to.len() > 128
+                                || to.chars().any(char::is_control)
+                            {
+                                self.error(&field, "a rename target is a member name of at most 128 bytes");
+                            }
+                            ir::TransformOp::Rename {
+                                pointer: self.json_pointer(pointer, &field),
+                                to: to.clone(),
+                            }
+                        }
+                        m::TransformOp::Keep { pointers } => {
+                            if pointers.is_empty() {
+                                self.error(&field, "`keep` needs at least one pointer");
+                            }
+                            ir::TransformOp::Keep {
+                                pointers: pointers
+                                    .iter()
+                                    .map(|pointer| self.json_pointer(pointer, &field))
+                                    .collect(),
+                            }
+                        }
+                    })
+                    .collect();
+                ir::TransformRoute {
+                    max_bytes,
+                    operations,
+                }
+            }),
         }
+    }
+
+    fn json_pointer(&mut self, value: &str, location: &str) -> String {
+        if value.len() > 512 {
+            self.error(location, "a JSON pointer is at most 512 bytes");
+        }
+        if value.chars().any(char::is_control) {
+            self.error(location, "a JSON pointer has no control characters");
+        }
+        if !value.is_empty() && !value.starts_with('/') {
+            self.error(location, "a JSON pointer starts with `/`");
+        }
+        for segment in value.split('/').skip(1) {
+            let mut chars = segment.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '~' => {
+                        if !matches!(chars.next(), Some('0' | '1')) {
+                            self.error(location, "`~` in a JSON pointer is `~0` or `~1`");
+                            break;
+                        }
+                    }
+                    '*' if segment != "*" => {
+                        self.error(location, "`*` is only a whole segment");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        value.to_owned()
     }
 
     fn crs_route(&mut self, crs: &m::Crs, location: &str) -> ir::CrsRoute {

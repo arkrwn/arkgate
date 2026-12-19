@@ -68,6 +68,7 @@ fn route(id: &str) -> Route {
         crs: None,
         crs_off: false,
         rewrite: None,
+        transform_response: None,
     }
 }
 
@@ -1025,5 +1026,73 @@ fn path_rewrite_rejections_are_reported() {
         prepend_prefix: Some("/v2".into()),
         ..Rewrite::default()
     });
+    assert!(problems(&p).is_empty(), "{:?}", problems(&p));
+}
+
+fn transform(operations: Vec<TransformOp>, max_bytes: Option<u64>) -> TransformResponse {
+    TransformResponse {
+        max_bytes,
+        json: TransformJson { operations },
+    }
+}
+
+fn remove(pointer: &str) -> TransformOp {
+    TransformOp::Remove {
+        pointer: pointer.into(),
+    }
+}
+
+fn rename(pointer: &str, to: &str) -> TransformOp {
+    TransformOp::Rename {
+        pointer: pointer.into(),
+        to: to.into(),
+    }
+}
+
+fn keep(pointers: &[&str]) -> TransformOp {
+    TransformOp::Keep {
+        pointers: pointers.iter().map(|p| (*p).into()).collect(),
+    }
+}
+
+#[test]
+fn transform_rejections_are_reported() {
+    let long_pointer = format!("/{}", "a".repeat(512));
+    let cases = vec![
+        (transform(vec![], None), "at least one"),
+        (
+            transform((0..17).map(|i| remove(&format!("/x{i}"))).collect(), None),
+            "at most 16",
+        ),
+        (transform(vec![remove("data")], None), "starts with"),
+        (transform(vec![remove(&long_pointer)], None), "512"),
+        (transform(vec![remove("/a~2")], None), "~"),
+        (transform(vec![remove("/a/*b")], None), "whole segment"),
+        (transform(vec![rename("/a", "")], None), "rename target"),
+        (
+            transform(vec![rename("/a", &"x".repeat(129))], None),
+            "rename target",
+        ),
+        (transform(vec![keep(&[])], None), "keep"),
+        (transform(vec![remove("/a")], Some(0)), "between 1"),
+        (
+            transform(vec![remove("/a")], Some((1 << 20) + 1)),
+            "between 1",
+        ),
+    ];
+    for (value, fragment) in cases {
+        let mut p = policy();
+        p.routes[0].transform_response = Some(value);
+        assert_problem(&p, "routes[search].transform-response", fragment);
+    }
+    let mut p = policy();
+    p.routes[0].transform_response = Some(transform(
+        vec![
+            remove("/data/items/*/internal"),
+            rename("/data/user", "name"),
+            keep(&["/data/items/*/id"]),
+        ],
+        Some(262144),
+    ));
     assert!(problems(&p).is_empty(), "{:?}", problems(&p));
 }

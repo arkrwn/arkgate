@@ -111,6 +111,35 @@ pub struct Route {
     pub crs_off: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrite: Option<Rewrite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_response: Option<TransformResponse>,
+}
+
+/// Reshapes a JSON response before the client sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TransformResponse {
+    /// Largest upstream body that is transformed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    pub json: TransformJson,
+}
+
+/// The operations of a JSON transformation, applied in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TransformJson {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<TransformOp>,
+}
+
+/// One declarative change to a JSON body. There is no scripting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub enum TransformOp {
+    Remove { pointer: String },
+    Rename { pointer: String, to: String },
+    Keep { pointers: Vec<String> },
 }
 
 /// Changes the request before it reaches the upstream.
@@ -484,6 +513,7 @@ mod tests {
                 crs: None,
                 crs_off: false,
                 rewrite: None,
+                transform_response: None,
             }],
             ..Policy::default()
         }
