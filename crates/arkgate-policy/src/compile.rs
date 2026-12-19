@@ -772,7 +772,9 @@ impl Compiler<'_> {
         if value.chars().any(char::is_control) {
             self.error(location, "a JSON pointer has no control characters");
         }
-        if !value.is_empty() && !value.starts_with('/') {
+        // The empty pointer is the whole answer, and no operation is meant
+        // for that.
+        if !value.starts_with('/') {
             self.error(location, "a JSON pointer starts with `/`");
         }
         for segment in value.split('/').skip(1) {

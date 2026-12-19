@@ -160,7 +160,7 @@ transform-response {
 
 - `json` is required, and at least one operation. At most 16 operations.
 - `remove` deletes the value at a pointer. `rename` moves it to a member of the same object with the name `to`. `keep` removes every object member that is not on the way to one of its pointers or under one.
-- Pointers follow RFC 6901, are at most 512 bytes, and may use `*` as a whole segment to mean every element of an array. `*` never means every member of an object. A `*` on a value that is not an array matches nothing.
+- Pointers follow RFC 6901, start with `/`, are at most 512 bytes, and may use `*` as a whole segment to mean every element of an array. `*` never means every member of an object. A `*` on a value that is not an array matches nothing.
 - `max-bytes` is the largest upstream body that a later release would transform. It defaults to 262144 and is at most 1048576.
 - A rename target is a member name of at most 128 bytes.
 

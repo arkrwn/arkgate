@@ -1065,6 +1065,7 @@ fn transform_rejections_are_reported() {
             "at most 16",
         ),
         (transform(vec![remove("data")], None), "starts with"),
+        (transform(vec![remove("")], None), "starts with"),
         (transform(vec![remove(&long_pointer)], None), "512"),
         (transform(vec![remove("/a~2")], None), "~"),
         (transform(vec![remove("/a/*b")], None), "whole segment"),
