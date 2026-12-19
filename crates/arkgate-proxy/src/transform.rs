@@ -385,16 +385,22 @@ pub fn apply(body: &[u8], route: &TransformRoute) -> Result<Vec<u8>, Refused> {
                 let pointers: Vec<Vec<Segment>> = pointers.iter().map(|p| segments(p)).collect();
                 let active: Vec<(usize, usize)> = (0..pointers.len()).map(|i| (i, 0)).collect();
                 if !keep(&mut value, &pointers, &active, &mut budget, 0)? {
-                    value = match value {
-                        Value::Object(_) => Value::Object(Map::new()),
-                        Value::Array(_) => Value::Array(Vec::new()),
-                        _ => Value::Null,
-                    };
+                    blank(&mut value);
                 }
             }
         }
     }
     serde_json::to_vec(&value).map_err(|_| Refused::Parse)
+}
+
+/// Takes everything out of a value that `keep` did not list and leaves
+/// its place.
+fn blank(value: &mut Value) {
+    *value = match value {
+        Value::Object(_) => Value::Object(Map::new()),
+        Value::Array(_) => Value::Array(Vec::new()),
+        _ => Value::Null,
+    };
 }
 
 #[derive(PartialEq)]
@@ -631,9 +637,10 @@ fn keep(
             Ok(kept)
         }
         Value::Array(items) => {
-            let old = std::mem::take(items);
-            let mut kept = Vec::new();
-            for (index, mut item) in old.into_iter().enumerate() {
+            // An element that keeps nothing stays in its place without its
+            // content, so that the elements after it keep their index.
+            let mut kept = false;
+            for (index, item) in items.iter_mut().enumerate() {
                 let mut next = Vec::new();
                 for (pointer, at) in active {
                     match pointers[*pointer].get(*at) {
@@ -647,12 +654,13 @@ fn keep(
                         _ => {}
                     }
                 }
-                if !next.is_empty() && keep(&mut item, pointers, &next, budget, depth + 1)? {
-                    kept.push(item);
+                if !next.is_empty() && keep(item, pointers, &next, budget, depth + 1)? {
+                    kept = true;
+                } else {
+                    blank(item);
                 }
             }
-            *items = kept;
-            Ok(!items.is_empty())
+            Ok(kept)
         }
         _ => Ok(false),
     }
@@ -815,6 +823,38 @@ mod ops_tests {
             value,
             serde_json::json!({"data":{"items":[{"id":1},{"id":2}]}})
         );
+    }
+
+    #[test]
+    fn keep_leaves_array_elements_at_their_index() {
+        let body = r#"{"items":[{"id":1,"secret":"x"},"plain",{"id":3},[7],{"secret":"y"}]}"#;
+        let value = out(body, vec![keep(&["/items/2/id"])]);
+        let expected = serde_json::json!({"items":[{},null,{"id":3},[],{}]});
+        assert_eq!(value, expected);
+        // With `*`, an element without the member stays as an empty one.
+        let value = out(body, vec![keep(&["/items/*/id"])]);
+        let expected = serde_json::json!({"items":[{"id":1},null,{"id":3},[],{}]});
+        assert_eq!(value, expected);
+        // Nothing of the array is listed, so its member goes.
+        let value = out(body, vec![keep(&["/items/*/absent", "/other"])]);
+        assert_eq!(value, serde_json::json!({}));
+    }
+
+    #[test]
+    fn the_output_passes_the_checks_of_the_input() {
+        let body = r#"{"n":[10.50,1.0E3,-0.0,-0,1e300,5e-324,18446744073709551615,-9223372036854775808,0.1],"s":"é\u0000\ud83d\ude00\"\\","a":[{"b":1,"c":[[]]}]}"#;
+        for operation in [remove("/a/*/b"), rename("/s", "t"), keep(&["/n", "/a/*/c"])] {
+            let bytes = apply(body.as_bytes(), &route(vec![operation])).unwrap();
+            assert_eq!(
+                check(&bytes, u64::MAX),
+                Ok(()),
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let again: Value = serde_json::from_slice(&bytes).unwrap();
+            let first: Value = serde_json::from_slice(body.as_bytes()).unwrap();
+            assert_eq!(again["n"], first["n"]);
+        }
     }
 
     #[test]

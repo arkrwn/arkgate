@@ -28,5 +28,9 @@ fuzz_target!(|data: &[u8]| {
         max_bytes: 1 << 20,
         operations,
     };
-    let _ = arkgate_proxy::transform::apply(body, &route);
+    // What comes out must itself pass the checks that the body passed.
+    if let Ok(out) = arkgate_proxy::transform::apply(body, &route) {
+        let again = arkgate_proxy::transform::check(&out, u64::MAX);
+        assert!(again.is_ok(), "the transformed body is refused: {again:?}");
+    }
 });
