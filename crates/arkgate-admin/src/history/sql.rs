@@ -54,6 +54,7 @@ impl Statement {
             Field::Peer => one("peer"),
             Field::Policy => one("policy"),
             Field::Mode => one("mode"),
+            Field::Trace => one("trace"),
             Field::Asn => one("asn"),
             Field::Score => one("score"),
             Field::Status => "[if(status > 0, toString(status), '')]".into(),
@@ -347,6 +348,7 @@ mod tests {
             {"field": "header:x-app", "op": "starts_with", "values": [evil]},
             {"field": "client", "op": "is_not", "values": ["192.0.2.0/24"]},
             {"field": "status", "op": "at_least", "values": ["500"]},
+            {"field": "trace", "op": "is", "values": ["a3f09c1b7e24d5c8"]},
         ]);
         let plan = plan(&history, json!({"last": 60, "filters": filters}), 1_000_000);
         let mut made = Statement::default();
@@ -354,6 +356,7 @@ mod tests {
         assert!(!chosen.contains("OR 1=1"), "{chosen}");
         assert!(!chosen.contains("x-app"), "{chosen}");
         assert!(!chosen.contains("192.0.2"), "{chosen}");
+        assert!(!chosen.contains("a3f0"), "{chosen}");
         assert_eq!(
             chosen,
             "arkgate_requests WHERE timestamp >= toDateTime64(999941, 3) AND timestamp < toDateTime64(1000001, 3) \
@@ -361,7 +364,8 @@ mod tests {
              AND arrayExists(v -> (position(lowerUTF8(v), {v1:String}) > 0), [ifNull(toString(user_agent), '')]) \
              AND arrayExists(v -> (startsWith(lowerUTF8(v), {v2:String})), [headers[{v3:String}]]) \
              AND NOT arrayExists(v -> ((isIPv4String(v) AND isIPAddressInRange(if(isIPv4String(v), v, '0.0.0.0'), {v4:String}))), [ifNull(toString(client), '')]) \
-             AND arrayExists(v -> (ifNull(toFloat64OrNull(v) >= {v5:Float64}, 0)), [if(status > 0, toString(status), '')])"
+             AND arrayExists(v -> (ifNull(toFloat64OrNull(v) >= {v5:Float64}, 0)), [if(status > 0, toString(status), '')]) \
+             AND arrayExists(v -> (v = {v6:String}), [ifNull(toString(trace), '')])"
         );
         let values: Vec<&str> = made.values.iter().map(|(_, v)| v.as_str()).collect();
         assert_eq!(
@@ -372,7 +376,8 @@ mod tests {
                 &evil.to_lowercase(),
                 "x-app",
                 "192.0.2.0/24",
-                "500"
+                "500",
+                "a3f09c1b7e24d5c8"
             ]
         );
     }
@@ -427,11 +432,13 @@ mod tests {
             "engine_us": if number.is_multiple_of(10) { 0 } else { 50 + (number * 37) % 900 },
             "total_us": 500 + (number * 911) % 90_000,
             "status": ([200, 200, 404, 403, 0, 502][number as usize % 6]),
+            "trace": if number.is_multiple_of(7) { Value::Null } else { json!(format!("a{number:015x}")) },
         })
     }
 
     /// The same requests in the files and in a real server, and the same
-    /// questions of both. It needs a server with an empty table:
+    /// questions of both. It needs a server with an empty table that has
+    /// the column `trace`, see the ClickHouse part of `docs/admin.md`:
     /// `ARKGATE_CLICKHOUSE_URL`, `ARKGATE_CLICKHOUSE_USER` and
     /// `ARKGATE_CLICKHOUSE_PASSWORD_FILE`.
     #[test]
@@ -548,6 +555,11 @@ mod tests {
             ("referer", "is", json!([""])),
             ("peer", "is", json!(["127.0.0.0/8"])),
             ("decision", "is", json!(["nothing"])),
+            (
+                "trace",
+                "is",
+                json!(["a000000000000003", "a000000000000007"]),
+            ),
         ] {
             questions.push(json!({"last": 9000, "rows": 20, "filters": filter(field, op, values)}));
         }

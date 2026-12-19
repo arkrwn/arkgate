@@ -646,6 +646,22 @@ async function main() {
       await page.js(`[...document.querySelectorAll(".pill button")].find((one) => one.getAttribute("aria-label")?.startsWith("Remove")).click()`);
     });
 
+    await step("a trace ID finds its one request", async () => {
+      await page.js(`document.querySelector("main tr.more") ?? document.querySelector("main tbody .toggle").click()`);
+      const id = /Trace ID\s+(a[0-9a-f]{15})/.exec(await page.js(`document.querySelector("main tr.more").innerText`))?.[1];
+      assert(id, "the details show no trace ID");
+      await press("main .toolbar button", "Add filter");
+      await fill("filter-field", "trace");
+      // The last digit is a check digit, so another one there is a typing mistake.
+      await fill("filter-value", id.slice(0, 15) + (id.endsWith("0") ? "1" : "0"));
+      await page.js(`document.querySelector(".sheet form").requestSubmit()`);
+      await page.waitFor("the hint", `document.querySelector(".sheet [role=alert]")?.textContent.includes("is not a trace ID")`);
+      await fill("filter-value", ` ${id.toUpperCase()} `);
+      await page.js(`document.querySelector(".sheet form").requestSubmit()`);
+      await page.waitFor("one request", rows(`(seen) => seen.length === 1 && document.querySelector(".pill")?.innerText.includes("${id}")`));
+      await press("main .pill button", "Remove the filter Trace ID");
+    });
+
     await step("new requests appear while a control has the focus", async () => {
       await fill("refresh", "5");
       await page.js(`document.getElementById("refresh").focus()`);
