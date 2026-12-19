@@ -837,7 +837,9 @@ mod tests {
         let queue = api.clickhouse_queue().unwrap();
         queue.push(serde_json::json!({"id": 1})).unwrap();
         eventually(|| !mock.requests().is_empty());
-        assert!(queue.is_empty());
+        // The worker takes the events off the queue after the answer came,
+        // which can be a moment after the mock saw the request.
+        eventually(|| queue.is_empty());
 
         let plain_dir = tempfile::tempdir().unwrap();
         let plain = api_config(plain_dir.path(), None);

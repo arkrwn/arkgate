@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicU16, Ordering};
 const FIRST: u16 = 20_000;
 const COUNT: u16 = 12_000;
 
-/// One loopback port that no client connection can take in between.
 /// One 200 port block per process, held by a lock file until it exits.
 fn block() -> u16 {
     static BLOCK: OnceLock<(u16, File)> = OnceLock::new();
@@ -39,6 +38,7 @@ fn block() -> u16 {
         .0
 }
 
+/// One loopback port that no client connection can take in between.
 pub fn bind() -> TcpListener {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let own = block() * 200;

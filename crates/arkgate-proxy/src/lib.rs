@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod auth;
+pub mod cache;
 pub mod config;
 mod cors;
 pub mod enforce;
@@ -78,6 +79,10 @@ pub struct AuditRecord {
     /// The outcome of a response transformation, never a body or a pointer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transform: Option<String>,
+    /// What the response cache did: `hit`, `stored`, `miss` or
+    /// `bypass:<cause>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<String>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub headers: std::collections::BTreeMap<String, String>,
     /// From the operator's databases, when the process file names them.

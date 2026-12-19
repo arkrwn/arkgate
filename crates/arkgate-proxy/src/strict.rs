@@ -148,6 +148,14 @@ pub fn validate(req: &RequestHeader, raw: &[u8]) -> Option<Target> {
         return None;
     }
     let parsed = host.parse::<Authority>().ok()?;
+    // What follows the name is nothing or a port in digits. A server may
+    // cut `name:` or `name:x` at the colon and serve the name, while a
+    // route for that name would not see it here.
+    let port = host.get(parsed.host().len()..)?;
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    if !(port.is_empty() || port.strip_prefix(':').is_some_and(digits)) {
+        return None;
+    }
     if parsed.host().is_empty() {
         return None;
     }
@@ -180,6 +188,27 @@ mod tests {
         req.set_version(Version::HTTP_2);
         req.set_uri(uri.parse().unwrap());
         req
+    }
+
+    /// A server may cut a host at the colon whatever follows it.
+    #[test]
+    fn a_host_has_no_port_or_one_in_digits() {
+        for (host, valid) in [
+            ("example.com", true),
+            ("example.com:8443", true),
+            ("example.com.", true),
+            ("[2001:db8::1]", true),
+            ("[2001:db8::1]:443", true),
+            ("example.com:", false),
+            ("example.com:x", false),
+            ("example.com.:", false),
+            ("example.com:80.", false),
+            ("[2001:db8::1]:", false),
+        ] {
+            let mut req = h2("/valid");
+            req.insert_header("host", host).unwrap();
+            assert_eq!(validate(&req, b"").is_some(), valid, "{host}");
+        }
     }
 
     #[test]

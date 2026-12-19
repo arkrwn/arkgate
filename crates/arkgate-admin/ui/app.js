@@ -156,6 +156,12 @@ export function action(label, work, { kind = "", target } = {}) {
 function signIn(message) {
   leave?.();
   leave = null;
+  // A dialog lies over the page and may show a secret or wait for a
+  // password. Without a session it has no business on the screen.
+  for (const box of document.querySelectorAll("dialog")) {
+    box.close();
+    box.remove();
+  }
   visit += 1;
   document.title = "Sign in - Arkgate";
   const name = el("input", { id: "name", name: "name", autocomplete: "username", autocapitalize: "none", spellcheck: "false", required: true, maxlength: 64 });

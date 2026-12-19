@@ -1,5 +1,7 @@
 //! String matching for compiled policies.
 
+use std::borrow::Cow;
+
 use regex::{Regex, RegexBuilder};
 
 use crate::error::EngineError;
@@ -45,6 +47,17 @@ impl Matcher {
         Ok(Self { kind })
     }
 
+    /// Returns true when the normalized path of a request matches. `exact`
+    /// and `prefix` name a place and are read as [`path_is`] and
+    /// [`path_under`] read one. The other operators look at the text.
+    pub fn is_path_match(&self, path: &str) -> bool {
+        match &self.kind {
+            Kind::Exact(value) => path_is(value, path),
+            Kind::Prefix(value) => path_under(value, path),
+            _ => self.is_match(path),
+        }
+    }
+
     /// Returns true when `haystack` matches.
     pub fn is_match(&self, haystack: &str) -> bool {
         match &self.kind {
@@ -55,6 +68,62 @@ impl Matcher {
             Kind::Regex(regex) => regex.is_match(haystack),
         }
     }
+}
+
+/// The path without its path parameters: in each segment, a `;` and what
+/// follows it are dropped, and a segment of which nothing is left is gone.
+fn bare(path: &str) -> Cow<'_, str> {
+    if !path.contains(';') {
+        return Cow::Borrowed(path);
+    }
+    let mut out = String::with_capacity(path.len());
+    for segment in path.split('/').skip(1) {
+        let name = segment.split(';').next().unwrap_or("");
+        if name.is_empty() && !segment.is_empty() {
+            continue;
+        }
+        out.push('/');
+        out.push_str(name);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    Cow::Owned(out)
+}
+
+fn without_slash(path: &str) -> &str {
+    match path.strip_suffix('/') {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => path,
+    }
+}
+
+fn starts(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// Whether a normalized path is the place `expected`.
+///
+/// An upstream may read `/a`, `/a/`, `/a;x` and `/A` as one place, and the
+/// proxy cannot know. So a place is matched as the most lenient upstream
+/// reads it: without a slash at the end, without path parameters, and
+/// without a difference between upper and lower case in ASCII. What matched
+/// byte for byte still matches. See ADR 0046.
+pub fn path_is(expected: &str, path: &str) -> bool {
+    expected == path || without_slash(&bare(path)).eq_ignore_ascii_case(without_slash(expected))
+}
+
+/// Whether a normalized path starts with `prefix`, read as [`path_is`]
+/// reads a place. A prefix that ends in a slash also takes the place itself:
+/// `/a/` takes `/a`.
+pub fn path_under(prefix: &str, path: &str) -> bool {
+    if path.starts_with(prefix) {
+        return true;
+    }
+    let bare = bare(path);
+    starts(&bare, prefix)
+        || (prefix.ends_with('/') && bare.len() + 1 == prefix.len() && starts(prefix, &bare))
 }
 
 fn compile(source: &str) -> Result<Regex, EngineError> {

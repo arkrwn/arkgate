@@ -266,8 +266,8 @@ impl Engine {
                         .any(|m| m.eq_ignore_ascii_case(method)))
                 && match &matcher.path {
                     ir::PathMatch::Any => true,
-                    ir::PathMatch::Exact(expected) => expected == path,
-                    ir::PathMatch::Prefix(prefix) => path.starts_with(prefix.as_str()),
+                    ir::PathMatch::Exact(expected) => crate::matcher::path_is(expected, path),
+                    ir::PathMatch::Prefix(prefix) => crate::matcher::path_under(prefix, path),
                 }
         })
     }
@@ -444,7 +444,9 @@ fn reason_code(code: &'static str) -> ReasonCode {
     ReasonCode::new(code).expect("built-in reason codes are valid")
 }
 
-/// Lowercases a host and removes a trailing port.
+/// Lowercases a host and removes a trailing port and the dot at the end of
+/// a full name: `example.com.` is `example.com` to DNS and to servers, so a
+/// route for a host must not be passed by that dot.
 fn normalize_host(host: &str) -> Cow<'_, str> {
     let without_port = match host.rfind(':') {
         Some(index) => {
@@ -460,6 +462,7 @@ fn normalize_host(host: &str) -> Cow<'_, str> {
         }
         None => host,
     };
+    let without_port = without_port.strip_suffix('.').unwrap_or(without_port);
     if without_port.bytes().any(|b| b.is_ascii_uppercase()) {
         Cow::Owned(without_port.to_ascii_lowercase())
     } else {
@@ -537,7 +540,7 @@ impl Cond {
                 .is_some_and(|country| codes.iter().any(|code| code.eq_ignore_ascii_case(country))),
             Cond::Asn(numbers) => request.client.asn.is_some_and(|asn| numbers.contains(&asn)),
             Cond::Host(matcher) => matcher.is_match(ctx.host),
-            Cond::Path(matcher) => matcher.is_match(request.path),
+            Cond::Path(matcher) => matcher.is_path_match(request.path),
             Cond::Method(methods) => methods
                 .iter()
                 .any(|method| method.eq_ignore_ascii_case(request.method)),
@@ -588,6 +591,8 @@ mod tests {
             ("api.example.com", "api.example.com"),
             ("API.Example.com", "api.example.com"),
             ("api.example.com:8443", "api.example.com"),
+            ("api.example.com.", "api.example.com"),
+            ("API.example.com.:8443", "api.example.com"),
             ("api.example.com:", "api.example.com:"),
             ("[2001:db8::1]:443", "[2001:db8::1]"),
             ("[2001:db8::1]", "[2001:db8::1]"),

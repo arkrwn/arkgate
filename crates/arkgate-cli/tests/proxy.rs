@@ -1220,6 +1220,12 @@ fn json_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
                         "HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\n{}",
                         full("200 OK", "")
                     ),
+                    // More interim answers than any upstream has a use for.
+                    "/flood" => format!(
+                        "{}{}",
+                        "HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\n".repeat(40),
+                        full("200 OK", "")
+                    ),
                     "/gzip" => full("200 OK", "Content-Encoding: gzip\r\n"),
                     "/partial" => full("206 Partial Content", "Content-Range: bytes 0-17/18\r\n"),
                     "/error" => full("500 Internal Server Error", ""),
@@ -1237,6 +1243,359 @@ fn json_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
         }
     });
     (addr, seen)
+}
+
+/// An upstream for the cache. Every answer carries the number of the
+/// request that made it, so a second copy of an answer is told from a new
+/// one. `/me` answers with what the cookie says, as a page of an account.
+fn counting_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = bind();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let heads = seen.clone();
+    thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let mut raw = Vec::new();
+            let mut chunk = [0; 2048];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match socket.read(&mut chunk) {
+                    Ok(n) if n > 0 => raw.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            let raw = String::from_utf8_lossy(&raw).into_owned();
+            let lower = raw.to_ascii_lowercase();
+            let field = |name: &str| {
+                lower
+                    .lines()
+                    .find_map(|line| line.strip_prefix(name))
+                    .map(|value| value.trim().to_owned())
+            };
+            let target = raw.split(' ').nth(1).unwrap_or("").to_owned();
+            let path = target.split('?').next().unwrap_or("").to_owned();
+            let number = {
+                let mut heads = heads.lock().unwrap();
+                heads.push(raw.clone());
+                heads.len()
+            };
+            let who = field("cookie:").unwrap_or_else(|| "nobody".into());
+            let (kind, extra, body) = match path.as_str() {
+                "/me" if who != "nobody" => (
+                    "application/json",
+                    "Cache-Control: private\r\n".to_owned(),
+                    format!(r#"{{"n":{number},"account":"{who}"}}"#),
+                ),
+                // An account page under a name that looks like a public file.
+                "/me/style.json" => ("text/html", String::new(), format!("<p>{number} {who}</p>")),
+                "/session" => (
+                    "application/json",
+                    "Set-Cookie: sid=secret\r\n".to_owned(),
+                    format!(r#"{{"n":{number}}}"#),
+                ),
+                "/lang" => (
+                    "application/json",
+                    "Vary: Accept-Language\r\n".to_owned(),
+                    format!(
+                        r#"{{"n":{number},"lang":"{}"}}"#,
+                        field("accept-language:").unwrap_or_default()
+                    ),
+                ),
+                "/agent" => (
+                    "application/json",
+                    "Vary: User-Agent\r\n".to_owned(),
+                    format!(r#"{{"n":{number}}}"#),
+                ),
+                "/large" => (
+                    "application/json",
+                    String::new(),
+                    format!(r#"{{"n":{number},"pad":"{}"}}"#, "x".repeat(300)),
+                ),
+                "/brief" => (
+                    "application/json",
+                    "Cache-Control: max-age=1\r\n".to_owned(),
+                    format!(r#"{{"n":{number}}}"#),
+                ),
+                "/never" => (
+                    "application/json",
+                    "Cache-Control: no-store\r\n".to_owned(),
+                    format!(r#"{{"n":{number}}}"#),
+                ),
+                "/missing" => ("application/json", String::new(), String::new()),
+                _ => (
+                    "application/json",
+                    "ETag: \"v1\"\r\nConnection: close\r\n".to_owned(),
+                    format!(r#"{{"n":{number}}}"#),
+                ),
+            };
+            let status = if path == "/missing" {
+                "404 Not Found"
+            } else {
+                "200 OK"
+            };
+            let _ = write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (addr, seen)
+}
+
+/// The response cache end to end, with the requests of somebody who wants
+/// to get a wrong answer stored or to read the answer of another person.
+#[test]
+fn the_cache_gives_again_only_what_is_for_everybody() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let (app, seen) = counting_upstream();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        r#"schema-version 1
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    cache-response {
+        ttl 60
+        max-bytes 200
+        content-type "application/json"
+        vary "accept-language"
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\ncache-memory 1\nlistener bind=\"{gateway}\" mode=\"gateway\"\nupstream name=\"app\" address=\"{app}\"\n"
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    let send = |method: &str, target: &str, host: &str, headers: &str| {
+        let mut socket = TcpStream::connect(gateway).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(
+            socket,
+            "{method} {target} HTTP/1.1\r\nHost: {host}\r\n{headers}Connection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        let _ = socket.read_to_string(&mut response);
+        response
+    };
+    let get = |target: &str, headers: &str| send("GET", target, "example.com", headers);
+    let upstream = || seen.lock().unwrap().len();
+    let number = |response: &str| {
+        let at = response
+            .find("\"n\":")
+            .unwrap_or_else(|| panic!("{response}"))
+            + 4;
+        response[at..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+
+    // A public answer is fetched once and then given again, with its age.
+    let first = get("/pub", "");
+    assert!(
+        first.starts_with("HTTP/1.1 200") && !first.to_ascii_lowercase().contains("\r\nage:"),
+        "{first}"
+    );
+    let again = get("/pub", "");
+    assert!(again.starts_with("HTTP/1.1 200"), "{again}");
+    assert_eq!(number(&again), number(&first));
+    let lower = again.to_ascii_lowercase();
+    assert!(
+        lower.contains("\r\nage: ") && lower.contains("etag: \"v1\""),
+        "{again}"
+    );
+    assert!(lower.contains("content-type: application/json"), "{again}");
+    assert_eq!(upstream(), 1);
+    // The upstream was asked for a body without encoding.
+    assert!(
+        seen.lock().unwrap()[0]
+            .to_ascii_lowercase()
+            .contains("accept-encoding: identity")
+    );
+
+    // Another query, another spelling and another host are other entries.
+    for (target, host) in [
+        ("/pub?a=1", "example.com"),
+        ("/pub/", "example.com"),
+        ("/PUB", "example.com"),
+        ("/pub", "other.example"),
+    ] {
+        let before = upstream();
+        let one = send("GET", target, host, "");
+        assert_ne!(number(&one), number(&first), "{target} {host}");
+        assert_eq!(upstream(), before + 1, "{target} {host}");
+    }
+
+    // Somebody who is signed in never gets a stored answer and never
+    // leaves one, whatever the answer says about itself.
+    for headers in [
+        "Cookie: sid=1\r\n",
+        "Authorization: Bearer x\r\n",
+        "Cookie: \r\n",
+    ] {
+        let before = upstream();
+        let own = get("/pub", headers);
+        assert_ne!(number(&own), number(&first), "{headers}");
+        assert_eq!(upstream(), before + 1, "{headers}");
+    }
+    assert_eq!(number(&get("/pub", "")), number(&first));
+    // The same holds for a key, a token or a word about the request in a
+    // header that the proxy does not know, and for a body on a GET.
+    for headers in [
+        "X-Api-Key: k\r\n",
+        "X-Forwarded-Host: evil.example\r\n",
+        "X-Original-URL: /other\r\n",
+        "X-HTTP-Method-Override: DELETE\r\n",
+        "Origin: https://a.example\r\n",
+        "Content-Length: 3\r\n\r\nabc",
+    ] {
+        let before = upstream();
+        let own = if headers.ends_with("abc") {
+            // The body follows the head, so the head ends before it.
+            let mut socket = TcpStream::connect(gateway).unwrap();
+            socket.set_read_timeout(Some(LIMIT)).unwrap();
+            write!(
+                socket,
+                "GET /pub HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n{headers}"
+            )
+            .unwrap();
+            let mut response = String::new();
+            let _ = socket.read_to_string(&mut response);
+            response
+        } else {
+            get("/pub", headers)
+        };
+        // The upstream of this test does not read a body, so that
+        // request may end without an answer. It must not end in the cache.
+        assert!(!own.to_ascii_lowercase().contains("\r\nage:"), "{own}");
+        assert_eq!(upstream(), before + 1, "{headers}");
+    }
+    let plain = get("/pub", "Accept: */*\r\nUser-Agent: x\r\n");
+    assert_eq!(number(&plain), number(&first));
+
+    // Deception: the page of an account under a name that looks public.
+    // The victim asks first, the attacker second.
+    let victim = get("/me", "Cookie: victim\r\n");
+    assert!(victim.contains("victim"), "{victim}");
+    let attacker = get("/me", "");
+    assert!(!attacker.contains("victim"), "{attacker}");
+    let victim = get("/me/style.json", "Cookie: victim\r\n");
+    assert!(victim.contains("victim"), "{victim}");
+    for _ in 0..2 {
+        let attacker = get("/me/style.json", "");
+        assert!(
+            !attacker.contains("victim") && attacker.contains("nobody"),
+            "{attacker}"
+        );
+    }
+    // An answer of another kind than the route names is not stored, also
+    // for requests without a cookie.
+    let before = upstream();
+    get("/me/style.json", "");
+    assert_eq!(upstream(), before + 1);
+
+    // Answers that speak against being kept are fetched every time.
+    for target in ["/session", "/agent", "/never", "/large", "/missing"] {
+        let before = upstream();
+        let (one, two) = (get(target, ""), get(target, ""));
+        assert_eq!(upstream(), before + 2, "{target}");
+        assert!(!two.to_ascii_lowercase().contains("\r\nage:"), "{two}");
+        if target == "/large" {
+            assert!(
+                one.contains(&"x".repeat(300)) && two.contains(&"x".repeat(300)),
+                "{two}"
+            );
+        }
+    }
+    // An answer that is not kept goes on with the length that the
+    // upstream gave it, also to a client that cannot read chunks.
+    for target in ["/never", "/missing", "/session"] {
+        let lower = get(target, "").to_ascii_lowercase();
+        assert!(lower.contains("\r\ncontent-length: "), "{lower}");
+        assert!(!lower.contains("transfer-encoding"), "{lower}");
+    }
+    let mut socket = TcpStream::connect(gateway).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(socket, "GET /never HTTP/1.0\r\nHost: example.com\r\n\r\n").unwrap();
+    let mut old = String::new();
+    let _ = socket.read_to_string(&mut old);
+    assert!(
+        old.contains("\"n\":") && !old.to_ascii_lowercase().contains("chunked"),
+        "{old}"
+    );
+    // A cookie that an upstream sets never reaches a second client.
+    assert!(get("/session", "").contains("sid=secret"));
+
+    // A header in `vary` is part of the key.
+    let german = get("/lang", "Accept-Language: de\r\n");
+    let english = get("/lang", "Accept-Language: en\r\n");
+    assert!(
+        german.contains(r#""lang":"de""#) && english.contains(r#""lang":"en""#),
+        "{english}"
+    );
+    let before = upstream();
+    assert_eq!(
+        number(&get("/lang", "Accept-Language: de\r\n")),
+        number(&german)
+    );
+    assert_eq!(
+        number(&get("/lang", "Accept-Language: en\r\n")),
+        number(&english)
+    );
+    assert_eq!(upstream(), before);
+
+    // Other methods, a range and a condition go to the upstream.
+    let before = upstream();
+    send("POST", "/pub", "example.com", "Content-Length: 0\r\n");
+    send("HEAD", "/pub", "example.com", "");
+    get("/pub", "Range: bytes=0-1\r\n");
+    get("/pub", "If-None-Match: \"v1\"\r\n");
+    assert_eq!(upstream(), before + 4);
+    // A client cannot ask for a fresh answer.
+    assert_eq!(
+        number(&get(
+            "/pub",
+            "Cache-Control: no-cache\r\nPragma: no-cache\r\n"
+        )),
+        number(&first)
+    );
+
+    // An answer lives as long as it says, when that is shorter.
+    let brief = get("/brief", "");
+    assert_eq!(number(&get("/brief", "")), number(&brief));
+    thread::sleep(Duration::from_millis(1200));
+    assert_ne!(number(&get("/brief", "")), number(&brief));
+
+    eventually(|| {
+        let audit = fs::read_to_string(root.join("out")).unwrap();
+        [
+            "\"cache\":\"hit\"",
+            "\"cache\":\"stored\"",
+            "\"cache\":\"miss\"",
+            "\"cache\":\"bypass:cookie\"",
+            "\"cache\":\"bypass:authorization\"",
+            "\"cache\":\"bypass:method\"",
+            "\"cache\":\"bypass:range\"",
+            "\"cache\":\"bypass:conditional\"",
+            "\"cache\":\"bypass:header\"",
+            "\"cache\":\"bypass:body\"",
+        ]
+        .iter()
+        .all(|text| audit.contains(text))
+    });
 }
 
 #[test]
@@ -1293,6 +1652,14 @@ route "app" {
     );
     assert!(lower.contains("last-modified"), "{plain}");
     // An interim answer does not decide for the answer that follows it.
+    // Interim answers without end do not hold a request: it is refused,
+    // and nothing of the answer behind them gets out.
+    let flood = ask("GET", "/flood");
+    assert!(flood.starts_with("HTTP/1.1 502"), "{flood}");
+    assert!(
+        !flood.contains("secret") && !flood.contains("\"a\""),
+        "{flood}"
+    );
     let hints = ask("GET", "/hints");
     assert!(
         hints.contains(r#"{"a":1}"#) && !hints.contains("secret"),

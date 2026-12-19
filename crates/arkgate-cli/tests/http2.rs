@@ -42,6 +42,22 @@ route "transform" {
         json { remove "/secret" }
     }
 }
+route "cache" {
+    match path-prefix="/cache"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 1024
+        max-inspect-time "2s"
+        on-oversize "block" status=413
+        on-unparseable "pass"
+    }
+    cache-response {
+        ttl 60
+        content-type "application/json"
+        vary "content-type"
+    }
+}
 route "all" {
     match path-prefix="/"
     upstream "app"
@@ -123,6 +139,25 @@ impl Mock {
                         .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
                     let mut body = vec![0; length];
                     reader.read_exact(&mut body).unwrap();
+                    // A body without a length comes in chunks.
+                    let chunked = raw.lines().any(|line| {
+                        let line = line.to_ascii_lowercase();
+                        line.starts_with("transfer-encoding:") && line.contains("chunked")
+                    });
+                    if chunked {
+                        loop {
+                            let mut line = String::new();
+                            reader.read_line(&mut line).unwrap();
+                            let size = line.trim().split(';').next().unwrap();
+                            let size = usize::from_str_radix(size, 16).unwrap();
+                            let mut chunk = vec![0; size + 2];
+                            reader.read_exact(&mut chunk).unwrap();
+                            body.extend_from_slice(&chunk[..size]);
+                            if size == 0 {
+                                break;
+                            }
+                        }
+                    }
                     raw.push_str(std::str::from_utf8(&body).unwrap());
                     seen.lock().unwrap().push(raw.clone());
                     if raw.starts_with("GET /slow") {
@@ -138,9 +173,30 @@ impl Mock {
                     } else {
                         "ok"
                     };
+                    // As a strict server: a request line of HTTP/1.1 and
+                    // exactly one Host field, or no answer worth having.
+                    let first = raw.lines().next().unwrap_or("");
+                    let hosts = raw
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+                        .count();
+                    if !first.ends_with(" HTTP/1.1") || hosts != 1 {
+                        let _ = write!(
+                            socket,
+                            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        return;
+                    }
+                    // Only an answer with a media type can be stored.
+                    let kind = if raw.starts_with("GET /cache") {
+                        "Content-Type: application/json\r\n"
+                    } else {
+                        ""
+                    };
                     write!(
                         socket,
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\n{kind}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     )
@@ -903,4 +959,52 @@ async fn a_transformation_over_http2() {
     assert_eq!(one.status, 502);
     assert_eq!(two.status, 200);
     assert_eq!(two.body.unwrap(), br#"{"a":1}"#);
+}
+
+/// Over HTTP/2 a body needs no header that says it is there. A GET with
+/// one goes to the upstream, and its answer is not kept for the next GET.
+///
+/// The body policy wants a media type on a body, and the cache takes a
+/// request with that header only when it is in `vary`. So all three
+/// requests carry the same `content-type` and would share one entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_get_with_a_body_and_no_length_stays_out_of_the_cache() {
+    let fixture = start_mode("http2=#true", "waf+gateway");
+    let mut client = Client::connect(fixture.addr).await;
+    const JSON: &[(&str, &str)] = &[("content-type", "application/json")];
+    let last = |count: usize| {
+        eventually(|| fixture.audit().len() >= count);
+        let events = fixture.audit();
+        assert_eq!(events.len(), count, "{events:?}");
+        events[count - 1].clone()
+    };
+
+    // DATA frames and no content-length.
+    let with_body = client
+        .get_with_body("/cache/item", JSON, b"{\"a\":1}")
+        .await;
+    assert_eq!(with_body.status, 200);
+    assert!(!with_body.headers.contains_key("age"));
+    let seen = fixture.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].starts_with("GET /cache/item "), "{seen:?}");
+    assert!(seen[0].ends_with("{\"a\":1}"), "{seen:?}");
+    let event = last(1);
+    assert_eq!(event["protocol"], "HTTP/2.0");
+    assert_eq!(event["cache"], "bypass:body", "{event}");
+
+    // The first answer was not stored, so this one is fetched.
+    let plain = client.get_with_body("/cache/item", JSON, b"").await;
+    assert_eq!(plain.status, 200);
+    assert!(!plain.headers.contains_key("age"));
+    assert_eq!(fixture.seen().len(), 2);
+    assert_eq!(last(2)["cache"], "stored");
+
+    // And this one comes from the cache.
+    let again = client.get_with_body("/cache/item", JSON, b"").await;
+    assert_eq!(again.status, 200);
+    assert!(again.headers.contains_key("age"), "{:?}", again.headers);
+    assert_eq!(again.body, b"ok");
+    assert_eq!(fixture.seen().len(), 2);
+    assert_eq!(last(3)["cache"], "hit");
 }

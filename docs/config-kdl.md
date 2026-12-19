@@ -72,6 +72,9 @@ route "auth-login" {
 ```
 
 - `match` takes `host`, `method`, `path`, and `path-prefix`. For several methods, use a block: `match path="/x" { methods "GET" "POST" }`.
+- A host is compared in lower case, without its port and without a dot at its end. A rule condition on the host sees it that way too, so a value with a dot at its end matches nothing. A rule that tests the host sees it that way, so write `example.com` and not `example.com.`. A `Host` with a port that is empty or not a number is refused with `400`.
+- `path` and `path-prefix` name a place and are matched as a lenient upstream reads it: without path parameters (`/a;x` is `/a`), without regard to upper and lower case of ASCII letters, and for `path` without regard to a slash at the end. `path-prefix="/a/"` also takes `/a`. The same holds for `exact` and `prefix` on the path in a rule. See [ADR 0046](adr/0046-places-are-matched-leniently.md).
+- A request is refused with `400` when upstreams do not agree on where its path leads: a segment such as `..;x`, a backslash (also as `%5C`), a dot segment written as `%2E`, and `..` in a path with `%2F`, or with `//` or a segment of path parameters alone before it. See [ADR 0047](adr/0047-ambiguous-dot-segments-are-refused.md).
 - `on-engine-error` is `"fail-open"` or `"fail-closed"`.
 - `on-oversize` and `on-unparseable` are `"block" status=<code>` or `"pass"`.
 - `max-depth`, `max-keys` and `schema` are optional. The default key budget is 1024 across all nested objects, including objects in arrays.
@@ -138,7 +141,7 @@ rewrite {
 ```
 
 - Experimental and off by default. The WAF, JWT check and route selection see the request as the client sent it. The rewrite runs only when the request continues to an upstream, and the audit record keeps the original request.
-- `request-header` needs exactly one of `set` or `remove`. `set` replaces every value with one value, and `remove` deletes the header.
+- `request-header` needs exactly one of `set` or `remove`. `set` replaces every value with one value, and `remove` deletes the header. Both also delete the same name written with underscores, which some upstreams read as the same header.
 - `host` is the only way to change the Host header.
 - Refused names: hop-by-hop headers, `Content-Length`, `Host` in `request-header`, and pseudo headers. Names that Arkgate writes itself are also refused: `x-arkgate-client-ip`, `x-forwarded-for`, `forwarded`, `x-real-ip`, `true-client-ip`, `cf-connecting-ip`, `cf-connecting-ipv6`, `x-client-ip` and the source header of each configured ingress.
 - The rewrite runs after identity resolution, so those headers keep the value Arkgate decided on.
@@ -176,15 +179,39 @@ transform-response {
 - `ETag`, `Content-MD5` and `Digest` are removed, because the body changed.
 - A refusal never sends a byte of the upstream body. A request that the proxy holds whole, such as a `GET` or a small body, gets a `502` with the fixed body `{"error":"response transformation refused"}`. A request whose body is still arriving gets a `502` without a body, or, when the status and the headers of the upstream are already out, a cut connection and an incomplete answer. See [ADR 0043](adr/0043-refused-transformation-on-a-running-request.md). The field `transform` of the audit record says which: `applied`, `skipped`, or `refused:` with the cause.
 - A request that the proxy holds whole gets the transformed body with its `Content-Length`. Otherwise the answer is sent with chunked encoding. A request for another protocol, such as a WebSocket, takes the second way.
+- An answer that the proxy holds whole has 60 seconds to arrive from the upstream, and at most 16 interim answers before it. Past either, the client gets a `502`.
 - On a route that also has response rules with `on-incomplete "block"`, a body too large for those rules is blocked as before, transformation or not.
 - With response rules on the same route, those decide first, on the body as the upstream sent it. A body over their limit that they pass unseen is still transformed, up to `max-bytes` of this block.
 - A rename target is a member name of at most 128 bytes.
 
 ### Response cache
 
-Experimental and off by default. **The proxy reads and checks this setting
-and does not cache yet.** The rules that it will follow are in
-[ADR 0045](adr/0045-response-cache.md).
+Experimental and off by default. A route on a `gateway` or `waf+gateway`
+listener can keep answers of its upstream in the memory of the proxy and give
+them again. The rules are in [ADR 0045](adr/0045-response-cache.md) and [ADR 0048](adr/0048-the-cache-takes-requests-with-known-headers.md). In short:
+
+- Every request is checked first, as without a cache: the strict HTTP checks, the identity, the WAF and the rate limits. A hit saves the upstream, not the inspection.
+- Only a `GET` without a body, without `Authorization`, `Cookie`, `Range`, `Upgrade` and without a condition such as `If-None-Match` looks into the cache. Every header of it must be in `vary` or be one that a plain fetch of a public address has, such as `Accept` or `User-Agent`. A request with any other header, for example `X-API-Key` or `X-Forwarded-Host`, goes to the upstream: the proxy cannot know whether your upstream tells clients apart by it. `Cache-Control` of a request is not looked at: a client cannot ask for a fresh answer.
+- An answer is kept only with status `200`, one of the media types below, no `Set-Cookie`, no `Cache-Control` of `private`, `no-store` or `no-cache`, no `Vary` beyond the headers below, no encoding, a known end (`Content-Length` or chunks), and no `Access-Control-Allow-Origin` for one origin unless `origin` is in `vary`. It lives for `ttl`, or shorter when it says so with `s-maxage` or `max-age`.
+- Path and query are part of the key as the bytes that came. `/a` and `/a/` are two entries.
+- A new version of the policy starts with an empty cache. There is no other way to empty it, apart from a restart.
+- The audit record has a field `cache` with `hit`, `stored`, `miss` or `bypass:<cause>`, and `arkgate_cache_total` counts them by result.
+
+An answer that the cache may keep is read whole, up to `max-bytes`, before
+the client gets its first byte, and the upstream is asked for no encoding.
+Do not put `cache-response` on a route with answers that come in pieces
+over time. Somebody who asks for many addresses that nobody else asks for
+can push other entries out, which costs the saving and nothing else.
+
+**List every request header that changes the answer of your upstream in
+`vary`,** also `x-arkgate-client-ip` when the answer depends on the address
+of the client. Two requests that differ only in a header outside the key get the
+same answer. An upstream that answers by such a header and does not name it
+in `Vary` can have a wrong answer stored for everybody.
+
+`cache-memory 64` in the process file bounds all entries of a proxy together,
+in mebibytes from 1 to 4096. The default is 64. When it is full, the entry
+that was used longest ago goes.
 
 ```kdl
 cache-response {
@@ -237,7 +264,7 @@ Two or more conditions directly under `when` must all be true.
 | `json "<pointer>"` | One string operator, `absent=#true`, `present=#true`, `gt=<number>`, `lt=<number>`, or a block `{ in <values...> }` |
 | `json-key-anywhere` | One or more keys |
 
-String operators: `exact`, `prefix`, `suffix`, `contains`, `regex`. Each condition takes exactly one operator.
+String operators: `exact`, `prefix`, `suffix`, `contains`, `regex`. Each condition takes exactly one operator. On the path, `exact` and `prefix` name a place and are matched as described under `match` above. `suffix`, `contains` and `regex` see the normalized path as it is.
 
 ```kdl
 schema-version 1
@@ -271,6 +298,8 @@ action "divert" to="honeypot" strip-credentials=#true reason="REASON_CODE"
 `reason` is required.
 
 ## Rate limit
+
+A rate limit belongs to the WAF engine. A listener in `gateway` mode does not apply it.
 
 ```kdl
 schema-version 1
@@ -345,6 +374,13 @@ The design document sketched KDL before the model existed. The model is the sour
 | `test` inside a `route` | `test` at the top level | Tests exercise the whole policy |
 
 ## Process listeners
+
+A `listener` has one of three modes. `waf` inspects and sends every request to
+one fixed upstream. `waf+gateway` inspects and lets the route choose the
+upstream. `gateway` only routes: the WAF engine is off there, so rules, rate
+limits, body checks and CRS of the policy are not applied, and the proxy says
+so at start when the policy has any. The strict HTTP checks, identity headers
+and the JWT check of a route hold in every mode.
 
 A `listener` in the process file can offer experimental HTTP/2 over TLS. It is
 off by default. Cleartext listeners remain HTTP/1.1 and do not offer h2c.
