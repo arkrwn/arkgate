@@ -1,17 +1,213 @@
-//! The store of the response cache. See ADR 0045.
+//! The response cache of ADR 0045: its store, and the rules for which
+//! request may look into it and which answer may go into it.
 //!
-//! It keeps answers under a key and under a bound on memory, and it knows
-//! nothing of HTTP beyond the headers that it gives back. Which request may
-//! look and which answer may be stored is decided by its callers.
+//! The rules prefer a miss to a doubt. Whatever they cannot read, such as
+//! a header that is not text or a number that is not one, means that the
+//! answer is not stored.
 
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
+use arkgate_engine::ir::CacheRoute;
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use lru::LruCache;
+use pingora::http::RequestHeader;
+
+/// Longest path and query of a request that takes part.
+const MAX_TARGET: usize = 8192;
+
+/// Why a request does not take part, or `None` when it does. Such a
+/// request goes to the upstream as without a cache, and its answer is not
+/// stored.
+///
+/// `Cache-Control` and `Pragma` of a request are not looked at: a client
+/// cannot ask for a fresh answer.
+pub fn bypass(req: &RequestHeader) -> Option<&'static str> {
+    if req.method != Method::GET {
+        return Some("method");
+    }
+    // An answer for somebody who is signed in is theirs alone.
+    for (name, cause) in [
+        ("authorization", "authorization"),
+        ("cookie", "cookie"),
+        ("range", "range"),
+        ("if-match", "conditional"),
+        ("if-none-match", "conditional"),
+        ("if-modified-since", "conditional"),
+        ("if-unmodified-since", "conditional"),
+        ("if-range", "conditional"),
+    ] {
+        if req.headers.contains_key(name) {
+            return Some(cause);
+        }
+    }
+    if req.raw_path().len() > MAX_TARGET {
+        return Some("length");
+    }
+    None
+}
+
+/// The key of a request. Path and query go in as the bytes that came, so
+/// two spellings that an upstream may tell apart are never one entry.
+pub fn key(version: &[u8], route: &str, host: &str, req: &RequestHeader, vary: &[String]) -> Key {
+    let mut key = Key::default()
+        .part(version)
+        .part(route.as_bytes())
+        .part(host.as_bytes())
+        .part(req.raw_path());
+    for name in vary {
+        let mut values = req.headers.get_all(name.as_str()).iter().peekable();
+        if values.peek().is_none() {
+            key = key.maybe(None);
+            continue;
+        }
+        // Two lines of a header and one line with both values may be two
+        // things to an upstream.
+        for value in values {
+            key = key.maybe(Some(value.as_bytes()));
+        }
+        key = key.maybe(None);
+    }
+    key
+}
+
+/// The directives of a list header in lower case, over all its lines, or
+/// `None` when a line is not text.
+fn listed(headers: &HeaderMap, name: &str) -> Option<Vec<String>> {
+    let mut all = Vec::new();
+    for value in headers.get_all(name) {
+        for item in value.to_str().ok()?.split(',') {
+            let item = item.trim().to_ascii_lowercase();
+            if !item.is_empty() {
+                all.push(item);
+            }
+        }
+    }
+    Some(all)
+}
+
+/// How long an answer may be kept, or why it is not stored.
+pub fn storable(
+    route: &CacheRoute,
+    status: u16,
+    headers: &HeaderMap,
+    body: usize,
+) -> Result<Duration, &'static str> {
+    if status != 200 {
+        return Err("status");
+    }
+    // An answer of another kind under the same address is the mark of
+    // deception: the application gave a page of its own for a path that
+    // looks like a public file.
+    let mut kinds = headers.get_all("content-type").iter();
+    let (Some(kind), None) = (kinds.next(), kinds.next()) else {
+        return Err("content-type");
+    };
+    let kind = kind.to_str().map_err(|_| "content-type")?;
+    let kind = kind.split(';').next().unwrap_or("").trim();
+    if !route
+        .content_types
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(kind))
+    {
+        return Err("content-type");
+    }
+    if body as u64 > route.max_bytes {
+        return Err("size");
+    }
+    if headers.contains_key("set-cookie") {
+        return Err("set-cookie");
+    }
+    let encodings = listed(headers, "content-encoding").ok_or("encoding")?;
+    if encodings.iter().any(|e| e != "identity") {
+        return Err("encoding");
+    }
+    // `Vary: *` says that no two requests are the same. It is never stored,
+    // whatever the route lists.
+    let vary = listed(headers, "vary").ok_or("vary")?;
+    if vary
+        .iter()
+        .any(|name| name == "*" || !route.vary.contains(name))
+    {
+        return Err("vary");
+    }
+    if listed(headers, "pragma")
+        .ok_or("cache-control")?
+        .iter()
+        .any(|p| p == "no-cache")
+    {
+        return Err("cache-control");
+    }
+    let mut life = route.ttl;
+    let (mut shared, mut own) = (None, None);
+    for directive in listed(headers, "cache-control").ok_or("cache-control")? {
+        let (name, value) = match directive.split_once('=') {
+            Some((name, value)) => (name.trim(), Some(value.trim().trim_matches('"'))),
+            None => (directive.as_str(), None),
+        };
+        let seconds = || {
+            value
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or("cache-control")
+        };
+        match name {
+            "private" | "no-store" | "no-cache" => return Err("cache-control"),
+            // Said twice with two values, the shorter one counts.
+            "s-maxage" => {
+                shared = Some(shared.map_or(seconds()?, |s: u64| s.min(seconds().unwrap_or(0))))
+            }
+            "max-age" => own = Some(own.map_or(seconds()?, |s: u64| s.min(seconds().unwrap_or(0)))),
+            _ => {}
+        }
+    }
+    if let Some(seconds) = shared.or(own) {
+        life = life.min(seconds);
+    }
+    // An answer that another cache held already is that much older.
+    let mut ages = headers.get_all("age").iter();
+    match (ages.next(), ages.next()) {
+        (None, _) => {}
+        (Some(age), None) => {
+            let age = age.to_str().ok().and_then(|a| a.trim().parse::<u64>().ok());
+            life = life.saturating_sub(age.ok_or("age")?);
+        }
+        _ => return Err("age"),
+    }
+    if life == 0 {
+        return Err("expired");
+    }
+    Ok(Duration::from_secs(life))
+}
+
+/// The headers of an answer that are kept. Those of one connection are
+/// not, and neither are the length and the age, which a hit sets itself.
+pub fn kept(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
+    const NEVER: [&str; 11] = [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+        "age",
+    ];
+    let named = listed(headers, "connection").unwrap_or_default();
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            let name = name.as_str();
+            !NEVER.contains(&name) && !named.iter().any(|n| n == name)
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
 
 /// What every entry costs besides its bytes, counted against the bound.
 const OVERHEAD: usize = 256;
@@ -145,6 +341,290 @@ impl Store {
 mod tests {
     use super::*;
 
+    fn request(method: &str, target: &str, headers: &[(&str, &str)]) -> RequestHeader {
+        let mut req = RequestHeader::build(method, target.as_bytes(), None).unwrap();
+        for (name, value) in headers {
+            req.append_header(name.to_string(), *value).unwrap();
+        }
+        req
+    }
+
+    fn route() -> CacheRoute {
+        CacheRoute {
+            ttl: 60,
+            max_bytes: 1000,
+            content_types: vec!["application/json".into()],
+            vary: vec!["accept-language".into()],
+        }
+    }
+
+    fn head(headers: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            map.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+            );
+        }
+        map
+    }
+
+    const JSON: (&str, &str) = ("content-type", "application/json");
+
+    #[test]
+    fn only_an_anonymous_plain_get_takes_part() {
+        assert_eq!(bypass(&request("GET", "/a?b=1", &[])), None);
+        // What a client says about caching changes nothing.
+        let fresh = [("cache-control", "no-cache"), ("pragma", "no-cache")];
+        assert_eq!(bypass(&request("GET", "/a", &fresh)), None);
+        for method in ["HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"] {
+            assert_eq!(bypass(&request(method, "/a", &[])), Some("method"));
+        }
+        for (name, cause) in [
+            ("Authorization", "authorization"),
+            ("Cookie", "cookie"),
+            ("Range", "range"),
+            ("If-None-Match", "conditional"),
+            ("If-Match", "conditional"),
+            ("If-Modified-Since", "conditional"),
+            ("If-Unmodified-Since", "conditional"),
+            ("If-Range", "conditional"),
+        ] {
+            // An empty value is a header all the same.
+            for value in ["x", ""] {
+                let req = request("GET", "/a", &[(name, value)]);
+                assert_eq!(bypass(&req), Some(cause), "{name}");
+            }
+        }
+        let long = format!("/{}", "a".repeat(MAX_TARGET));
+        assert_eq!(bypass(&request("GET", &long, &[])), Some("length"));
+        assert_eq!(bypass(&request("GET", &long[..MAX_TARGET], &[])), None);
+    }
+
+    #[test]
+    fn a_key_joins_only_what_is_the_same_in_every_part() {
+        let vary = route().vary;
+        let of =
+            |version: &str, route: &str, host: &str, target: &str, headers: &[(&str, &str)]| {
+                key(
+                    version.as_bytes(),
+                    route,
+                    host,
+                    &request("GET", target, headers),
+                    &vary,
+                )
+                .0
+            };
+        let base = of("v1", "r", "a.example", "/a?b=1", &[]);
+        assert_eq!(base, of("v1", "r", "a.example", "/a?b=1", &[]));
+        // A header outside `vary` is not in the key.
+        assert_eq!(
+            base,
+            of("v1", "r", "a.example", "/a?b=1", &[("x-other", "1")])
+        );
+        for other in [
+            of("v2", "r", "a.example", "/a?b=1", &[]),
+            of("v1", "s", "a.example", "/a?b=1", &[]),
+            of("v1", "r", "b.example", "/a?b=1", &[]),
+            // Spellings that an upstream may read as one stay apart.
+            of("v1", "r", "a.example", "/a?b=1&", &[]),
+            of("v1", "r", "a.example", "/a/?b=1", &[]),
+            of("v1", "r", "a.example", "/A?b=1", &[]),
+            of("v1", "r", "a.example", "/%61?b=1", &[]),
+            of("v1", "r", "a.example", "/a", &[]),
+            of("v1", "r", "a.example", "/a?", &[]),
+            of(
+                "v1",
+                "r",
+                "a.example",
+                "/a?b=1",
+                &[("accept-language", "de")],
+            ),
+            of("v1", "r", "a.example", "/a?b=1", &[("accept-language", "")]),
+        ] {
+            assert_ne!(base, other);
+        }
+        let de = of("v1", "r", "a.example", "/a", &[("accept-language", "de")]);
+        assert_eq!(
+            de,
+            of("v1", "r", "a.example", "/a", &[("Accept-Language", "de")])
+        );
+        assert_ne!(
+            de,
+            of("v1", "r", "a.example", "/a", &[("accept-language", "DE")])
+        );
+        // Two lines are not one line with both.
+        let two = [("accept-language", "de"), ("accept-language", "en")];
+        let one = [("accept-language", "de, en")];
+        assert_ne!(
+            of("v1", "r", "h", "/a", &two),
+            of("v1", "r", "h", "/a", &one)
+        );
+        assert_ne!(of("v1", "r", "h", "/a", &two), de);
+    }
+
+    #[test]
+    fn an_answer_is_stored_only_when_nothing_speaks_against_it() {
+        let life = |status: u16, headers: &[(&str, &str)], body: usize| {
+            storable(&route(), status, &head(headers), body)
+        };
+        let minute = Ok(Duration::from_secs(60));
+        assert_eq!(life(200, &[JSON], 1000), minute);
+        assert_eq!(
+            life(
+                200,
+                &[("content-type", "Application/JSON; charset=utf-8")],
+                0
+            ),
+            minute
+        );
+        let more = [
+            JSON,
+            ("cache-control", "public, must-revalidate"),
+            ("vary", "Accept-Language"),
+        ];
+        assert_eq!(life(200, &more, 0), minute);
+        assert_eq!(
+            life(200, &[JSON, ("content-encoding", "identity")], 0),
+            minute
+        );
+        for status in [201, 204, 206, 301, 304, 404, 500] {
+            assert_eq!(life(status, &[JSON], 0), Err("status"));
+        }
+        assert_eq!(life(200, &[JSON], 1001), Err("size"));
+        for (headers, cause) in [
+            // The mark of deception: another kind than the route expects.
+            (vec![("content-type", "text/html")], "content-type"),
+            (vec![], "content-type"),
+            (vec![JSON, ("content-type", "text/html")], "content-type"),
+            (
+                vec![("content-type", "application/json-seq")],
+                "content-type",
+            ),
+            (
+                vec![("content-type", "text/html, application/json")],
+                "content-type",
+            ),
+            (vec![JSON, ("set-cookie", "a=b")], "set-cookie"),
+            (vec![JSON, ("set-cookie", "")], "set-cookie"),
+            (vec![JSON, ("content-encoding", "gzip")], "encoding"),
+            (vec![JSON, ("content-encoding", "identity, br")], "encoding"),
+            (vec![JSON, ("vary", "*")], "vary"),
+            (vec![JSON, ("vary", "accept-language, user-agent")], "vary"),
+            (
+                vec![JSON, ("vary", "accept-language"), ("vary", "origin")],
+                "vary",
+            ),
+            (vec![JSON, ("cache-control", "private")], "cache-control"),
+            (
+                vec![JSON, ("cache-control", "max-age=60, Private")],
+                "cache-control",
+            ),
+            (vec![JSON, ("cache-control", "no-store")], "cache-control"),
+            (vec![JSON, ("cache-control", "no-cache")], "cache-control"),
+            (
+                vec![JSON, ("cache-control", "no-cache=\"set-cookie\"")],
+                "cache-control",
+            ),
+            (
+                vec![
+                    JSON,
+                    ("cache-control", "public"),
+                    ("cache-control", "no-store"),
+                ],
+                "cache-control",
+            ),
+            (
+                vec![JSON, ("cache-control", "max-age=soon")],
+                "cache-control",
+            ),
+            (vec![JSON, ("cache-control", "max-age=-1")], "cache-control"),
+            (vec![JSON, ("cache-control", "max-age")], "cache-control"),
+            (vec![JSON, ("pragma", "no-cache")], "cache-control"),
+            (vec![JSON, ("cache-control", "max-age=0")], "expired"),
+            (
+                vec![JSON, ("cache-control", "s-maxage=0, max-age=60")],
+                "expired",
+            ),
+            (vec![JSON, ("age", "60")], "expired"),
+            (vec![JSON, ("age", "soon")], "age"),
+            (vec![JSON, ("age", "1"), ("age", "2")], "age"),
+        ] {
+            assert_eq!(life(200, &headers, 0), Err(cause), "{headers:?}");
+        }
+        // A route that lists `*` does not make `Vary: *` an answer for all.
+        let mut wide = route();
+        wide.vary.push("*".into());
+        assert_eq!(
+            storable(&wide, 200, &head(&[JSON, ("vary", "*")]), 0),
+            Err("vary")
+        );
+        // A header that is not text is not understood, so nothing is stored.
+        let mut odd = head(&[JSON]);
+        odd.insert(
+            "cache-control",
+            HeaderValue::from_bytes(b"max-age=60\xff").unwrap(),
+        );
+        assert_eq!(storable(&route(), 200, &odd, 0), Err("cache-control"));
+    }
+
+    #[test]
+    fn an_answer_lives_as_long_as_the_shortest_word_on_it() {
+        let life = |headers: &[(&str, &str)]| {
+            storable(&route(), 200, &head(headers), 0).map(|d| d.as_secs())
+        };
+        assert_eq!(life(&[JSON, ("cache-control", "max-age=10")]), Ok(10));
+        // The route bounds what the upstream asks for.
+        assert_eq!(life(&[JSON, ("cache-control", "max-age=86400")]), Ok(60));
+        // `s-maxage` is the word for a shared cache and goes first.
+        assert_eq!(
+            life(&[JSON, ("cache-control", "max-age=5, s-maxage=20")]),
+            Ok(20)
+        );
+        assert_eq!(life(&[JSON, ("cache-control", "s-maxage=\"7\"")]), Ok(7));
+        assert_eq!(
+            life(&[JSON, ("cache-control", "max-age=30, max-age=10")]),
+            Ok(10)
+        );
+        assert_eq!(
+            life(&[
+                JSON,
+                ("cache-control", "max-age=10"),
+                ("cache-control", "max-age=30")
+            ]),
+            Ok(10)
+        );
+        assert_eq!(life(&[JSON, ("age", "45")]), Ok(15));
+        assert_eq!(
+            life(&[JSON, ("cache-control", "max-age=50"), ("age", "45")]),
+            Ok(5)
+        );
+        // `Expires` is not looked at.
+        assert_eq!(life(&[JSON, ("expires", "0")]), Ok(60));
+    }
+
+    #[test]
+    fn headers_of_one_connection_are_not_kept() {
+        let headers = head(&[
+            JSON,
+            ("etag", "\"v1\""),
+            ("connection", "close, X-Hop"),
+            ("x-hop", "1"),
+            ("keep-alive", "timeout=5"),
+            ("transfer-encoding", "chunked"),
+            ("content-length", "3"),
+            ("age", "4"),
+            ("upgrade", "h2c"),
+            ("x-kept", "1"),
+        ]);
+        let mut names: Vec<_> = kept(&headers)
+            .into_iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["content-type", "etag", "x-kept"]);
+    }
+
     fn answer(body: &'static str) -> Stored {
         Stored {
             headers: vec![(
@@ -156,8 +636,8 @@ mod tests {
         }
     }
 
-    fn key(parts: &[&str]) -> Key {
-        parts
+    fn parts(names: &[&str]) -> Key {
+        names
             .iter()
             .fold(Key::default(), |key, part| key.part(part.as_bytes()))
     }
@@ -167,12 +647,12 @@ mod tests {
     #[test]
     fn parts_of_a_key_cannot_move_across_their_border() {
         let same = |a: &Key, b: &Key| a.0 == b.0;
-        assert!(same(&key(&["a", "bc"]), &key(&["a", "bc"])));
+        assert!(same(&parts(&["a", "bc"]), &parts(&["a", "bc"])));
         for (a, b) in [
-            (key(&["a", "bc"]), key(&["ab", "c"])),
-            (key(&["a", "b"]), key(&["a", "b", ""])),
-            (key(&["ab"]), key(&["a", "b"])),
-            (key(&["a\0\0\0\0\0\0\0\u{1}b"]), key(&["a", "b"])),
+            (parts(&["a", "bc"]), parts(&["ab", "c"])),
+            (parts(&["a", "b"]), parts(&["a", "b", ""])),
+            (parts(&["ab"]), parts(&["a", "b"])),
+            (parts(&["a\0\0\0\0\0\0\0\u{1}b"]), parts(&["a", "b"])),
         ] {
             assert!(!same(&a, &b));
         }
@@ -190,28 +670,28 @@ mod tests {
     fn an_answer_is_given_until_its_time_is_over_and_never_after() {
         let store = Store::new(1 << 20);
         let now = Instant::now();
-        assert!(store.get(&key(&["a"]), now).is_none());
-        assert!(store.put(key(&["a"]), answer("one"), MINUTE, now));
-        assert_eq!(store.get(&key(&["a"]), now).unwrap().body, "one");
-        assert!(store.get(&key(&["b"]), now).is_none());
+        assert!(store.get(&parts(&["a"]), now).is_none());
+        assert!(store.put(parts(&["a"]), answer("one"), MINUTE, now));
+        assert_eq!(store.get(&parts(&["a"]), now).unwrap().body, "one");
+        assert!(store.get(&parts(&["b"]), now).is_none());
         let last = now + MINUTE - Duration::from_millis(1);
-        assert!(store.get(&key(&["a"]), last).is_some());
-        assert!(store.get(&key(&["a"]), now + MINUTE).is_none());
+        assert!(store.get(&parts(&["a"]), last).is_some());
+        assert!(store.get(&parts(&["a"]), now + MINUTE).is_none());
         // It is gone, not only hidden.
         assert_eq!(store.held(), (0, 0));
-        assert!(store.get(&key(&["a"]), now).is_none());
+        assert!(store.get(&parts(&["a"]), now).is_none());
         // A life of no time at all is not a life.
-        assert!(!store.put(key(&["a"]), answer("one"), Duration::ZERO, now));
+        assert!(!store.put(parts(&["a"]), answer("one"), Duration::ZERO, now));
     }
 
     #[test]
     fn a_new_answer_takes_the_place_of_the_old_one() {
         let store = Store::new(1 << 20);
         let now = Instant::now();
-        store.put(key(&["a"]), answer("one"), MINUTE, now);
+        store.put(parts(&["a"]), answer("one"), MINUTE, now);
         let (_, before) = store.held();
-        store.put(key(&["a"]), answer("three"), MINUTE, now);
-        assert_eq!(store.get(&key(&["a"]), now).unwrap().body, "three");
+        store.put(parts(&["a"]), answer("three"), MINUTE, now);
+        assert_eq!(store.get(&parts(&["a"]), now).unwrap().body, "three");
         assert_eq!(store.held(), (1, before + 2));
     }
 
@@ -221,23 +701,23 @@ mod tests {
         let store = Store::new(3 * one);
         let now = Instant::now();
         for name in ["a", "b", "c"] {
-            assert!(store.put(key(&[name]), answer("one"), MINUTE, now));
+            assert!(store.put(parts(&[name]), answer("one"), MINUTE, now));
         }
         assert_eq!(store.held(), (3, 3 * one));
         // `a` is used, so `b` is the one that waited longest.
-        assert!(store.get(&key(&["a"]), now).is_some());
-        assert!(store.put(key(&["d"]), answer("one"), MINUTE, now));
+        assert!(store.get(&parts(&["a"]), now).is_some());
+        assert!(store.put(parts(&["d"]), answer("one"), MINUTE, now));
         assert_eq!(store.held(), (3, 3 * one));
-        assert!(store.get(&key(&["b"]), now).is_none());
+        assert!(store.get(&parts(&["b"]), now).is_none());
         for name in ["a", "c", "d"] {
-            assert!(store.get(&key(&[name]), now).is_some(), "{name}");
+            assert!(store.get(&parts(&[name]), now).is_some(), "{name}");
         }
         // One that does not fit at all leaves the store as it is.
         let large = Stored {
             body: Bytes::from(vec![0; 3 * one]),
             ..answer("")
         };
-        assert!(!store.put(key(&["e"]), large, MINUTE, now));
+        assert!(!store.put(parts(&["e"]), large, MINUTE, now));
         assert_eq!(store.held(), (3, 3 * one));
     }
 
@@ -252,7 +732,7 @@ mod tests {
                 body: Bytes::from(vec![0; (n as usize * 37) % 9000]),
                 ..answer("")
             };
-            store.put(key(&[&(n % 300).to_string()]), stored, MINUTE, now);
+            store.put(parts(&[&(n % 300).to_string()]), stored, MINUTE, now);
             let (entries, bytes) = store.held();
             assert!(bytes <= budget, "{bytes}");
             assert!(entries > 0);
