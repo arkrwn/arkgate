@@ -1,6 +1,8 @@
 """Run synthetic drills. Pass the path to the arkgate binary."""
 import base64
+import gzip
 import http.client as http
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import secrets
@@ -142,7 +144,7 @@ def app():
 
 
 class Proxy:
-    def __init__(self, peer, policy=BASE, extra="", managed=False, pipe=False):
+    def __init__(self, peer, policy=BASE, extra="", managed=False, pipe=False, mode="waf"):
         self.p, self.m = port(), port()
         self.state = Path(f"state{self.p}")
         self.file = Path(f"{self.p}.kdl")
@@ -155,7 +157,7 @@ class Proxy:
 state "{self.state}"
 metrics "{HOST}:{self.m}"
 threads 1
-listener bind="{HOST}:{self.p}" mode="waf" fixed="app"
+listener bind="{HOST}:{self.p}" mode="{mode}"{' fixed="app"' if mode == "waf" else ""}
 upstream name="app" address="{HOST}:{peer}"
 {extra}
 ''')
@@ -278,6 +280,88 @@ def upstream():
             notes.append(f"silent peer {reply} after {time.monotonic() - started:.1f} s")
             check(reply in (502, 503), "silent peer timeout")
             slow.reason("PROXY_ERROR")
+
+
+SHAPED = BASE.replace('route "app" {', '''route "shape" {
+    match path-prefix="/shape"
+    upstream "app"
+    on-engine-error "fail-closed"
+    transform-response {
+        max-bytes 64
+        json { remove "/secret" }
+    }
+}
+route "app" {''')
+SECRET = b'{"a":1,"secret":"s3cret"}'
+
+
+class Answers(BaseHTTPRequestHandler):
+    """A JSON upstream whose answers go wrong in the ways that the path names."""
+
+    def do_GET(self):
+        body, kind, encoding, announced = SECRET, "application/json", None, None
+        if self.path.endswith("/big"):
+            body = json.dumps({"secret": "s3cret", "fill": "x" * 200}).encode()
+        elif self.path.endswith("/text"):
+            body, kind = b"s3cret in plain text", "text/plain"
+        elif self.path.endswith("/gzip"):
+            body, encoding = gzip.compress(SECRET), "gzip"
+        elif self.path.endswith("/cut"):
+            announced = len(body) + 20
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(announced or len(body)))
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+
+    def log_message(self, *_):
+        pass
+
+
+def answers(p):
+    ThreadingHTTPServer.allow_reuse_address = True
+    server = ThreadingHTTPServer((HOST, p), Answers)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def stop():
+        server.shutdown()
+        server.server_close()
+
+    return stop
+
+
+def transform():
+    peer = port()
+    stop = answers(peer)
+    try:
+        x = Proxy(peer, SHAPED, mode="waf+gateway")
+        check(request(x.p, "/shape/json") == (200, b'{"a":1}'), "not transformed")
+        check(request(x.p, "/plain/json") == (200, SECRET), "a route without it changed")
+        # A route without a transformation keeps answering while the other refuses.
+        with traffic(lambda: x.p, path="/plain/json"):
+            for path in ("big", "text", "gzip", "cut"):
+                code, body = request(x.p, f"/shape/{path}")
+                check(code == 502, f"{path} answered {code}")
+                check(b"s3cret" not in body and b"x" * 8 not in body, f"{path} leaked the upstream body")
+            expect(x.p, 403, "/deny")
+            check(request(x.p, "/shape/json") == (200, b'{"a":1}'), "no recovery after refusals")
+        log = lambda: Path(f"{x.p}.log").read_text(errors="replace")
+        for cause in ("too-large", "parse", "encoding"):
+            wait(lambda: f'"transform":"refused:{cause}"' in log(), f"audit of {cause}")
+        wait(lambda: '"transform":"applied"' in log(), "audit of applied")
+        check('"transform"' not in "".join(line for line in log().splitlines() if "/plain/" in line),
+              "audit names a transformation on a route without one")
+        stop()
+        wait(lambda: status(x.p, "/shape/json") in (502, 503), "unavailable peer")
+        stop = answers(peer)
+        wait(lambda: request(x.p, "/shape/json") == (200, b'{"a":1}'), "upstream recovery")
+        notes.append("refused: too large, not JSON, encoded, cut short")
+    finally:
+        stop()
 
 
 def audit():
@@ -564,7 +648,7 @@ def main():
     with REPORT.open("w") as report:
         print("# Synthetic drills\n\nOne paced loopback client per drill. Status 0 means no complete reply.\n",
               file=report)
-        for case in [snapshots, inspection, limits, geo, keys, audit, upstream, shadow, admin]:
+        for case in [snapshots, inspection, limits, geo, keys, audit, upstream, transform, shadow, admin]:
             notes = []
             result = "PASS"
             root = Path.cwd()

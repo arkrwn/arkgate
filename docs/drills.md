@@ -35,6 +35,7 @@ names the report entry or explains the missing coverage.
 | Counter pressure | limits supplies 4200 distinct documentation addresses through a trusted loopback ingress. Evictions must appear above the 4096 counter budget. The unit test `bounded_shards_evict_the_least_recent_key` checks eviction order. |
 | Replica loss | admin probes the preferred replica before each request and switches to the survivor on failure. limits also checks a global denial after killing its originating replica. The ingress is synthetic. |
 | Total outage | shadow switches the client directly to Coraza after the first missed reply and verifies its rule still blocks. |
+| Response transformation refused | transform runs a `waf+gateway` listener with the experimental [transformation](config-kdl.md) and a JSON upstream on loopback. A body over `max-bytes`, a body that is not JSON, an encoded body and a body that ends before its length each get 502 without a byte of the upstream body. The audit log names the cause. A route without a transformation answers 200 unchanged meanwhile. A stopped upstream gives 502 or 503, and the transformation works again when it is back. |
 
 The keys case uses an unknown key ID and a fresh empty JWKS. It expects
 401 while cached, 503 with JWKS_STALE after expiry, continued refusal on
