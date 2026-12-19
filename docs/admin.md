@@ -449,8 +449,12 @@ approval of a second person. See
   shows which addresses that changes. Over the API, propose its text and its
   `settings` together.
 - The pages show the upstreams of a version, and a change shows each address
-  that it adds, moves or takes away, above the buttons of the approver. The
-  pages cannot write upstreams yet. That goes over the API.
+  that it adds, moves or takes away, above the buttons of the approver.
+- **Change the policy** has a panel for the upstreams when the file of the
+  admin role names a network. Set a name with an address, or remove one, and
+  propose the draft. A draft can change the upstreams alone. The panel names
+  the allowed networks, and the page refuses a host name before the admin
+  role is asked.
 - An upstream with `"honeypot": true` is one that a `divert` action names.
 - The audit entry of the approval names each address that changed.
 - A proxy that does not allow the network keeps its last good snapshot,
@@ -497,6 +501,17 @@ holds.
 
 These settings are read at start. To change one, edit the file on the host
 and start the process again.
+
+One setting changes on the page, see
+[ADR 0044](adr/0044-settings-changed-at-run-time.md): `history-days`, the
+days that requests stay in the history. **Change** next to it asks for 1 to
+366 days and for your password. Fewer days remove the older requests for
+good. The value is kept in `settings.json` in the state directory and goes
+before the process file, also after a restart. **Use the file** gives the
+setting back to the file. Over the API that is
+`POST /api/v1/settings/history-days` with `password` and `days`, or without
+`days` for the value of the file. It needs a session, and the audit log
+names the old and the new value.
 
 ## Alerts
 

@@ -382,6 +382,11 @@ impl Policies {
         })
     }
 
+    /// The networks in which a proposal may place an upstream.
+    pub fn networks(&self) -> &[ipnet::IpNet] {
+        &self.networks
+    }
+
     pub fn active(&self) -> Outcome<Version> {
         let inner = self.inner.lock().map_err(|_| "policy state failed")?;
         let sequence = inner.versions.last().ok_or(Refusal::Missing)?.sequence;
