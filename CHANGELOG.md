@@ -48,6 +48,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- A path that upstreams read in more than one way is refused with `400`: with a backslash, also as `%5C`, with a dot segment written as `%2E`, and with `..` together with `%2F`, or with an empty segment or a segment of path parameters alone before it. Before, the proxy took one reading, and a route or rule for a place could miss a request that an upstream with the other reading serves there. See [ADR 0047](docs/adr/0047-ambiguous-dot-segments-are-refused.md)
 - At most 8 Analytics questions run or wait at the same time. One more gets a `503`. Before, somebody who may only read could pile them up until no thread was left
 - Only the newest 50 withdrawn proposals of an author are kept. Before, whoever may propose could fill the disk with proposals that they withdrew again. The audit log keeps the record of every one
 - A full table of OpenID Connect sign-ins that are under way drops the one that ends soonest and holds 4096 in place of 256. Before, a few addresses could keep everybody else from starting one

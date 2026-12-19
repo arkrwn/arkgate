@@ -74,7 +74,7 @@ route "auth-login" {
 - `match` takes `host`, `method`, `path`, and `path-prefix`. For several methods, use a block: `match path="/x" { methods "GET" "POST" }`.
 - A host is compared in lower case, without its port and without a dot at its end. A rule condition on the host sees it that way too, so a value with a dot at its end matches nothing. A rule that tests the host sees it that way, so write `example.com` and not `example.com.`. A `Host` with a port that is empty or not a number is refused with `400`.
 - `path` and `path-prefix` name a place and are matched as a lenient upstream reads it: without path parameters (`/a;x` is `/a`), without regard to upper and lower case of ASCII letters, and for `path` without regard to a slash at the end. `path-prefix="/a/"` also takes `/a`. The same holds for `exact` and `prefix` on the path in a rule. See [ADR 0046](adr/0046-places-are-matched-leniently.md).
-- A request with a segment such as `..;x` is refused with `400`.
+- A request is refused with `400` when upstreams do not agree on where its path leads: a segment such as `..;x`, a backslash (also as `%5C`), a dot segment written as `%2E`, and `..` in a path with `%2F`, or with `//` or a segment of path parameters alone before it. See [ADR 0047](adr/0047-ambiguous-dot-segments-are-refused.md).
 - `on-engine-error` is `"fail-open"` or `"fail-closed"`.
 - `on-oversize` and `on-unparseable` are `"block" status=<code>` or `"pass"`.
 - `max-depth`, `max-keys` and `schema` are optional. The default key budget is 1024 across all nested objects, including objects in arrays.
