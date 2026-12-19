@@ -125,7 +125,19 @@ struct AccountChange {
     #[serde(default)]
     roles: Option<Vec<Role>>,
     #[serde(default)]
+    groups: Option<Vec<String>>,
+    #[serde(default)]
     new_password: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupChange {
+    password: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    permissions: Option<Vec<Permission>>,
 }
 
 /// A change of a webhook. `password` is the one of the person who asks.
@@ -255,6 +267,7 @@ pub struct Api {
     pub(crate) hooks: Arc<crate::hooks::Hooks>,
     /// What the process file says, without the content of any secret.
     process: Value,
+    pub(crate) groups: crate::groups::Groups,
     sign_ins: AtomicUsize,
     oidc_sign_ins: AtomicUsize,
 }
@@ -263,6 +276,10 @@ pub struct Api {
 struct Caller<'a> {
     name: String,
     roles: Vec<Role>,
+    /// Groups of the operator's own making.
+    groups: Vec<String>,
+    /// What the roles and the groups allow together.
+    permissions: Vec<Permission>,
     /// The credential of a local account. An account of the sign-in provider
     /// has none.
     credential: Option<String>,
@@ -273,7 +290,7 @@ struct Caller<'a> {
 
 impl Caller<'_> {
     fn needs(&self, permission: Permission, message: &str) -> std::result::Result<(), Reply> {
-        if permission.granted_by(&self.roles) {
+        if self.permissions.contains(&permission) {
             Ok(())
         } else {
             Err(Reply::error(403, message))
@@ -326,6 +343,7 @@ impl Api {
             history,
             clickhouse,
             process: process(config),
+            groups: crate::groups::Groups::open(&config.state),
             hooks: Arc::new(crate::hooks::Hooks::open(
                 &config.state,
                 config.webhook_private,
@@ -385,7 +403,7 @@ impl Api {
             ("GET", ["session"]) => Ok(Reply::new(
                 200,
                 json!({"name":caller.name,"roles":caller.roles,"csrf":caller.csrf,
-                    "permissions":Permission::of(&caller.roles),
+                    "permissions":caller.permissions,"groups":caller.groups,
                     "local":caller.credential.is_some()}),
             )),
             ("GET", ["sessions"]) => {
@@ -414,9 +432,25 @@ impl Api {
                 let accounts = self.accounts.list().map_err(failed)?;
                 let accounts: Vec<Value> = accounts
                     .iter()
-                    .map(|a| json!({"name": a.name, "roles": a.roles, "changed": a.changed}))
+                    .map(|a| json!({"name": a.name, "roles": a.roles, "groups": a.groups, "changed": a.changed}))
                     .collect();
                 Ok(Reply::new(200, json!({ "accounts": accounts })))
+            }
+            ("GET", ["groups"]) => {
+                caller.needs(Permission::Accounts, "Only an admin can see the groups.")?;
+                let built_in: Vec<Value> = [Role::Viewer, Role::Editor, Role::Approver, Role::Admin]
+                    .iter()
+                    .map(|role| json!({"name": role.to_string(), "permissions": Permission::of(&[*role])}))
+                    .collect();
+                let groups = self.groups.list().map_err(failed)?;
+                Ok(Reply::new(
+                    200,
+                    json!({ "groups": groups, "built_in": built_in }),
+                ))
+            }
+            ("POST", ["groups"]) => self.change_group(request, &caller, None, "create"),
+            ("POST", ["groups", name, action @ ("change" | "remove")]) => {
+                self.change_group(request, &caller, Some(name), action)
             }
             ("GET", ["webhooks"]) => {
                 caller.needs(Permission::Notify, "Only an admin can see the webhooks.")?;
@@ -591,20 +625,20 @@ impl Api {
         // Read every time, so that a removed account or a changed role or
         // password counts from the next request on.
         let local = session.roles.is_none();
-        let roles = match session.roles {
-            Some(roles) => roles,
+        let (roles, groups) = match session.roles {
+            Some(roles) => (roles, Vec::new()),
             None => {
-                self.accounts
-                    .find(&session.name)
-                    .map_err(failed)?
-                    .filter(|a| a.credential == session.credential)
-                    .ok_or_else(refused)?
-                    .roles
+                let account = self.accounts.find(&session.name).map_err(failed)?;
+                let account = account.filter(|a| a.credential == session.credential);
+                let account = account.ok_or_else(refused)?;
+                (account.roles, account.groups)
             }
         };
         Ok(Caller {
             name: session.name,
+            permissions: self.held(&roles, &groups)?,
             roles,
+            groups,
             credential: local.then_some(session.credential),
             peer,
             token,
@@ -825,6 +859,106 @@ impl Api {
         }
     }
 
+    /// What an account with these roles and groups may do.
+    pub(crate) fn held(
+        &self,
+        roles: &[Role],
+        groups: &[String],
+    ) -> std::result::Result<Vec<Permission>, Reply> {
+        let added = self.groups.permissions(groups).map_err(failed)?;
+        Ok(Permission::with(roles, &added))
+    }
+
+    /// An admin makes, changes or removes a group of their own making, with
+    /// their password, as for an account.
+    fn change_group(
+        &self,
+        request: &Request,
+        caller: &Caller,
+        target: Option<&str>,
+        action: &str,
+    ) -> Answer {
+        caller.needs(Permission::Accounts, "Only an admin can change groups.")?;
+        if caller.credential.is_none() {
+            let message = "Only an account with a password of its own can change groups.";
+            return Err(Reply::error(403, message));
+        }
+        let change: GroupChange = body(request)?;
+        let name = target.unwrap_or(&change.name);
+        let exists = self
+            .groups
+            .list()
+            .map_err(failed)?
+            .iter()
+            .any(|g| g.name == name);
+        let permissions = change.permissions.as_deref();
+        match (action, permissions) {
+            ("create", Some(_)) if exists => {
+                return Err(Reply::error(409, "A group with this name exists."));
+            }
+            ("create" | "change", None) => {
+                return Err(Reply::error(422, "A group needs a name and permissions."));
+            }
+            ("change" | "remove", _) if !exists => return Err(Reply::error(404, "Not found.")),
+            ("remove", Some(_)) => {
+                return Err(Reply::error(422, "This change takes other fields."));
+            }
+            _ => {}
+        }
+        if let Some(reason) = permissions.and_then(|held| crate::groups::refuse(name, held)) {
+            return Err(Reply::error(422, reason));
+        }
+        // A change of a group is a change of what its members may do, and
+        // nobody changes that for themselves.
+        if caller.groups.iter().any(|group| group == name) {
+            let message = "Another admin has to change a group that you are in.";
+            return Err(Reply::error(403, message));
+        }
+        let members = self.accounts.list().map_err(failed)?;
+        let used = members.iter().any(|a| a.groups.iter().any(|g| g == name));
+        if action == "remove" && used {
+            let message = "An account is still in this group. Take it out first.";
+            return Err(Reply::error(409, message));
+        }
+        let who = caller.name.as_str();
+        let write = |action: &str, detail: &str| {
+            self.journal
+                .write(who, Some(caller.peer), action, name, detail)
+        };
+        if !self.proves(caller, &change.password)? {
+            write("group-change-failed", "").map_err(failed)?;
+            return Err(Reply::error(403, "Your password is wrong."));
+        }
+        let listed = |held: &[Permission]| {
+            let name = |p: &Permission| json!(p).as_str().unwrap_or("").to_string();
+            let names: Vec<_> = held.iter().map(name).collect();
+            names.join(", ")
+        };
+        let before = self.groups.list().map_err(failed)?;
+        let before = before.iter().find(|group| group.name == name);
+        let was = before.map(|group| format!(" (was {})", listed(&group.permissions)));
+        // The entry is written before the change, as for an account.
+        match permissions {
+            Some(held) => {
+                let entry = if exists {
+                    "group-change"
+                } else {
+                    "group-create"
+                };
+                let detail = listed(held) + was.as_deref().unwrap_or("");
+                write(entry, &detail).map_err(failed)?;
+                let made = self.groups.set(name, held);
+                made.map_err(|error| Reply::error(422, &error.to_string()))?;
+                self.accounts.end_sessions_of(name).map_err(failed)?;
+            }
+            None => {
+                write("group-remove", was.as_deref().unwrap_or("").trim()).map_err(failed)?;
+                self.groups.remove(name).map_err(failed)?;
+            }
+        }
+        Ok(Reply::new(200, json!({})))
+    }
+
     /// An admin creates, changes or removes an account. Each change takes the
     /// password of the admin, so a session alone is not enough for it.
     fn change_account(
@@ -851,6 +985,17 @@ impl Api {
         let exists = self.accounts.find(name).map_err(failed)?.is_some();
         let roles = change.roles.as_deref();
         let new = change.new_password.as_deref();
+        let groups = change.groups.as_deref();
+        if groups.is_some() && !matches!(action, "create" | "roles") {
+            return invalid("This change takes other fields.");
+        }
+        if let Some(groups) = groups {
+            let known = self.groups.list().map_err(failed)?;
+            let unknown = |name: &String| !known.iter().any(|group| &group.name == name);
+            if groups.len() > crate::groups::MAX_GROUPS || groups.iter().any(unknown) {
+                return invalid("An account can only be in groups that exist.");
+            }
+        }
         let password = format!("A password has {MIN_PASSWORD} to {MAX_PASSWORD} bytes.");
         match (action, roles, new) {
             ("create", Some(_), Some(new)) => {
@@ -881,7 +1026,13 @@ impl Api {
             return Err(Reply::error(403, "Your password is wrong."));
         }
         let listed = |roles: &[Role]| {
-            let names: Vec<_> = roles.iter().map(ToString::to_string).collect();
+            let mut names: Vec<_> = roles.iter().map(ToString::to_string).collect();
+            names.extend(
+                groups
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|group| format!("group {group}")),
+            );
             names.join(", ")
         };
         // The entry is written before the change, as for a policy.
@@ -890,10 +1041,16 @@ impl Api {
                 write("account-create", &listed(roles)).map_err(failed)?;
                 let made = self.accounts.set(name, roles, new);
                 made.map_err(|error| Reply::error(422, &error.to_string()))?;
+                if let Some(groups) = groups {
+                    self.accounts.set_groups(name, groups).map_err(failed)?;
+                }
             }
             ("roles", Some(roles), _) => {
                 write("account-roles", &listed(roles)).map_err(failed)?;
                 self.accounts.set_roles(name, roles).map_err(failed)?;
+                if let Some(groups) = groups {
+                    self.accounts.set_groups(name, groups).map_err(failed)?;
+                }
             }
             ("password", _, Some(new)) => {
                 write("account-password", "").map_err(failed)?;
@@ -949,7 +1106,7 @@ impl Api {
         let mut reply = Reply::new(
             200,
             json!({"name":account.name,"roles":account.roles,"csrf":started.csrf,"local":true,
-                "permissions":Permission::of(&account.roles)}),
+                "permissions":self.held(&account.roles, &account.groups)?,"groups":account.groups}),
         );
         reply.cookie = Some(cookie(&started.token, 12 * 60 * 60));
         Ok(reply)
@@ -1046,7 +1203,10 @@ mod tests {
         }
     }
 
-    const ENDPOINTS: [(&str, &str); 38] = [
+    const ENDPOINTS: [(&str, &str); 41] = [
+        ("GET", "groups"),
+        ("POST", "groups"),
+        ("POST", "groups/oncall/change"),
         ("GET", "settings"),
         ("GET", "openapi.json"),
         ("GET", "tokens"),
@@ -1306,6 +1466,8 @@ mod tests {
             ("GET", "accounts"),
             ("POST", "accounts"),
             ("POST", "accounts/x/roles"),
+            ("GET", "groups"),
+            ("POST", "groups"),
             ("GET", "sessions"),
             ("DELETE", "sessions/id"),
             ("GET", "tokens"),
@@ -1634,6 +1796,108 @@ mod tests {
             assert!(log.contains(&format!("\"{action}\"")), "{action}");
         }
         assert!(!log.contains(new) && !log.contains("wrong-password-12"));
+    }
+
+    #[test]
+    fn groups_add_permissions_and_keep_the_rules_of_accounts() {
+        let admin = admin();
+        for name in ["root", "zoe"] {
+            let set = admin.api.accounts.set(name, &[Role::Admin], PASSWORD);
+            set.unwrap();
+        }
+        let [root, zoe, cleo] = ["root", "zoe", "cleo"].map(|name| admin.sign_in(name));
+        let post = |who: &Person, path: &str, body: Value| admin.send(who, "POST", path, body);
+        let get = |who: &Person, path: &str| admin.send(who, "GET", path, json!({}));
+        let group =
+            |held: Value| json!({"password": PASSWORD, "name": "oncall", "permissions": held});
+
+        // Only an admin, only with the password, and never the power over
+        // accounts.
+        assert_eq!(post(&cleo, "groups", group(json!(["notify"]))).status, 403);
+        let wrong =
+            json!({"password": "wrong-password-1", "name": "oncall", "permissions": ["notify"]});
+        assert_eq!(post(&root, "groups", wrong).status, 403);
+        for held in [json!(["accounts"]), json!(["read"]), json!([])] {
+            assert_eq!(post(&root, "groups", group(held)).status, 422);
+        }
+        let named = json!({"password": PASSWORD, "name": "admin", "permissions": ["notify"]});
+        assert_eq!(post(&root, "groups", named).status, 422);
+        assert_eq!(post(&root, "groups", group(json!(["notify"]))).status, 200);
+        assert_eq!(post(&root, "groups", group(json!(["notify"]))).status, 409);
+        let list = get(&root, "groups").body;
+        assert_eq!(list["groups"][0]["permissions"], json!(["notify"]));
+        let all = json!(["read", "notify", "settings", "accounts"]);
+        assert_eq!(list["built_in"][3]["permissions"], all);
+
+        // A viewer in the group may manage webhooks and nothing else of an
+        // admin.
+        assert_eq!(get(&cleo, "webhooks").status, 403);
+        let unknown = json!({"password": PASSWORD, "roles": ["viewer"], "groups": ["nobody"]});
+        assert_eq!(post(&root, "accounts/cleo/roles", unknown).status, 422);
+        let joins = json!({"password": PASSWORD, "roles": ["viewer"], "groups": ["oncall"]});
+        assert_eq!(post(&root, "accounts/cleo/roles", joins).status, 200);
+        // New groups end the sessions.
+        assert_eq!(get(&cleo, "session").status, 401);
+        let cleo = admin.sign_in("cleo");
+        let session = get(&cleo, "session").body;
+        assert_eq!(session["permissions"], json!(["read", "notify"]));
+        assert_eq!(session["groups"], json!(["oncall"]));
+        assert_eq!(get(&cleo, "webhooks").status, 200);
+        assert_eq!(get(&cleo, "accounts").status, 403);
+        assert_eq!(get(&cleo, "settings").status, 403);
+
+        // New roles alone and a new password keep the groups.
+        let roles = json!({"password": PASSWORD, "roles": ["viewer"]});
+        assert_eq!(post(&root, "accounts/cleo/roles", roles).status, 200);
+        let reset = json!({"password": PASSWORD, "new_password": "synthetic-password-2"});
+        assert_eq!(post(&root, "accounts/cleo/password", reset).status, 200);
+        let accounts = get(&root, "accounts").body;
+        let listed = accounts["accounts"].as_array().unwrap();
+        let cleo = listed.iter().find(|a| a["name"] == "cleo").unwrap();
+        assert_eq!(cleo["groups"], json!(["oncall"]));
+
+        // A group in use is not removed, and nobody changes a group they
+        // are in.
+        let secret = json!({"password": PASSWORD});
+        assert_eq!(
+            post(&root, "groups/oncall/remove", secret.clone()).status,
+            409
+        );
+        let joins = json!({"password": PASSWORD, "roles": ["admin"], "groups": ["oncall"]});
+        assert_eq!(post(&root, "accounts/zoe/roles", joins).status, 200);
+        assert_eq!(get(&zoe, "session").status, 401);
+        let zoe = admin.sign_in("zoe");
+        let wider = json!({"password": PASSWORD, "permissions": ["notify", "approve"]});
+        assert_eq!(
+            post(&zoe, "groups/oncall/change", wider.clone()).status,
+            403
+        );
+        assert_eq!(
+            post(&root, "groups/oncall/change", wider.clone()).status,
+            200
+        );
+        // A changed group ends the sessions of its members.
+        assert_eq!(get(&zoe, "session").status, 401);
+        assert_eq!(post(&root, "groups/nobody/change", wider).status, 404);
+
+        for name in ["cleo", "zoe"] {
+            let leaves = json!({"password": PASSWORD, "roles": ["viewer"], "groups": []});
+            let path = format!("accounts/{name}/roles");
+            assert_eq!(post(&root, &path, leaves).status, 200);
+        }
+        assert_eq!(post(&root, "groups/oncall/remove", secret).status, 200);
+        let entries = get(&root, "audit").body;
+        let text = entries.to_string();
+        for action in [
+            "group-create",
+            "group-change",
+            "group-remove",
+            "group-change-failed",
+        ] {
+            assert!(text.contains(&format!("\"{action}\"")), "{action}");
+        }
+        assert!(text.contains("notify, approve (was notify)"), "{text}");
+        assert!(!text.contains(PASSWORD));
     }
 
     #[test]

@@ -67,6 +67,9 @@ struct Hashed {
 pub struct Account {
     pub name: String,
     pub roles: Vec<Role>,
+    /// Groups of the operator's own making that the account is in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     /// Changes with the password, and ends the sessions of the old one.
     pub credential: String,
     pub changed: u64,
@@ -94,7 +97,7 @@ impl Role {
 }
 
 /// What the API checks, see ADR 0042. The list is fixed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Permission {
     /// Every account has it.
@@ -126,7 +129,13 @@ impl Permission {
 
     /// The permissions of an account with these roles, in the order of `ALL`.
     pub fn of(roles: &[Role]) -> Vec<Permission> {
-        let held = |permission: &Permission| permission.granted_by(roles);
+        Self::with(roles, &[])
+    }
+
+    /// The same with what the groups of the account add.
+    pub fn with(roles: &[Role], added: &[Permission]) -> Vec<Permission> {
+        let held =
+            |permission: &Permission| permission.granted_by(roles) || added.contains(permission);
         Self::ALL.into_iter().filter(held).collect()
     }
 }
@@ -181,10 +190,14 @@ impl Accounts {
         let salt = random_hex(16)?;
         let hash = derive(password, &unhex(&salt).ok_or("invalid salt")?, COST)?;
         let mut accounts = self.list()?;
-        accounts.retain(|a| a.name != name);
+        // A new password or new roles do not take an account out of its
+        // groups.
+        let old = accounts.iter().position(|a| a.name == name);
+        let groups = old.map(|at| accounts.remove(at).groups).unwrap_or_default();
         accounts.push(Account {
             name: name.into(),
             roles: roles.to_vec(),
+            groups,
             credential: random_hex(16)?,
             changed: now(),
             password: Hashed {
@@ -211,6 +224,34 @@ impl Accounts {
         account.changed = now();
         self.save(&accounts)?;
         Ok(true)
+    }
+
+    /// Replaces the groups of an account. The new credential ends its
+    /// sessions, as new roles do.
+    pub fn set_groups(&self, name: &str, groups: &[String]) -> Result<bool> {
+        let mut accounts = self.list()?;
+        let Some(account) = accounts.iter_mut().find(|a| a.name == name) else {
+            return Ok(false);
+        };
+        account.groups = groups.to_vec();
+        account.groups.sort();
+        account.groups.dedup();
+        account.credential = random_hex(16)?;
+        account.changed = now();
+        self.save(&accounts)?;
+        Ok(true)
+    }
+
+    /// Ends the sessions of every account in a group, after the group changed.
+    pub fn end_sessions_of(&self, group: &str) -> Result<()> {
+        let mut accounts = self.list()?;
+        for account in accounts
+            .iter_mut()
+            .filter(|a| a.groups.iter().any(|g| g == group))
+        {
+            account.credential = random_hex(16)?;
+        }
+        self.save(&accounts)
     }
 
     /// Replaces the password of an account and keeps its roles. The new

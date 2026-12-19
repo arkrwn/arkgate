@@ -10,6 +10,7 @@ pub mod api;
 pub mod clickhouse;
 pub mod config;
 pub mod fleet;
+pub mod groups;
 pub mod history;
 pub mod hooks;
 pub mod journal;
