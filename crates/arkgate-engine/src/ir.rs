@@ -76,6 +76,23 @@ pub struct Route {
     pub crs: Option<CrsRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrite: Option<RewriteRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<TransformRoute>,
+}
+
+/// Reshapes a JSON response after inspection and before the client sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransformRoute {
+    pub max_bytes: u64,
+    pub operations: Vec<TransformOp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub enum TransformOp {
+    Remove { pointer: String },
+    Rename { pointer: String, to: String },
+    Keep { pointers: Vec<String> },
 }
 
 /// Changes the request after inspection and before the upstream sees it.
@@ -421,6 +438,7 @@ mod tests {
                 cors: None,
                 crs: None,
                 rewrite: None,
+                transform: None,
             }],
             rules: Vec::new(),
             exceptions: Vec::new(),
