@@ -168,12 +168,6 @@ impl Proxy {
         {
             crate::rewrite::apply(&mut request, rewrite)?;
         }
-        if audit.decision != "divert"
-            && let Some(route) = crate::rewrite::matched(engine, audit.route.as_deref())
-            && route.transform.is_some()
-        {
-            request.remove_header("range");
-        }
         upstream.write_request_header(Box::new(request)).await?;
         match body {
             Some(body) => upstream.write_request_body(body, true).await?,
@@ -408,15 +402,21 @@ impl ProxyHttp for Proxy {
         if let Some(audit) = &ctx.audit
             && audit.decision != "divert"
             && let Some(inspection) = &ctx.inspection
-            && let Some(route) =
-                crate::rewrite::matched(&inspection.snapshot.engine, audit.route.as_deref())
+            && let Some(rewrite) =
+                crate::rewrite::route(&inspection.snapshot.engine, audit.route.as_deref())
         {
-            if let Some(rewrite) = &route.rewrite {
-                crate::rewrite::apply(upstream_request, rewrite)?;
-            }
-            if route.transform.is_some() {
-                upstream_request.remove_header("range");
-            }
+            crate::rewrite::apply(upstream_request, rewrite)?;
+        }
+        // A body that will be transformed is asked for whole and as it is.
+        // After the rewrite, so that no rule of the route puts these back.
+        if ctx
+            .response
+            .as_ref()
+            .is_some_and(|held| held.transform.is_some())
+        {
+            upstream_request.remove_header("range");
+            upstream_request.remove_header("if-range");
+            upstream_request.insert_header("accept-encoding", "identity")?;
         }
         Ok(())
     }
@@ -427,20 +427,31 @@ impl ProxyHttp for Proxy {
         response: &mut ResponseHeader,
         ctx: &mut Context,
     ) -> Result<()> {
-        if let Some(held) = ctx.response.as_mut() {
+        // An interim answer such as 103 is not the answer. It must not
+        // decide anything about the one that follows.
+        if let Some(held) = ctx
+            .response
+            .as_mut()
+            .filter(|_| !response.status.is_informational() || response.status == 101)
+        {
             held.status = response.status.as_u16();
             held.headers = response
                 .headers
                 .iter()
                 .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
                 .collect();
-            let no_body = held.status < 200 || held.status == 204 || held.status == 304;
+            let no_body = held.status == 101 || held.status == 204 || held.status == 304;
             if held.transform.is_some() && (no_body || s.req_header().method == http::Method::HEAD)
             {
-                held.released = true;
+                // Nothing to transform. The response rules still see the
+                // status and the headers when the route has them.
+                held.transform = None;
                 if let Some(audit) = ctx.audit.as_mut() {
                     audit.transform = Some("skipped".into());
                 }
+            }
+            if held.transform.is_none() && held.settings.is_none() {
+                held.released = true;
             } else {
                 if held.transform.is_some() {
                     if held.status == 206 {
@@ -495,17 +506,36 @@ impl ProxyHttp for Proxy {
         // cut the stream at its end, as a blocked response does.
         if let Some(reason) = held.refused {
             held.body.clear();
-            if end_of_stream {
-                audit.transform = Some(format!("refused:{reason}"));
-                return Err(stop("TRANSFORM_REFUSED"));
-            }
-            return Ok(None);
+            audit.transform = Some(format!("refused:{reason}"));
+            return Err(stop("TRANSFORM_REFUSED"));
         }
         if let Some(transform) = &held.transform
             && held.body.len() as u64 > transform.max_bytes
         {
             audit.transform = Some("refused:too-large".into());
             return Err(stop("TRANSFORM_TOO_LARGE"));
+        }
+        if let Some(settings) = &held.settings
+            && held.body.len() as u64 > settings.max_bytes
+        {
+            if matches!(settings.on_incomplete, BodyFailure::Block { .. }) {
+                if settings.mode == Mode::Enforce {
+                    audit.decision = "block";
+                    audit.reasons.push(REASON_CRS_RESPONSE_INCOMPLETE.into());
+                    return Err(stop(REASON_CRS_RESPONSE_INCOMPLETE));
+                }
+                audit
+                    .shadow_reasons
+                    .push(REASON_CRS_RESPONSE_INCOMPLETE.into());
+            }
+            // The response rules pass a body this large unseen. A
+            // transformation still holds it, up to its own limit.
+            held.settings = None;
+            if held.transform.is_none() {
+                held.released = true;
+                *body = Some(std::mem::take(&mut held.body).into());
+                return Ok(None);
+            }
         }
         if let Some(settings) = &held.settings {
             let enforce = settings.mode == Mode::Enforce;
@@ -518,21 +548,6 @@ impl ProxyHttp for Proxy {
                 }
                 enforce
             };
-            if held.body.len() as u64 > settings.max_bytes {
-                // The CRS may pass an oversized body, but a transformation
-                // must never forward one that it did not transform.
-                if held.transform.is_some() {
-                    audit.transform = Some("refused:too-large".into());
-                    return Err(stop("TRANSFORM_TOO_LARGE"));
-                }
-                let block = matches!(settings.on_incomplete, BodyFailure::Block { .. });
-                if block && record(REASON_CRS_RESPONSE_INCOMPLETE) {
-                    return Err(stop(REASON_CRS_RESPONSE_INCOMPLETE));
-                }
-                held.released = true;
-                *body = Some(std::mem::take(&mut held.body).into());
-                return Ok(None);
-            }
             if !end_of_stream {
                 return Ok(None);
             }
