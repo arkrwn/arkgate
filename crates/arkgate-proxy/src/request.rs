@@ -401,7 +401,7 @@ route "api" {
         let live = Live::boot(
             crate::snapshot::Source::File(path.clone()),
             d.path(),
-            Arc::new(|_| Ok(Default::default())),
+            Arc::new(|_, _| Ok(Default::default())),
         )
         .unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
