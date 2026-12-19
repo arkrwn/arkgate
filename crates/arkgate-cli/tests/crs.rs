@@ -51,6 +51,10 @@ route "held" {
         on-incomplete "block" status=400
         inspect-responses #true
     }
+    rewrite {
+        request-header "X-Rewritten" set="yes"
+        path strip-prefix="/held" prepend-prefix="/inner"
+    }
 }
 route "watched" {
     match path-prefix="/watched"
@@ -94,7 +98,11 @@ fn eventually(mut ok: impl FnMut() -> bool) {
 
 /// Records the `X-Case` value and the lower case header of every request that
 /// reaches the upstream.
-fn upstream(seen: Arc<Mutex<Vec<String>>>, headers: Arc<Mutex<String>>) -> SocketAddr {
+fn upstream(
+    seen: Arc<Mutex<Vec<String>>>,
+    headers: Arc<Mutex<String>>,
+    paths: Arc<Mutex<Vec<String>>>,
+) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
@@ -105,6 +113,7 @@ fn upstream(seen: Arc<Mutex<Vec<String>>>, headers: Arc<Mutex<String>>) -> Socke
             let (mut head, mut length) = (String::new(), 0usize);
             let mut first = String::new();
             let _ = reader.read_line(&mut first);
+            paths.lock().unwrap().push(first.trim().to_owned());
             let mut fields = String::new();
             loop {
                 let mut line = String::new();
@@ -197,7 +206,8 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let headers = Arc::new(Mutex::new(String::new()));
-    let app = upstream(seen.clone(), headers.clone());
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let app = upstream(seen.clone(), headers.clone(), paths.clone());
     let sockets = [(); 2].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
     let [waf, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
     fs::write(
@@ -319,6 +329,22 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
         fine.starts_with("HTTP/1.1 200") && fine.contains("ok"),
         "{fine}"
     );
+    // The response inspection path clones the request itself; the rewrite
+    // applies to that copy too.
+    assert!(
+        headers.lock().unwrap().contains("x-rewritten: yes"),
+        "{}",
+        headers.lock().unwrap()
+    );
+    assert!(
+        paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line == "POST /inner/fine HTTP/1.1"),
+        "{:?}",
+        paths.lock().unwrap()
+    );
     // A refused response is replaced whole: its own status and no content.
     for (case, target) in [("held-leak", "/held/leak"), ("held-large", "/held/large")] {
         let refused = reply(case, target);
@@ -371,7 +397,12 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
             .map(|(name, _)| name)
             .collect();
         names.sort();
-        assert_eq!(names, ["host", "x-arkgate-client-ip"], "{path}");
+        let expected: &[&str] = if path == "/held" {
+            &["host", "x-arkgate-client-ip", "x-rewritten"]
+        } else {
+            &["host", "x-arkgate-client-ip"]
+        };
+        assert_eq!(names, expected, "{path}");
     }
     drop(process);
     let log = fs::read_to_string(root.join("out")).unwrap();

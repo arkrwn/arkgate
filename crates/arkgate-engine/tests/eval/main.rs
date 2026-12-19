@@ -145,6 +145,8 @@ fn route(id: &str, method: &str, path: PathMatch) -> Route {
         rate_limits: Vec::new(),
         cors: None,
         crs: None,
+        rewrite: None,
+        transform: None,
     }
 }
 

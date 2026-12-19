@@ -71,6 +71,24 @@ pub const MAX_SCHEMA_BYTES: u64 = 1 << 20;
 /// Deepest nesting accepted inside a schema file.
 pub const MAX_SCHEMA_DEPTH: usize = 32;
 
+/// Headers that a route rewrite must not change.
+fn forbidden_header(name: &str) -> bool {
+    name.starts_with(':')
+        || matches!(
+            name,
+            "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+                | "host"
+        )
+}
+
 /// Validates a policy and compiles it to the engine representation.
 ///
 /// `base_dir` is the directory that relative schema paths resolve against.
@@ -80,6 +98,28 @@ pub fn compile(policy: &m::Policy, base_dir: &Path) -> Result<CompiledPolicy, Po
         base_dir,
         diagnostics: Vec::new(),
         crs_default: None,
+        reserved: [
+            "x-forwarded-for",
+            "forwarded",
+            "x-real-ip",
+            "true-client-ip",
+            "cf-connecting-ip",
+            "cf-connecting-ipv6",
+            "x-client-ip",
+            "x-arkgate-client-ip",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(
+            policy
+                .trust
+                .iter()
+                .filter_map(|ingress| match &ingress.client_ip {
+                    m::ClientIpSource::Header(name) => Some(name.to_ascii_lowercase()),
+                    m::ClientIpSource::ForwardedFor { .. } => None,
+                }),
+        )
+        .collect(),
     };
     let compiled = c.policy(policy);
     if c.diagnostics.is_empty() {
@@ -161,6 +201,8 @@ struct Compiler<'a> {
     diagnostics: Vec<Diagnostic>,
     /// The CRS setting of routes that do not set their own.
     crs_default: Option<ir::CrsRoute>,
+    /// Headers that Arkgate writes itself, so a rewrite must not set them.
+    reserved: HashSet<String>,
 }
 
 /// What a condition may refer to in its position.
@@ -337,6 +379,22 @@ impl Compiler<'_> {
             self.error(location, format!("invalid header name `{name}`"));
         }
         name.to_ascii_lowercase()
+    }
+
+    fn path_prefix(&mut self, value: &str, location: &str) -> String {
+        if !value.starts_with('/') {
+            self.error(location, "a path prefix must start with `/`");
+        }
+        if value.len() > 1024 {
+            self.error(location, "a path prefix is at most 1024 bytes");
+        }
+        if value.chars().any(char::is_control) {
+            self.error(location, "a path prefix has no control characters");
+        }
+        if value.split('/').any(|segment| segment == "..") {
+            self.error(location, "a path prefix has no `..` segment");
+        }
+        value.to_owned()
     }
 
     fn methods(&mut self, values: &[String], location: &str) -> Vec<String> {
@@ -580,7 +638,164 @@ impl Compiler<'_> {
                 None if route.crs_off => None,
                 None => self.crs_default.clone(),
             },
+            rewrite: route.rewrite.as_ref().map(|r| {
+                let field = format!("{location}.rewrite");
+                let mut headers = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                let mut total = 0usize;
+                for edit in &r.request_headers {
+                    let name = self.header_name(&edit.name, &field);
+                    if !seen.insert(name.clone()) {
+                        self.error(&field, format!("header `{name}` appears more than once"));
+                    }
+                    if forbidden_header(&name) || self.reserved.contains(&name) {
+                        self.error(&field, format!("header `{name}` cannot be rewritten"));
+                    }
+                    match (&edit.set, edit.remove) {
+                        (Some(value), false) => {
+                            if value.len() > 1024 || value.chars().any(char::is_control) {
+                                self.error(
+                                    &field,
+                                    "a header value is at most 1024 bytes and has no control characters",
+                                );
+                            }
+                            total += value.len();
+                            headers.push(ir::HeaderEdit::Set {
+                                name,
+                                value: value.clone(),
+                            });
+                        }
+                        (None, true) => headers.push(ir::HeaderEdit::Remove { name }),
+                        _ => self.error(
+                            &field,
+                            "a request header needs exactly one of `set` or `remove`",
+                        ),
+                    }
+                }
+                if headers.len() > 16 {
+                    self.error(&field, "at most 16 request headers");
+                }
+                if total > 8192 {
+                    self.error(&field, "at most 8 KiB of header values");
+                }
+                let host = r.host.as_ref().map(|host| {
+                    if host.is_empty()
+                        || host.len() > 255
+                        || host
+                            .chars()
+                            .any(|c| c.is_control() || c.is_whitespace() || c == '/')
+                    {
+                        self.error(&field, "invalid host");
+                    }
+                    host.to_ascii_lowercase()
+                });
+                ir::RewriteRoute {
+                    request_headers: headers,
+                    host,
+                    strip_prefix: r
+                        .strip_prefix
+                        .as_ref()
+                        .map(|prefix| {
+                            // The rest of the path has to start with the
+                            // slash that such a prefix would take away.
+                            if prefix.ends_with('/') {
+                                self.error(&field, "a path prefix to strip does not end with `/`");
+                            }
+                            self.path_prefix(prefix, &field)
+                        }),
+                    prepend_prefix: r
+                        .prepend_prefix
+                        .as_ref()
+                        .map(|prefix| self.path_prefix(prefix, &field)),
+                }
+            }),
+            transform: route.transform_response.as_ref().map(|t| {
+                let field = format!("{location}.transform-response");
+                let max_bytes = t.max_bytes.unwrap_or(262144);
+                if max_bytes == 0 || max_bytes > (1 << 20) {
+                    self.error(
+                        &format!("{field}.max-bytes"),
+                        "must be between 1 and 1048576",
+                    );
+                }
+                if t.json.operations.is_empty() {
+                    self.error(&format!("{field}.json"), "needs at least one operation");
+                }
+                if t.json.operations.len() > 16 {
+                    self.error(&format!("{field}.json"), "at most 16 operations");
+                }
+                let operations = t
+                    .json
+                    .operations
+                    .iter()
+                    .map(|operation| match operation {
+                        m::TransformOp::Remove { pointer } => ir::TransformOp::Remove {
+                            pointer: self.json_pointer(pointer, &field),
+                        },
+                        m::TransformOp::Rename { pointer, to } => {
+                            if to.is_empty()
+                                || to.len() > 128
+                                || to.chars().any(char::is_control)
+                            {
+                                self.error(&field, "a rename target is a member name of at most 128 bytes");
+                            }
+                            ir::TransformOp::Rename {
+                                pointer: self.json_pointer(pointer, &field),
+                                to: to.clone(),
+                            }
+                        }
+                        m::TransformOp::Keep { pointers } => {
+                            if pointers.is_empty() {
+                                self.error(&field, "`keep` needs at least one pointer");
+                            }
+                            ir::TransformOp::Keep {
+                                pointers: pointers
+                                    .iter()
+                                    .map(|pointer| self.json_pointer(pointer, &field))
+                                    .collect(),
+                            }
+                        }
+                    })
+                    .collect();
+                ir::TransformRoute {
+                    max_bytes,
+                    operations,
+                }
+            }),
         }
+    }
+
+    fn json_pointer(&mut self, value: &str, location: &str) -> String {
+        if value.len() > 512 {
+            self.error(location, "a JSON pointer is at most 512 bytes");
+        }
+        if value.chars().any(char::is_control) {
+            self.error(location, "a JSON pointer has no control characters");
+        }
+        // The empty pointer is the whole answer, and no operation is meant
+        // for that.
+        if !value.starts_with('/') {
+            self.error(location, "a JSON pointer starts with `/`");
+        }
+        for segment in value.split('/').skip(1) {
+            let mut chars = segment.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '~' => {
+                        if !matches!(chars.next(), Some('0' | '1')) {
+                            self.error(location, "`~` in a JSON pointer is `~0` or `~1`");
+                            break;
+                        }
+                    }
+                    '*' if segment != "*" => {
+                        self.error(location, "`*` is only a whole segment");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        value.to_owned()
     }
 
     fn crs_route(&mut self, crs: &m::Crs, location: &str) -> ir::CrsRoute {

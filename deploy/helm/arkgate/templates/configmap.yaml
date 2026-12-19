@@ -36,9 +36,18 @@ data:
     {{- if eq .Values.listener.mode "waf" }}
     {{- $fixed = printf " fixed=%s" (required "listener.fixedUpstream is required for a waf listener" .Values.listener.fixedUpstream | quote) }}
     {{- end }}
-    listener bind="0.0.0.0:{{ .Values.listener.port }}" mode={{ .Values.listener.mode | quote }}{{ $fixed }} cert="/tls/tls.crt" key="/tls/tls.key" ca="/tls/ca.crt"
+    {{- $http2 := "" }}
+    {{- if .Values.listener.http2 }}
+    {{- $http2 = printf " http2=#true http2-max-streams=%d http2-max-resets=%d http2-max-header-bytes=%d http2-idle-timeout=%d" (int .Values.listener.http2MaxStreams) (int .Values.listener.http2MaxResets) (int .Values.listener.http2MaxHeaderBytes) (int .Values.listener.http2IdleTimeout) }}
+    {{- end }}
+    listener bind="0.0.0.0:{{ .Values.listener.port }}" mode={{ .Values.listener.mode | quote }}{{ $fixed }}{{ $http2 }} cert="/tls/tls.crt" key="/tls/tls.key" ca="/tls/ca.crt"
     {{- range .Values.upstreams }}
     upstream name={{ .name | quote }} address={{ .address | quote }} honeypot=#{{ .honeypot | default false }}
+    {{- end }}
+    {{- if .Values.admin.enabled }}
+    {{- range .Values.admin.upstreamNetworks }}
+    upstream_network {{ . | quote }}
+    {{- end }}
     {{- end }}
   policy.kdl: |
     {{- .Values.policy | nindent 4 }}

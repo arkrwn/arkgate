@@ -109,6 +109,63 @@ pub struct Route {
     /// Do not apply the policy wide CRS setting to this route.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub crs_off: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<Rewrite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_response: Option<TransformResponse>,
+}
+
+/// Reshapes a JSON response before the client sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TransformResponse {
+    /// Largest upstream body that is transformed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    pub json: TransformJson,
+}
+
+/// The operations of a JSON transformation, applied in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TransformJson {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<TransformOp>,
+}
+
+/// One declarative change to a JSON body. There is no scripting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub enum TransformOp {
+    Remove { pointer: String },
+    Rename { pointer: String, to: String },
+    Keep { pointers: Vec<String> },
+}
+
+/// Changes the request before it reaches the upstream.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Rewrite {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_headers: Vec<HeaderEdit>,
+    /// Replaces the Host header when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepend_prefix: Option<String>,
+}
+
+/// One request header change. Exactly one of `set` and `remove` applies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct HeaderEdit {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove: bool,
 }
 
 /// Applies the imported CRS rules to requests on a route.
@@ -455,6 +512,8 @@ mod tests {
                 cors: None,
                 crs: None,
                 crs_off: false,
+                rewrite: None,
+                transform_response: None,
             }],
             ..Policy::default()
         }

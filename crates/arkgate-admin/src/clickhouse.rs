@@ -313,8 +313,10 @@ impl Writer {
         } else {
             Stream::Plain(socket)
         };
+        // A proxy that is newer than the table may send a field that the
+        // table has no column for. That field is left out, the row is kept.
         let query = format!(
-            "/?query=INSERT%20INTO%20arkgate_requests%20FORMAT%20JSONEachRow&insert_deduplication_token={token}"
+            "/?query=INSERT%20INTO%20arkgate_requests%20FORMAT%20JSONEachRow&insert_deduplication_token={token}&input_format_skip_unknown_fields=1"
         );
         let credentials = encode_block(
             format!("{}:{}", self.settings.user, self.settings.password()?).as_bytes(),

@@ -67,6 +67,8 @@ fn route(id: &str) -> Route {
         cors: None,
         crs: None,
         crs_off: false,
+        rewrite: None,
+        transform_response: None,
     }
 }
 
@@ -820,6 +822,123 @@ fn crs_default_applies_to_routes_without_their_own_setting() {
     assert_problem(&p, "crs-default.max-bytes", "must be positive");
 }
 
+fn header(name: &str, set: Option<&str>, remove: bool) -> HeaderEdit {
+    HeaderEdit {
+        name: name.into(),
+        set: set.map(str::to_owned),
+        remove,
+    }
+}
+
+#[test]
+fn rewrite_rejections_are_reported() {
+    let value = |len: usize| "a".repeat(len);
+    let cases: Vec<(Rewrite, &str)> = vec![
+        (
+            Rewrite {
+                request_headers: vec![header("Host", Some("x"), false)],
+                host: None,
+
+                ..Rewrite::default()
+            },
+            "cannot be rewritten",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![
+                    header("X-A", Some("1"), false),
+                    header("x-a", Some("2"), false),
+                ],
+                host: None,
+
+                ..Rewrite::default()
+            },
+            "appears more than once",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![header("X-A", Some("1"), true)],
+                host: None,
+
+                ..Rewrite::default()
+            },
+            "exactly one",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![header("X-A", None, false)],
+                host: None,
+
+                ..Rewrite::default()
+            },
+            "exactly one",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![header("X-A", Some(&value(1025)), false)],
+                host: None,
+
+                ..Rewrite::default()
+            },
+            "1024",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![header("X-A", Some("a\nb"), false)],
+                host: None,
+
+                ..Rewrite::default()
+            },
+            "control",
+        ),
+        (
+            Rewrite {
+                request_headers: (0..17)
+                    .map(|i| header(&format!("X-{i}"), Some("v"), false))
+                    .collect(),
+                host: None,
+
+                ..Rewrite::default()
+            },
+            "at most 16",
+        ),
+        (
+            Rewrite {
+                request_headers: (0..9)
+                    .map(|i| header(&format!("X-{i}"), Some(&value(1024)), false))
+                    .collect(),
+                host: None,
+
+                ..Rewrite::default()
+            },
+            "8 KiB",
+        ),
+        (
+            Rewrite {
+                request_headers: Vec::new(),
+                host: Some("bad host".into()),
+
+                ..Rewrite::default()
+            },
+            "invalid host",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![header("X-Forwarded-For", Some("1.2.3.4"), false)],
+                host: None,
+
+                ..Rewrite::default()
+            },
+            "cannot be rewritten",
+        ),
+    ];
+    for (rewrite, fragment) in cases {
+        let mut p = policy();
+        p.routes[0].rewrite = Some(rewrite);
+        assert_problem(&p, "routes[search].rewrite", fragment);
+    }
+}
+
 #[test]
 fn cors_round_trips_and_rejects_ambiguous_configuration() {
     use arkgate_config::{
@@ -880,4 +999,101 @@ route "web" {
         }
         assert!(!problems(&bad).is_empty());
     }
+}
+
+#[test]
+fn path_rewrite_rejections_are_reported() {
+    let long = format!("/{}", "a".repeat(1024));
+    for prefix in [
+        "api".to_string(),
+        "/a/../b".to_string(),
+        "/a\nb".to_string(),
+        "/api/".to_string(),
+        "/".to_string(),
+        long,
+    ] {
+        let mut p = policy();
+        p.routes[0].rewrite = Some(Rewrite {
+            strip_prefix: Some(prefix.clone()),
+            prepend_prefix: None,
+            ..Rewrite::default()
+        });
+        assert_problem(&p, "routes[search].rewrite", "path prefix");
+    }
+    let mut p = policy();
+    p.routes[0].rewrite = Some(Rewrite {
+        strip_prefix: Some("/api".into()),
+        prepend_prefix: Some("/v2".into()),
+        ..Rewrite::default()
+    });
+    assert!(problems(&p).is_empty(), "{:?}", problems(&p));
+}
+
+fn transform(operations: Vec<TransformOp>, max_bytes: Option<u64>) -> TransformResponse {
+    TransformResponse {
+        max_bytes,
+        json: TransformJson { operations },
+    }
+}
+
+fn remove(pointer: &str) -> TransformOp {
+    TransformOp::Remove {
+        pointer: pointer.into(),
+    }
+}
+
+fn rename(pointer: &str, to: &str) -> TransformOp {
+    TransformOp::Rename {
+        pointer: pointer.into(),
+        to: to.into(),
+    }
+}
+
+fn keep(pointers: &[&str]) -> TransformOp {
+    TransformOp::Keep {
+        pointers: pointers.iter().map(|p| (*p).into()).collect(),
+    }
+}
+
+#[test]
+fn transform_rejections_are_reported() {
+    let long_pointer = format!("/{}", "a".repeat(512));
+    let cases = vec![
+        (transform(vec![], None), "at least one"),
+        (
+            transform((0..17).map(|i| remove(&format!("/x{i}"))).collect(), None),
+            "at most 16",
+        ),
+        (transform(vec![remove("data")], None), "starts with"),
+        (transform(vec![remove("")], None), "starts with"),
+        (transform(vec![remove(&long_pointer)], None), "512"),
+        (transform(vec![remove("/a~2")], None), "~"),
+        (transform(vec![remove("/a/*b")], None), "whole segment"),
+        (transform(vec![rename("/a", "")], None), "rename target"),
+        (
+            transform(vec![rename("/a", &"x".repeat(129))], None),
+            "rename target",
+        ),
+        (transform(vec![keep(&[])], None), "keep"),
+        (transform(vec![remove("/a")], Some(0)), "between 1"),
+        (
+            transform(vec![remove("/a")], Some((1 << 20) + 1)),
+            "between 1",
+        ),
+    ];
+    for (value, fragment) in cases {
+        let mut p = policy();
+        p.routes[0].transform_response = Some(value);
+        assert_problem(&p, "routes[search].transform-response", fragment);
+    }
+    let mut p = policy();
+    p.routes[0].transform_response = Some(transform(
+        vec![
+            remove("/data/items/*/internal"),
+            rename("/data/user", "name"),
+            keep(&["/data/items/*/id"]),
+        ],
+        Some(262144),
+    ));
+    assert!(problems(&p).is_empty(), "{:?}", problems(&p));
 }

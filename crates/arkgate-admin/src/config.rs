@@ -53,6 +53,10 @@ pub struct Config {
     /// the internet are receivers.
     #[serde(default)]
     pub webhook_private: bool,
+    /// The networks that an upstream in a proposal may be in. Without one,
+    /// no proposal can carry upstreams. Each proxy has its own list too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_networks: Vec<ipnet::IpNet>,
     /// Extra certificate authorities for the receivers of webhooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_ca: Option<PathBuf>,
@@ -104,6 +108,8 @@ fn kdl_config(text: &str) -> Result<Config> {
     let mut object = Map::new();
     let mut names = Vec::new();
     let mut proxies = Vec::new();
+    let mut maps = Vec::new();
+    let mut networks = Vec::new();
     for node in kdl::KdlDocument::parse_v2(text)?.nodes() {
         if node.ty().is_some() || node.children().is_some() {
             return Err("unexpected node type or children".into());
@@ -124,6 +130,7 @@ fn kdl_config(text: &str) -> Result<Config> {
         }
         match name {
             "proxy" => proxies.push(Value::Object(fields)),
+            "oidc-group" => maps.push(Value::Object(fields)),
             "tls" | "oidc" | "clickhouse" if !object.contains_key(name) => {
                 object.insert(name.into(), Value::Object(fields));
             }
@@ -131,6 +138,8 @@ fn kdl_config(text: &str) -> Result<Config> {
                 let value = fields.remove("").ok_or("expected a positional value")?;
                 if name == "name" {
                     names.push(value);
+                } else if name == "upstream-network" {
+                    networks.push(value);
                 } else if object.insert(name.into(), value).is_some() {
                     return Err("repeated setting".into());
                 }
@@ -138,6 +147,15 @@ fn kdl_config(text: &str) -> Result<Config> {
             _ => return Err("invalid admin configuration".into()),
         }
     }
+    if !maps.is_empty() {
+        let oidc = object.get_mut("oidc").and_then(Value::as_object_mut);
+        let oidc = oidc.ok_or("oidc-group needs the oidc setting")?;
+        oidc.insert("groups".into(), Value::Array(maps));
+    }
+    if networks.len() > 64 {
+        return Err("at most 64 upstream networks".into());
+    }
+    object.insert("upstream-networks".into(), Value::Array(networks));
     object.insert("names".into(), Value::Array(names));
     object.insert("proxies".into(), Value::Array(proxies));
     Ok(serde_json::from_value(Value::Object(object))?)
@@ -261,6 +279,35 @@ proxy name="pod" find="arkgate-metrics.waf.svc:9090"
             loaded.initial.unwrap(),
             dir.path().join("policy/policy.kdl")
         );
+    }
+
+    #[test]
+    fn oidc_groups_are_read_and_never_give_the_power_over_accounts() {
+        let node = r#"oidc issuer="https://id.example" authorize="https://id.example/start" token="https://id.example/token" jwks="https://id.example/keys" client-id="app" secret="secret" ca="ca" redirect="https://admin.example/oidc/callback" claim="groups""#;
+        let map =
+            |claim: &str, group: &str| format!("oidc-group claim=\"{claim}\" group=\"{group}\"\n");
+        let parse = |maps: &str| Config::parse(Format::Kdl, &format!("{KDL}{node}\n{maps}"));
+        let both = map("sec-oncall", "oncall") + &map("sec-leads", "approver");
+        let read = parse(&both).unwrap().oidc.unwrap().groups;
+        assert_eq!(read.len(), 2);
+        assert_eq!(
+            (read[0].claim.as_str(), read[0].group.as_str()),
+            ("sec-oncall", "oncall")
+        );
+        assert!(parse("").unwrap().oidc.unwrap().groups.is_empty());
+        for (claim, group) in [
+            ("sec-admins", "admin"),
+            ("", "oncall"),
+            ("sec", "On Call"),
+            ("sec", ""),
+        ] {
+            assert!(parse(&map(claim, group)).is_err(), "{claim} {group}");
+        }
+        assert!(parse(&(map("sec", "oncall") + "oidc-group claim=\"sec\"\n")).is_err());
+        // Without the provider a mapping has nothing to map.
+        assert!(Config::parse(Format::Kdl, &format!("{KDL}{}", map("sec", "oncall"))).is_err());
+        let json = r#"{"state":"a","store":"s","files":"f","bind":"127.0.0.1:443","oidc":{"issuer":"i","authorize":"a","token":"t","jwks":"j","client-id":"c","secret":"s","ca":"c","redirect":"r","claim":"g","groups":[{"claim":"sec","group":"admin"}]}}"#;
+        assert!(Config::parse(Format::Json, json).is_err());
     }
 
     #[test]

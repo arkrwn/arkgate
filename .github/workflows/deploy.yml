@@ -28,6 +28,10 @@ jobs:
           helm template arkgate . -f ci/test-values.yaml > /tmp/rendered.yaml
           grep -q 'listener bind="0.0.0.0:8443" mode="waf" fixed="app"' /tmp/rendered.yaml
           helm lint --strict . -f ci/test-values.yaml -f ci/admin-values.yaml
+          helm template arkgate . -f ci/test-values.yaml -f ci/admin-values.yaml > /tmp/admin.yaml
+          grep -q 'upstream_network "10.96.0.0/12"' /tmp/admin.yaml
+          grep -q 'upstream-network "10.96.0.0/12"' /tmp/admin.yaml
+          ! grep -q 'upstream.network' /tmp/rendered.yaml
       - name: Values outside the schema are refused
         run: |
           cd deploy/helm/arkgate
@@ -35,6 +39,7 @@ jobs:
           ! helm template arkgate . -f ci/test-values.yaml --set listener.mode=other
           ! helm template arkgate . -f ci/test-values.yaml --set upstreams[0].address=app.internal:80
           ! helm template arkgate . -f ci/test-values.yaml --set unknown=1
+          ! helm template arkgate . -f ci/test-values.yaml -f ci/admin-values.yaml --set admin.upstreamNetworks[0]=cluster.local
           ! helm template arkgate . -f ci/test-values.yaml -f ci/admin-values.yaml --set admin.publicKey=
           ! helm template arkgate . -f ci/test-values.yaml -f ci/admin-values.yaml --set admin.tokenSecretName=
       - name: Check the Compose profiles

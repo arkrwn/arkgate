@@ -211,14 +211,15 @@ function describe(message) {
 // The sign-in page asks for the session before anybody has one, and a wrong
 // password is a 401 by design. Chrome logs both as a failed resource load, and
 // they are the only errors that the test lets pass.
+// The browser logs each refused call. Two are part of the test: the session
+// before a sign-in, and the one proposal that the admin role must refuse.
+let refusedProposals = 0;
 function expected(message) {
-  return (
-    message.kind === "log" &&
-    message.level === "error" &&
-    message.source === "network" &&
-    (message.url ?? "").endsWith("/api/v1/session") &&
-    message.text.includes("401")
-  );
+  if (message.kind !== "log" || message.level !== "error" || message.source !== "network") return false;
+  const url = message.url ?? "";
+  if (url.endsWith("/api/v1/session") && message.text.includes("401")) return true;
+  if (url.endsWith("/api/v1/proposals") && message.text.includes("422")) return ++refusedProposals === 1;
+  return false;
 }
 
 class Browser {
@@ -434,7 +435,7 @@ async function main() {
     writeFileSync(join(dir, "files/policy.kdl"), POLICY);
     writeFileSync(
       join(dir, "admin.kdl"),
-      `state "admin"\nstore "store"\nfiles "files"\ninitial "files/policy.kdl"\nbind "127.0.0.1:${adminPort}"\nproxy name="proxy-a" metrics="127.0.0.1:${aMetrics}"\nproxy name="proxy-b" metrics="127.0.0.1:${bMetrics}"\n`,
+      `state "admin"\nstore "store"\nfiles "files"\ninitial "files/policy.kdl"\nbind "127.0.0.1:${adminPort}"\nproxy name="proxy-a" metrics="127.0.0.1:${aMetrics}"\nproxy name="proxy-b" metrics="127.0.0.1:${bMetrics}"\nupstream-network "127.0.0.0/8"\n`,
     );
     for (const [name, port, metrics] of [
       ["a", aPort, aMetrics],
@@ -442,7 +443,7 @@ async function main() {
     ]) {
       writeFileSync(
         join(dir, `proxy-${name}.kdl`),
-        `managed store="store" key="admin/signing.pub"\nstate "state-${name}"\nmetrics "127.0.0.1:${metrics}"\nlog_header "x-app-version"\nthreads 1\nlistener bind="127.0.0.1:${port}" mode="waf" fixed="app"\nupstream name="app" address="127.0.0.1:${app}"\n`,
+        `managed store="store" key="admin/signing.pub"\nstate "state-${name}"\nmetrics "127.0.0.1:${metrics}"\nlog_header "x-app-version"\nthreads 1\nlistener bind="127.0.0.1:${port}" mode="waf" fixed="app"\nupstream name="app" address="127.0.0.1:${app}"\nupstream_network "127.0.0.0/8"\n`,
       );
     }
 
@@ -705,6 +706,7 @@ async function main() {
       // The session of this browser goes on, and the new password signs in.
       await page.click("Sign out", "button");
       await signIn(page, "approver", next);
+      passwords.approver = next;
       await page.waitFor("the pages", `!!document.querySelector("nav a")`);
     });
 
@@ -729,6 +731,44 @@ async function main() {
       await page.js(`document.getElementById("role-editor").click(); document.getElementById("role-approver").click()`);
       await confirm({});
       await page.waitFor("the new role", `${line}?.children[1].innerText === "approver"`);
+
+      // A group of the operator's own making, given to the account and taken away again.
+      const group = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "oncall")`;
+      await page.click("New group", "main button");
+      await page.js(`document.getElementById("permission-notify").click()`);
+      await confirm({ "#group-name": "oncall" });
+      await page.waitFor("the new group", `${group}?.children[1].innerText === "notify" && ${group}.children[2].innerText === "0 accounts"`);
+      assert((await page.js(`[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "admin")?.children[3].innerText`)) === "Built in", "the built-in groups are not shown");
+      await page.js(`${line}.querySelectorAll("button")[0].click()`);
+      await page.js(`document.getElementById("group-oncall").click()`);
+      await confirm({});
+      await page.waitFor("the account in the group", `${line}?.children[2].innerText === "oncall" && ${group}.children[2].innerText === "1 account"`);
+      assert(await page.js(`${group}.querySelectorAll("button")[1].disabled`), "a group in use can be removed");
+
+      // The member sees the part of the settings that the group gives, and no more.
+      const titles = `[...document.querySelectorAll("main h2")].map((one) => one.innerText)`;
+      await page.click("Sign out", "button");
+      await signIn(page, "newcomer", first);
+      await page.click("Settings", "nav a");
+      await page.waitFor("the webhooks of a member", `${titles}.includes("Webhooks")`);
+      const seen = await page.js(titles);
+      assert(!seen.includes("Accounts") && !seen.includes("Groups") && !seen.includes("Process"), `a member of the group sees ${seen}`);
+      await page.click("Sign out", "button");
+      await signIn(page, "root", passwords.root);
+      await page.click("Settings", "nav a");
+      await page.waitFor("the accounts again", `${line}?.children[2].innerText === "oncall"`);
+      await page.js(`${group}.querySelectorAll("button")[0].click()`);
+      await page.js(`document.getElementById("permission-settings").click()`);
+      await confirm({});
+      await page.waitFor("the new permissions", `${group}?.children[1].innerText === "notify, settings"`);
+      await page.js(`${line}.querySelectorAll("button")[0].click()`);
+      await page.js(`document.getElementById("group-oncall").click()`);
+      await confirm({});
+      await page.waitFor("the account out of the group", `${group}?.children[2].innerText === "0 accounts"`);
+      await page.js(`${group}.querySelectorAll("button")[1].click()`);
+      await confirm({});
+      await page.waitFor("the group to go", `!${group}`);
+
       await page.js(`${line}.querySelectorAll("button")[2].click()`);
       await confirm({});
       await page.waitFor("the account to go", `!${line}`);
@@ -739,6 +779,19 @@ async function main() {
       const line = `[...document.querySelectorAll("main tbody tr")].find((one) => one.children[0].innerText === "history-days")`;
       await page.waitFor("the settings of the process", `${line}?.children[1].innerText === "31"`);
       assert(!(await page.js(`document.querySelector("main").textContent`)).includes(passwords.root));
+      // The days of history are the one setting that changes on the page.
+      assert((await page.js(`document.querySelectorAll("main tbody tr button").length`)) > 0, "no setting can change");
+      await page.js(`${line}.querySelector("button").click()`);
+      await page.waitFor("the dialog", `document.getElementById("history-days")?.value === "31"`);
+      await page.fill("#history-days", "7");
+      await page.fill("#own-password", passwords.root);
+      await page.js(`document.querySelector("dialog form").requestSubmit()`);
+      await page.waitFor("the changed days", `${line}?.children[1].innerText === "7 (set here, the file says 31)"`);
+      await page.js(`[...${line}.querySelectorAll("button")].find((one) => one.textContent === "Use the file").click()`);
+      await page.waitFor("the dialog", `!!document.getElementById("own-password")`);
+      await page.fill("#own-password", passwords.root);
+      await page.js(`document.querySelector("dialog form").requestSubmit()`);
+      await page.waitFor("the days of the file", `${line}?.children[1].innerText === "31"`);
     });
 
     await step("an admin creates, tests and removes a webhook", async () => {
@@ -801,6 +854,54 @@ async function main() {
       await page.waitFor("the rule in the form", `document.querySelector("dialog .condition input.wide")?.value === "/admin" && document.getElementById("rule-reason").value === "FROM_THE_FORM"`);
       await page.click("Cancel", "dialog button");
       await page.click("Discard draft", "main button");
+    });
+
+    await step("upstreams in a change are shown, approved and brought back with a version", async () => {
+      const address = `127.0.0.1:${app}`;
+      const shows = (...texts) => `(() => { const text = document.querySelector("main")?.innerText ?? ""; return ${JSON.stringify(texts)}.every((one) => text.includes(one)); })()`;
+      const base = await page.js(`(async () => (await (await import("/app.js")).api("GET", "policy")).version.sequence)()`);
+      await page.js(`location.hash = "#/policy/edit"`);
+      await page.waitFor("the form for upstreams", `!!document.getElementById("upstream-name")`);
+      assert(await page.js(shows("Allowed networks: 127.0.0.0/8")), "the networks are not shown");
+      const set = async (name, value) => {
+        await page.fill("#upstream-name", name);
+        await page.fill("#upstream-address", value);
+        await page.js(`document.getElementById("upstream-name").form.requestSubmit()`);
+      };
+      // A host name is refused on the page, an address outside the networks by the admin role.
+      await set("app", "app.internal:80");
+      await page.waitFor("the refusal of a name", shows("Names are not looked up"));
+      assert(!(await page.js(shows("What changes in the upstreams"))), "a refused upstream is in the draft");
+      await set("app", "192.0.2.1:80");
+      await page.waitFor("the draft with the upstream", shows("What changes in the upstreams", "192.0.2.1:80"));
+      await page.fill("#summary", "Move the app");
+      await page.click("Propose change", "main button");
+      await page.waitFor("the refusal of the admin role", shows("outside the allowed networks"));
+      await set("app", address);
+      await page.waitFor("the corrected draft", `!document.querySelector("main").innerText.includes("192.0.2.1:80")`);
+      await page.click("Propose change", "main button");
+      await page.waitFor("the page of the change", `location.hash.startsWith("#/changes/")`);
+      const id = Number(await page.js(`location.hash.split("/")[2]`));
+      await page.waitFor("the upstreams of the change", shows("Move the app", "Upstreams of the proxies", "From the file of each proxy", address, "moves the traffic"));
+      await signOut(page);
+      await signIn(page, "approver", passwords.approver);
+      await page.js(`location.hash = "#/changes/${id}"`);
+      await page.waitFor("the approve button", `[...document.querySelectorAll("button")].some((one) => one.textContent.trim() === "Approve and activate version ${base + 1}")`);
+      await page.click(`Approve and activate version ${base + 1}`, "button");
+      await page.waitFor("the approved state", `[...document.querySelectorAll(".state")].some((one) => one.textContent.trim() === "Approved")`);
+      await page.js(`location.hash = "#/policy"`);
+      await page.waitFor("the upstreams of the active version", shows(`Version ${base + 1} is active`, "Upstreams of the proxies", address));
+      await waitFor("a proxy that still answers", async () => (await get(aPort, "/")).status === 200, FLEET_WAIT);
+      // Going back to the version before brings its upstreams, which are none.
+      await signOut(page);
+      await signIn(page, "editor", passwords.editor);
+      await page.js(`location.hash = "#/policy/version/${base}"`);
+      await page.waitFor("the older version", `[...document.querySelectorAll("main button")].some((one) => one.textContent.trim() === "Propose this version again")`);
+      assert(!(await page.js(shows("Upstreams of the proxies"))), "a version without upstreams shows a list of them");
+      await page.click("Propose this version again", "main button");
+      await page.waitFor("the draft with the upstreams", shows("What changes in the upstreams", "From the file of each proxy", address));
+      await page.click("Propose change", "main button");
+      await page.waitFor("the change that takes them away", shows(`Return to version ${base}`, "Upstreams of the proxies", address, "From the file of each proxy"));
     });
 
     await step("no console error and no policy violation", async () => {

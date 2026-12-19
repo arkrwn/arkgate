@@ -122,6 +122,7 @@ dependencies = [
  "arkgate-state",
  "async-trait",
  "http",
+ "ipnet",
  "kdl",
  "openssl",
  "pingora",
@@ -141,10 +142,15 @@ dependencies = [
  "arkgate-engine",
  "arkgate-policy",
  "arkgate-proxy",
+ "bytes",
  "clap",
+ "h2",
+ "http",
  "openssl",
  "serde_json",
  "tempfile",
+ "tokio",
+ "tokio-openssl",
 ]
 
 [[package]]

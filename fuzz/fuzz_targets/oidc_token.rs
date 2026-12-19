@@ -100,7 +100,7 @@ fuzz_target!(|data: &[u8]| {
             let claims = claims(rest);
             let text = format!("{header}.{}", url(&claims));
             let jwt = format!("{text}.{}", sign(private, &text));
-            let Ok((account, roles, _)) = check(vec![key.clone()], &jwt) else {
+            let Ok((account, roles, _, _)) = check(vec![key.clone()], &jwt) else {
                 return;
             };
             let claims: Value = serde_json::from_slice(&claims).expect("accepted claims are JSON");

@@ -120,6 +120,60 @@ unmatched. Preflights also vary by requested method and headers.
 Local WAF blocks, authentication failures and rate limits have no CORS
 grant, so browsers may report a CORS error instead of exposing the status.
 
+### Request rewrite
+
+```kdl
+rewrite {
+    request-header "X-Forwarded-User" set="gateway"
+    request-header "X-Client-Secret" remove=#true
+    host "api.internal"
+    path strip-prefix="/api" prepend-prefix="/v2"
+}
+```
+
+- Experimental and off by default. The WAF, JWT check and route selection see the request as the client sent it. The rewrite runs only when the request continues to an upstream, and the audit record keeps the original request.
+- `request-header` needs exactly one of `set` or `remove`. `set` replaces every value with one value, and `remove` deletes the header.
+- `host` is the only way to change the Host header.
+- Refused names: hop-by-hop headers, `Content-Length`, `Host` in `request-header`, and pseudo headers. Names that Arkgate writes itself are also refused: `x-arkgate-client-ip`, `x-forwarded-for`, `forwarded`, `x-real-ip`, `true-client-ip`, `cf-connecting-ip`, `cf-connecting-ipv6`, `x-client-ip` and the source header of each configured ingress.
+- The rewrite runs after identity resolution, so those headers keep the value Arkgate decided on.
+- Values are stored in plain text in the policy. Every viewer of the web UI, the version history, a proposal and the snapshot sent to proxies sees them. Do not put credentials or other secrets in a rewrite.
+- `path` strips an exact prefix and then prepends another. The query string is not changed. The result goes through the same strict path checks as a path from the client, and it is refused when it leaves the prepended prefix or does not start with the stripped one.
+- Each path prefix starts with `/`, has no `..` segment and no control characters, and is at most 1024 bytes. The prefix to strip does not end with `/`. A path that has the prefix only as the start of a longer segment, such as `/apix` for `/api`, is answered with `500`, so match the route on the same prefix.
+- At most 16 header changes, a name of 255 bytes, a value of 1024 bytes, and 8 KiB of values in total.
+
+### Response transformation
+
+Experimental and off by default. The proxy applies the block on gateway and
+combined listeners after the WAF has decided, and it never changes what the
+WAF, JWT check, routing or the audit record saw.
+
+```kdl
+transform-response {
+    max-bytes 262144
+    json {
+        remove "/data/internal_id"
+        rename "/data/user_name" to="name"
+        keep "/data/items/*/id" "/data/items/*/name"
+    }
+}
+```
+
+- `json` is required, and at least one operation. At most 16 operations.
+- `remove` deletes the value at a pointer. `rename` moves it to a member of the same object with the name `to`. `keep` removes every object member that is not on the way to one of its pointers or under one.
+- Pointers follow RFC 6901, start with `/`, are at most 512 bytes, and may use `*` as a whole segment to mean every element of an array. `*` never means every member of an object. A `*` on a value that is not an array matches nothing.
+- `max-bytes` is the largest upstream body that is transformed. It defaults to 262144 and is at most 1048576.
+- `keep` never shortens an array. An element that keeps nothing stays in its place as `{}`, `[]` or `null`, so the elements after it keep their index.
+- Object members come back in serde_json order, which is sorted by name, so the answer can differ in key order from the upstream.
+- Only JSON answers are transformed. `HEAD`, `1xx`, `204` and `304` pass untouched. Every status with a JSON body is transformed, including 4xx and 5xx. A non-JSON body is refused.
+- The client's `Range` is removed before the upstream request, and a `206` answer is refused.
+- The upstream request carries `Accept-Encoding: identity`. An answer with another `Content-Encoding` is refused.
+- `ETag`, `Content-MD5` and `Digest` are removed, because the body changed.
+- A refusal never sends a byte of the upstream body. A request that the proxy holds whole, such as a `GET` or a small body, gets a `502` with the fixed body `{"error":"response transformation refused"}`. A request whose body is still arriving gets a `502` without a body, or, when the status and the headers of the upstream are already out, a cut connection and an incomplete answer. See [ADR 0043](adr/0043-refused-transformation-on-a-running-request.md). The field `transform` of the audit record says which: `applied`, `skipped`, or `refused:` with the cause.
+- A request that the proxy holds whole gets the transformed body with its `Content-Length`. Otherwise the answer is sent with chunked encoding. A request for another protocol, such as a WebSocket, takes the second way.
+- On a route that also has response rules with `on-incomplete "block"`, a body too large for those rules is blocked as before, transformation or not.
+- With response rules on the same route, those decide first, on the body as the upstream sent it. A body over their limit that they pass unseen is still transformed, up to `max-bytes` of this block.
+- A rename target is a member name of at most 128 bytes.
+
 ## Rule
 
 ```kdl
@@ -263,6 +317,78 @@ The design document sketched KDL before the model existed. The model is the sour
 | `action ... retry-after=#true` | Not available | Not in the model yet |
 | `test` inside a `route` | `test` at the top level | Tests exercise the whole policy |
 
+## Process listeners
+
+A `listener` in the process file can offer experimental HTTP/2 over TLS. It is
+off by default. Cleartext listeners remain HTTP/1.1 and do not offer h2c.
+
+```kdl
+listener bind="0.0.0.0:8443" mode="waf" fixed="app" cert="/tls/tls.crt" key="/tls/tls.key" ca="/tls/ca.crt" http2=#true http2-max-streams=100 http2-max-resets=20 http2-max-header-bytes=65536 http2-idle-timeout=60
+```
+
+| Property | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `http2` | `#false` | boolean | Offer `h2` and `http/1.1` through ALPN. Requires a certificate and key |
+| `http2-max-streams` | 100 | 1 to 1000 | Concurrent streams initiated by the client |
+| `http2-max-resets` | 20 | 1 to 1000 | Remotely reset streams waiting in the accept queue of one connection |
+| `http2-max-header-bytes` | 65536 | 1024 to 1048576 | Decoded header list size, including per-field overhead |
+| `http2-idle-timeout` | 60 | 1 to 3600 | Seconds with no active stream before the connection closes |
+
+The limit properties are accepted only when `http2=#true`. `http2-max-resets`
+bounds the rapid-reset queue, not the lifetime number of sequentially accepted
+streams. Exceeding it causes `ENHANCE_YOUR_CALM`. The idle timeout is not a
+request head deadline. `head-timeout` starts independently for each HTTP/2
+stream. An incomplete head receives GOAWAY with `ENHANCE_YOUR_CALM` before the
+connection closes. Responses that already completed and new connections are
+unaffected, while streams still running are cut. The GOAWAY is best effort.
+A client that completes TLS and sends no HTTP/2 preface within `head-timeout`
+is closed too. See [ADR 0034](adr/0034-experimental-http2-to-clients.md).
+
+`max-connections` counts connections, also with HTTP/2. One connection carries
+up to `http2-max-streams` requests at the same time, so plan with the product
+of the two. Only `https` is accepted as `:scheme`. A stream that is refused on
+the wire before Arkgate sees it, such as one with a control byte in `:path`,
+is reset without an audit record.
+
+Host without `:authority` is accepted. Both missing or different values are
+rejected, and strict validation, routing and audit use the same host value.
+Missing, duplicate and misordered pseudo headers are rejected on the wire.
+Connection-specific fields are rejected, while `te: trailers` is accepted.
+
+## Upstreams from a snapshot
+
+A proxy that follows the admin role can take the addresses of its upstreams
+from the signed snapshot, see
+[ADR 0037](adr/0037-proxy-settings-in-the-snapshot.md). It does so only for
+addresses inside the networks that its own process file names:
+
+```kdl
+upstream_network "10.20.0.0/16"
+upstream_network "fd00:20::/48"
+```
+
+JSON and TOML use a list `upstream_networks`. There are at most 64.
+
+- Without such a line the proxy refuses every snapshot that carries
+  upstreams and keeps its last good one. This is the default, so nothing
+  changes until somebody with access to the host allows a network.
+- An upstream of the snapshot replaces the address of the upstream with the
+  same name and kind in the file, or adds a name. The file cannot lose one.
+- Refused inside an allowed network too: an address and port that this proxy
+  listens on, its metrics address included, and an address that another
+  upstream has. The proxy does not know every address of its host, so keep
+  the networks narrow.
+- A refusal counts for the whole snapshot. The policy in it is not taken
+  alone.
+- Whoever can approve a policy in the admin role can then move traffic
+  inside these networks.
+- A proxy that restarts after the networks were taken away does not take a
+  cached snapshot with upstreams either. It then starts only when the admin
+  role publishes a snapshot that it can use.
+
+The admin role publishes upstreams from a proposal, see
+[Upstreams of the proxies](admin.md#upstreams-of-the-proxies).
+
 ## Global limit synchronization
 
 The optional process settings `store "127.0.0.1:6379"` and `replicas 2` select a
@@ -287,7 +413,7 @@ listener bind="127.0.0.1:8080" mode="waf" fixed="app" head-timeout=10 max-connec
 
 | Setting | Meaning |
 | --- | --- |
-| `head-timeout` | Seconds until a whole request head must be complete, counted from its first byte. 1 to 60, default 10. A late head gets `408 Request Timeout` when a byte had come, and the connection closes. An idle keep-alive connection keeps its usual wait. |
+| `head-timeout` | Seconds until a whole request head must be complete, counted from its first byte. 1 to 60, default 10. A late HTTP/1 head gets `408 Request Timeout` when a byte had come. An incomplete HTTP/2 head gets GOAWAY with `ENHANCE_YOUR_CALM`. The connection closes in both cases. An idle keep-alive connection keeps its usual wait. |
 | `max-connections` | Most connections served at the same time on this listener. Default 0, no limit. Above it a connection is closed at once. |
 
 `arkgate_downstream_connections` shows the ones that are served per

@@ -33,7 +33,9 @@ fn response(example: &Value) -> Value {
                     fields[name] =
                         json!({"type":"array","items":{"$ref":"#/components/schemas/Event"}})
                 }
-                "groups" | "decisions" => {
+                // The groups of Analytics are series. Those of accounts are
+                // not, and their examples show it.
+                "groups" | "decisions" if value[0].is_null() || !value[0]["total"].is_null() => {
                     fields[name] =
                         json!({"type":"array","items":{"$ref":"#/components/schemas/Series"}})
                 }
@@ -186,7 +188,7 @@ pub fn document() -> Value {
     };
     let s = json!({"type":"string"});
     let n = json!({"type":"integer","minimum":0});
-    let session = json!({"name":"alex","roles":["editor"],"csrf":"example"});
+    let session = json!({"name":"alex","roles":["editor"],"groups":["oncall"],"permissions":["read","propose","notify"],"csrf":"example"});
     let version = json!({"sequence":1,"text":POLICY,"summary":"Initial","author":"operator","published":1800000000,"hash":"example","approver":null,"proposal":null});
     let proposal = json!({"id":1,"base":1,"summary":"Update","author":"alex","state":"pending","created":1800000010,"hash":"example","text":POLICY});
     let note = || {
@@ -214,7 +216,7 @@ pub fn document() -> Value {
         "Read your session and CSRF token",
         false,
         Value::Null,
-        json!({"name":"alex","roles":["editor"],"csrf":"example","local":true}),
+        json!({"name":"alex","roles":["editor"],"groups":["oncall"],"permissions":["read","propose","notify"],"csrf":"example","local":true}),
     );
     add(
         "delete",
@@ -294,7 +296,19 @@ pub fn document() -> Value {
         "Read the settings of the process file as an admin. A file with a secret shows its path only.",
         false,
         Value::Null,
-        json!({"settings":[{"name":"history-days","value":"31"}]}),
+        json!({"settings":[{"name":"history-days","value":"31","days":31,"changed":false}]}),
+    );
+    add(
+        "post",
+        "/settings/history-days",
+        "Set for how many days requests stay in the history, with a session and a password. Fewer days remove the older requests for good. Without `days` the process file decides again.",
+        false,
+        request(
+            json!({"password":secret,"days":{"type":"integer","minimum":1,"maximum":366}}),
+            &["password"],
+            json!({"password":"example","days":7}),
+        ),
+        json!({"days":7,"changed":true}),
     );
     add(
         "get",
@@ -302,7 +316,53 @@ pub fn document() -> Value {
         "List the local accounts as an admin",
         false,
         Value::Null,
-        json!({"accounts":[{"name":"ben","roles":["editor"],"changed":1800000000}]}),
+        json!({"accounts":[{"name":"ben","roles":["editor"],"groups":["oncall"],"changed":1800000000}]}),
+    );
+    let held = json!({"type":"array","items":{"type":"string","enum":["propose","approve","notify","settings"]}});
+    add(
+        "get",
+        "/groups",
+        "List the groups of your own making and the built-in ones as an admin",
+        false,
+        Value::Null,
+        json!({"groups":[{"name":"oncall","permissions":["notify"],"changed":1800000000}],
+            "built_in":[{"name":"viewer","permissions":["read"]}]}),
+    );
+    add(
+        "post",
+        "/groups",
+        "Make a group as an admin",
+        false,
+        request(
+            json!({"password":secret,"name":s,"permissions":held}),
+            &["password", "name", "permissions"],
+            json!({"password":"example","name":"oncall","permissions":["notify"]}),
+        ),
+        json!({}),
+    );
+    add(
+        "post",
+        "/groups/{name}/change",
+        "Set the permissions of a group that you are not in, as an admin. The sessions of its members end.",
+        false,
+        request(
+            json!({"password":secret,"permissions":held}),
+            &["password", "permissions"],
+            json!({"password":"example","permissions":["notify","settings"]}),
+        ),
+        json!({}),
+    );
+    add(
+        "post",
+        "/groups/{name}/remove",
+        "Remove a group that no account is in, as an admin",
+        false,
+        request(
+            json!({"password":secret}),
+            &["password"],
+            json!({"password":"example"}),
+        ),
+        json!({}),
     );
     add(
         "post",
@@ -310,7 +370,7 @@ pub fn document() -> Value {
         "Create a local account as an admin",
         false,
         request(
-            json!({"password":secret,"name":s,"roles":roles,"new_password":{"type":"string","format":"password"}}),
+            json!({"password":secret,"name":s,"roles":roles,"groups":{"type":"array","items":{"type":"string"}},"new_password":{"type":"string","format":"password"}}),
             &["password", "name", "roles", "new_password"],
             json!({"password":"example","name":"ben","roles":["editor"],"new_password":"another example"}),
         ),
@@ -322,7 +382,7 @@ pub fn document() -> Value {
         "Set the roles of another account as an admin",
         false,
         request(
-            json!({"password":secret,"roles":roles}),
+            json!({"password":secret,"roles":roles,"groups":{"type":"array","items":{"type":"string"},"description":"Left out, the groups stay as they are."}}),
             &["password", "roles"],
             json!({"password":"example","roles":["approver"]}),
         ),
@@ -487,7 +547,7 @@ pub fn document() -> Value {
         "Read the active policy",
         true,
         Value::Null,
-        json!({"version":version,"model":{}}),
+        json!({"version":version,"model":{},"upstream_networks":["10.0.0.0/8"]}),
     );
     add(
         "post",
@@ -535,7 +595,10 @@ pub fn document() -> Value {
         "Propose a change as an editor (write scope)",
         true,
         request(
-            json!({"base":n,"summary":{"type":"string","maxLength":200},"text":s}),
+            json!({"base":n,"summary":{"type":"string","maxLength":200},"text":s,
+                "settings":{"type":"object","description":"The upstreams of the proxies that become active with the policy. Left out, those of the active version stay. An empty list takes them away. Addresses must be inside the networks of the admin role file.",
+                    "properties":{"upstreams":{"type":"array","maxItems":256,"items":{"type":"object","required":["name","address"],
+                        "properties":{"name":{"type":"string","maxLength":64},"address":{"type":"string","description":"An IP address and a port, such as 10.0.0.5:8080."},"honeypot":{"type":"boolean"}}}}}}}),
             &["base", "summary", "text"],
             json!({"base":1,"summary":"Update","text":POLICY}),
         ),
@@ -595,7 +658,7 @@ pub fn check(request: &crate::api::Request, reply: &crate::api::Reply) {
             "versions" | "proposals" | "tokens" | "sessions" | "webhooks" | "alerts" => {
                 parts[2] = "{id}"
             }
-            "accounts" => parts[2] = "{name}",
+            "accounts" | "groups" => parts[2] = "{name}",
             _ => (),
         }
     }

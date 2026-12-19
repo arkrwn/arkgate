@@ -10,10 +10,12 @@ pub mod limits;
 pub mod metrics;
 pub mod pool;
 pub mod request;
+pub mod rewrite;
 pub mod service;
 pub mod snapshot;
 pub mod strict;
 pub mod sync;
+pub mod transform;
 
 // contract
 use arkgate_engine::{Decision, EngineError, RequestView};
@@ -73,6 +75,9 @@ pub struct AuditRecord {
     pub user_agent: Option<String>,
     pub referer: Option<String>,
     pub origin: Option<String>,
+    /// The outcome of a response transformation, never a body or a pointer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transform: Option<String>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub headers: std::collections::BTreeMap<String, String>,
     /// From the operator's databases, when the process file names them.

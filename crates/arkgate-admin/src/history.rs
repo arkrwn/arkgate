@@ -493,7 +493,7 @@ struct Files {
 
 pub struct History {
     directory: PathBuf,
-    days: u64,
+    days: std::sync::atomic::AtomicU64,
     files: Mutex<Files>,
     /// One search at a time, each may read every file.
     search: Mutex<()>,
@@ -594,6 +594,16 @@ fn note(newest: &mut HashMap<String, (u64, HashSet<u64>)>, event: &Value) {
 }
 
 impl History {
+    fn days(&self) -> u64 {
+        self.days.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Requests older than this many days are removed with the next
+    /// request that is stored, and are not shown from now on.
+    pub fn keep_days(&self, days: u64) {
+        self.days.store(days, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn open(state: &Path, days: u64) -> Result<Self> {
         let directory = state.join("history");
         fs::create_dir_all(&directory)?;
@@ -601,7 +611,7 @@ impl History {
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
         let history = Self {
             directory,
-            days,
+            days: days.into(),
             files: Mutex::default(),
             search: Mutex::default(),
         };
@@ -669,7 +679,7 @@ impl History {
         for event in events {
             let time = event["timestamp"].as_u64().unwrap_or(0);
             // A clock that is wrong would keep its file forever.
-            if time > now + HOUR || time + self.days * 24 * HOUR < now {
+            if time > now + HOUR || time + self.days() * 24 * HOUR < now {
                 continue;
             }
             note(&mut files.newest, event);
@@ -755,7 +765,7 @@ impl History {
         let mut bytes = 0;
         for hour in self.hours()? {
             let path = self.path(hour);
-            let expired = hour + HOUR + self.days * 24 * HOUR < now;
+            let expired = hour + HOUR + self.days() * 24 * HOUR < now;
             if expired || bytes + fs::metadata(&path)?.len() > MAX_BYTES {
                 fs::remove_file(path)?;
                 continue;
@@ -780,7 +790,7 @@ impl History {
             _ => return Err("Give either the last seconds or a start.".into()),
         };
         // Older requests are not there, and the chart would be empty for them.
-        let from = from.max(now.saturating_sub(self.days * 24 * HOUR));
+        let from = from.max(now.saturating_sub(self.days() * 24 * HOUR));
         if from >= to {
             return Err(
                 "The period has to start before it ends, and not before the oldest stored request."

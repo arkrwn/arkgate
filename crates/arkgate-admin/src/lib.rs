@@ -10,6 +10,7 @@ pub mod api;
 pub mod clickhouse;
 pub mod config;
 pub mod fleet;
+pub mod groups;
 pub mod history;
 pub mod hooks;
 pub mod journal;
@@ -23,6 +24,7 @@ pub mod policies;
 mod provider_http;
 #[cfg(fuzzing)]
 pub mod provider_http;
+pub mod runtime;
 pub mod server;
 pub mod sessions;
 pub mod tls;

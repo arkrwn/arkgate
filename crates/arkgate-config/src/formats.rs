@@ -205,6 +205,43 @@ pub(crate) mod tests {
                 cors: None,
                 crs: None,
                 crs_off: false,
+                rewrite: Some(Rewrite {
+                    request_headers: vec![
+                        HeaderEdit {
+                            name: "X-Forwarded-User".into(),
+                            set: Some("gateway".into()),
+                            remove: false,
+                        },
+                        HeaderEdit {
+                            name: "X-Client-Secret".into(),
+                            set: None,
+                            remove: true,
+                        },
+                    ],
+                    host: Some("api.internal".into()),
+
+                    ..Rewrite::default()
+                }),
+                transform_response: Some(TransformResponse {
+                    max_bytes: Some(262144),
+                    json: TransformJson {
+                        operations: vec![
+                            TransformOp::Remove {
+                                pointer: "/data/internal_id".into(),
+                            },
+                            TransformOp::Rename {
+                                pointer: "/data/user_name".into(),
+                                to: "name".into(),
+                            },
+                            TransformOp::Keep {
+                                pointers: vec![
+                                    "/data/items/*/id".into(),
+                                    "/data/items/*/name".into(),
+                                ],
+                            },
+                        ],
+                    },
+                }),
             }],
             rules: vec![Rule {
                 id: "admin-geo-ua".into(),

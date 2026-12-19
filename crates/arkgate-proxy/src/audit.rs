@@ -54,7 +54,7 @@ impl AuditRecord {
             return;
         }
         let header = |name| request.headers.get(name).and_then(|v| v.to_str().ok());
-        self.host = header("host").or(request.uri.host()).map(short);
+        self.host = crate::strict::request_host(request).map(short);
         self.path = Some(short(request.uri.path()));
         self.user_agent = header("user-agent").map(short);
         self.origin = header("origin").map(short);
@@ -94,6 +94,7 @@ impl AuditRecord {
             user_agent: None,
             referer: None,
             origin: None,
+            transform: None,
             headers: Default::default(),
             country: None,
             asn: None,
@@ -214,6 +215,16 @@ mod tests {
         assert_eq!(event.origin, Some(short(&long)));
         assert_eq!(event.headers["x-app"], short(&long));
         assert_eq!(event.headers["referer"], "http://host/path");
+    }
+
+    #[test]
+    fn audit_host_keeps_the_validated_authority_and_port() {
+        let mut event =
+            AuditRecord::start(ListenerMode::Waf, "192.0.2.1".parse().unwrap(), "1".into());
+        let mut request = pingora::http::RequestHeader::build("GET", b"/", None).unwrap();
+        request.set_uri("https://example.com:8443/valid".parse().unwrap());
+        event.describe(&request, true, &[]);
+        assert_eq!(event.host.as_deref(), Some("example.com:8443"));
     }
 
     #[test]

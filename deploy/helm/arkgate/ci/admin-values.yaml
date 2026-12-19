@@ -2,6 +2,8 @@ admin:
   enabled: true
   tlsSecretName: arkgate-admin-tls
   tokenSecretName: arkgate-token
+  upstreamNetworks:
+    - 10.96.0.0/12
   publicKey: |
     -----BEGIN PUBLIC KEY-----
     synthetic

@@ -6,8 +6,8 @@
 use arc_swap::ArcSwap;
 use arkgate_config::{Format, Policy, formats};
 use arkgate_engine::{CompiledPolicy, Engine};
-use arkgate_policy::{compile, hash, selftest};
-use arkgate_state::Reader;
+use arkgate_policy::{compile, selftest};
+use arkgate_state::{Reader, Settings, Upstream};
 use openssl::{
     pkey::{PKey, Private},
     sign::{Signer, Verifier},
@@ -24,7 +24,8 @@ use std::{
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-pub type Check = Arc<dyn Fn(&CompiledPolicy) -> Result<crate::geo::Geo> + Send + Sync>;
+/// Checks a policy and the upstreams that came with it against this host.
+pub type Check = Arc<dyn Fn(&CompiledPolicy, &[Upstream]) -> Result<crate::geo::Geo> + Send + Sync>;
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -37,32 +38,47 @@ pub struct Snapshot {
     pub geo: crate::geo::Geo,
     pub engine: Engine,
     pub version: String,
+    /// The upstreams that came with the policy. They go before those of
+    /// the process file.
+    pub upstreams: Vec<Upstream>,
     sequence: u64,
-    /// Hash of the policy alone, and the same bound to the databases.
+    /// Hash of the policy and its upstreams, and the same bound to the
+    /// databases.
     policy_hash: String,
     hash: String,
 }
 impl Snapshot {
-    fn new(policy: CompiledPolicy, sequence: u64, check: &Check) -> Result<Self> {
-        Inputs::new(policy, check)?.build(sequence)
+    pub(crate) fn new(
+        policy: CompiledPolicy,
+        upstreams: Vec<Upstream>,
+        sequence: u64,
+        check: &Check,
+    ) -> Result<Self> {
+        Inputs::new(policy, upstreams, check)?.build(sequence)
     }
 }
 
 /// A checked policy and its databases, before the costly engine is built.
 struct Inputs {
     policy: CompiledPolicy,
+    upstreams: Vec<Upstream>,
     geo: crate::geo::Geo,
     policy_hash: String,
     hash: String,
 }
 
 impl Inputs {
-    fn new(policy: CompiledPolicy, check: &Check) -> Result<Self> {
-        let geo = check(&policy)?;
-        let policy_hash = hash::policy_hash(&policy)?;
+    fn new(policy: CompiledPolicy, upstreams: Vec<Upstream>, check: &Check) -> Result<Self> {
+        let geo = check(&policy, &upstreams)?;
+        // Without upstreams this is the hash of the policy alone, as before.
+        let settings = (!upstreams.is_empty()).then(|| Settings {
+            upstreams: upstreams.clone(),
+        });
+        let policy_hash = arkgate_state::content_hash(&policy, settings.as_ref())?;
         let hash = geo.bind(policy_hash.clone());
         Ok(Self {
             policy,
+            upstreams,
             geo,
             policy_hash,
             hash,
@@ -72,6 +88,7 @@ impl Inputs {
     fn build(self, sequence: u64) -> Result<Snapshot> {
         Ok(Snapshot {
             geo: self.geo,
+            upstreams: self.upstreams,
             version: format!("{sequence}-{}", self.hash),
             sequence,
             policy_hash: self.policy_hash,
@@ -86,6 +103,8 @@ struct Signed {
     sequence: u64,
     hash: String,
     policy: CompiledPolicy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upstreams: Vec<Upstream>,
     signature: Vec<u8>,
 }
 
@@ -131,7 +150,7 @@ impl Directory {
         if !verifier.verify_oneshot(&data.signature, version.as_bytes())? {
             return Err("invalid snapshot".into());
         }
-        let snapshot = Snapshot::new(data.policy, data.sequence, check)?;
+        let snapshot = Snapshot::new(data.policy, data.upstreams, data.sequence, check)?;
         if snapshot.hash != data.hash {
             return Err("snapshot inputs changed".into());
         }
@@ -153,6 +172,7 @@ impl SnapshotStore for Directory {
             sequence: value.sequence,
             hash: value.hash.clone(),
             policy: value.engine.policy().clone(),
+            upstreams: value.upstreams.clone(),
             signature: signer.sign_oneshot_to_vec(value.version.as_bytes())?,
         };
         let tmp = self.path.join("pending");
@@ -201,7 +221,7 @@ impl Fingerprint {
     fn matches(&self, verified: &Self, active: Option<&Snapshot>, check: &Check) -> Result<bool> {
         match active {
             Some(active) if self == verified => {
-                let geo = check(active.engine.policy())?;
+                let geo = check(active.engine.policy(), &active.upstreams)?;
                 Ok(geo.bind(active.policy_hash.clone()) == active.hash)
             }
             _ => Ok(false),
@@ -245,7 +265,7 @@ fn compiled(
     }
     let compiled = compile::compile(&source, base)?;
     selftest::run(&compiled, &source.tests, now())?;
-    let inputs = Inputs::new(compiled, check)?;
+    let inputs = Inputs::new(compiled, Vec::new(), check)?;
     let next = if active.is_some_and(|s| s.hash == inputs.hash) {
         None
     } else {
@@ -279,7 +299,11 @@ fn published(
     if active.is_some_and(|s| s.sequence > release.sequence) {
         return Err("the published snapshot is older than the active one".into());
     }
-    let inputs = Inputs::new(release.policy, check)?;
+    // The check refuses upstreams that this host does not allow, and with
+    // them the whole snapshot. Taking the policy alone would run it against
+    // upstreams that the people who approved it did not mean.
+    let upstreams = release.settings.map(|s| s.upstreams).unwrap_or_default();
+    let inputs = Inputs::new(release.policy, upstreams, check)?;
     // One number names one policy. A second policy with the same number means
     // that the admin role lost a version.
     let other =
@@ -369,7 +393,7 @@ mod tests {
             Live::boot(
                 Source::File(file.clone()),
                 d.path(),
-                Arc::new(|_| Ok(Default::default())),
+                Arc::new(|_, _| Ok(Default::default())),
             )
         };
         assert!(boot().is_err());
@@ -397,7 +421,7 @@ mod tests {
         let live = Live::boot(
             Source::File(file.clone()),
             d.path(),
-            Arc::new(|_| Ok(Default::default())),
+            Arc::new(|_, _| Ok(Default::default())),
         )
         .unwrap();
         let first = live.get();
@@ -412,7 +436,7 @@ mod tests {
                         let value = live.get();
                         assert_eq!(
                             value.hash,
-                            hash::policy_hash(value.engine.policy()).unwrap()
+                            arkgate_policy::hash::policy_hash(value.engine.policy()).unwrap()
                         );
                     }
                 });
@@ -440,7 +464,7 @@ mod tests {
         let live = Live::boot(
             Source::File(file.clone()),
             d.path(),
-            Arc::new(|_| Ok(Default::default())),
+            Arc::new(|_, _| Ok(Default::default())),
         )
         .unwrap();
         let first = live.get();
@@ -463,13 +487,20 @@ mod tests {
             let source = formats::parse(Format::Kdl, text).unwrap();
             compile::compile(&source, d.path()).unwrap()
         };
+        // The host of this test allows one network for upstreams.
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let host = allowed.clone();
+        let check: Check = Arc::new(move |_, added| {
+            let inside = |u: &Upstream| u.address.ip().to_string().starts_with("10.0.");
+            let allowed = host.load(std::sync::atomic::Ordering::Relaxed);
+            if !added.is_empty() && !(allowed && added.iter().all(inside)) {
+                return Err("upstream not allowed".into());
+            }
+            Ok(Default::default())
+        });
         let boot = || {
             let reader = Reader::open(&at("store"), &at("signing.pub")).unwrap();
-            Live::boot(
-                Source::Managed(reader),
-                &at("state"),
-                Arc::new(|_| Ok(Default::default())),
-            )
+            Live::boot(Source::Managed(reader), &at("state"), check.clone())
         };
         assert!(boot().is_err());
         publisher.publish(1, &compiled(FIRST)).unwrap();
@@ -494,9 +525,59 @@ mod tests {
             assert!(restarted.recovered);
             assert_eq!(restarted.get().version, third);
         }
+        // Upstreams that the host does not allow: the policy that comes with
+        // them is not taken alone.
+        fs::remove_file(at("store").join(ACTIVE)).unwrap();
+        let settings = |address: &str| Settings {
+            upstreams: vec![Upstream {
+                name: "app".into(),
+                address: address.parse().unwrap(),
+                honeypot: false,
+            }],
+        };
+        let outside = settings("192.0.2.9:8080");
+        let publish = |sequence, text, with: &Settings| {
+            let done = publisher.publish_with(sequence, &compiled(text), Some(with));
+            done.unwrap();
+        };
+        publish(4, FIRST, &outside);
+        assert!(live.reload().is_err());
+        assert_eq!(live.get().version, third);
+        assert!(live.get().upstreams.is_empty());
+        // Allowed upstreams come with the policy, change the version also
+        // when the policy stays, and are there again after a restart.
+        publish(5, FIRST, &settings("10.0.0.5:8080"));
+        assert!(live.reload().unwrap());
+        let with = live.get().version.clone();
+        assert_eq!(live.get().upstreams, settings("10.0.0.5:8080").upstreams);
+        publish(6, FIRST, &settings("10.0.0.6:8080"));
+        assert!(live.reload().unwrap());
+        assert_ne!(
+            live.get().version[2..],
+            with[2..],
+            "the address is in the version"
+        );
+        let restarted = boot().unwrap();
+        assert_eq!(
+            restarted.get().upstreams,
+            settings("10.0.0.6:8080").upstreams
+        );
+        assert_eq!(restarted.get().version, live.get().version);
+        // The host takes its permission back: neither the cache nor the
+        // store gives a policy any more, so the proxy does not start.
+        allowed.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(boot().is_err());
+        assert!(live.reload().is_err());
+        allowed.store(true, std::sync::atomic::Ordering::Relaxed);
+        // A snapshot without upstreams takes them away again.
+        publisher.publish(7, &compiled(SECOND)).unwrap();
+        assert!(live.reload().unwrap());
+        assert!(live.get().upstreams.is_empty());
+        let third = live.get().version.clone();
+        assert!(third.starts_with("7-"));
         // Another policy with the number of the active one.
         fs::remove_file(at("store").join(ACTIVE)).unwrap();
-        publisher.publish(3, &compiled(FIRST)).unwrap();
+        publisher.publish(7, &compiled(FIRST)).unwrap();
         assert!(live.reload().is_err());
         assert_eq!(live.get().version, third);
         // The store is gone and the proxy starts from its own cache.

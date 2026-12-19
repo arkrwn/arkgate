@@ -165,7 +165,9 @@ impl Api {
         usage.used = Some(now());
         Ok(Caller {
             name: account.name,
+            permissions: self.held(&account.roles, &account.groups)?,
             roles: account.roles,
+            groups: account.groups,
             peer,
             token: "",
             csrf: String::new(),

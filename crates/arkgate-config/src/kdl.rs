@@ -263,6 +263,12 @@ fn write_route(route: &Route) -> KdlNode {
     if let Some(body) = &route.body {
         push_child(&mut node, write_body(body));
     }
+    if let Some(rewrite) = &route.rewrite {
+        push_child(&mut node, write_rewrite(rewrite));
+    }
+    if let Some(transform) = &route.transform_response {
+        push_child(&mut node, write_transform_response(transform));
+    }
     if let Some(crs) = &route.crs {
         let mut child = KdlNode::new("crs");
         write_crs(&mut child, crs);
@@ -276,6 +282,59 @@ fn write_route(route: &Route) -> KdlNode {
     for limit in &route.rate_limits {
         push_child(&mut node, write_rate_limit(limit));
     }
+    node
+}
+
+fn write_rewrite(rewrite: &Rewrite) -> KdlNode {
+    let mut node = KdlNode::new("rewrite");
+    for header in &rewrite.request_headers {
+        let mut child = KdlNode::new("request-header");
+        child.push(text(&header.name));
+        if let Some(value) = &header.set {
+            prop_text(&mut child, "set", value);
+        }
+        if header.remove {
+            prop(&mut child, "remove", KdlValue::Bool(true));
+        }
+        push_child(&mut node, child);
+    }
+    if let Some(host) = &rewrite.host {
+        push_child(&mut node, leaf("host", text(host)));
+    }
+    if rewrite.strip_prefix.is_some() || rewrite.prepend_prefix.is_some() {
+        let mut child = KdlNode::new("path");
+        if let Some(prefix) = &rewrite.strip_prefix {
+            prop_text(&mut child, "strip-prefix", prefix);
+        }
+        if let Some(prefix) = &rewrite.prepend_prefix {
+            prop_text(&mut child, "prepend-prefix", prefix);
+        }
+        push_child(&mut node, child);
+    }
+    node
+}
+
+fn write_transform_response(transform: &TransformResponse) -> KdlNode {
+    let mut node = KdlNode::new("transform-response");
+    if let Some(max_bytes) = transform.max_bytes {
+        push_child(&mut node, leaf("max-bytes", int(max_bytes)));
+    }
+    let mut json = KdlNode::new("json");
+    for operation in &transform.json.operations {
+        push_child(
+            &mut json,
+            match operation {
+                TransformOp::Remove { pointer } => leaf("remove", text(pointer)),
+                TransformOp::Rename { pointer, to } => {
+                    let mut child = leaf("rename", text(pointer));
+                    prop_text(&mut child, "to", to);
+                    child
+                }
+                TransformOp::Keep { pointers } => list("keep", pointers),
+            },
+        );
+    }
+    push_child(&mut node, json);
     node
 }
 
@@ -940,6 +999,8 @@ impl Reader<'_> {
         let (mut rules, mut rate_limits) = (Vec::new(), Vec::new());
         let mut cors = None;
         let mut crs = None;
+        let mut rewrite = None;
+        let mut transform = None;
         for child in self.children(node)? {
             match child.name().value() {
                 "cors" => {
@@ -992,6 +1053,14 @@ impl Reader<'_> {
                 }
                 "rule" => rules.push(self.rule(child)?),
                 "rate-limit" => rate_limits.push(self.rate_limit(child)?),
+                "rewrite" => {
+                    let value = self.rewrite(child)?;
+                    self.set_once(&mut rewrite, child, value)?;
+                }
+                "transform-response" => {
+                    let value = self.transform_response(child)?;
+                    self.set_once(&mut transform, child, value)?;
+                }
                 _ => return self.unknown(child, "route"),
             }
         }
@@ -1006,6 +1075,132 @@ impl Reader<'_> {
             cors,
             crs_off: matches!(crs, Some(None)),
             crs: crs.flatten(),
+            rewrite,
+            transform_response: transform,
+        })
+    }
+
+    fn transform_response(&self, node: &KdlNode) -> Res<TransformResponse> {
+        self.entries(node, 0, 0, &[])?;
+        let mut max_bytes = None;
+        let mut json = None;
+        for child in self.children(node)? {
+            match child.name().value() {
+                "max-bytes" => {
+                    let entries = self.entries(child, 1, 1, &[])?;
+                    self.no_children(child)?;
+                    let value = self.integer::<u64>(entries.args[0])?;
+                    self.set_once(&mut max_bytes, child, value)?;
+                }
+                "json" => {
+                    let value = self.transform_json(child)?;
+                    self.set_once(&mut json, child, value)?;
+                }
+                _ => return self.unknown(child, "transform-response"),
+            }
+        }
+        Ok(TransformResponse {
+            max_bytes,
+            json: self.require(json, node, "json")?,
+        })
+    }
+
+    fn transform_json(&self, node: &KdlNode) -> Res<TransformJson> {
+        self.entries(node, 0, 0, &[])?;
+        let mut operations = Vec::new();
+        for child in self.children(node)? {
+            let entries = self.entries(
+                child,
+                match child.name().value() {
+                    "keep" => 1,
+                    _ => 1,
+                },
+                match child.name().value() {
+                    "keep" => usize::MAX,
+                    "rename" => 1,
+                    _ => 1,
+                },
+                match child.name().value() {
+                    "rename" => &["to"],
+                    _ => &[],
+                },
+            )?;
+            self.no_children(child)?;
+            operations.push(match child.name().value() {
+                "remove" => TransformOp::Remove {
+                    pointer: self.string(entries.args[0])?,
+                },
+                "rename" => {
+                    let mut to = None;
+                    for (key, entry) in &entries.props {
+                        if *key == "to" {
+                            to = Some(self.string(entry)?);
+                        }
+                    }
+                    TransformOp::Rename {
+                        pointer: self.string(entries.args[0])?,
+                        to: self.require(to, child, "to")?,
+                    }
+                }
+                "keep" => TransformOp::Keep {
+                    pointers: self.strings(&entries.args)?,
+                },
+                _ => return self.unknown(child, "json"),
+            });
+        }
+        Ok(TransformJson { operations })
+    }
+
+    fn rewrite(&self, node: &KdlNode) -> Res<Rewrite> {
+        self.entries(node, 0, 0, &[])?;
+        let mut request_headers = Vec::new();
+        let mut host = None;
+        let (mut strip_prefix, mut prepend_prefix) = (None, None);
+        for child in self.children(node)? {
+            match child.name().value() {
+                "request-header" => {
+                    let entries = self.entries(child, 1, 1, &["set", "remove"])?;
+                    self.no_children(child)?;
+                    let name = self.string(entries.args[0])?;
+                    let (mut set, mut remove) = (None, None);
+                    for (key, entry) in &entries.props {
+                        match *key {
+                            "set" => set = Some(self.string(entry)?),
+                            _ => remove = Some(self.boolean(entry)?),
+                        }
+                    }
+                    request_headers.push(HeaderEdit {
+                        name,
+                        set,
+                        remove: remove.unwrap_or(false),
+                    });
+                }
+                "host" => {
+                    let value = self.single_string(child)?;
+                    self.set_once(&mut host, child, value)?;
+                }
+                "path" => {
+                    let entries = self.entries(child, 0, 0, &["strip-prefix", "prepend-prefix"])?;
+                    self.no_children(child)?;
+                    if entries.props.is_empty() {
+                        return self
+                            .at_node(child, "`path` needs `strip-prefix` or `prepend-prefix`");
+                    }
+                    for (key, entry) in &entries.props {
+                        match *key {
+                            "strip-prefix" => strip_prefix = Some(self.string(entry)?),
+                            _ => prepend_prefix = Some(self.string(entry)?),
+                        }
+                    }
+                }
+                _ => return self.unknown(child, "rewrite"),
+            }
+        }
+        Ok(Rewrite {
+            request_headers,
+            host,
+            strip_prefix,
+            prepend_prefix,
         })
     }
 

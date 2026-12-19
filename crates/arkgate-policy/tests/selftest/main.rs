@@ -90,6 +90,8 @@ fn policy() -> Policy {
             cors: None,
             crs: None,
             crs_off: false,
+            rewrite: None,
+            transform_response: None,
         }],
         ..Policy::default()
     }

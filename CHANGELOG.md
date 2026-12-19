@@ -8,6 +8,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- The Helm chart has `admin.upstreamNetworks`, the networks in which an approved change may place an upstream
+- The editor of the web UI writes the upstreams of the proxies, inside the networks that the admin role allows
+- An admin changes the days of history on the Settings page, with their password and an entry in the audit log. See [ADR 0044](docs/adr/0044-settings-changed-at-run-time.md)
+- The pages show the upstreams of a version and what a change does to them, and going back to an older version brings its upstreams back
+- Experimental response transformation now runs in the proxy on gateway routes: JSON bodies are reshaped by declarative operations after the WAF decision, with fixed limits and a refusal that never passes the upstream body through. See [ADR 0041](docs/adr/0041-body-transformation.md)
+- A proposal can carry upstreams of the proxies, inside the networks that `upstream-network` in the file of the admin role allows. They are published with the policy as one version
+- A proxy uses the upstreams of a snapshot inside the networks that `upstream_network` in its process file allows, and refuses such a snapshot without that setting, see [ADR 0037](docs/adr/0037-proxy-settings-in-the-snapshot.md)
+- The signed snapshot can carry upstreams of the proxies beside the policy, see [ADR 0037](docs/adr/0037-proxy-settings-in-the-snapshot.md). Nothing publishes them yet
+- `oidc-group` in the file of the admin role maps a value of the claim of a sign-in provider to a group. A mapping to `admin` is refused
+- An admin makes groups from the permissions `propose`, `approve`, `notify` and `settings` over the API and puts accounts into them, see [ADR 0042](docs/adr/0042-groups-and-permissions.md). The Settings page has a panel for the groups, and the web UI shows each account what its permissions allow
+- An admin makes groups from the permissions `propose`, `approve`, `notify` and `settings` over the API and puts accounts into them, see [ADR 0042](docs/adr/0042-groups-and-permissions.md). The Settings page for it follows
+- The answer of `GET /api/v1/session` and of a sign-in lists the permissions of the account next to its roles. The admin API checks these permissions, with the same result as the roles gave
+- Experimental request rewrite per route: set or remove request headers, change Host explicitly, and strip or prepend an upstream path prefix. The WAF, JWT check and route selection see the original request, and the audit record keeps it. See ADR 0040
+- Experimental HTTP/2 can be enabled per TLS listener with ALPN and bounds on streams, pending resets, header size and idle time, see [ADR 0034](docs/adr/0034-experimental-http2-to-clients.md)
+- HTTP/2 request heads have independent deadlines. An incomplete head receives GOAWAY with `ENHANCE_YOUR_CALM` before the connection closes, and `arkgate_head_timeout_total` counts it
+- Experimental request header rewrite per route: set or remove request headers and change Host explicitly. The WAF, JWT check and route selection see the original request, and the audit record keeps it. See ADR 0040
 - The Settings page shows what the process file of the admin role says, for an admin. A file with a secret shows its path only
 - [Experimental CORS](docs/config-kdl.md#experimental-cors) per gateway route, off by default
 - The admin role offers [MCP tools](docs/admin.md#mcp) for reading and proposing changes over HTTPS

@@ -6,6 +6,9 @@
 //! covers the sequence number and the policy hash. A proxy only holds the
 //! public key, so write access to the directory is not enough to change a
 //! policy. See `docs/adr/0021-managed-policy-distribution.md`.
+//!
+//! A snapshot can also carry settings of the proxies, which are then part
+//! of what is signed. See `docs/adr/0037-proxy-settings-in-the-snapshot.md`.
 
 pub mod file;
 pub mod remote;
@@ -18,9 +21,11 @@ use openssl::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     error::Error,
     fs,
     io::{ErrorKind, Read},
+    net::SocketAddr,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
@@ -33,12 +38,65 @@ pub const ACTIVE: &str = "active.json";
 /// Largest snapshot that is read. The full CRS compiles to about 1 MiB.
 const MAX_BYTES: u64 = 64 << 20;
 
+/// Most upstreams that a snapshot carries.
+pub const MAX_UPSTREAMS: usize = 256;
+
+/// Settings of the proxies that come with a policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    #[serde(default)]
+    pub upstreams: Vec<Upstream>,
+}
+
+/// Where the requests of a named upstream go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upstream {
+    pub name: String,
+    pub address: SocketAddr,
+    #[serde(default)]
+    pub honeypot: bool,
+}
+
+impl Settings {
+    /// Says what no proxy could use. Which networks an address may be in is
+    /// a question for each proxy.
+    pub fn refuse(&self) -> Option<&'static str> {
+        if self.upstreams.len() > MAX_UPSTREAMS {
+            return Some("at most 256 upstreams");
+        }
+        let mut names = HashSet::new();
+        for upstream in &self.upstreams {
+            let name = &upstream.name;
+            if name.trim().is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+                return Some("an upstream needs a name of at most 64 bytes");
+            }
+            if !names.insert((name, upstream.honeypot)) {
+                return Some("an upstream is named twice");
+            }
+            if upstream.address.port() == 0 || upstream.address.ip().is_unspecified() {
+                return Some("an upstream needs an address and a port");
+            }
+        }
+        None
+    }
+
+    fn is_empty(&self) -> bool {
+        self.upstreams.is_empty()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Signed {
     sequence: u64,
     hash: String,
     policy: CompiledPolicy,
+    /// Left out when there are none, so that such a snapshot is the one of
+    /// the releases before settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<Settings>,
     signature: Vec<u8>,
 }
 
@@ -47,12 +105,31 @@ struct Signed {
 pub struct Release {
     /// Grows with every publication, also when an older policy returns.
     pub sequence: u64,
+    /// Of the policy alone, or of the policy and the settings.
     pub hash: String,
     pub policy: CompiledPolicy,
+    pub settings: Option<Settings>,
 }
 
-fn message(sequence: u64, hash: &str) -> Vec<u8> {
-    format!("arkgate managed policy v1\n{sequence}\n{hash}\n").into_bytes()
+/// What is signed. The first line differs with settings, so that a snapshot
+/// of one form is never taken for the other.
+fn message(sequence: u64, hash: &str, settings: bool) -> Vec<u8> {
+    let version = if settings { 2 } else { 1 };
+    format!("arkgate managed policy v{version}\n{sequence}\n{hash}\n").into_bytes()
+}
+
+/// The hash of a snapshot: that of the policy, or with settings that of the
+/// policy hash and the settings together.
+pub fn content_hash(policy: &CompiledPolicy, settings: Option<&Settings>) -> Result<String> {
+    let policy = policy_hash(policy)?;
+    let Some(settings) = settings else {
+        return Ok(policy);
+    };
+    let mut bytes = policy.into_bytes();
+    bytes.push(b'\n');
+    bytes.extend(serde_json::to_vec(settings)?);
+    let digest = openssl::sha::sha256(&bytes);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// Reads a published snapshot. Others may be able to write to the store, so
@@ -103,20 +180,24 @@ impl Reader {
     pub fn verify(&self, bytes: &[u8]) -> Result<Release> {
         let signed: Signed = serde_json::from_slice(bytes)?;
         let mut verifier = Verifier::new_without_digest(&self.key)?;
-        let message = message(signed.sequence, &signed.hash);
+        let message = message(signed.sequence, &signed.hash, signed.settings.is_some());
         if !verifier
             .verify_oneshot(&signed.signature, &message)
             .unwrap_or(false)
         {
             return Err("snapshot signature is not valid".into());
         }
-        if policy_hash(&signed.policy)? != signed.hash {
+        if content_hash(&signed.policy, signed.settings.as_ref())? != signed.hash {
             return Err("snapshot content does not match its signed hash".into());
+        }
+        if let Some(reason) = signed.settings.as_ref().and_then(Settings::refuse) {
+            return Err(reason.into());
         }
         Ok(Release {
             sequence: signed.sequence,
             hash: signed.hash,
             policy: signed.policy,
+            settings: signed.settings,
         })
     }
 }
@@ -159,16 +240,34 @@ impl Publisher {
 
     /// Signs a policy and makes it the active one. Returns its hash.
     pub fn publish(&self, sequence: u64, policy: &CompiledPolicy) -> Result<String> {
+        self.publish_with(sequence, policy, None)
+    }
+
+    /// Signs a policy with settings of the proxies and makes both the active
+    /// ones. Returns the hash of the two. Settings without an entry are
+    /// written as none, which every release can read.
+    pub fn publish_with(
+        &self,
+        sequence: u64,
+        policy: &CompiledPolicy,
+        settings: Option<&Settings>,
+    ) -> Result<String> {
         if self.active()?.is_some_and(|a| a.sequence >= sequence) {
             return Err("the sequence number must grow".into());
         }
-        let hash = policy_hash(policy)?;
+        let settings = settings.filter(|settings| !settings.is_empty());
+        if let Some(reason) = settings.and_then(Settings::refuse) {
+            return Err(reason.into());
+        }
+        let hash = content_hash(policy, settings)?;
         let mut signer = Signer::new_without_digest(&self.key)?;
+        let message = message(sequence, &hash, settings.is_some());
         let signed = Signed {
             sequence,
-            signature: signer.sign_oneshot_to_vec(&message(sequence, &hash))?,
+            signature: signer.sign_oneshot_to_vec(&message)?,
             hash: hash.clone(),
             policy: policy.clone(),
+            settings: settings.cloned(),
         };
         let bytes = serde_json::to_vec(&signed)?;
         if bytes.len() as u64 > MAX_BYTES {
@@ -291,6 +390,100 @@ mod tests {
         }
         fs::copy(path(&other), path(&s)).unwrap();
         assert!(s.reader().read().is_err());
+    }
+
+    fn settings(address: &str) -> Settings {
+        let upstream = |name: &str, honeypot| Upstream {
+            name: name.into(),
+            address: address.parse().unwrap(),
+            honeypot,
+        };
+        Settings {
+            upstreams: vec![upstream("app", false), upstream("app", true)],
+        }
+    }
+
+    #[test]
+    fn settings_are_signed_with_the_policy() {
+        let s = store();
+        let plain = s.publisher.publish(1, &policy("/a")).unwrap();
+        let before = fs::read(s.dir.path().join("store").join(ACTIVE)).unwrap();
+        assert!(!String::from_utf8_lossy(&before).contains("settings"));
+
+        let with = settings("10.0.0.5:8080");
+        let hash = s
+            .publisher
+            .publish_with(2, &policy("/a"), Some(&with))
+            .unwrap();
+        assert_ne!(hash, plain, "the hash covers the settings");
+        let release = s.reader().read().unwrap();
+        assert_eq!(release.settings.as_ref(), Some(&with));
+        assert_eq!(policy_hash(&release.policy).unwrap(), plain);
+
+        // Another address, no settings at all, or the settings of another
+        // snapshot under this signature: each one is refused.
+        let original = fs::read(s.dir.path().join("store").join(ACTIVE)).unwrap();
+        for change in [
+            &(|v: &mut serde_json::Value| {
+                v["settings"]["upstreams"][0]["address"] = "10.0.0.6:8080".into()
+            }) as &dyn Fn(&mut serde_json::Value),
+            &|v: &mut serde_json::Value| v["settings"]["upstreams"][0]["honeypot"] = true.into(),
+            &|v: &mut serde_json::Value| {
+                v.as_object_mut().unwrap().remove("settings");
+            },
+            &|v: &mut serde_json::Value| v["settings"] = serde_json::json!({"upstreams": []}),
+            &|v: &mut serde_json::Value| v["settings"]["limits"] = 1.into(),
+        ] {
+            s.tamper(|v| change(v));
+            assert!(s.reader().read().is_err());
+            fs::write(s.dir.path().join("store").join(ACTIVE), &original).unwrap();
+        }
+
+        // Settings cannot be added to a snapshot that was signed without.
+        fs::write(s.dir.path().join("store").join(ACTIVE), &before).unwrap();
+        let added = serde_json::to_value(&with).unwrap();
+        s.tamper(|v| v["settings"] = added.clone());
+        assert!(s.reader().read().is_err());
+        fs::write(s.dir.path().join("store").join(ACTIVE), &original).unwrap();
+
+        // Empty settings are written as none, which older proxies read.
+        let same = s
+            .publisher
+            .publish_with(3, &policy("/a"), Some(&Settings::default()));
+        assert_eq!(same.unwrap(), plain);
+        assert!(s.reader().read().unwrap().settings.is_none());
+    }
+
+    #[test]
+    fn settings_that_no_proxy_could_use_are_not_published() {
+        let s = store();
+        let mut twice = settings("10.0.0.5:8080");
+        twice.upstreams[1].honeypot = false;
+        let mut unnamed = settings("10.0.0.5:8080");
+        unnamed.upstreams[0].name = " ".into();
+        let many = Settings {
+            upstreams: (0..=MAX_UPSTREAMS)
+                .map(|n| Upstream {
+                    name: format!("app-{n}"),
+                    address: "10.0.0.5:8080".parse().unwrap(),
+                    honeypot: false,
+                })
+                .collect(),
+        };
+        for bad in [
+            twice,
+            unnamed,
+            many,
+            settings("0.0.0.0:80"),
+            settings("10.0.0.5:0"),
+        ] {
+            assert!(
+                s.publisher
+                    .publish_with(1, &policy("/a"), Some(&bad))
+                    .is_err()
+            );
+        }
+        assert!(s.publisher.active().unwrap().is_none());
     }
 
     #[test]

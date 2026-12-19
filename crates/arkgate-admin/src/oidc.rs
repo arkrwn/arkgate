@@ -45,6 +45,48 @@ pub struct Settings {
     pub viewer: Option<String>,
     pub editor: Option<String>,
     pub approver: Option<String>,
+    /// More values of the claim and the group that each one gives.
+    #[serde(default, deserialize_with = "read_groups")]
+    pub groups: Vec<GroupMap>,
+}
+
+/// One value of the claim that puts a person into a group.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMap {
+    pub claim: String,
+    pub group: String,
+}
+
+/// What a sign-in gave: the audit name, the roles, the groups by name and
+/// the detail for the audit log.
+pub type Identity = (String, Vec<Role>, Vec<String>, String);
+
+const MAX_GROUP_MAPS: usize = 64;
+
+fn read_groups<'de, D>(input: D) -> std::result::Result<Vec<GroupMap>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let maps = Vec::<GroupMap>::deserialize(input)?;
+    let refuse = |text| Err(serde::de::Error::custom(text));
+    if maps.len() > MAX_GROUP_MAPS {
+        return refuse("at most 64 OIDC group mappings");
+    }
+    for map in &maps {
+        if map.claim.is_empty() || map.claim.len() > 255 {
+            return refuse("an OIDC group mapping needs a claim value of at most 255 bytes");
+        }
+        // The power over accounts never comes from a sign-in provider.
+        if map.group == "admin" {
+            return refuse("an OIDC group mapping cannot give the group admin");
+        }
+        let built_in = Role::parse(&map.group).is_some();
+        if !built_in && crate::groups::refuse_name(&map.group).is_some() {
+            return refuse("an OIDC group mapping names a group that cannot exist");
+        }
+    }
+    Ok(maps)
 }
 
 fn default_scope() -> String {
@@ -139,6 +181,11 @@ fn encode(text: &str) -> String {
 }
 
 impl Provider {
+    /// The values of the claim that give a group.
+    pub(crate) fn maps(&self) -> &[GroupMap] {
+        &self.cfg.groups
+    }
+
     pub fn open(cfg: Settings) -> Result<Self> {
         for url in [&cfg.issuer, &cfg.authorize, &cfg.token, &cfg.jwks] {
             endpoint(url)?;
@@ -241,10 +288,7 @@ impl Provider {
         Ok(flow)
     }
 
-    pub fn finish(
-        &self,
-        flow: Flow,
-    ) -> std::result::Result<(String, Vec<Role>, String), &'static str> {
+    pub fn finish(&self, flow: Flow) -> std::result::Result<Identity, &'static str> {
         let args = flow.args;
         let code = args
             .get("code")
@@ -311,11 +355,7 @@ impl Provider {
         Ok(serde_json::from_slice(&decode(payload)?)?)
     }
 
-    fn verify(
-        &self,
-        jwt: &str,
-        nonce: &str,
-    ) -> std::result::Result<(String, Vec<Role>, String), &'static str> {
+    fn verify(&self, jwt: &str, nonce: &str) -> std::result::Result<Identity, &'static str> {
         let claims = self
             .signed_claims(jwt)
             .map_err(|_| "ID token verification failed, check signing keys, RS256 and signature")?;
@@ -347,22 +387,31 @@ impl Provider {
             return Err("nonce mismatch");
         }
         let claim = &claims[&c.claim];
-        let roles: Vec<_> = [
+        let found = |name: &str| {
+            let listed = claim.as_array();
+            !name.is_empty()
+                && (claim == name || listed.is_some_and(|vs| vs.iter().any(|v| v == name)))
+        };
+        let mut roles: Vec<_> = [
             (Role::Viewer, c.viewer.as_deref().unwrap_or("viewer")),
             (Role::Editor, c.editor.as_deref().unwrap_or("editor")),
             (Role::Approver, c.approver.as_deref().unwrap_or("approver")),
         ]
         .into_iter()
-        .filter_map(|(role, name)| {
-            let found = claim == name
-                || claim
-                    .as_array()
-                    .is_some_and(|vs| vs.iter().any(|v| v == name));
-            (found && !name.is_empty()).then_some(role)
-        })
+        .filter_map(|(role, name)| found(name).then_some(role))
         .collect();
-        if roles.is_empty() {
-            return Err("role claim missing or no configured role matched");
+        let mut groups = Vec::new();
+        for map in c.groups.iter().filter(|map| found(&map.claim)) {
+            // A mapping to a built-in group is the role of that name.
+            match Role::parse(&map.group) {
+                Some(role) if !roles.contains(&role) => roles.push(role),
+                Some(_) => {}
+                None if !groups.contains(&map.group) => groups.push(map.group.clone()),
+                None => {}
+            }
+        }
+        if roles.is_empty() && groups.is_empty() {
+            return Err("role claim missing or no configured role or group matched");
         }
         let pair = serde_json::to_vec(&(&c.issuer, sub)).map_err(|_| "invalid identity")?;
         let label = claims["email"]
@@ -380,7 +429,12 @@ impl Provider {
             clean(sub),
             clean(label)
         );
-        Ok((format!("oidc:{}", hex(&sha256(&pair))), roles, detail))
+        Ok((
+            format!("oidc:{}", hex(&sha256(&pair))),
+            roles,
+            groups,
+            detail,
+        ))
     }
 
     // HTTP/1.1 with bounded replies. No redirects or ambient credentials.
@@ -416,13 +470,13 @@ impl Provider {
 }
 
 /// Checks one ID token against a key set without a provider to ask.
-#[cfg(fuzzing)]
+#[cfg(any(fuzzing, test))]
 pub fn check_token(
     cfg: Settings,
     keys: Vec<Value>,
     jwt: &str,
     nonce: &str,
-) -> std::result::Result<(String, Vec<Role>, String), &'static str> {
+) -> std::result::Result<Identity, &'static str> {
     let provider = Provider {
         cfg,
         tls: SslConnector::builder(SslMethod::tls()).unwrap().build(),
@@ -452,6 +506,55 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openssl::{hash::MessageDigest, pkey::PKey, rsa::Rsa, sign::Signer};
+    use serde_json::json;
+
+    #[test]
+    fn values_of_the_claim_give_groups_and_built_in_roles() {
+        let url = |bytes: &[u8]| {
+            encode_block(bytes)
+                .trim_end_matches('=')
+                .replace('+', "-")
+                .replace('/', "_")
+        };
+        let rsa = Rsa::generate(2048).unwrap();
+        let key =
+            json!({"kty":"RSA","kid":"k","n":url(&rsa.n().to_vec()),"e":url(&rsa.e().to_vec())});
+        let private = PKey::from_rsa(rsa).unwrap();
+        let settings: Settings = serde_json::from_value(json!({
+            "issuer":"i","authorize":"","token":"","jwks":"","client-id":"c","secret":"","ca":"","redirect":"","claim":"g",
+            "groups":[{"claim":"sec-oncall","group":"oncall"},{"claim":"sec-leads","group":"approver"},{"claim":"sec-oncall-2","group":"oncall"}],
+        }))
+        .unwrap();
+        let check = |held: Value| {
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let claims = json!({"iss":"i","aud":"c","sub":"s","nonce":"n","g":held,"iat":time,"exp":time + 600});
+            let text = format!(
+                "{}.{}",
+                url(br#"{"alg":"RS256","kid":"k"}"#),
+                url(claims.to_string().as_bytes())
+            );
+            let mut signer = Signer::new(MessageDigest::sha256(), &private).unwrap();
+            let signature = url(&signer.sign_oneshot_to_vec(text.as_bytes()).unwrap());
+            let token = format!("{text}.{signature}");
+            check_token(settings.clone(), vec![key.clone()], &token, "n")
+                .map(|(_, roles, groups, _)| (roles, groups))
+        };
+        let oncall = vec!["oncall".to_string()];
+        assert_eq!(
+            check(json!(["editor", "sec-oncall", "sec-oncall-2"])),
+            Ok((vec![Role::Editor], oncall.clone()))
+        );
+        assert_eq!(check(json!("sec-oncall")), Ok((vec![], oncall)));
+        assert_eq!(
+            check(json!(["sec-leads", "approver"])),
+            Ok((vec![Role::Approver], vec![]))
+        );
+        assert!(check(json!(["oncall", "admin", "sec-admins"])).is_err());
+    }
     #[test]
     fn rotation_and_outages_share_the_refresh_limit() {
         let time = Instant::now();

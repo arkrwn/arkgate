@@ -74,6 +74,45 @@ pub struct Route {
     pub rate_limits: Vec<RateLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crs: Option<CrsRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<RewriteRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<TransformRoute>,
+}
+
+/// Reshapes a JSON response after inspection and before the client sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransformRoute {
+    pub max_bytes: u64,
+    pub operations: Vec<TransformOp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub enum TransformOp {
+    Remove { pointer: String },
+    Rename { pointer: String, to: String },
+    Keep { pointers: Vec<String> },
+}
+
+/// Changes the request after inspection and before the upstream sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RewriteRoute {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_headers: Vec<HeaderEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepend_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "action")]
+pub enum HeaderEdit {
+    Set { name: String, value: String },
+    Remove { name: String },
 }
 
 /// How a route applies the imported CRS program to requests.
@@ -398,6 +437,8 @@ mod tests {
                 }],
                 cors: None,
                 crs: None,
+                rewrite: None,
+                transform: None,
             }],
             rules: Vec::new(),
             exceptions: Vec::new(),

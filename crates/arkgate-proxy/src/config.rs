@@ -10,6 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// An upstream that came with a snapshot.
+pub type Added = arkgate_state::Upstream;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -42,6 +45,10 @@ pub struct Config {
     pub threads: Option<u32>,
     pub listeners: Vec<Listener>,
     pub upstreams: Vec<Upstream>,
+    /// The networks that an upstream of a snapshot may be in. Without one,
+    /// a snapshot with upstreams is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_networks: Vec<ipnet::IpNet>,
 }
 
 fn yes() -> bool {
@@ -91,12 +98,42 @@ pub struct Listener {
     pub cert: Option<String>,
     pub key: Option<String>,
     pub ca: Option<String>,
+    /// Offer HTTP/2 and HTTP/1.1 through ALPN. Experimental and off by default.
+    #[serde(default)]
+    pub http2: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_max_streams: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_max_resets: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_max_header_bytes: Option<u32>,
+    /// Seconds while no HTTP/2 stream is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_idle_timeout: Option<u32>,
     /// Seconds until a whole request head must be complete. 1 to 60.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_timeout: Option<u32>,
     /// Most connections served at the same time. Zero is no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_connections: Option<u32>,
+}
+
+impl Listener {
+    pub fn http2_max_streams(&self) -> u32 {
+        self.http2_max_streams.unwrap_or(100)
+    }
+
+    pub fn http2_max_resets(&self) -> u32 {
+        self.http2_max_resets.unwrap_or(20)
+    }
+
+    pub fn http2_max_header_bytes(&self) -> u32 {
+        self.http2_max_header_bytes.unwrap_or(65536)
+    }
+
+    pub fn http2_idle_timeout(&self) -> u32 {
+        self.http2_idle_timeout.unwrap_or(60)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -115,6 +152,7 @@ fn kdl_config(text: &str) -> Result<Config> {
     let mut jwt = Vec::new();
     let mut listeners = Vec::new();
     let mut upstreams = Vec::new();
+    let mut networks = Vec::new();
     for node in kdl::KdlDocument::parse_v2(text)?.nodes() {
         if node.ty().is_some() || node.children().is_some() {
             return Err("unexpected node type or children".into());
@@ -131,7 +169,8 @@ fn kdl_config(text: &str) -> Result<Config> {
                 kdl::KdlValue::Integer(i)
                     if matches!(name, "replicas" | "threads")
                         || (name == "listener"
-                            && matches!(key, "head-timeout" | "max-connections"))
+                            && (key.starts_with("http2-")
+                                || matches!(key, "head-timeout" | "max-connections")))
                         || (matches!(name, "jwt" | "geo") && key == "max_age") =>
                 {
                     Value::from(u32::try_from(*i)?)
@@ -153,6 +192,9 @@ fn kdl_config(text: &str) -> Result<Config> {
             "jwt" => jwt.push(Value::Object(fields)),
             "listener" => listeners.push(Value::Object(fields)),
             "upstream" => upstreams.push(Value::Object(fields)),
+            "upstream_network" if fields.len() == 1 => {
+                networks.push(fields.remove("").ok_or("expected a network")?);
+            }
             "replicas" | "threads"
                 if node.entries().len() == 1 && node.entries()[0].name().is_none() =>
             {
@@ -178,6 +220,7 @@ fn kdl_config(text: &str) -> Result<Config> {
     object.insert("jwt".into(), Value::Array(jwt));
     object.insert("listeners".into(), Value::Array(listeners));
     object.insert("upstreams".into(), Value::Array(upstreams));
+    object.insert("upstream_networks".into(), Value::Array(networks));
     Ok(serde_json::from_value(Value::Object(object))?)
 }
 
@@ -306,11 +349,36 @@ impl Config {
                 return Err("invalid or repeated upstream".into());
             }
         }
+        if cfg.upstream_networks.len() > 64 {
+            return Err("at most 64 upstream networks".into());
+        }
         for l in &cfg.listeners {
             if !addresses.insert(l.bind) || l.bind.port() == 0 {
                 return Err("invalid listener address".into());
             }
             let tls = l.cert.is_some();
+            let h2_limits = [
+                l.http2_max_streams,
+                l.http2_max_resets,
+                l.http2_max_header_bytes,
+                l.http2_idle_timeout,
+            ]
+            .into_iter()
+            .any(|value| value.is_some());
+            if l.http2 && !tls {
+                return Err("HTTP/2 requires a TLS listener".into());
+            }
+            if !l.http2 && h2_limits {
+                return Err("HTTP/2 limits require http2=#true".into());
+            }
+            if l.http2
+                && (!(1..=1000).contains(&l.http2_max_streams())
+                    || !(1..=1000).contains(&l.http2_max_resets())
+                    || !(1024..=1048576).contains(&l.http2_max_header_bytes())
+                    || !(1..=3600).contains(&l.http2_idle_timeout()))
+            {
+                return Err("invalid HTTP/2 limit".into());
+            }
             if tls != l.key.is_some()
                 || (!tls && l.ca.is_some())
                 || (!private(l.bind.ip()) && l.ca.is_none())
@@ -340,7 +408,74 @@ impl Config {
             .map(|u| u.address)
     }
 
-    pub fn check_policy(&self, p: &CompiledPolicy) -> Result<()> {
+    /// The address of an upstream, with those of the snapshot before those
+    /// of the file.
+    pub fn peer_with(&self, added: &[Added], name: &str, honeypot: bool) -> Option<SocketAddr> {
+        let found = added
+            .iter()
+            .find(|u| u.name == name && u.honeypot == honeypot);
+        found
+            .map(|u| u.address)
+            .or_else(|| self.peer(name, honeypot))
+    }
+
+    /// Whether this host lets the upstreams of a snapshot be used. The host
+    /// decides where traffic may go, see ADR 0037.
+    pub fn check_upstreams(&self, added: &[Added]) -> Result<()> {
+        if added.is_empty() {
+            return Ok(());
+        }
+        if self.upstream_networks.is_empty() {
+            return Err("the snapshot carries upstreams and this proxy allows no network".into());
+        }
+        // The addresses that the proxy itself listens on. A listener on
+        // every address is also reached over loopback.
+        let own = self.listeners.iter().map(|l| l.bind).chain([self.metrics]);
+        let own: Vec<SocketAddr> = own.collect();
+        let mine = |address: &SocketAddr| {
+            own.iter().any(|bind| {
+                let everywhere = bind.ip().is_unspecified() && address.ip().is_loopback();
+                bind.port() == address.port() && (bind.ip() == address.ip() || everywhere)
+            })
+        };
+        for upstream in added {
+            let address = &upstream.address;
+            if !self
+                .upstream_networks
+                .iter()
+                .any(|n| n.contains(&address.ip()))
+            {
+                return Err(format!(
+                    "the upstream {} is outside the allowed networks",
+                    upstream.name
+                )
+                .into());
+            }
+            if mine(address) || address.port() == 0 || address.ip().is_unspecified() {
+                return Err(format!("the upstream {} points at this proxy", upstream.name).into());
+            }
+        }
+        // As in the file, no two upstreams share an address, so that a
+        // honeypot is never the application.
+        let kept = self.upstreams.iter().filter(|u| {
+            self.peer_with(added, &u.name, u.honeypot) == Some(u.address)
+                && !added
+                    .iter()
+                    .any(|a| a.name == u.name && a.honeypot == u.honeypot)
+        });
+        let mut addresses = HashSet::new();
+        if !kept
+            .map(|u| u.address)
+            .chain(added.iter().map(|u| u.address))
+            .all(|a| addresses.insert(a))
+        {
+            return Err("two upstreams share an address".into());
+        }
+        Ok(())
+    }
+
+    pub fn check_policy(&self, p: &CompiledPolicy, added: &[Added]) -> Result<()> {
+        self.check_upstreams(added)?;
         if self
             .jwt
             .iter()
@@ -351,13 +486,13 @@ impl Config {
         if self.listeners.iter().any(|l| l.mode != ListenerMode::Waf)
             && p.routes
                 .iter()
-                .any(|r| self.peer(&r.upstream, false).is_none())
+                .any(|r| self.peer_with(added, &r.upstream, false).is_none())
         {
             return Err("unknown route upstream".into());
         }
         for rule in p.rules.iter().chain(p.routes.iter().flat_map(|r| &r.rules)) {
             if let Action::Divert { upstream, .. } = &rule.action
-                && self.peer(upstream, true).is_none()
+                && self.peer_with(added, upstream, true).is_none()
             {
                 return Err("divert requires a distinct honeypot".into());
             }
@@ -395,6 +530,72 @@ metrics "127.0.0.1:9000"
 listener bind="127.0.0.1:8080" mode="waf" fixed="app"
 upstream name="app" address="192.0.2.1:80" honeypot=#false
 "#;
+    #[test]
+    fn the_host_decides_where_upstreams_of_a_snapshot_may_point() {
+        let added = |name: &str, address: &str, honeypot| Added {
+            name: name.into(),
+            address: address.parse().unwrap(),
+            honeypot,
+        };
+        let app = [added("app", "10.1.2.3:8080", false)];
+        // Without a network nothing of a snapshot is used.
+        let closed = Config::parse(Format::Kdl, KDL).unwrap();
+        assert!(closed.check_upstreams(&[]).is_ok());
+        assert!(closed.check_upstreams(&app).is_err());
+
+        let networks = "upstream_network \"10.0.0.0/8\"\nupstream_network \"127.0.0.0/8\"\nupstream name=\"trap\" address=\"192.0.2.9:80\" honeypot=#true\n";
+        let open = Config::parse(Format::Kdl, &format!("{KDL}{networks}")).unwrap();
+        assert_eq!(
+            open,
+            Config::parse(Format::Json, &serde_json::to_string(&open).unwrap()).unwrap()
+        );
+        assert!(open.check_upstreams(&app).is_ok());
+        assert_eq!(
+            open.peer_with(&app, "app", false),
+            Some("10.1.2.3:8080".parse().unwrap())
+        );
+        assert_eq!(
+            open.peer_with(&[], "app", false),
+            Some("192.0.2.1:80".parse().unwrap())
+        );
+        assert_eq!(
+            open.peer_with(&app, "trap", true),
+            Some("192.0.2.9:80".parse().unwrap())
+        );
+        assert!(
+            open.check_upstreams(&[added("new", "10.9.9.9:443", false)])
+                .is_ok()
+        );
+        for refused in [
+            // Outside of the networks, such as a metadata service.
+            added("app", "169.254.169.254:80", false),
+            added("app", "192.0.2.50:80", false),
+            // The listener and the metrics address of this proxy.
+            added("app", "127.0.0.1:8080", false),
+            added("app", "127.0.0.1:9000", false),
+            // The address that another upstream already has.
+            added("other", "10.1.2.3:8080", false),
+        ] {
+            let mut list = app.to_vec();
+            if refused.name == "app" {
+                list.clear();
+            }
+            list.push(refused.clone());
+            assert!(open.check_upstreams(&list).is_err(), "{refused:?}");
+        }
+        // A honeypot of the snapshot cannot be the application of the file.
+        let same = [added("trap", "192.0.2.1:80", true)];
+        let wide = Config::parse(
+            Format::Kdl,
+            &format!("{KDL}{networks}upstream_network \"192.0.2.0/24\"\n"),
+        );
+        assert!(wide.unwrap().check_upstreams(&same).is_err());
+        let many = (0..65).map(|n| format!("upstream_network \"10.{n}.0.0/16\"\n"));
+        let many: String = many.collect();
+        assert!(Config::parse(Format::Kdl, &format!("{KDL}{many}")).is_err());
+        assert!(Config::parse(Format::Kdl, &format!("{KDL}upstream_network \"ten\"\n")).is_err());
+    }
+
     #[test]
     fn formats_agree() {
         let cfg = Config::parse(
@@ -440,6 +641,89 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
             .collect::<String>();
         assert!(parse(&eight).is_ok());
         assert!(parse(&(eight + "log_header ninth")).is_err());
+    }
+
+    #[test]
+    fn http2_settings_are_opt_in_and_round_trip() {
+        let default = Config::parse(Format::Kdl, KDL).unwrap();
+        let listener = &default.listeners[0];
+        assert!(!listener.http2);
+        assert_eq!(listener.http2_max_streams(), 100);
+        assert_eq!(listener.http2_max_resets(), 20);
+        assert_eq!(listener.http2_max_header_bytes(), 65536);
+        assert_eq!(listener.http2_idle_timeout(), 60);
+
+        let text = KDL.replace(
+            "fixed=\"app\"",
+            "fixed=\"app\" cert=\"cert.pem\" key=\"key.pem\" http2=#true http2-max-streams=7 http2-max-resets=8 http2-max-header-bytes=2048 http2-idle-timeout=9",
+        );
+        let cfg = Config::parse(Format::Kdl, &text).unwrap();
+        let listener = &cfg.listeners[0];
+        assert!(listener.http2);
+        assert_eq!(listener.http2_max_streams(), 7);
+        assert_eq!(listener.http2_max_resets(), 8);
+        assert_eq!(listener.http2_max_header_bytes(), 2048);
+        assert_eq!(listener.http2_idle_timeout(), 9);
+        assert_eq!(
+            cfg,
+            Config::parse(Format::Json, &serde_json::to_string(&cfg).unwrap()).unwrap()
+        );
+        assert_eq!(
+            cfg,
+            Config::parse(Format::Toml, &toml::to_string(&cfg).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn http2_settings_require_tls_and_bounded_values() {
+        let parse = |extra: &str| {
+            Config::parse(
+                Format::Kdl,
+                &KDL.replace("fixed=\"app\"", &format!("fixed=\"app\" {extra}")),
+            )
+        };
+        assert!(parse("http2=#true").is_err());
+        for setting in [
+            "http2-max-streams=1",
+            "http2-max-resets=1",
+            "http2-max-header-bytes=1024",
+            "http2-idle-timeout=1",
+        ] {
+            assert!(
+                parse(&format!("cert=\"cert.pem\" key=\"key.pem\" {setting}")).is_err(),
+                "{setting}"
+            );
+        }
+        for setting in [
+            "http2-max-streams=0",
+            "http2-max-streams=1001",
+            "http2-max-resets=0",
+            "http2-max-resets=1001",
+            "http2-max-header-bytes=1023",
+            "http2-max-header-bytes=1048577",
+            "http2-idle-timeout=0",
+            "http2-idle-timeout=3601",
+        ] {
+            assert!(
+                parse(&format!(
+                    "cert=\"cert.pem\" key=\"key.pem\" http2=#true {setting}"
+                ))
+                .is_err(),
+                "{setting}"
+            );
+        }
+        for setting in [
+            "http2-max-streams=1 http2-max-resets=1 http2-max-header-bytes=1024 http2-idle-timeout=1",
+            "http2-max-streams=1000 http2-max-resets=1000 http2-max-header-bytes=1048576 http2-idle-timeout=3600",
+        ] {
+            assert!(
+                parse(&format!(
+                    "cert=\"cert.pem\" key=\"key.pem\" http2=#true {setting}"
+                ))
+                .is_ok(),
+                "{setting}"
+            );
+        }
     }
 
     #[test]

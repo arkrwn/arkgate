@@ -36,9 +36,16 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0033](0033-admin-mcp.md) | MCP on the admin HTTPS listener | Accepted |
 | [0035](0035-accounts-in-the-web-ui.md) | Accounts are managed in the web UI by a role of its own | Accepted |
 | [0036](0036-webhooks.md) | Webhooks are signed and sent at least once from a queue on disk | Accepted |
+| [0037](0037-proxy-settings-in-the-snapshot.md) | Upstreams of the proxies come with the signed snapshot | Accepted |
 | [0038](0038-alerts-on-request-counts.md) | Alerts count requests in the history and tell the webhooks | Accepted |
 | [0017](0017-crs-gate-closed.md) | The CRS regression gate is closed for the documented subset | Accepted |
+| [0034](0034-experimental-http2-to-clients.md) | Experimental HTTP/2 to clients | Accepted |
 | [0039](0039-optional-clickhouse-analytics.md) | Optional ClickHouse storage for analytics | Accepted |
+| [0040](0040-route-rewrite.md) | Request header and path rewrite on a gateway route | Accepted |
+| [0041](0041-body-transformation.md) | Declarative JSON transformation of a response | Accepted |
+| [0042](0042-groups-and-permissions.md) | Groups of the operator's own making, from a fixed list of permissions | Accepted |
+| [0043](0043-refused-transformation-on-a-running-request.md) | A refused transformation cuts a response whose header is already out | Accepted |
+| [0044](0044-settings-changed-at-run-time.md) | Settings of the admin role that change at run time | Accepted |
 
 ## Template
 
