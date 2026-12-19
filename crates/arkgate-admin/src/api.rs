@@ -130,6 +130,15 @@ struct AccountChange {
     new_password: Option<String>,
 }
 
+/// A change of the days of history. Without `days` the file decides again.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retention {
+    password: String,
+    #[serde(default)]
+    days: Option<u16>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GroupChange {
@@ -206,7 +215,6 @@ fn process(config: &Config) -> Value {
         ("store", path(&config.store)),
         ("files", path(&config.files)),
         ("bind", config.bind.to_string()),
-        ("history-days", config.history_days.to_string()),
         ("webhook-private", config.webhook_private.to_string()),
     ];
     let mut add = |name: &'static str, value: Option<String>| all.extend(value.map(|v| (name, v)));
@@ -274,6 +282,9 @@ pub struct Api {
     /// What the process file says, without the content of any secret.
     process: Value,
     pub(crate) groups: crate::groups::Groups,
+    runtime: crate::runtime::Runtime,
+    /// What the process file says, for a setting that can change here.
+    file_history_days: u16,
     sign_ins: AtomicUsize,
     oidc_sign_ins: AtomicUsize,
 }
@@ -327,7 +338,10 @@ fn token(cookies: &str) -> Option<&str> {
 impl Api {
     pub fn open(config: &Config, fleet: Fleet) -> Result<Self> {
         std::fs::create_dir_all(&config.state)?;
-        let history = Arc::new(History::open(&config.state, config.history_days.into())?);
+        let runtime = crate::runtime::Runtime::open(&config.state);
+        let days = runtime.read()?.history_days;
+        let days = days.unwrap_or(config.history_days);
+        let history = Arc::new(History::open(&config.state, days.into())?);
         let journal = Journal::open(&config.state)?;
         let clickhouse = config
             .clickhouse
@@ -350,6 +364,8 @@ impl Api {
             clickhouse,
             process: process(config),
             groups: crate::groups::Groups::open(&config.state),
+            runtime,
+            file_history_days: config.history_days,
             hooks: Arc::new(crate::hooks::Hooks::open(
                 &config.state,
                 config.webhook_private,
@@ -434,6 +450,14 @@ impl Api {
                 // The mappings of the sign-in provider are checked against the
                 // groups of now, since a group can be made or removed later.
                 let mut settings = self.process.as_array().cloned().unwrap_or_default();
+                let days = self.runtime.read().map_err(failed)?.history_days;
+                let file = self.file_history_days;
+                let value = match days {
+                    Some(days) => format!("{days} (set here, the file says {file})"),
+                    None => file.to_string(),
+                };
+                let row = json!({"name": "history-days", "value": value, "days": days.unwrap_or(file), "changed": days.is_some()});
+                settings.insert(0, row);
                 let maps = self.oidc.as_ref().map_or(&[][..], |oidc| oidc.maps());
                 let known = self.groups.list().map_err(failed)?;
                 for map in maps {
@@ -449,6 +473,7 @@ impl Api {
                 }
                 Ok(Reply::new(200, json!({ "settings": settings })))
             }
+            ("POST", ["settings", "history-days"]) => self.change_retention(request, &caller),
             ("GET", ["accounts"]) => {
                 caller.needs(Permission::Accounts, "Only an admin can see the accounts.")?;
                 let accounts = self.accounts.list().map_err(failed)?;
@@ -915,6 +940,51 @@ impl Api {
 
     /// An admin makes, changes or removes a group of their own making, with
     /// their password, as for an account.
+    /// Sets for how many days requests stay in the history, or gives the
+    /// setting back to the process file.
+    fn change_retention(&self, request: &Request, caller: &Caller) -> Answer {
+        caller.needs(
+            Permission::Settings,
+            "Only an admin can change the settings.",
+        )?;
+        if caller.credential.is_none() {
+            let message = "Only an account with a password of its own can change the settings.";
+            return Err(Reply::error(403, message));
+        }
+        let change: Retention = body(request)?;
+        if change.days.is_some_and(|days| !(1..=366).contains(&days)) {
+            return Err(Reply::error(422, "The history keeps 1 to 366 days."));
+        }
+        let write = |action: &str, detail: &str| {
+            let (who, peer) = (caller.name.as_str(), Some(caller.peer));
+            self.journal
+                .write(who, peer, action, "history-days", detail)
+        };
+        if !self.proves(caller, &change.password)? {
+            write("settings-change-failed", "").map_err(failed)?;
+            return Err(Reply::error(403, "Your password is wrong."));
+        }
+        let mut changed = self.runtime.read().map_err(failed)?;
+        let file = self.file_history_days;
+        let (before, after) = (
+            changed.history_days.unwrap_or(file),
+            change.days.unwrap_or(file),
+        );
+        let detail = match change.days {
+            Some(_) => format!("{after} days (was {before})"),
+            None => format!("{after} days from the file (was {before})"),
+        };
+        // The entry is written before the change, as for an account.
+        write("settings-change", &detail).map_err(failed)?;
+        changed.history_days = change.days;
+        self.runtime.write(&changed).map_err(failed)?;
+        self.history.keep_days(after.into());
+        Ok(Reply::new(
+            200,
+            json!({"days": after, "changed": change.days.is_some()}),
+        ))
+    }
+
     fn change_group(
         &self,
         request: &Request,
@@ -1256,7 +1326,8 @@ mod tests {
         }
     }
 
-    const ENDPOINTS: [(&str, &str); 41] = [
+    const ENDPOINTS: [(&str, &str); 42] = [
+        ("POST", "settings/history-days"),
         ("GET", "groups"),
         ("POST", "groups"),
         ("POST", "groups/oncall/change"),
@@ -1318,6 +1389,75 @@ mod tests {
         assert!(value("state").unwrap().starts_with('/'));
         assert!(value("tls").unwrap().starts_with("Self-signed"));
         assert!(!reply.body.to_string().contains(PASSWORD));
+    }
+
+    #[test]
+    fn the_days_of_history_change_with_a_password_and_outlive_a_start() {
+        let admin = admin();
+        admin
+            .api
+            .accounts
+            .set("root", &[Role::Admin], PASSWORD)
+            .unwrap();
+        let (root, ada) = (admin.sign_in("root"), admin.sign_in("ada"));
+        let set =
+            |who: &Person, body: Value| admin.send(who, "POST", "settings/history-days", body);
+        let shown = || admin.send(&root, "GET", "settings", json!({})).body["settings"][0].clone();
+        assert_eq!(
+            set(&ada, json!({"password": PASSWORD, "days": 7})).status,
+            403
+        );
+        assert_eq!(
+            set(&root, json!({"password": "wrong-password-1", "days": 7})).status,
+            403
+        );
+        for days in [0, 367] {
+            assert_eq!(
+                set(&root, json!({"password": PASSWORD, "days": days})).status,
+                422
+            );
+        }
+        assert_eq!(
+            set(&root, json!({"password": PASSWORD, "days": 7, "bind": 1})).status,
+            400
+        );
+        assert_eq!(shown()["value"], "31");
+        // Requests of ten days ago are there until the days go down.
+        let now = now();
+        let old = json!({"timestamp": now - 10 * 86_400, "decision": "allow", "path": "/old"});
+        admin.api.history.add(&[old], now);
+        let count = || {
+            let reply = admin.send(&root, "POST", "analytics", json!({"last": 30 * 86_400}));
+            reply.body["total"].clone()
+        };
+        assert_eq!(count(), 1);
+        let reply = set(&root, json!({"password": PASSWORD, "days": 7}));
+        assert_eq!(reply.body, json!({"days": 7, "changed": true}));
+        assert_eq!(count(), 0);
+        let row = shown();
+        assert_eq!(row["value"], "7 (set here, the file says 31)");
+        assert_eq!(
+            (row["days"].as_u64(), row["changed"].as_bool()),
+            (Some(7), Some(true))
+        );
+
+        let later = Api::open(&config(admin.dir.path()), Fleet::new(&[])).unwrap();
+        assert_eq!(later.runtime.read().unwrap().history_days, Some(7));
+        drop(later);
+        let reply = set(&root, json!({"password": PASSWORD}));
+        assert_eq!(reply.body, json!({"days": 31, "changed": false}));
+        assert_eq!(shown()["value"], "31");
+        let audit = admin
+            .send(&root, "GET", "audit", json!({}))
+            .body
+            .to_string();
+        for text in [
+            "settings-change-failed",
+            "7 days (was 31)",
+            "31 days from the file (was 7)",
+        ] {
+            assert!(audit.contains(text), "{text}\n{audit}");
+        }
     }
 
     #[test]
