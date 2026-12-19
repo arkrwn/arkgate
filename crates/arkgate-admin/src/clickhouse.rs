@@ -412,8 +412,23 @@ impl Worker {
             .name("clickhouse-writer".into())
             .spawn(move || {
                 let mut delay = Duration::from_secs(1);
+                // One line when the inserts start to fail and one when they
+                // work again, so that a long outage does not fill the log.
+                let mut failing = false;
                 while stopped.try_recv().is_err() {
-                    match writer.flush() {
+                    let result = writer.flush();
+                    match (&result, failing) {
+                        (Err(error), false) => {
+                            failing = true;
+                            eprintln!("admin: ClickHouse does not take the requests: {error}");
+                        }
+                        (Ok(_), true) => {
+                            failing = false;
+                            eprintln!("admin: ClickHouse takes the requests again");
+                        }
+                        _ => {}
+                    }
+                    match result {
                         Ok(true) => delay = Duration::from_secs(1),
                         Ok(false) => {
                             if stopped.recv_timeout(Duration::from_secs(5)).is_ok() {

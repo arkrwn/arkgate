@@ -543,6 +543,42 @@ Sign-ins, proposals and decisions are lines in `state/audit.jsonl`. An
 action that cannot be logged does not happen. The file is never rotated by
 the process.
 
+## ClickHouse
+
+Optional and off by default. With it the admin role also writes the
+requests that it stores for Analytics and Events into a ClickHouse table of
+yours, for your own queries and dashboards. See
+[ADR 0039](adr/0039-optional-clickhouse-analytics.md). **Analytics and
+Events of the web UI still read the files of the admin role**, with or
+without it.
+
+```kdl
+clickhouse url="https://clickhouse.internal:8443/" user="arkgate" password-file="clickhouse.pass" ca="clickhouse-ca.pem"
+```
+
+- Create the table first, with the statement in ADR 0039. The admin role
+  never creates or changes a table
+- Give the user `INSERT` and `SELECT` on that table and nothing else
+- `password-file` holds the password and is read at start. The Settings
+  page shows its path only
+- Outside loopback the URL must be `https`, with `ca` for the authority
+  that signed the certificate of the server
+- The rows are the same sample that the files hold. Each has a `weight`:
+  the number of requests that it stands for. Sum the weight to count
+  requests
+- While the server is away, up to 10,000 requests or 64 MiB wait in memory.
+  After that the oldest are dropped, and the overview of the API counts
+  them in `clickhouse_dropped_total`. A restart of the admin role loses
+  what waits. The log says once when inserts fail and once when they work
+  again
+- A batch that is sent again carries the same deduplication token, so the
+  server does not store it twice
+- A field that the table has no column for is left out of the row. For the
+  outcome of a response transformation, add the column yourself:
+  `ALTER TABLE arkgate_requests ADD COLUMN transform LowCardinality(Nullable(String))`
+- `history-days` changed on the Settings page does not change the TTL of
+  the table. Alter the table yourself
+
 ## Not there yet
 
 - More than one admin process for the same state
