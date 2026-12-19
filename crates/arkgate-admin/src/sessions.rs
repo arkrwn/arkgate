@@ -214,8 +214,10 @@ const MAX_TRACKED: usize = 4096;
 const FREE_PER_ADDRESS: u32 = 20;
 /// Names that one address can hold in the table.
 const NAMES_PER_ADDRESS: usize = 32;
+/// Places that one name can hold in the table of known places.
+const KNOWN_PER_NAME: usize = 8;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Failures {
     count: u32,
     until: u64,
@@ -273,6 +275,135 @@ fn source(peer: IpAddr) -> IpAddr {
     }
 }
 
+/// What one attempt wrote for a name or an address.
+struct Change {
+    before: Option<Failures>,
+    after: Failures,
+}
+
+/// What an attempt wrote before its password was checked. A right password
+/// takes it back.
+pub struct Reserved {
+    name: Change,
+    address: Change,
+}
+
+/// Takes back what an attempt wrote. If something else changed the entry in
+/// the meantime, its pause stays and only the count goes down by one.
+fn take_back<K: Eq + std::hash::Hash>(
+    entries: &mut HashMap<K, Failures>,
+    key: &K,
+    change: &Change,
+) {
+    let Some(found) = entries.get_mut(key) else {
+        return;
+    };
+    if *found != change.after {
+        found.count = found.count.saturating_sub(1);
+    } else if let Some(before) = change.before {
+        *found = before;
+    } else {
+        entries.remove(key);
+    }
+}
+
+impl Tracked {
+    /// Seconds to wait before the next attempt, or zero.
+    ///
+    /// Somebody who signed in from an address before is held only by the
+    /// count of their own name at that address. Otherwise a neighbour at a
+    /// shared address, or guesses for the name from elsewhere, would keep
+    /// them out.
+    fn wait(&self, name: &str, peer: IpAddr, now: u64) -> u64 {
+        let left = |found: Option<&Failures>| found.map_or(0, |f| f.until.saturating_sub(now));
+        let pair = (name.to_owned(), peer);
+        let own = left(self.pairs.get(&pair));
+        if self.known.contains_key(&pair) {
+            return own;
+        }
+        own.max(left(self.addresses.get(&peer)))
+            .max(left(self.names.get(name)))
+    }
+
+    /// Counts one wrong password.
+    fn fail(&mut self, name: &str, peer: IpAddr, now: u64) -> Reserved {
+        let fresh = |f: &Failures| now < f.last + 2 * LONGEST_PAUSE;
+        self.pairs.retain(|_, f| fresh(f));
+        self.addresses.retain(|_, f| fresh(f));
+        self.names.retain(|_, f| fresh(f));
+        // Many addresses with a few guesses each are held by the name. An
+        // address that is new to the table has free attempts of its own,
+        // so the count per address alone would never end them.
+        let before = self.names.get(name).copied();
+        if before.is_none() {
+            room(&mut self.names);
+        }
+        let named = self.names.entry(name.to_owned()).or_default();
+        named.count = named.count.saturating_add(1);
+        named.last = now;
+        if named.count >= FREE_PER_NAME {
+            named.until = now + NAME_PACE;
+        }
+        let name_change = Change {
+            before,
+            after: *named,
+        };
+        let before = self.addresses.get(&peer).copied();
+        if before.is_none() {
+            room(&mut self.addresses);
+        }
+        let address = self.addresses.entry(peer).or_default();
+        address.add(FREE_PER_ADDRESS, now);
+        let reserved = Reserved {
+            name: name_change,
+            address: Change {
+                before,
+                after: *address,
+            },
+        };
+        let key = (name.to_owned(), peer);
+        if !self.pairs.contains_key(&key) {
+            // More names than this from one address are covered by the
+            // limit of the address.
+            let held = self.pairs.keys().filter(|(_, p)| *p == peer).count();
+            // A known place is held by this count alone, so it has one
+            // in any case.
+            if held >= NAMES_PER_ADDRESS && !self.known.contains_key(&key) {
+                return reserved;
+            }
+            room(&mut self.pairs);
+        }
+        self.pairs.entry(key).or_default().add(FREE_ATTEMPTS, now);
+        reserved
+    }
+
+    /// A right password clears the count of its name at its address and
+    /// makes the address a known place of the name.
+    ///
+    /// A name holds a few places and gives up its own oldest one for a new
+    /// one, also when the table is full. So only a name without a place
+    /// can take the place of another name, and only one.
+    fn succeed(&mut self, pair: (String, IpAddr), now: u64) {
+        self.pairs.remove(&pair);
+        if !self.known.contains_key(&pair) {
+            let full = self.known.len() >= MAX_TRACKED;
+            let own = || self.known.iter().filter(|((name, _), _)| *name == pair.0);
+            let held = own().count();
+            let oldest = if held >= KNOWN_PER_NAME || (full && held > 0) {
+                own().min_by_key(|(_, at)| **at)
+            } else if full {
+                self.known.iter().min_by_key(|(_, at)| **at)
+            } else {
+                None
+            };
+            if let Some(oldest) = oldest.map(|(key, _)| key.clone()) {
+                self.known.remove(&oldest);
+            }
+        }
+        self.known.insert(pair, now);
+    }
+}
+
 /// Slows down password guessing: per name and client address, and per
 /// address for all names together.
 ///
@@ -285,89 +416,54 @@ pub struct Attempts {
 }
 
 impl Attempts {
-    /// Seconds to wait before the next attempt, or zero.
+    /// Counts an attempt as a wrong password, or gives the seconds to wait.
     ///
-    /// Somebody who signed in from an address before is held only by the
-    /// count of their own name at that address. Otherwise a neighbour at a
-    /// shared address, or guesses for the name from elsewhere, would keep
-    /// them out.
-    pub fn wait(&self, name: &str, peer: IpAddr, now: u64) -> u64 {
-        let peer = source(peer);
-        let Ok(entries) = self.entries.lock() else {
-            return LONGEST_PAUSE;
-        };
-        let left = |found: Option<&Failures>| found.map_or(0, |f| f.until.saturating_sub(now));
-        let pair = (name.to_owned(), peer);
-        let own = left(entries.pairs.get(&pair));
-        if entries.known.contains_key(&pair) {
-            return own;
-        }
-        own.max(left(entries.addresses.get(&peer)))
-            .max(left(entries.names.get(name)))
-    }
-
-    pub fn failed(&self, name: &str, peer: IpAddr, now: u64) {
+    /// Both happen under one lock and before the slow check of the
+    /// password, so attempts at the same moment cannot all pass.
+    pub fn attempt(
+        &self,
+        name: &str,
+        peer: IpAddr,
+        now: u64,
+    ) -> std::result::Result<Reserved, u64> {
         let peer = source(peer);
         let Ok(mut entries) = self.entries.lock() else {
-            return;
+            return Err(LONGEST_PAUSE);
         };
-        let fresh = |f: &Failures| now < f.last + 2 * LONGEST_PAUSE;
-        entries.pairs.retain(|_, f| fresh(f));
-        entries.addresses.retain(|_, f| fresh(f));
-        entries.names.retain(|_, f| fresh(f));
-        // Many addresses with a few guesses each are held by the name. An
-        // address that is new to the table has free attempts of its own,
-        // so the count per address alone would never end them.
-        if !entries.names.contains_key(name) {
-            room(&mut entries.names);
+        match entries.wait(name, peer, now) {
+            0 => Ok(entries.fail(name, peer, now)),
+            wait => Err(wait),
         }
-        let named = entries.names.entry(name.to_owned()).or_default();
-        named.count = named.count.saturating_add(1);
-        named.last = now;
-        if named.count >= FREE_PER_NAME {
-            named.until = now + NAME_PACE;
-        }
-        if !entries.addresses.contains_key(&peer) {
-            room(&mut entries.addresses);
-        }
-        entries
-            .addresses
-            .entry(peer)
-            .or_default()
-            .add(FREE_PER_ADDRESS, now);
-        let key = (name.to_owned(), peer);
-        if !entries.pairs.contains_key(&key) {
-            // More names than this from one address are covered by the
-            // limit of the address.
-            let held = entries.pairs.keys().filter(|(_, p)| *p == peer).count();
-            // A known place is held by this count alone, so it has one
-            // in any case.
-            if held >= NAMES_PER_ADDRESS && !entries.known.contains_key(&key) {
-                return;
-            }
-            room(&mut entries.pairs);
-        }
-        entries
-            .pairs
-            .entry(key)
-            .or_default()
-            .add(FREE_ATTEMPTS, now);
     }
 
-    /// A right password clears the count of its name. The count of the
-    /// address stays, or one account would be a way to try many others.
-    pub fn succeeded(&self, name: &str, peer: IpAddr, now: u64) {
+    /// The password of the attempt was right. What the attempt counted for
+    /// the name and the address is taken back, and nothing else: the count
+    /// of the address stays, or one account would be a way to try many
+    /// others.
+    pub fn succeeded(&self, name: &str, peer: IpAddr, now: u64, reserved: &Reserved) {
+        let peer = source(peer);
         if let Ok(mut entries) = self.entries.lock() {
-            let pair = (name.to_owned(), source(peer));
-            entries.pairs.remove(&pair);
-            if !entries.known.contains_key(&pair) && entries.known.len() >= MAX_TRACKED {
-                let oldest = entries.known.iter().min_by_key(|(_, at)| **at);
-                if let Some(oldest) = oldest.map(|(key, _)| key.clone()) {
-                    entries.known.remove(&oldest);
-                }
-            }
-            entries.known.insert(pair, now);
+            take_back(&mut entries.names, &name.to_owned(), &reserved.name);
+            take_back(&mut entries.addresses, &peer, &reserved.address);
+            entries.succeed((name.to_owned(), peer), now);
         }
+    }
+
+    #[cfg(test)]
+    fn wait(&self, name: &str, peer: IpAddr, now: u64) -> u64 {
+        self.entries.lock().unwrap().wait(name, source(peer), now)
+    }
+
+    #[cfg(test)]
+    fn failed(&self, name: &str, peer: IpAddr, now: u64) {
+        self.entries.lock().unwrap().fail(name, source(peer), now);
+    }
+
+    /// A right password that no attempt came before.
+    #[cfg(test)]
+    fn signed_in(&self, name: &str, peer: IpAddr, now: u64) {
+        let pair = (name.to_owned(), source(peer));
+        self.entries.lock().unwrap().succeed(pair, now);
     }
 }
 
@@ -460,7 +556,7 @@ mod tests {
             attempts.failed("ada", here, 300);
         }
         assert_eq!(attempts.wait("ada", here, 300), LONGEST_PAUSE);
-        attempts.succeeded("ada", here, 300);
+        attempts.signed_in("ada", here, 300);
         assert_eq!(attempts.wait("ada", here, 300), 0);
     }
 
@@ -515,7 +611,7 @@ mod tests {
         let held = attempts.entries.lock().unwrap().pairs.len();
         assert_eq!(held, NAMES_PER_ADDRESS);
         // A success of one name does not clear the address.
-        attempts.succeeded("name0", flood, 100);
+        attempts.signed_in("name0", flood, 100);
         assert_eq!(attempts.wait("name1", flood, 100), LONGEST_PAUSE);
         // An IPv6 address is its /64, and a mapped IPv4 address is itself.
         let (a, b): (IpAddr, IpAddr) = (
@@ -540,7 +636,7 @@ mod tests {
     fn many_addresses_cannot_guess_one_name_without_end() {
         let attempts = Attempts::default();
         let home: IpAddr = "192.0.2.1".parse().unwrap();
-        attempts.succeeded("ada", home, 50);
+        attempts.signed_in("ada", home, 50);
         let mut tried = 0;
         for n in 0..3 * MAX_TRACKED as u32 {
             let peer = IpAddr::V4((0x0a00_0000 + n).into());
@@ -564,7 +660,7 @@ mod tests {
     fn a_known_place_is_held_only_by_its_own_count() {
         let attempts = Attempts::default();
         let shared: IpAddr = "198.51.100.7".parse().unwrap();
-        attempts.succeeded("ada", shared, 50);
+        attempts.signed_in("ada", shared, 50);
         for n in 0..100 {
             attempts.failed(&format!("guess{n}"), shared, 100);
         }
@@ -595,5 +691,115 @@ mod tests {
         );
         drop(entries);
         assert_eq!(attempts.wait("ada", "192.0.2.1".parse().unwrap(), 200), 0);
+    }
+
+    /// One account that signs in from more places than the table holds
+    /// keeps a few of them, and the place of another account stays.
+    #[test]
+    fn one_name_cannot_push_out_the_known_places_of_another() {
+        let attempts = Attempts::default();
+        let home: IpAddr = "192.0.2.1".parse().unwrap();
+        attempts.signed_in("ada", home, 50);
+        for n in 0..MAX_TRACKED as u32 + 100 {
+            let peer = IpAddr::V4((0x0a00_0000 + n).into());
+            attempts.signed_in("mallory", peer, 100 + u64::from(n));
+        }
+        let entries = attempts.entries.lock().unwrap();
+        assert!(entries.known.contains_key(&("ada".to_owned(), home)));
+        assert_eq!(entries.known.len(), 1 + KNOWN_PER_NAME);
+        // The newest places of the name are the ones that stay.
+        let last = IpAddr::V4((0x0a00_0000 + MAX_TRACKED as u32 + 99).into());
+        assert!(entries.known.contains_key(&("mallory".to_owned(), last)));
+    }
+
+    /// In a full table a name with a place gives up its own oldest one.
+    /// Only a name without a place takes the oldest of all, once.
+    #[test]
+    fn a_full_table_of_known_places_is_not_emptied_by_one_name() {
+        let attempts = Attempts::default();
+        let place = |n: u32| IpAddr::V4((0x0a00_0000 + n).into());
+        for n in 0..MAX_TRACKED as u32 {
+            let name = format!("name{}", n as usize / KNOWN_PER_NAME);
+            attempts.signed_in(&name, place(n), 100 + u64::from(n));
+        }
+        let others = || {
+            let entries = attempts.entries.lock().unwrap();
+            assert_eq!(entries.known.len(), MAX_TRACKED);
+            entries.known.keys().filter(|(n, _)| n != "mallory").count()
+        };
+        attempts.signed_in("mallory", place(10_000), 9000);
+        assert_eq!(others(), MAX_TRACKED - 1);
+        for n in 0..100 {
+            attempts.signed_in("mallory", place(10_001 + n), 9001 + u64::from(n));
+        }
+        assert_eq!(others(), MAX_TRACKED - 1);
+    }
+
+    /// Attempts whose passwords are still being checked count already. So
+    /// many at the same moment, each from its own address, get one turn of
+    /// the name between them, and one turn of a name at an address.
+    #[test]
+    fn attempts_at_the_same_moment_do_not_share_a_turn() {
+        let attempts = Attempts::default();
+        let place = |n: u32| IpAddr::V4((0x0a00_0000 + n).into());
+        for n in 0..FREE_PER_NAME {
+            assert!(attempts.attempt("ada", place(n), 100).is_ok());
+        }
+        let now = 100 + NAME_PACE;
+        let passed = (100..200).filter(|n| attempts.attempt("ada", place(*n), now).is_ok());
+        assert_eq!(passed.count(), 1);
+        let here = place(9000);
+        let passed = (0..100).filter(|_| attempts.attempt("ben", here, 100).is_ok());
+        assert_eq!(passed.count() as u32, FREE_ATTEMPTS);
+    }
+
+    /// A right password leaves nothing of its attempt behind: not for the
+    /// name, not for the address, also when both were one short of a pause.
+    #[test]
+    fn a_right_password_takes_its_attempt_back() {
+        let attempts = Attempts::default();
+        let (here, there): (IpAddr, IpAddr) =
+            ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        for n in 0..FREE_PER_ADDRESS - 1 {
+            attempts.failed(&format!("name{n}"), here, 100);
+            attempts.failed("ada", IpAddr::V4((0x0a00_0000 + n).into()), 100);
+        }
+        let state = |at: u64| {
+            let entries = attempts.entries.lock().unwrap();
+            let name = entries.names.get("ada").copied().unwrap();
+            let address = entries.addresses.get(&here).copied().unwrap();
+            drop(entries);
+            let waits = (
+                attempts.wait("ben", here, at),
+                attempts.wait("ada", there, at),
+            );
+            (
+                name.count,
+                name.until,
+                name.last,
+                address.count,
+                address.until,
+                address.last,
+                waits,
+            )
+        };
+        let before = state(200);
+        assert_eq!(before.6, (0, 0));
+        let reserved = attempts.attempt("ada", here, 200).ok().unwrap();
+        assert_eq!(state(200).6, (FIRST_PAUSE, NAME_PACE));
+        attempts.succeeded("ada", here, 200, &reserved);
+        assert_eq!(state(200), before);
+        // A wrong password that came in between keeps its pause.
+        let reserved = attempts.attempt("ada", here, 300).ok().unwrap();
+        attempts.failed("ada", here, 300);
+        attempts.succeeded("ada", here, 300, &reserved);
+        let after = state(300);
+        assert_eq!((after.0, after.3), (before.0 + 1, before.3 + 1));
+        assert!(after.6.0 > 0 && after.6.1 > 0);
+        // A name and an address that were not in the table leave it again.
+        let reserved = attempts.attempt("cleo", there, 300).ok().unwrap();
+        attempts.succeeded("cleo", there, 300, &reserved);
+        let entries = attempts.entries.lock().unwrap();
+        assert!(!entries.names.contains_key("cleo") && !entries.addresses.contains_key(&there));
     }
 }
