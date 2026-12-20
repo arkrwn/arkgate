@@ -54,7 +54,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
-- The admin role and the proxies check the address of an upstream of a snapshot with one rule. A loopback or link-local address, which includes `169.254.169.254`, needs an `upstream_network` that lies wholly inside that range, so a wide network such as `0.0.0.0/0` does not allow it. Multicast, broadcast and the unspecified address are never an upstream, and neither are the shared store and the admin role of a proxy. An IPv4 address or network written as IPv6 is read as IPv4, see [Upstreams from a snapshot](docs/config-kdl.md#upstreams-from-a-snapshot)
+- The admin role and the proxies check the address of an upstream of a snapshot with one rule, which reads every way of writing an address and treats the special address ranges apart from the allowed networks, see [Upstreams from a snapshot](docs/config-kdl.md#upstreams-from-a-snapshot)
 - A response transformation could write a decimal with another last digit than the upstream sent, as in `626626662666363.3` that went out as `626626662666363.2`. Such a number is now refused like every other number that would change
 - A `request-header` edit of a name that Arkgate writes itself, or of `Content-Length` and the other refused names, is now also refused when the name is written with underscores, as in `x_arkgate_client_ip`
 - A path that upstreams read in more than one way is refused with `400`: with a backslash, also as `%5C`, with a dot segment written as `%2E`, and with `..` together with `%2F`, or with an empty segment or a segment of path parameters alone before it. Before, the proxy took one reading, and a route or rule for a place could miss a request that an upstream with the other reading serves there. See [ADR 0047](docs/adr/0047-ambiguous-dot-segments-are-refused.md)
@@ -77,6 +77,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- Upgrade note: the rule for the address of an upstream of a snapshot is stricter, and a proxy checks its cached snapshot again when it starts. A proxy whose snapshot holds an upstream that the rule now refuses does not start, and the error names the upstream and the rule. Before the upgrade, read the list in [Upstreams from a snapshot](docs/config-kdl.md#upstreams-from-a-snapshot) and publish a version without such upstreams or allow the network that the rule asks for. Two upstreams of the process file at one IPv4 address, one of them written as IPv6, are refused at the start
 - New design of the web UI with a navigation at the side, on small screens as a drawer
 - `/events` on the metrics listener also returns the latest 500 allowed requests
 

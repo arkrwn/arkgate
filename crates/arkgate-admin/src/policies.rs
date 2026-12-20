@@ -185,7 +185,7 @@ fn one_line(text: &str, limit: usize) -> bool {
 /// and the metrics of the proxies that its file names by address. A
 /// loopback address is another place on each host, so a proxy decides about
 /// its own.
-fn used(config: &Config) -> Vec<SocketAddr> {
+pub fn used(config: &Config) -> Vec<SocketAddr> {
     let metrics = config.proxies.iter().filter_map(|proxy| proxy.metrics);
     let far = |socket: &SocketAddr| {
         let ip = socket.ip().to_canonical();

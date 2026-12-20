@@ -1990,6 +1990,46 @@ mod tests {
     }
 
     #[test]
+    fn the_place_where_the_admin_role_listens_is_not_an_upstream() {
+        let upstream = |address: &str| json!({"upstreams": [{"name": "app", "address": address}]});
+        let networks = "upstream-network \"10.0.0.0/8\"\nupstream-network \"127.0.0.0/8\"\n";
+        let open = |bind: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("policy.kdl"), FIRST).unwrap();
+            fs::create_dir(dir.path().join("files")).unwrap();
+            let text = format!(
+                "state \"admin\"\nstore \"store\"\nfiles \"files\"\ninitial \"policy.kdl\"\nbind \"{bind}\"\n{networks}"
+            );
+            fs::write(dir.path().join("admin.kdl"), text).unwrap();
+            let config = Config::load(&dir.path().join("admin.kdl")).unwrap();
+            let api = Api::open(&config, Fleet::new(&[])).unwrap();
+            let roles = [Role::Editor, Role::Approver];
+            api.accounts.set("ada", &roles, PASSWORD).unwrap();
+            Admin { dir, api }
+        };
+        let propose = |admin: &Admin, address: &str| {
+            let ada = admin.sign_in("ada");
+            let body = json!({"base": 1, "summary": "Change", "text": FIRST, "settings": upstream(address)});
+            admin.send(&ada, "POST", "proposals", body)
+        };
+        // An address that every proxy reaches this role at.
+        let far = open("10.0.0.2:443");
+        for refused in ["10.0.0.2:443", "[::ffff:10.0.0.2]:443"] {
+            let reply = propose(&far, refused);
+            assert_eq!(reply.status, 422, "{refused}");
+            let message = reply.body["problems"][0]["message"].as_str().unwrap();
+            assert!(
+                message.contains("an address that Arkgate uses"),
+                "{message}"
+            );
+        }
+        assert_eq!(propose(&far, "10.0.0.2:444").status, 201);
+        // Loopback is another place on each host, so a proxy decides.
+        let near = open("127.0.0.1:443");
+        assert_eq!(propose(&near, "127.0.0.1:443").status, 201);
+    }
+
+    #[test]
     fn upstreams_change_through_a_proposal_inside_the_networks_of_the_file() {
         let upstream = |address: &str| json!({"upstreams": [{"name": "app", "address": address}]});
         let change = |text: &str, base: u64, settings: Value| {

@@ -317,13 +317,15 @@ impl Upstream {
 /// Adds the addresses of upstreams to those that are taken. No two share
 /// one, except upstreams with TLS whose server names differ and that are
 /// of one kind: one TLS endpoint can serve several names, but a honeypot
-/// is never at the address of an application.
+/// is never at the address of an application. An IPv4 address that is
+/// written as IPv6 is the same address.
 fn distinct<'a>(
     mut taken: HashSet<SocketAddr>,
     places: impl Iterator<Item = (SocketAddr, Option<&'a str>, bool)>,
 ) -> Option<HashSet<SocketAddr>> {
     let mut names: std::collections::HashMap<SocketAddr, Vec<(&str, bool)>> = Default::default();
     for (address, name, honeypot) in places {
+        let address = one(address);
         let known = names.entry(address).or_default();
         let free = match name {
             Some(name) if !known.is_empty() => {
@@ -337,6 +339,11 @@ fn distinct<'a>(
         known.extend(name.map(|name| (name, honeypot)));
     }
     Some(taken)
+}
+
+/// A socket in the one way that it is compared.
+fn one(address: SocketAddr) -> SocketAddr {
+    SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
 fn private(ip: IpAddr) -> bool {
@@ -478,14 +485,14 @@ impl Config {
             }
         }
         let places = cfg.upstreams.iter().map(Upstream::place);
-        let Some(mut addresses) = distinct(HashSet::from([cfg.metrics]), places) else {
+        let Some(mut addresses) = distinct(HashSet::from([one(cfg.metrics)]), places) else {
             return Err("invalid or repeated upstream".into());
         };
         if cfg.upstream_networks.len() > 64 {
             return Err("at most 64 upstream networks".into());
         }
         for l in &cfg.listeners {
-            if !addresses.insert(l.bind) || l.bind.port() == 0 {
+            if !addresses.insert(one(l.bind)) || l.bind.port() == 0 {
                 return Err("invalid listener address".into());
             }
             let tls = l.cert.is_some();
@@ -994,6 +1001,51 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
                     "{fine} in {network}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn two_ways_of_writing_one_address_are_one_address() {
+        let added = |name: &str, address: &str, honeypot| Added {
+            name: name.into(),
+            address: address.parse().unwrap(),
+            honeypot,
+        };
+        let networks = "upstream_network \"10.0.0.0/8\"\nupstream_network \"192.0.2.0/24\"\nupstream name=\"trap\" address=\"192.0.2.9:80\" honeypot=#true\n";
+        let cfg = Config::parse(Format::Kdl, &format!("{KDL}{networks}")).unwrap();
+        for list in [
+            // An application at the honeypot of the file.
+            vec![added("new", "[::ffff:192.0.2.9]:80", false)],
+            // A honeypot at the application of the file.
+            vec![added("decoy", "[::ffff:192.0.2.1]:80", true)],
+            // Both in one snapshot.
+            vec![
+                added("new", "10.1.2.3:80", false),
+                added("decoy", "[::ffff:10.1.2.3]:80", true),
+            ],
+            vec![
+                added("new", "[::ffff:10.1.2.3]:80", false),
+                added("other", "10.1.2.3:80", false),
+            ],
+        ] {
+            let error = cfg.check_upstreams(&list).unwrap_err().to_string();
+            assert_eq!(error, "two upstreams share an address", "{list:?}");
+        }
+        let apart = [
+            added("new", "[::ffff:10.1.2.3]:80", false),
+            added("decoy", "10.1.2.3:81", true),
+        ];
+        assert!(cfg.check_upstreams(&apart).is_ok());
+        // The same in the file, and for the sockets of the proxy.
+        for more in [
+            "upstream name=\"b\" address=\"[::ffff:192.0.2.1]:80\"\n",
+            "upstream name=\"b\" address=\"[::ffff:127.0.0.1]:9000\"\n",
+            "upstream name=\"b\" address=\"[::ffff:127.0.0.1]:8080\"\n",
+        ] {
+            assert!(
+                Config::parse(Format::Kdl, &format!("{KDL}{more}")).is_err(),
+                "{more}"
+            );
         }
     }
 
