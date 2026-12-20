@@ -11,6 +11,7 @@ use crate::{
     journal::Entry,
     now, random_hex,
 };
+use arkgate_state::deadline::Deadline;
 use openssl::{
     hash::MessageDigest,
     pkey::PKey,
@@ -24,7 +25,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
@@ -45,7 +46,13 @@ const SHOWN: usize = 20;
 const PAUSES: [u64; 6] = [10, 30, 120, 600, 1800, 3600];
 /// A message that could not be sent for this long is given up.
 const GIVE_UP: u64 = 24 * 3600;
+/// One delivery: the connection, the TLS handshake, the message and the
+/// status of the answer together.
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest that one address gets to accept the connection. Each one
+/// gets a share of the time that is left, see `Deadline::connect_any`.
+const CONNECT: Duration = Duration::from_millis(2500);
+const LATE: &str = "The receiver did not answer in time.";
 /// A proxy is reported after it did not answer for this long.
 const DOWN_AFTER: u64 = 30;
 /// Wrong passwords for one name in a quarter of an hour that are reported.
@@ -684,6 +691,30 @@ impl Hooks {
         message: &Message,
         time: u64,
     ) -> std::result::Result<u16, String> {
+        self.deliver_within(hook, message, time, TIMEOUT)
+    }
+
+    fn deliver_within(
+        &self,
+        hook: &Hook,
+        message: &Message,
+        time: u64,
+        total: Duration,
+    ) -> std::result::Result<u16, String> {
+        // The clock starts before the connection is made. No part of the
+        // delivery has time of its own.
+        let deadline = Deadline::new(total);
+        self.send(hook, message, time, &deadline)
+            .map_err(|error| if deadline.late() { LATE.into() } else { error })
+    }
+
+    fn send(
+        &self,
+        hook: &Hook,
+        message: &Message,
+        time: u64,
+        deadline: &Deadline,
+    ) -> std::result::Result<u16, String> {
         let (host, port, path) = address(&hook.url).map_err(str::to_string)?;
         let found: Vec<SocketAddr> = (host.as_str(), port)
             .to_socket_addrs()
@@ -694,19 +725,17 @@ impl Hooks {
             .iter()
             .filter(|a| self.private || public(a.ip()))
             .take(3)
+            .copied()
             .collect();
         if allowed.is_empty() {
             return Err(
                 "The receiver has a private address, which the process file does not allow.".into(),
             );
         }
-        let socket = allowed
-            .into_iter()
-            .find_map(|addr| TcpStream::connect_timeout(addr, TIMEOUT).ok())
-            .ok_or("The receiver did not accept a connection.")?;
+        let socket = deadline
+            .connect_any(&allowed, CONNECT)
+            .map_err(|_| "The receiver did not accept a connection.".to_string())?;
         let failed = |_| "The connection to the receiver failed.".to_string();
-        socket.set_write_timeout(Some(TIMEOUT)).map_err(failed)?;
-        socket.set_read_timeout(Some(TIMEOUT)).map_err(failed)?;
         let mut stream = self
             .tls
             .connect(&host, socket)
@@ -732,18 +761,9 @@ impl Hooks {
         );
         stream.write_all(request.as_bytes()).map_err(failed)?;
         // Only the status matters. A redirect is an answer like any other.
-        let until = Instant::now() + TIMEOUT;
         let mut head = Vec::new();
         let mut part = [0; 64];
         while !head.contains(&b'\n') && head.len() < 256 {
-            let left = until.checked_duration_since(Instant::now());
-            let left = left
-                .filter(|d| !d.is_zero())
-                .ok_or("The receiver did not answer in time.")?;
-            stream
-                .get_ref()
-                .set_read_timeout(Some(left))
-                .map_err(failed)?;
             match stream.read(&mut part) {
                 Ok(count) if count > 0 => head.extend_from_slice(&part[..count]),
                 _ => break,
@@ -897,47 +917,12 @@ fn watch(inner: &mut Inner, replicas: &[Replica], time: u64, settled: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openssl::{
-        asn1::Asn1Time,
-        bn::BigNum,
-        ec::{EcGroup, EcKey},
-        nid::Nid,
-        ssl::{SslAcceptor, SslMethod as Method},
-        x509::{X509NameBuilder, extension::SubjectAlternativeName},
-    };
+    use crate::slow::{self, Slow};
     use std::{io::BufRead, net::TcpListener, sync::mpsc};
 
     /// A receiver on loopback that answers each request with the next status.
     fn receiver(dir: &Path, answers: Vec<u16>) -> (u16, mpsc::Receiver<String>) {
-        let key =
-            EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap();
-        let key = PKey::from_ec_key(key).unwrap();
-        let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "localhost").unwrap();
-        let name = name.build();
-        let mut cert = X509::builder().unwrap();
-        cert.set_version(2).unwrap();
-        let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
-        cert.set_serial_number(&serial).unwrap();
-        cert.set_subject_name(&name).unwrap();
-        cert.set_issuer_name(&name).unwrap();
-        cert.set_pubkey(&key).unwrap();
-        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
-            .unwrap();
-        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
-            .unwrap();
-        let names = SubjectAlternativeName::new()
-            .dns("localhost")
-            .build(&cert.x509v3_context(None, None))
-            .unwrap();
-        cert.append_extension(names).unwrap();
-        cert.sign(&key, MessageDigest::sha256()).unwrap();
-        let cert = cert.build();
-        std::fs::write(dir.join("ca.pem"), cert.to_pem().unwrap()).unwrap();
-        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(Method::tls()).unwrap();
-        acceptor.set_private_key(&key).unwrap();
-        acceptor.set_certificate(&cert).unwrap();
-        let acceptor = acceptor.build();
+        let acceptor = slow::acceptor(dir);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (send, got) = mpsc::channel();
@@ -1208,5 +1193,47 @@ mod tests {
             queued(),
             "proxy.unreachable proxy.back proxy.policy_refused change.active account.sign_in_failing"
         );
+    }
+
+    /// A delivery ends at its deadline wherever the receiver turns slow.
+    fn held(slow: Slow) {
+        let dir = tempfile::tempdir().unwrap();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\n{}Content-Length: 0\r\n\r\n",
+            slow::padding()
+        );
+        let peer = slow::peer(Some(slow::acceptor(dir.path())), slow, &head, b"");
+        let hooks = Hooks::open(dir.path(), true, Some(&dir.path().join("ca.pem"))).unwrap();
+        let url = format!("https://localhost:{}/in", peer.port);
+        let (id, _) = hooks.create(hook(url, &["change"])).unwrap();
+        let hook = hooks.lock().unwrap().stored.hooks[0].clone();
+        let message = Message {
+            id: "1".into(),
+            hook: id,
+            event: "change".into(),
+            time: 0,
+            body: "{}".into(),
+            tries: 0,
+            next: 0,
+        };
+        let start = Instant::now();
+        let result = hooks.deliver_within(&hook, &message, now(), slow::TOTAL);
+        peer.held(start.elapsed());
+        assert_eq!(result.unwrap_err(), LATE);
+    }
+
+    #[test]
+    fn a_silent_receiver_ends_at_the_deadline() {
+        held(Slow::Silent);
+    }
+
+    #[test]
+    fn a_slow_handshake_ends_at_the_deadline() {
+        held(Slow::Handshake);
+    }
+
+    #[test]
+    fn a_slow_answer_ends_at_the_deadline() {
+        held(Slow::Head);
     }
 }

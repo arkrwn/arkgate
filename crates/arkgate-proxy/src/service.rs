@@ -1,8 +1,9 @@
 //! Pingora transport for the file-backed data plane.
+use crate::upstream::IDLE as UPSTREAM_IDLE;
 use crate::{
     Adapter, AuditRecord,
     audit::Audit,
-    config::{Config, Listener},
+    config::{Config, Listener, Target},
     enforce,
     metrics::Metrics,
     request::Inspection,
@@ -20,7 +21,6 @@ use pingora::{
     services::listening::Service,
 };
 use std::{
-    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -29,23 +29,13 @@ use std::{
 };
 use tokio::sync::broadcast::error::RecvError;
 
-/// A connection that nobody uses is closed after this time. Firewalls and load
-/// balancers on the way drop idle connections without a word, often after a few
-/// minutes, and the next request on such a connection would fail.
-const UPSTREAM_IDLE: Duration = Duration::from_secs(60);
-
 /// How long an answer that the proxy holds whole may take from its upstream.
 const FETCH_LIMIT: Duration = Duration::from_secs(60);
 /// Interim answers before the final one. An upstream has no use for more.
 const MAX_INTERIM: usize = 16;
 
-fn plain_peer(addr: SocketAddr) -> HttpPeer {
-    let mut peer = HttpPeer::new(addr, false, String::new());
-    peer.options.connection_timeout = Some(Duration::from_secs(3));
-    peer.options.read_timeout = Some(Duration::from_secs(30));
-    peer.options.idle_timeout = Some(UPSTREAM_IDLE);
-    peer
-}
+/// The audit reason of a request that failed at the TLS of its upstream.
+const REASON_UPSTREAM_TLS: &str = "UPSTREAM_TLS_ERROR";
 
 struct Proxy {
     config: Arc<Config>,
@@ -58,6 +48,8 @@ struct Proxy {
     /// Upstream connections for responses that are fetched whole before
     /// anything is sent to the client.
     connector: Arc<pingora::connectors::http::Connector>,
+    /// Whom each TLS upstream is verified against.
+    trust: Arc<crate::upstream::Trust>,
     /// The response cache of this process, shared by its listeners.
     cache: Arc<crate::cache::Store>,
     open: Open,
@@ -120,7 +112,7 @@ struct Context {
     start: Instant,
     inspection: Option<Inspection>,
     audit: Option<AuditRecord>,
-    authorized: Option<SocketAddr>,
+    authorized: Option<Target>,
     response: Option<Held>,
     cors_route: Option<std::num::NonZeroUsize>,
     _open: Request,
@@ -159,7 +151,7 @@ impl Proxy {
         &self,
         s: &mut Session,
         audit: &mut AuditRecord,
-        addr: SocketAddr,
+        target: Target,
         rules: ResponseRules<'_>,
         engine: &arkgate_engine::Engine,
         cors: Option<&arkgate_engine::ir::Cors>,
@@ -168,8 +160,10 @@ impl Proxy {
         use arkgate_engine::{Mode, ir::BodyFailure};
         let (settings, transform) = (rules.settings, rules.transform);
         let mut cache = rules.cache;
-        let peer = plain_peer(addr);
+        let peer = self.trust.peer(target)?;
         let (mut upstream, _) = self.connector.get_http_session(&peer).await?;
+        // Before the first byte of the request, as in `connected_to_upstream`.
+        self.trust.admit(&peer, upstream.digest())?;
         let mut request = s.req_header().clone();
         // The upstream speaks HTTP/1.1. A request of HTTP/2 names its host
         // in its target and may have no Host field, and a strict upstream
@@ -925,21 +919,50 @@ impl ProxyHttp for Proxy {
     }
 
     async fn upstream_peer(&self, _: &mut Session, ctx: &mut Context) -> Result<Box<HttpPeer>> {
-        let Some(addr) = ctx.authorized else {
+        let Some(target) = ctx.authorized else {
             return Error::e_explain(ErrorType::HTTPStatus(403), "no forwarding decision");
         };
-        Ok(Box::new(plain_peer(addr)))
+        Ok(Box::new(self.trust.peer(target)?))
     }
 
-    async fn fail_to_proxy(&self, s: &mut Session, _: &Error, ctx: &mut Context) -> FailToProxy {
+    async fn connected_to_upstream(
+        &self,
+        _: &mut Session,
+        _: bool,
+        peer: &HttpPeer,
+        #[cfg(unix)] _: std::os::unix::io::RawFd,
+        #[cfg(windows)] _: std::os::windows::io::RawSocket,
+        digest: Option<&pingora::protocols::Digest>,
+        _: &mut Context,
+    ) -> Result<()> {
+        // Before the first byte of the request, as in `fetch`.
+        self.trust.admit(peer, digest)
+    }
+
+    async fn fail_to_proxy(&self, s: &mut Session, e: &Error, ctx: &mut Context) -> FailToProxy {
+        // A handshake that takes too long is `ConnectTimedout` in Pingora
+        // and so a `PROXY_ERROR`, like a connect that takes too long.
+        let tls = matches!(
+            e.etype(),
+            ErrorType::InvalidCert | ErrorType::TLSHandshakeFailure
+        );
         let mut status = 502;
         if let Some(a) = ctx.audit.as_mut() {
             if a.decision == "divert" {
                 status = 403;
                 a.decision = "block";
                 a.reasons.push("DIVERT_FALLBACK_BLOCK".into());
+                if tls {
+                    // For the operator. The client sees the same 403.
+                    a.reasons.push(REASON_UPSTREAM_TLS.into());
+                }
             } else if ctx.response.is_none() || a.decision != "block" {
-                a.reasons.push("PROXY_ERROR".into());
+                let reason = if tls {
+                    REASON_UPSTREAM_TLS
+                } else {
+                    "PROXY_ERROR"
+                };
+                a.reasons.push(reason.into());
             }
         } else {
             // The request failed before it got an ID.
@@ -1080,6 +1103,7 @@ pub fn serve(config: Config) -> Startup<()> {
     let keys = Arc::new(crate::auth::Keys::load(&cfg.jwt)?);
     let governor = Arc::new(crate::limits::Governor::new(cfg.replicas.unwrap_or(1)));
     let connector = Arc::new(pingora::connectors::http::Connector::new(None));
+    let trust = Arc::new(crate::upstream::Trust::load(&cfg.upstreams)?);
     let waf = cfg
         .listeners
         .iter()
@@ -1152,6 +1176,7 @@ pub fn serve(config: Config) -> Startup<()> {
             keys: keys.clone(),
             governor: governor.clone(),
             connector: connector.clone(),
+            trust: trust.clone(),
             cache: cache.clone(),
             open: open.clone(),
         };
@@ -1204,6 +1229,17 @@ pub fn serve(config: Config) -> Startup<()> {
                 std::thread::sleep(Duration::from_secs(1));
                 metrics.geo_age(live.get().geo.age());
                 keys.refresh();
+                trust.refresh(|upstream, refused, news| {
+                    metrics.upstream_ca(upstream, refused);
+                    if news && refused {
+                        eprintln!(
+                            "upstream {upstream}: the CA file is refused and the last good one \
+                             stays in use"
+                        );
+                    } else if news {
+                        eprintln!("upstream {upstream}: the CA file is in use again");
+                    }
+                });
                 let result = match live.reload() {
                     Ok(false) => {
                         refused = false;
@@ -1233,4 +1269,100 @@ pub fn serve(config: Config) -> Startup<()> {
             }
         })?;
     server.run_forever()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::upstream::{Trust, Version, tests::server, tests::upstream};
+    use std::path::Path;
+
+    /// A proxy as `run` makes one, for one upstream and a named floor.
+    fn proxy(dir: &Path, app: crate::config::Upstream, floor: Version) -> Proxy {
+        let text = "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"127.0.0.1:9000\"\n\
+                    listener bind=\"127.0.0.1:8080\" mode=\"waf\" fixed=\"app\"\n\
+                    upstream name=\"app\" address=\"192.0.2.1:80\"\n";
+        let mut config = Config::parse(arkgate_config::Format::Kdl, text).unwrap();
+        config.upstreams = vec![app];
+        std::fs::create_dir_all(dir).unwrap();
+        let policy = dir.join("policy.kdl");
+        std::fs::write(&policy, "schema-version 1\n").unwrap();
+        let check: crate::snapshot::Check = Arc::new(|_, _| Ok(Default::default()));
+        let live = Live::boot(Source::File(policy), &dir.join("state"), check).unwrap();
+        let metrics = Metrics::new().unwrap();
+        Proxy {
+            listener: config.listeners[0].clone(),
+            trust: Arc::new(Trust::above(&config.upstreams, floor).unwrap()),
+            config: Arc::new(config),
+            live: Arc::new(live),
+            audit: Audit::new(std::io::sink(), metrics.clone()).unwrap(),
+            metrics,
+            keys: Default::default(),
+            governor: Arc::new(crate::limits::Governor::new(1)),
+            connector: Arc::new(pingora::connectors::http::Connector::new(None)),
+            cache: Arc::new(crate::cache::Store::new(1 << 20)),
+            open: Open::default(),
+        }
+    }
+
+    /// The floor of TLS has two places that ask for it: the flow of Pingora
+    /// and the fetch of a held answer. OpenSSL refuses TLS 1.1 on its own,
+    /// so here the floor is TLS 1.3 and the upstream speaks TLS 1.2. Without
+    /// either question this test fails.
+    #[test]
+    fn both_ways_to_an_upstream_refuse_a_connection_below_the_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let version = openssl::ssl::SslVersion::TLS1_2;
+        let (address, ca, requests) = server(dir.path(), "app.internal", version);
+        let mut app = upstream("app", "app.internal", Some(&ca));
+        app.address = address;
+        let target = Target {
+            address,
+            tls: Some(0),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (floor, ok) in [(Version::Tls13, false), (Version::Tls12, true)] {
+                let place = dir.path().join(format!("{floor:?}"));
+                let proxy = proxy(&place, app.clone(), floor);
+                let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+                let mut session = Session::new_h1(Box::new(std::io::Cursor::new(raw.to_vec())));
+                assert!(session.read_request().await.unwrap());
+                let mut ctx = proxy.new_ctx();
+                // A real connection, as Pingora hands it to the flow.
+                let peer = proxy.trust.peer(target).unwrap();
+                let (connection, _) = proxy.connector.get_http_session(&peer).await.unwrap();
+                let digest = connection.digest().cloned();
+                let spoken = digest.as_ref().and_then(|d| d.ssl_digest.clone()).unwrap();
+                assert_eq!(spoken.version, "TLSv1.2");
+                let flow = proxy
+                    .connected_to_upstream(&mut session, false, &peer, 0, digest.as_ref(), &mut ctx)
+                    .await;
+                assert_eq!(flow.is_ok(), ok, "{floor:?}");
+                drop(connection);
+                // The fetch opens its own connection.
+                let before = requests.load(Ordering::SeqCst);
+                let ip = "192.0.2.7".parse().unwrap();
+                let mut audit = AuditRecord::start(crate::ListenerMode::Waf, ip, "test".into());
+                let rules = ResponseRules {
+                    settings: None,
+                    transform: None,
+                    cache: None,
+                };
+                let engine = &proxy.live.get().engine;
+                let fetched = proxy
+                    .fetch(&mut session, &mut audit, target, rules, engine, None)
+                    .await;
+                assert_eq!(fetched.is_ok(), ok, "{floor:?}");
+                for refused in [flow.err(), fetched.err()].into_iter().flatten() {
+                    assert_eq!(refused.etype(), &ErrorType::TLSHandshakeFailure);
+                }
+                let sent = requests.load(Ordering::SeqCst) - before;
+                assert_eq!(sent, usize::from(ok), "{floor:?}");
+            }
+        });
+    }
 }
