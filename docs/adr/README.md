@@ -51,6 +51,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0047](0047-ambiguous-dot-segments-are-refused.md) | A dot segment that upstreams read differently is refused | Accepted |
 | [0048](0048-the-cache-takes-requests-with-known-headers.md) | The cache takes only requests whose headers it knows | Accepted |
 | [0049](0049-aggregation-of-several-backends.md) | Aggregation of several backends into one answer | Accepted |
+| [0051](0051-behavior-analysis.md) | Behavior analysis across requests | Accepted |
 
 ## Template
 
