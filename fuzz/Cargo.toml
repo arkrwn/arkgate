@@ -13,6 +13,7 @@ libfuzzer-sys = "0.4"
 arkgate-admin = { path = "../crates/arkgate-admin" }
 arkgate-config = { path = "../crates/arkgate-config" }
 arkgate-engine = { path = "../crates/arkgate-engine" }
+arkgate-policy = { path = "../crates/arkgate-policy" }
 arkgate-proxy = { path = "../crates/arkgate-proxy" }
 arkgate-state = { path = "../crates/arkgate-state" }
 http = "1"
@@ -179,6 +180,13 @@ bench = false
 [[bin]]
 name = "admin_mcp"
 path = "fuzz_targets/admin_mcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "krakend_import"
+path = "fuzz_targets/krakend_import.rs"
 test = false
 doc = false
 bench = false
