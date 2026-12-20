@@ -9,6 +9,8 @@ use arkgate_policy::PolicyError;
 use arkgate_policy::compile::{DEFAULT_MAX_DEPTH, compile};
 use arkgate_policy::hash::policy_hash;
 
+mod behavior;
+
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compile/fixtures")
 }
