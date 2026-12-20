@@ -505,12 +505,14 @@ each proxy every 5 seconds, over plain HTTP inside the network. Nothing is
 sent to a proxy.
 
 - A `metrics` address in the file is loopback, private (`10.0.0.0/8`,
-  `172.16.0.0/12`, `192.168.0.0/16`) or unique local (`fc00::/7`). The same
-  holds for every address behind a `find` name. Another address in the
-  answer of the resolver is left out, the log of the admin role says so
-  once, and the proxy behind it does not appear on the Overview. A cluster
-  whose pods have other addresses, such as `100.64.0.0/10` or public ones,
-  cannot use `find` for them.
+  `172.16.0.0/12`, `192.168.0.0/16`), unique local (`fc00::/7`) or in the
+  range of carrier NAT `100.64.0.0/10`, which clusters use as a second
+  range for pods. The same holds for every address behind a `find` name.
+  An address of the internet, a link-local address and an address where a
+  provider serves the credentials or the settings of a machine, such as
+  `100.100.100.200`, are refused. Such an address in the answer of the
+  resolver is left out, the log of the admin role says so once, and the
+  proxy behind it does not appear on the Overview.
 - Both pages of one proxy have 3 seconds together, from before the
   connection to the last byte, and a connection attempt has at most 1 of
   them. A proxy that answers more slowly counts as not answering.

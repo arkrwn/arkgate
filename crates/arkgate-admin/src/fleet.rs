@@ -291,7 +291,7 @@ impl Fleet {
                         // Once for a series is enough.
                         if refused > 0 && !*warned {
                             eprintln!(
-                                "fleet: {refused} addresses behind the name of proxy {:?} are not private and are left out",
+                                "fleet: {refused} addresses behind the name of proxy {:?} are not allowed for a proxy and are left out",
                                 proxy.name
                             );
                         }
@@ -499,7 +499,7 @@ fn system(service: &str) -> std::io::Result<Vec<SocketAddr>> {
 /// The replicas behind a `proxy` line, by name and metrics address, and how
 /// many addresses of a service name were left out. An address behind a name
 /// meets the rule for a `metrics` address in the file: it is inside the
-/// organisation. The answer of a resolver is not trusted more than the file.
+/// organisation or in the range of carrier NAT. The answer of a resolver is not trusted more than the file.
 fn locate(
     proxy: &Proxy,
     lookup: impl Fn(&str) -> std::io::Result<Vec<SocketAddr>>,
@@ -512,7 +512,7 @@ fn locate(
     found.sort();
     found.dedup();
     let all = found.len();
-    found.retain(|addr| address::internal(addr.ip()) && addr.port() != 0);
+    found.retain(|addr| address::replica(addr.ip()) && addr.port() != 0);
     let refused = all - found.len();
     found.truncate(MAX_FOUND);
     let name = |addr: &SocketAddr| format!("{} {}", proxy.name, addr.ip());
@@ -925,10 +925,16 @@ mod tests {
                 "192.168.1.1:9090",
                 "[fd00::7]:9090",
                 "127.0.0.1:9090",
+                // The range of carrier NAT, from its first to its last
+                // address.
+                "100.64.0.0:9090",
+                "100.127.255.255:9090",
                 // What a `metrics` address in the file may not be either.
+                "100.63.255.255:9090",
+                "100.128.0.0:9090",
+                "100.100.100.200:9090",
                 "169.254.169.254:9090",
                 "[fe80::1]:9090",
-                "100.64.0.1:9090",
                 "8.8.8.8:9090",
                 "[2606:4700::1111]:9090",
                 "[::ffff:10.1.2.3]:9090",
@@ -939,16 +945,23 @@ mod tests {
         );
         let expected = [
             "10.1.2.3:9090",
+            "100.64.0.0:9090",
+            "100.127.255.255:9090",
             "127.0.0.1:9090",
             "172.16.0.9:9090",
             "192.168.1.1:9090",
             "[fd00::7]:9090",
         ];
         assert_eq!(kept, expected);
-        assert_eq!(refused, 9);
+        assert_eq!(refused, 11);
         // The rule is the one of the file.
         for address in [
             "10.1.2.3:9090",
+            "100.64.0.0:9090",
+            "100.127.255.255:9090",
+            "100.63.255.255:9090",
+            "100.128.0.0:9090",
+            "100.100.100.200:9090",
             "169.254.169.254:9090",
             "8.8.8.8:9090",
             "[fd00::7]:9090",
@@ -960,6 +973,8 @@ mod tests {
             };
             let behind = found("name:9090", &[address]).0.len() == 1;
             assert_eq!(literal.is_valid(), behind, "{address}");
+            let kept = expected.contains(&address);
+            assert_eq!(behind, kept, "{address}");
         }
         // Many addresses are cut after the refused ones are out.
         let many: Vec<String> = (0..300)

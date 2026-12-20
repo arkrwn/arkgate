@@ -102,7 +102,7 @@ pub struct Proxy {
 impl Proxy {
     pub(crate) fn is_valid(&self) -> bool {
         let place = match (&self.metrics, &self.find) {
-            (Some(addr), None) => address::internal(addr.ip()) && addr.port() != 0,
+            (Some(addr), None) => address::replica(addr.ip()) && addr.port() != 0,
             (None, Some(service)) => service.rsplit_once(':').is_some_and(|(host, port)| {
                 let part = |c: char| c.is_ascii_alphanumeric() || ".-_".contains(c);
                 !host.is_empty() && host.chars().all(part) && port.parse().is_ok_and(|p: u16| p > 0)

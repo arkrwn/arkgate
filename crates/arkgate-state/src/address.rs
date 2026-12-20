@@ -397,6 +397,18 @@ pub fn internal(address: IpAddr) -> bool {
     seen.form == Form::Plain && near
 }
 
+/// Whether the admin role reads a proxy at an address, from a `metrics`
+/// address in its file or from behind a `find` name: what `internal` allows
+/// and the range of carrier NAT, where clusters and mesh networks place
+/// their hosts, but no metadata address. The store, the address where a
+/// role listens and the metrics listener in the file of a proxy keep
+/// `internal`.
+pub fn replica(address: IpAddr) -> bool {
+    let seen = classify(address);
+    let nat = seen.form == Form::Plain && seen.class == Class::CarrierNat;
+    (internal(address) || nat) && !metadata(address)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1234,6 +1246,54 @@ mod tests {
                     fine,
                     "{address}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_replica_is_inside_the_organisation_or_in_the_range_of_carrier_nat() {
+        for (address, expected) in [
+            ("127.0.0.1", true),
+            ("::1", true),
+            ("10.0.0.1", true),
+            ("172.31.255.255", true),
+            ("192.168.0.1", true),
+            ("fd00::1", true),
+            // The edges of 100.64.0.0/10.
+            ("100.63.255.255", false),
+            ("100.64.0.0", true),
+            ("100.64.0.1", true),
+            ("100.127.255.255", true),
+            ("100.128.0.0", false),
+            // A metadata address in a range that is allowed otherwise.
+            ("100.100.100.200", false),
+            ("100.100.100.199", true),
+            ("100.100.100.201", true),
+            ("fd00:ec2::254", false),
+            ("fd00:ec2::23", false),
+            ("fd20:ce::254", false),
+            ("169.254.169.254", false),
+            ("169.254.0.1", false),
+            ("fe80::1", false),
+            ("8.8.8.8", false),
+            ("168.63.129.16", false),
+            ("2606:4700::1111", false),
+            ("0.0.0.0", false),
+            ("::", false),
+            ("224.0.0.1", false),
+            ("192.0.2.1", false),
+            // Written plainly only, as for `internal`.
+            ("::ffff:100.64.0.1", false),
+            ("::ffff:10.0.0.1", false),
+            ("64:ff9b::6440:1", false),
+        ] {
+            assert_eq!(replica(ip(address)), expected, "{address}");
+            // The store stays where it was.
+            let nat = classify(ip(address)).class == CarrierNat;
+            if nat {
+                assert!(!internal(ip(address)), "{address}");
+            } else if !metadata(ip(address)) {
+                assert_eq!(internal(ip(address)), expected, "{address}");
             }
         }
     }
