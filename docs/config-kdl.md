@@ -494,9 +494,23 @@ JSON and TOML use a list `upstream_networks`. There are at most 64.
 - An upstream of the snapshot replaces the address of the upstream with the
   same name and kind in the file, or adds a name. The file cannot lose one.
 - Refused inside an allowed network too: an address and port that this proxy
-  listens on, its metrics address included, and an address that another
+  listens on, its metrics address included, the address of its `store`, the
+  admin role when `managed` names it by address, and an address that another
   upstream has. The proxy does not know every address of its host, so keep
   the networks narrow.
+- A loopback or link-local address, which includes the metadata address
+  `169.254.169.254`, is allowed only by a network that lies wholly inside
+  that range, such as `127.0.0.0/8` or `169.254.169.254/32`. A wide network
+  such as `0.0.0.0/0` or `::/0` does not allow one. The metadata addresses
+  `100.100.100.200` and `fd00:ec2::254` need a network of their own, with
+  `/32` or `/128`. Multicast, broadcast and the unspecified address are never
+  an upstream.
+- An IPv4 address or network that is written as IPv6, as in
+  `::ffff:10.20.0.7`, is read as IPv4. An address that carries an IPv4
+  address in another form, such as `64:ff9b::/96`, is judged by the address
+  inside it and needs a network in that form.
+- The admin role applies the same rule with its own networks when a change
+  is proposed and approved.
 - A refusal counts for the whole snapshot. The policy in it is not taken
   alone.
 - Whoever can approve a policy in the admin role can then move traffic
