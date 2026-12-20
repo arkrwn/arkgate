@@ -193,7 +193,7 @@ impl Compiler<'_> {
 
     fn stages(&mut self, stages: &[m::BehaviorStage], at: &str) -> Vec<ir::BehaviorStage> {
         self.at_most(stages.len(), Limits::MAX_STAGES, &format!("{at}.stages"));
-        let mut below = 0;
+        let (mut below, mut left) = (0, None);
         let stages = stages.iter().take(Limits::MAX_STAGES).enumerate();
         let compile = |(index, stage): (usize, &m::BehaviorStage)| {
             let at = format!("{at}.stages[{index}]");
@@ -214,6 +214,13 @@ impl Compiler<'_> {
             if stage.leave > enter / 2 {
                 self.error(&format!("{at}.leave"), "`leave` is at most half of `enter`");
             }
+            // Otherwise a client could stay in a stage with a score at
+            // which it has already left the stage below.
+            if left.is_some_and(|before| stage.leave <= before) {
+                let message = "a stage leaves above the stage before it";
+                self.error(&format!("{at}.leave"), message);
+            }
+            left = Some(stage.leave);
             ir::BehaviorStage {
                 enter: enter as u16,
                 leave: stage.leave.min(enter / 2) as u16,

@@ -214,6 +214,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "behavior_signals"
+path = "fuzz_targets/behavior_signals.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "krakend_import"
 path = "fuzz_targets/krakend_import.rs"
 test = false
