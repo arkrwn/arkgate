@@ -248,6 +248,7 @@ pub(crate) mod tests {
                     content_types: vec!["application/json".into(), "text/plain".into()],
                     vary: vec!["accept-language".into()],
                 }),
+                aggregate_response: None,
             }],
             rules: vec![Rule {
                 id: "admin-geo-ua".into(),
