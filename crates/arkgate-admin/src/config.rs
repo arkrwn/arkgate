@@ -2,12 +2,13 @@
 
 use crate::Result;
 use arkgate_config::Format;
+use arkgate_state::address;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::HashSet,
     fs,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
@@ -101,7 +102,7 @@ pub struct Proxy {
 impl Proxy {
     pub(crate) fn is_valid(&self) -> bool {
         let place = match (&self.metrics, &self.find) {
-            (Some(addr), None) => private(addr.ip()) && addr.port() != 0,
+            (Some(addr), None) => address::internal(addr.ip()) && addr.port() != 0,
             (None, Some(service)) => service.rsplit_once(':').is_some_and(|(host, port)| {
                 let part = |c: char| c.is_ascii_alphanumeric() || ".-_".contains(c);
                 !host.is_empty() && host.chars().all(part) && port.parse().is_ok_and(|p: u16| p > 0)
@@ -178,14 +179,6 @@ fn kdl_config(text: &str) -> Result<Config> {
     Ok(serde_json::from_value(Value::Object(object))?)
 }
 
-fn private(ip: IpAddr) -> bool {
-    ip.is_loopback()
-        || match ip {
-            IpAddr::V4(v) => v.is_private(),
-            IpAddr::V6(v) => v.is_unique_local(),
-        }
-}
-
 impl Config {
     /// The sockets that this role uses itself: where it listens, and the
     /// metrics of the proxies that the file names by address.
@@ -246,7 +239,8 @@ impl Config {
             return Err("state holds private keys and cannot be the store".into());
         }
         let ip = config.bind.ip();
-        if config.bind.port() == 0 || !(private(ip) || (config.any_address && ip.is_unspecified()))
+        if config.bind.port() == 0
+            || !(address::internal(ip) || (config.any_address && ip.is_unspecified()))
         {
             return Err("the admin listener needs a loopback or private address".into());
         }
