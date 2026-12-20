@@ -615,6 +615,9 @@ clickhouse url="https://clickhouse.internal:8443/" user="arkgate" password-file=
   after the statement of the decision record yourself. For the outcome of a
   response transformation:
   `ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS transform LowCardinality(Nullable(String))`
+- For what the response cache did:
+  `ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS cache LowCardinality(Nullable(String))`
+  Without it a cache outcome such as `hit` or `stored` is not stored.
 - For the trace ID of a request:
   `ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS trace Nullable(String)`
   Without this column ClickHouse stores no trace ID and cannot answer a
