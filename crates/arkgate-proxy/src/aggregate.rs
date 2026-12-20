@@ -9,8 +9,8 @@ use arkgate_engine::ir::{AggregateFailure, AggregateRoute};
 use std::collections::BTreeMap;
 
 /// The member that only the proxy writes. A backend key may not start with
-/// it, so no backend answer can shadow it. It sorts before a lower case key
-/// because `_` comes before `a`, and the members are written in that order.
+/// it, so no backend answer can shadow it. It is written first, before
+/// every key of a backend, so that a reader finds it without reading on.
 pub const RESERVED: &str = "_arkgate";
 
 /// The most levels of the combined body, the object that the proxy writes
@@ -71,19 +71,21 @@ pub fn answer(
     if partial && (route.on_failure == AggregateFailure::All || members.is_empty()) {
         return Ok(Answer::Failed);
     }
-    let marker;
+    let mut body = Vec::new();
+    body.push(b'{');
     if partial {
+        // Not a member of the map: the order of the bytes would put a key
+        // that starts with an upper case letter or a digit before it.
         failed.sort();
-        marker =
-            serde_json::to_vec(&serde_json::json!({ "partial": failed })).map_err(|_| "parse")?;
-        members.insert(RESERVED, &marker);
+        serde_json::to_writer(&mut body, RESERVED).map_err(|_| "parse")?;
+        body.push(b':');
+        serde_json::to_writer(&mut body, &serde_json::json!({ "partial": failed }))
+            .map_err(|_| "parse")?;
     }
     // The text of a backend goes in as it came: a number keeps its spelling
     // and nothing is parsed twice.
-    let mut body = Vec::new();
-    body.push(b'{');
-    for (position, (key, text)) in members.iter().enumerate() {
-        if position > 0 {
+    for (key, text) in &members {
+        if body.len() > 1 {
             body.push(b',');
         }
         serde_json::to_writer(&mut body, key).map_err(|_| "parse")?;
@@ -256,6 +258,21 @@ mod tests {
             answer(&route(AggregateFailure::Partial), vec![None, None]).unwrap(),
             Answer::Failed
         ));
+    }
+
+    #[test]
+    fn the_marker_is_the_first_member_whatever_the_keys_are() {
+        // An upper case letter and a digit sort before `_`.
+        let mut route = route(AggregateFailure::Partial);
+        route.backends[0].key = "Zed".into();
+        route.backends[1].key = "0".into();
+        let Answer::Partial(body) = answer(&route, vec![some("1"), None]).unwrap() else {
+            panic!("not a partial answer");
+        };
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            r#"{"_arkgate":{"partial":["0"]},"Zed":1}"#
+        );
     }
 
     #[test]
