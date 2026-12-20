@@ -731,6 +731,18 @@ mod tests {
         assert!(q.feed(&x, |v| e.push(v)).error.is_none());
         assert!(q.finish().is_ok());
         assert!(q.finish().is_ok());
+        let mut partial = Parser::new(32, 32, 8, 4);
+        let mut ignored = Vec::new();
+        assert!(
+            partial
+                .feed(&f(false, 1, b"a"), |v| ignored.push(v))
+                .error
+                .is_none()
+        );
+        assert_eq!(partial.finish(), Err(ProtocolError::TruncatedMessage));
+        let after_finish = partial.feed(&[0; 64], |_| {});
+        assert_eq!(after_finish.consumed, 0);
+        assert_eq!(after_finish.error, Some(ProtocolError::TruncatedMessage));
         let mut q = Parser::new(4, 4, 8, 4);
         let r = q.feed(&f(true, 1, b"12345"), |_| {});
         assert_eq!(r.error, Some(ProtocolError::FrameTooLarge));
