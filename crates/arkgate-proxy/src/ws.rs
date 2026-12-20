@@ -16,20 +16,44 @@ pub enum ProtocolError {
     InvalidUtf8,
     TooManyFragments,
     DataAfterClose,
+    InvalidClose,
+    TooManyControls,
+    TruncatedFrame,
+    TruncatedMessage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageKind {
+    Text,
+    Binary,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     Frame {
+        start: u64,
+        end: u64,
         fin: bool,
         opcode: u8,
+        message: MessageKind,
         payload: Vec<u8>,
     },
-    MessageEnd,
+    MessageEnd {
+        start: u64,
+        end: u64,
+    },
     Control {
+        start: u64,
+        end: u64,
         opcode: u8,
         payload: Vec<u8>,
     },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FeedResult {
+    pub consumed: usize,
+    pub error: Option<ProtocolError>,
 }
 
 #[derive(Debug)]
@@ -37,6 +61,8 @@ pub struct Parser {
     max_frame: usize,
     max_message: u64,
     max_fragments: u64,
+    max_controls: u64,
+    controls: u64,
     header: [u8; 2],
     header_read: usize,
     ext: [u8; 8],
@@ -57,14 +83,19 @@ pub struct Parser {
     utf8_min: u8,
     utf8_max: u8,
     closed: bool,
+    failed: Option<ProtocolError>,
+    stream_offset: u64,
+    frame_start: u64,
 }
 
 impl Parser {
-    pub fn new(max_frame: usize, max_message: u64, max_fragments: u64) -> Self {
+    pub fn new(max_frame: usize, max_message: u64, max_fragments: u64, max_controls: u64) -> Self {
         Self {
             max_frame,
             max_message,
             max_fragments,
+            max_controls,
+            controls: 0,
             header: [0; 2],
             header_read: 0,
             ext: [0; 8],
@@ -85,36 +116,64 @@ impl Parser {
             utf8_min: 0,
             utf8_max: 0,
             closed: false,
+            failed: None,
+            stream_offset: 0,
+            frame_start: 0,
         }
     }
 
-    /// Feeds any number of bytes. Events are delivered in wire order.
-    pub fn feed(&mut self, input: &[u8], mut emit: impl FnMut(Event)) -> Result<(), ProtocolError> {
-        for &byte in input {
-            if let Some(event) = self.byte(byte)? {
-                let end = matches!(
-                    &event,
-                    Event::Frame {
-                        fin: true,
-                        opcode: 0..=2,
-                        ..
-                    }
-                );
-                emit(event);
-                if end {
-                    emit(Event::MessageEnd);
+    /// Feeds bytes and reports exactly how many input bytes were consumed.
+    /// `Frame` payloads are held by the parser up to `max_frame`; only
+    /// `MessageEnd` means a complete message is valid for policy or forwarding.
+    pub fn feed(&mut self, input: &[u8], mut emit: impl FnMut(Event)) -> FeedResult {
+        if let Some(error) = self.failed.clone() {
+            return FeedResult {
+                consumed: 0,
+                error: Some(error),
+            };
+        }
+        for (index, &byte) in input.iter().enumerate() {
+            self.stream_offset += 1;
+            match self.byte(byte, &mut emit) {
+                Ok(()) => {}
+                Err(error) => {
+                    self.failed = Some(error.clone());
+                    return FeedResult {
+                        consumed: index + 1,
+                        error: Some(error),
+                    };
                 }
             }
+        }
+        FeedResult {
+            consumed: input.len(),
+            error: None,
+        }
+    }
+
+    /// Ends input. A partial frame or fragmented message is rejected.
+    pub fn finish(&mut self) -> Result<(), ProtocolError> {
+        if let Some(error) = self.failed.clone() {
+            return Err(error);
+        }
+        if self.header_read != 0 || self.mask_read != 0 || self.payload_read != self.payload_len {
+            return Err(ProtocolError::TruncatedFrame);
+        }
+        if self.fragment_opcode.is_some() {
+            return Err(ProtocolError::TruncatedMessage);
         }
         Ok(())
     }
 
-    fn byte(&mut self, byte: u8) -> Result<Option<Event>, ProtocolError> {
+    fn byte(&mut self, byte: u8, emit: &mut impl FnMut(Event)) -> Result<(), ProtocolError> {
+        if self.header_read == 0 {
+            self.frame_start = self.stream_offset - 1;
+        }
         if self.header_read < 2 {
             self.header[self.header_read] = byte;
             self.header_read += 1;
             if self.header_read < 2 {
-                return Ok(None);
+                return Ok(());
             }
             self.fin = self.header[0] & 0x80 != 0;
             if self.header[0] & 0x70 != 0 {
@@ -149,13 +208,13 @@ impl Parser {
             if self.ext_need == 0 {
                 return self.start_payload();
             }
-            return Ok(None);
+            return Ok(());
         }
         if self.ext_read < self.ext_need {
             self.ext[self.ext_read] = byte;
             self.ext_read += 1;
             if self.ext_read < self.ext_need {
-                return Ok(None);
+                return Ok(());
             }
             self.payload_len = self.ext[..self.ext_need]
                 .iter()
@@ -174,23 +233,29 @@ impl Parser {
             self.mask[self.mask_read] = byte;
             self.mask_read += 1;
             if self.mask_read < 4 || self.payload_len != 0 {
-                return Ok(None);
+                return Ok(());
             }
-            return self.finish_payload(Vec::new());
+            return self.finish_payload(Vec::new(), emit);
         }
         self.payload
             .push(byte ^ self.mask[(self.payload_read as usize) & 3]);
         self.payload_read += 1;
         if self.payload_read < self.payload_len {
-            return Ok(None);
+            return Ok(());
         }
         let payload = std::mem::take(&mut self.payload);
-        self.finish_payload(payload)
+        self.finish_payload(payload, emit)
     }
 
-    fn finish_payload(&mut self, payload: Vec<u8>) -> Result<Option<Event>, ProtocolError> {
+    fn finish_payload(
+        &mut self,
+        payload: Vec<u8>,
+        emit: &mut impl FnMut(Event),
+    ) -> Result<(), ProtocolError> {
         let opcode = self.opcode;
         let fin = self.fin;
+        let end = self.stream_offset;
+        let start = self.frame_start;
         self.header_read = 0;
         self.mask_read = 0;
         self.ext_need = 0;
@@ -198,10 +263,37 @@ impl Parser {
         self.payload_read = 0;
         if opcode >= 8 {
             if opcode == 8 {
+                self.validate_close(&payload)?;
                 self.closed = true;
             }
-            return Ok(Some(Event::Control { opcode, payload }));
+            self.controls = self
+                .controls
+                .checked_add(1)
+                .ok_or(ProtocolError::TooManyControls)?;
+            if self.fragment_opcode.is_some() && self.controls > self.max_controls {
+                return Err(ProtocolError::TooManyControls);
+            }
+            emit(Event::Control {
+                start,
+                end,
+                opcode,
+                payload,
+            });
+            return Ok(());
         }
+        let kind = if opcode == 1 {
+            MessageKind::Text
+        } else {
+            self.fragment_opcode
+                .map(|v| {
+                    if v == 1 {
+                        MessageKind::Text
+                    } else {
+                        MessageKind::Binary
+                    }
+                })
+                .unwrap_or(MessageKind::Binary)
+        };
         if opcode == 0 {
             self.message_len = self
                 .message_len
@@ -210,60 +302,76 @@ impl Parser {
             if self.message_len > self.max_message {
                 return Err(ProtocolError::MessageTooLarge);
             }
-            if self.fragment_opcode == Some(1) && self.utf8_invalid(&payload) {
-                return Err(ProtocolError::InvalidUtf8);
-            }
-            if fin && self.utf8_need != 0 {
+            if kind == MessageKind::Text && self.utf8_invalid(&payload) {
                 return Err(ProtocolError::InvalidUtf8);
             }
             self.fragments += 1;
             if self.fragments > self.max_fragments {
                 return Err(ProtocolError::TooManyFragments);
             }
-            let event = Event::Frame {
-                fin,
-                opcode,
-                payload,
-            };
-            if fin {
-                self.fragment_opcode = None;
-                self.fragments = 0;
-                self.message_len = 0;
+        } else {
+            self.message_len = self.payload_len;
+            if self.message_len > self.max_message {
+                return Err(ProtocolError::MessageTooLarge);
+            }
+            if self.fragment_opcode.is_some() {
+                return Err(ProtocolError::NewDataDuringFragment);
+            }
+            if !fin {
+                if self.max_fragments == 0 {
+                    return Err(ProtocolError::TooManyFragments);
+                }
+                self.fragment_opcode = Some(opcode);
+                self.fragments = 1;
+                self.controls = 0;
                 self.utf8_need = 0;
             }
-            return Ok(Some(event));
-        }
-        self.message_len = self.payload_len;
-        if self.message_len > self.max_message {
-            return Err(ProtocolError::MessageTooLarge);
-        }
-        if self.fragment_opcode.is_some() {
-            return Err(ProtocolError::NewDataDuringFragment);
-        }
-        if !fin {
-            self.fragment_opcode = Some(opcode);
-            self.fragments = 1;
-            self.utf8_need = 0;
-        }
-        if opcode == 1 && self.utf8_invalid(&payload) {
-            return Err(ProtocolError::InvalidUtf8);
+            if opcode == 1 && self.utf8_invalid(&payload) {
+                return Err(ProtocolError::InvalidUtf8);
+            }
         }
         if fin && self.utf8_need != 0 {
             return Err(ProtocolError::InvalidUtf8);
         }
-        let event = Event::Frame {
+        emit(Event::Frame {
+            start,
+            end,
             fin,
             opcode,
+            message: kind,
             payload,
-        };
+        });
         if fin {
+            emit(Event::MessageEnd { start, end });
+            self.fragment_opcode = None;
+            self.fragments = 0;
             self.message_len = 0;
             self.utf8_need = 0;
+            self.controls = 0;
         }
-        Ok(Some(event))
+        Ok(())
     }
 
-    fn start_payload(&mut self) -> Result<Option<Event>, ProtocolError> {
+    fn validate_close(&self, p: &[u8]) -> Result<(), ProtocolError> {
+        if p.len() == 1 {
+            return Err(ProtocolError::InvalidClose);
+        }
+        if p.len() >= 2 {
+            let code = u16::from_be_bytes([p[0], p[1]]);
+            if !(1000..=1003).contains(&code)
+                && !(1007..=1014).contains(&code)
+                && !(3000..=4999).contains(&code)
+            {
+                return Err(ProtocolError::InvalidClose);
+            }
+            if std::str::from_utf8(&p[2..]).is_err() {
+                return Err(ProtocolError::InvalidClose);
+            }
+        }
+        Ok(())
+    }
+
+    fn start_payload(&mut self) -> Result<(), ProtocolError> {
         if self.closed {
             return Err(ProtocolError::DataAfterClose);
         }
@@ -278,10 +386,9 @@ impl Parser {
             return Err(ProtocolError::FrameTooLarge);
         }
         self.payload.clear();
-        self.payload.reserve(self.payload_len as usize);
         self.payload_read = 0;
         self.mask_read = 0;
-        Ok(None)
+        Ok(())
     }
 
     fn utf8_invalid(&mut self, bytes: &[u8]) -> bool {
@@ -316,7 +423,7 @@ impl Parser {
                     0xf0 => {
                         self.utf8_need = 3;
                         self.utf8_code = (byte & 7) as u32;
-                        self.utf8_min = 0xa0;
+                        self.utf8_min = 0x90;
                         self.utf8_max = 0xbf;
                     }
                     0xf1..=0xf3 => {
@@ -360,47 +467,58 @@ mod tests {
         x.extend(p.iter().enumerate().map(|(i, b)| b ^ m[i & 3]));
         x
     }
-    fn p(x: &[u8], lim: (usize, u64, u64), cuts: &[usize]) -> Result<Vec<Event>, ProtocolError> {
-        let mut q = Parser::new(lim.0, lim.1, lim.2);
+    fn p(
+        x: &[u8],
+        lim: (usize, u64, u64, u64),
+        cuts: &[usize],
+    ) -> Result<Vec<Event>, ProtocolError> {
+        let mut q = Parser::new(lim.0, lim.1, lim.2, lim.3);
         let mut e = Vec::new();
         let mut n = 0;
         for &z in cuts {
             let r = (n + z).min(x.len());
-            q.feed(&x[n..r], |v| e.push(v))?;
+            let v = q.feed(&x[n..r], |v| e.push(v));
+            if let Some(err) = v.error {
+                return Err(err);
+            }
             n = r;
         }
         if n < x.len() {
-            q.feed(&x[n..], |v| e.push(v))?;
+            let v = q.feed(&x[n..], |v| e.push(v));
+            if let Some(err) = v.error {
+                return Err(err);
+            }
         }
         Ok(e)
     }
     #[test]
     fn incremental_and_unmask() {
         let x = f(true, 1, b"hello");
-        let a = p(&x, (32, 64, 8), &[x.len()]).unwrap();
-        let b = p(&x, (32, 64, 8), &vec![1; x.len()]).unwrap();
+        let a = p(&x, (32, 64, 8, 4), &[x.len()]).unwrap();
+        let b = p(&x, (32, 64, 8, 4), &vec![1; x.len()]).unwrap();
         assert_eq!(a, b);
-        assert_eq!(
-            a,
-            vec![
-                Event::Frame {
-                    fin: true,
-                    opcode: 1,
-                    payload: b"hello".to_vec()
-                },
-                Event::MessageEnd
-            ]
-        );
+        assert!(matches!(
+            a[0],
+            Event::Frame {
+                start: 0,
+                end: 11,
+                fin: true,
+                opcode: 1,
+                message: MessageKind::Text,
+                ..
+            }
+        ));
+        assert!(matches!(a[1], Event::MessageEnd { start: 0, end: 11 }));
     }
     #[test]
     fn utf8_fragments_and_control() {
         let mut x = f(false, 1, &[0xe2]);
         x.extend(f(true, 0, &[0x82, 0xac]));
         x.extend(f(true, 9, b"x"));
-        let e = p(&x, (32, 64, 8), &[1, 2, 3, 4, 5]).unwrap();
+        let e = p(&x, (32, 64, 8, 4), &[1, 2, 3, 4, 5]).unwrap();
         assert!(matches!(e[3], Event::Control { opcode: 9, .. }));
         assert_eq!(
-            p(&f(true, 1, &[255]), (32, 64, 8), &[1]),
+            p(&f(true, 1, &[255]), (32, 64, 8, 4), &[1]),
             Err(ProtocolError::InvalidUtf8)
         );
     }
@@ -409,13 +527,13 @@ mod tests {
         let bad = [
             (
                 f(true, 1, b"12345"),
-                (4, 4, 2),
+                (4, 4, 2, 4),
                 ProtocolError::FrameTooLarge,
             ),
-            (vec![0x81, 0], (4, 4, 2), ProtocolError::ClientNotMasked),
+            (vec![0x81, 0], (4, 4, 2, 4), ProtocolError::ClientNotMasked),
             (
                 vec![0x81, 0xfe, 0, 125, 1, 2, 3, 4],
-                (128, 128, 2),
+                (128, 128, 2, 4),
                 ProtocolError::NonMinimalLength,
             ),
         ];
@@ -426,11 +544,14 @@ mod tests {
         x.extend(f(false, 0, b"b"));
         x.extend(f(true, 0, b"c"));
         assert_eq!(
-            p(&x, (4, 4, 2), &[99]),
+            p(&x, (4, 4, 2, 4), &[99]),
             Err(ProtocolError::TooManyFragments)
         );
         let mut c = f(true, 8, b"");
         c.extend(f(true, 1, b"x"));
-        assert_eq!(p(&c, (4, 4, 2), &[99]), Err(ProtocolError::DataAfterClose));
+        assert_eq!(
+            p(&c, (4, 4, 2, 4), &[99]),
+            Err(ProtocolError::DataAfterClose)
+        );
     }
 }
