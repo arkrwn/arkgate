@@ -1,11 +1,10 @@
 //! The only path that can grant a request an upstream address.
 use crate::{
     AuditRecord,
-    config::{Config, Listener},
+    config::{Config, Listener, Target},
 };
 use arkgate_engine::{Action, Decision};
 use pingora::{http::RequestHeader, proxy::Session};
-use std::net::SocketAddr;
 
 fn isolate(req: &mut RequestHeader) -> pingora::Result<()> {
     // Do not send arbitrary credentials, query parameters or identity to a decoy.
@@ -29,7 +28,7 @@ pub async fn apply(
     listener: &Listener,
     snapshot: &crate::snapshot::Snapshot,
     retry_after: Option<u64>,
-) -> pingora::Result<Option<SocketAddr>> {
+) -> pingora::Result<Option<Target>> {
     let (policy, added) = (snapshot.engine.policy(), &snapshot.upstreams[..]);
     a.reasons = d.reasons.iter().map(|v| v.as_str().to_owned()).collect();
     a.shadow_reasons = d
@@ -201,7 +200,11 @@ upstream name="app" address="192.0.2.1:80"
                 snapshot,
                 None,
             );
-            assert_eq!(peer.await.unwrap(), Some(address.parse().unwrap()));
+            let target = peer.await.unwrap().unwrap();
+            assert_eq!(
+                (target.address, target.tls),
+                (address.parse().unwrap(), None)
+            );
         }
         for action in [
             Action::Block { status: 403 },

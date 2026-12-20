@@ -27,6 +27,9 @@ pub mod provider_http;
 pub mod runtime;
 pub mod server;
 pub mod sessions;
+#[cfg(test)]
+#[path = "../../arkgate-state/src/slow.rs"]
+mod slow;
 pub mod tls;
 
 use std::time::{SystemTime, UNIX_EPOCH};
