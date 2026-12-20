@@ -142,6 +142,7 @@ dependencies = [
 name = "arkgate-behavior"
 version = "0.1.0-rc.3"
 dependencies = [
+ "arkgate-engine",
  "sha2",
 ]
 

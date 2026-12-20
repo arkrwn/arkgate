@@ -149,6 +149,7 @@ fn route(id: &str, method: &str, path: PathMatch) -> Route {
         transform: None,
         cache: None,
         aggregate: None,
+        behavior: None,
     }
 }
 
@@ -160,6 +161,7 @@ fn policy() -> CompiledPolicy {
         rules: Vec::new(),
         exceptions: Vec::new(),
         crs: None,
+        behavior: None,
     }
 }
 

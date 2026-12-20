@@ -803,3 +803,89 @@ route "health" {
 JSON and TOML use `crs` for the path, `crs-default` for the policy wide
 settings, and `crs` or `crs-off` in a route.
 
+
+## Behavior analysis
+
+**Planned, not active yet: the proxy does not read this block.** A policy
+with it is parsed, checked and hashed, and that is all. No request is
+counted, nothing is recorded and nothing is blocked, so do not rely on it
+for protection. The design is [ADR 0051](adr/0051-behavior-analysis.md).
+This section describes what the compiler accepts today.
+
+The layer looks at many requests of one client: failed logins, many
+account names from one address, many paths that do not exist. Every test is
+a fixed comparison of counters. There is no model and nothing is learned
+from other parties.
+
+```kdl
+behavior {
+    mode "shadow"
+    on-store-error "local"
+    on-error "allow"
+
+    signal "auth-failure-burst" window="5m" min-samples=10 weight=60
+    signal "credential-stuffing" window="10m" min-samples=10 distinct=5 weight=80
+    signal "enumeration" window="5m" min-samples=20 distinct=15 weight=50
+
+    score "auth" half-life="10m" {
+        stage enter=150 leave=50 {
+            action "detect" reason="BHV_AUTH_SEEN"
+        }
+    }
+}
+
+route "auth-login" {
+    match method="POST" path="/v1/auth/login"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 8192
+        max-inspect-time "5ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+    behavior role="login" {
+        account json="/username" lowercase=#true
+        failure-status 401 403
+    }
+}
+```
+
+| Node | Meaning |
+| --- | --- |
+| `mode` | `"shadow"`, which is also the default. `"enforce"` is refused until there is something to enforce |
+| `on-store-error` | What a replica will do while the shared store is away: `"local"` (default, thresholds divided by the number of replicas), `"local-full"` or `"detect"`. No value blocks requests |
+| `on-error` | What will happen to a request when the layer itself fails: `"allow"` (default) or `"route"`, which follows `on-engine-error` of the route |
+| `signal` | Turns one signal on. A signal that is not named is off, and at least one is needed |
+| `score` | Sets the half-life and the stages of `"auth"`, `"bot"` or `"recon"`. A score that a named signal feeds exists also without this node |
+| `stage` | Up to 4 per score, each entering above the one before. `action` is `"detect"` with a reason code |
+| `behavior` in a route | `role` is `"api"` (default) or `"login"`. At most 64 routes carry the node, and the policy must have the block |
+| `account` | On a `login` route with a `body` section: the JSON Pointer of the account name, 1 to 256 bytes. `lowercase` defaults to `#false` |
+| `failure-status` | On a `login` route: up to 8 statuses from 400 to 599 that mean a failed login. Defaults to `401 403` |
+
+The signals, with what they add to and what applies when a property is
+left out:
+
+| Signal | Scores | `window` | `min-samples` | `distinct` |
+| --- | --- | --- | --- | --- |
+| `auth-failure-burst` | `auth` | `5m` | 10 | not accepted |
+| `credential-stuffing` | `auth`, `bot` | `10m` | 10 | 5 accounts |
+| `enumeration` | `bot`, `recon` | `5m` | 20 | 15 paths |
+
+Limits that the compiler enforces:
+
+- `window` is from `1s` to `24h` and `half-life` from `1m` to `24h` (default `10m`), both in whole steps of 100 ms. The proxy counts time in such steps in 32 bits, which lasts about 13.6 years of one process.
+- `min-samples` is from 1 to 65535, which is what one part of a window can count.
+- `distinct` is from 1 to 150. A client's distinct values are kept as 128 bits, and above 150 such a set cannot tell a count from a full set.
+- `weight` is required, from 0 to 100. A score is from 0 to 1000 and sums stop there.
+- `enter` is from 1 to 1000 and `leave` is at most half of `enter`.
+- A signal or a score is named once, and a `score` that no named signal feeds is refused.
+
+What is fixed and cannot be set:
+
+- The size of the table of clients belongs to the process file, not to the policy. A full table will never fail a request: the client that was seen longest ago leaves.
+- State will be dropped after twice the longest window without a request of that client, so after 48 hours at the most, and it will not outlive a restart.
+- An address, a token subject and an account name will only be counted as a keyed hash of 16 bytes. No setting keeps or logs one as text.
+
+A policy without the block compiles to the same bytes and the same hash as
+before.
