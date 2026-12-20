@@ -662,6 +662,27 @@ async function main() {
       await press("main .pill button", "Remove the filter Trace ID");
     });
 
+    await step("a trace ID that is not found offers the whole history", async () => {
+      // An ID of the right form: 7 bytes and their CRC-8 with the polynomial 0x07.
+      let crc = 0;
+      const start = "a0000000000000";
+      for (let at = 0; at < 14; at += 2) {
+        crc ^= parseInt(start.slice(at, at + 2), 16);
+        for (let bit = 0; bit < 8; bit++) crc = (crc & 0x80 ? (crc << 1) ^ 7 : crc << 1) & 0xff;
+      }
+      const id = start + crc.toString(16).padStart(2, "0");
+      // A minute that is over, so the stored requests are outside of it.
+      const now = Math.floor(Date.now() / 1000);
+      await page.js(`location.hash = "#/events?from=${now - 120}&to=${now - 60}&f=" + encodeURIComponent(JSON.stringify(["trace", "is", "${id}"]))`);
+      const empty = (wanted) => `(() => { const one = document.querySelector("main .empty"); return !!one && (${wanted})(one.innerText, [...one.querySelectorAll("button")].map((button) => button.textContent), document.querySelector(".period").innerText); })()`;
+      await page.waitFor("the offer", empty(`(text, buttons, period) => text.includes("No request with this trace ID in this period.") && buttons.join() === "Search the whole history" && !period.startsWith("Last")`));
+      await press("main .empty button", "Search the whole history");
+      await page.waitFor("the causes", empty(`(text, buttons, period) => text.includes("No stored request has this trace ID.") && text.includes("only a sample is kept") && text.includes("The oldest stored request is from") && !buttons.length && period.includes("Last 366 days")`));
+      assert((await page.js(`location.hash`)).includes(`last=${366 * 86400}`), "the address does not hold the period");
+      await page.js(`location.hash = "#/events?last=3600"`);
+      await page.waitFor("the requests again", rows(`(seen) => seen.length > 1 && !document.querySelector(".pill")`));
+    });
+
     await step("new requests appear while a control has the focus", async () => {
       await fill("refresh", "5");
       await page.js(`document.getElementById("refresh").focus()`);

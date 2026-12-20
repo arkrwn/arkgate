@@ -234,6 +234,27 @@ export function openEvents(field, value) {
 }
 
 const key = (e) => `${e.replica} ${e.timestamp} ${e.request_id}`;
+
+// The most days that the history can keep, see history-days. The admin role
+// cuts a longer period down to the days that it keeps.
+const WHOLE = 366 * 86400;
+
+/**
+ * What to say when no request has the trace ID. Somebody who pastes an ID of
+ * yesterday into the period of one hour gets one button for the whole history.
+ */
+function noTrace(data, changed) {
+  const id = query.filters.filter((f) => f.field === "trace").flatMap((f) => f.values).length > 1 ? "one of these trace IDs" : "this trace ID";
+  const older = query.to || (data.oldest !== null && data.oldest < data.from);
+  if ((query.last ?? 0) < WHOLE && older) {
+    const all = el("button", { type: "button", onclick: () => (Object.assign(query, { last: WHOLE, from: null, to: null }), changed()) }, "Search the whole history");
+    return empty(`No request with ${id} in this period.`, ["The request can be from another time. ", all]);
+  }
+  const text = ["The request can be older than the history keeps. Of a busy hour and of older hours only a sample is kept. A proxy from before trace IDs gave none."];
+  if (data.oldest !== null) text.push(" The oldest stored request is from ", when(data.oldest), ".");
+  if (query.filters.length > 1) text.push(" Another filter can also leave it out.");
+  return empty(`No stored request has ${id}.`, text);
+}
 const PAGE = 100;
 
 export async function events(_, link) {
@@ -267,6 +288,13 @@ export async function events(_, link) {
     );
     if (!data.stored) {
       const filtered = query.filters.length > 0;
+      if (query.filters.some((f) => f.field === "trace")) {
+        // A refresh draws again, and the button keeps the keyboard focus.
+        const focus = body.contains(document.activeElement);
+        body.replaceChildren(noTrace(data, bar.changed));
+        if (focus) body.querySelector("button")?.focus({ preventScroll: true });
+        return;
+      }
       body.replaceChildren(empty(filtered ? "No event matches the filters." : "No events in this period.", filtered ? "Choose another period or remove a filter." : "Send a request through a proxy. It appears here within a few seconds, whether it is allowed or blocked."));
       return;
     }

@@ -81,9 +81,16 @@ same view. It stands after the `#`, which browsers do not send to servers.
 Somebody who was blocked can give the value of the header `x-arkgate-trace`
 of the answer, see [Trace ID](config-kdl.md#trace-id). To find that request:
 
-1. Open **Events** and choose a period that covers the time of the request
+1. Open **Events**
 2. Choose **Add filter**, the field **Trace ID**, and paste the ID
-3. Open the row. Its details show the reason, the rules and the trace ID
+3. When the period does not hold the request, choose **Search the whole
+   history**. The button stands in the place of the table. It sets the
+   period to the last 366 days, the most that `history-days` allows, and the
+   admin role looks through all days that it keeps
+4. Open the row. Its details show the reason, the rules and the trace ID
+
+When the whole history has no such request, the page names the likely
+causes and the time of the oldest stored request.
 
 The only operator is "is", and the value is the whole ID of 16 hex digits in
 lower case. The page says so when an ID has a typing mistake, and the admin
@@ -615,6 +622,9 @@ clickhouse url="https://clickhouse.internal:8443/" user="arkgate" password-file=
   after the statement of the decision record yourself. For the outcome of a
   response transformation:
   `ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS transform LowCardinality(Nullable(String))`
+- For what the response cache did:
+  `ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS cache LowCardinality(Nullable(String))`
+  Without it a cache outcome such as `hit` or `stored` is not stored.
 - For the trace ID of a request:
   `ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS trace Nullable(String)`
   Without this column ClickHouse stores no trace ID and cannot answer a
