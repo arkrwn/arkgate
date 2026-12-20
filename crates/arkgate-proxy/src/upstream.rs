@@ -1,7 +1,7 @@
 //! TLS to an upstream: whom the proxy trusts, and the one place that builds
 //! a peer. See ADR 0053. Only the reload thread reads CA files after boot.
 use crate::{
-    config::{Target, Upstream},
+    config::{Target, Upstream, UpstreamTls},
     snapshot::Result,
 };
 use arc_swap::ArcSwap;
@@ -30,6 +30,8 @@ const MAX_CA_BYTES: usize = 65536;
 /// Most certificates in a CA file.
 const MAX_CA_CERTS: usize = 32;
 const BEGIN: &str = "-----BEGIN ";
+
+pub mod model;
 
 /// The authorities of one upstream at one moment.
 struct Roots {
@@ -152,10 +154,24 @@ impl Trust {
 
     /// As `load`, for a floor that is named. Only `load` and tests call it.
     pub(crate) fn above(upstreams: &[Upstream], floor: Version) -> Result<Self> {
-        let entry = |u: &Upstream| -> Result<Option<Entry>> {
-            let Some(tls) = &u.tls else { return Ok(None) };
+        let named = upstreams.iter().map(|u| (u.name.as_str(), u.tls.as_ref()));
+        Self::named(named, floor)
+    }
+
+    /// As `load`, for the upstreams and the pools of a process file.
+    pub fn of(config: &crate::config::Config) -> Result<Self> {
+        Self::named(config.trust(), FLOOR)
+    }
+
+    /// One entry for each name, at its place in the list.
+    fn named<'a>(
+        mut all: impl Iterator<Item = (&'a str, Option<&'a UpstreamTls>)>,
+        floor: Version,
+    ) -> Result<Self> {
+        let entry = |(name, tls): (&str, Option<&UpstreamTls>)| -> Result<Option<Entry>> {
+            let Some(tls) = tls else { return Ok(None) };
             let mut entry = Entry {
-                upstream: u.name.clone(),
+                upstream: name.to_owned(),
                 server_name: tls.server_name.clone(),
                 ca: tls.ca.clone(),
                 roots: ArcSwap::from_pointee(Roots {
@@ -168,7 +184,7 @@ impl Trust {
             entry.roots = ArcSwap::from_pointee(roots);
             Ok(Some(entry))
         };
-        let entries = upstreams.iter().map(entry).collect::<Result<_>>()?;
+        let entries = all.by_ref().map(entry).collect::<Result<_>>()?;
         Ok(Self { entries, floor })
     }
 
