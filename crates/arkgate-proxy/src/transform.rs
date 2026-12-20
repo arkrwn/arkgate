@@ -354,7 +354,11 @@ fn number_is_exact(token: &str, float: bool) -> bool {
     let Ok(value) = serde_json::from_str::<f64>(token) else {
         return false;
     };
-    value.is_finite() && same_decimal(token, &format!("{value}"))
+    // Compared with what serde_json writes, not with what the standard
+    // library prints: for a value in the middle between two shortest
+    // decimals the two choose differently.
+    value.is_finite()
+        && serde_json::to_string(&value).is_ok_and(|written| same_decimal(token, &written))
 }
 
 // ---------------------------------------------------------------------------
@@ -710,6 +714,36 @@ mod tests {
             r#"{"n":1e-400}"#,
         ] {
             assert_eq!(reason(body), Refused::Number, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_number_that_would_be_written_with_other_digits_is_refused() {
+        // The value lies in the middle between .2 and .3 at this size. The
+        // standard library prints it with .3 and serde_json writes .2, so
+        // the answer would have another decimal than the upstream sent.
+        let body = br#"{"n":626626662666363.3}"#;
+        let route = TransformRoute {
+            max_bytes: 1 << 20,
+            operations: vec![],
+        };
+        match apply(body, &route) {
+            Ok(out) => assert_eq!(out, body, "{}", String::from_utf8_lossy(&out)),
+            Err(refused) => assert_eq!(refused, Refused::Number),
+        }
+        // What is written is always accepted when it comes in again.
+        for body in [
+            &br#"{"n":626626662666363.2}"#[..],
+            br#"{"n":0.1}"#,
+            br#"{"n":1.5e300}"#,
+        ] {
+            let out = apply(body, &route).unwrap();
+            assert_eq!(
+                check(&out, u64::MAX),
+                Ok(()),
+                "{}",
+                String::from_utf8_lossy(&out)
+            );
         }
     }
 

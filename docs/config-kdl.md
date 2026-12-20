@@ -299,7 +299,7 @@ action "divert" to="honeypot" strip-credentials=#true reason="REASON_CODE"
 
 ## Rate limit
 
-A rate limit belongs to the WAF engine. A listener in `gateway` mode does not apply it.
+A rate limit belongs to the WAF engine. A listener in `gateway` mode does not apply it, except to a CORS preflight, which is limited before its answer, see [Experimental CORS](#experimental-cors).
 
 ```kdl
 schema-version 1
@@ -469,6 +469,12 @@ The name of the header tells a client that Arkgate is in front, as `CF-Ray` does
 An ID tells nothing. It is `a`, then 13 digits from the random source of the system, then two digits computed from the first 14. It has no time, no counter, no name of a proxy and nothing of the client or the request in it, so two IDs do not say which request came first or how many came between them. The `a` and the last two digits let a tool tell an ID that was copied wrong from a real one. They do not prove that Arkgate made it: the rule is public, and anybody can write a text of this form.
 
 What a client sends as `x-arkgate-trace`, also written with underscores, is removed, and an upstream cannot set the header on an answer. IDs are not unique for ever: with 52 random bits, two requests among many millions can get the same one. Look for an ID together with the time.
+
+### W3C trace context
+
+A `traceparent` header of the caller goes on to the upstream as it is, together with `tracestate`, when it has the form of the standard: version `00`, a trace ID of 32 hex digits, a caller ID of 16, two digits of flags, in lower case and neither ID all zero. The audit record then has the trace ID in the field `trace_context`, next to the trace ID of Arkgate in `trace`, so that a request can be found from a trace of another system.
+
+A `traceparent` in another form, or more than one, is removed together with `tracestate` before the request goes on, as the standard asks of a receiver. Nothing of it reaches the upstream or the record. Arkgate starts no trace itself and adds no span. A request to a decoy carries no trace context.
 
 ## Global limit synchronization
 

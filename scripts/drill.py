@@ -322,9 +322,9 @@ class Answers(BaseHTTPRequestHandler):
         pass
 
 
-def answers(p):
+def answers(p, handler=Answers):
     ThreadingHTTPServer.allow_reuse_address = True
-    server = ThreadingHTTPServer((HOST, p), Answers)
+    server = ThreadingHTTPServer((HOST, p), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def stop():
@@ -362,6 +362,169 @@ def transform():
         notes.append("refused: too large, not JSON, encoded, cut short")
     finally:
         stop()
+
+
+BIG = 600_000
+
+CACHE = '''schema-version 1
+route "short" {
+    match path-prefix="/short"
+    upstream "app"
+    on-engine-error "fail-closed"
+    cache-response {
+        ttl 2
+        content-type "application/json"
+    }
+}
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    cache-response {
+        ttl 60
+        max-bytes 1048576
+        content-type "application/json"
+        vary "accept-language"
+    }
+}
+'''
+
+CACHE_OFF = CACHE.replace('''    cache-response {
+        ttl 60
+        max-bytes 1048576
+        content-type "application/json"
+        vary "accept-language"
+    }
+''', "")
+
+
+class Cached(BaseHTTPRequestHandler):
+    """A JSON upstream for the cache drill that counts every request it gets.
+
+    The path decides what the answer says about being kept.
+    """
+
+    counts = Counter()
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        Cached.counts[path] += 1
+        n = Cached.counts[path]
+        headers = [("Content-Type", "application/json")]
+        if path.startswith("/session"):
+            headers.append(("Set-Cookie", "sid=secret"))
+        elif path.startswith("/private"):
+            headers.append(("Cache-Control", "private, max-age=60"))
+        elif path.startswith("/unknown-vary"):
+            headers.append(("Vary", "X-Unknown"))
+        if path.startswith("/big"):
+            body = f"{n:08d}:".encode() + b"x" * (BIG - 9)
+        else:
+            body = json.dumps({"n": n}).encode()
+        self.send_response(200)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+
+    def log_message(self, *_):
+        pass
+
+
+def served(body):
+    """The number that the upstream wrote into an answer of Cached."""
+    return json.loads(body)["n"] if body.startswith(b"{") else int(body[:8])
+
+
+def cache():
+    peer = port()
+    stop = answers(peer, Cached)
+    x = Proxy(peer, CACHE, mode="waf+gateway")
+    hits = lambda: x.metric("cache_total", 'result="hit"')
+
+    def get(path, headers=None):
+        code, body = request(x.p, path, headers=headers)
+        check(code == 200, f"{path} answered {code}")
+        return body
+
+    # A public answer is kept and given to the next client.
+    first = get("/app/public")
+    check(get("/app/public") == first, "a second client got no stored answer")
+    check(hits() == 1, "the stored answer was not counted as a hit")
+
+    # An answer that says it is not for all never reaches another client.
+    for path, why in [("/session/a", "Set-Cookie"),
+                      ("/private/a", "Cache-Control private"),
+                      ("/unknown-vary/a", "Vary beyond the route")]:
+        before = hits()
+        one, two = get(path), get(path)
+        check(one != two, f"{why}: another client got the first answer")
+        check(served(two) == served(one) + 1, f"{why}: the second answer was not a fresh one")
+        check(hits() == before, f"{why}: the answer was served as a hit")
+
+    # A request with a credential is never cached, and leaves nothing.
+    was, before = x.metric("cache_total", 'result="bypass"'), hits()
+    one = get("/app/key", {"Authorization": "Bearer x"})
+    two = get("/app/key", {"Cookie": "sid=1"})
+    three = get("/app/key")
+    check(served(three) == served(two) + 1, "a plain request got the answer of a signed-in one")
+    check(get("/app/key") == three, "the plain answer was not stored")
+    check(hits() == before + 1, "the plain answer was not the only hit")
+    check(x.metric("cache_total", 'result="bypass"') == was + 2,
+          "the two requests with a credential were not counted as bypass")
+    log = lambda: Path(f"{x.p}.log").read_text(errors="replace")
+    for cause in ("authorization", "cookie"):
+        wait(lambda cause=cause: f'"cache":"bypass:{cause}"' in log(), f"audit of {cause}")
+
+    # A hit lives to the ttl, and not a moment longer, also when the
+    # upstream is gone.
+    kept = get("/short/a")
+    check(get("/short/a") == kept, "the short answer was not given again")
+    stop()
+    check(get("/short/a") == kept, "a hit was not served while the upstream was down")
+    time.sleep(2.2)
+    code, body = request(x.p, "/short/a")
+    check(code in (502, 503), f"after the ttl the client got {code}, not an error")
+    check(body != kept, "a stale answer was served after the ttl")
+    stop = answers(peer, Cached)
+    wait(lambda: status(x.p, "/short/b") == 200, "upstream recovery")
+
+    # A small cache-memory holds one of two answers of 600 KB, so the
+    # older one is gone and the proxy keeps answering.
+    y = Proxy(peer, CACHE, mode="waf+gateway", extra="cache-memory 1")
+
+    def big(path):
+        code, body = request(y.p, path)
+        check(code == 200, f"{path} answered {code}")
+        check(len(body) == BIG, f"{path} answered {len(body)} bytes, not {BIG}")
+        return served(body)
+
+    check(big("/big/a") == 1, "the first answer of /big/a is not the first")
+    check(big("/big/b") == 1, "the first answer of /big/b is not the first")
+    check(big("/big/a") == 2, "an entry past the memory bound was still a hit")
+    check(big("/big/b") == 2, "two answers of 600 KB fit in cache-memory 1")
+    for n in range(3, 6):
+        check(big("/big/a") == n, f"/big/a was a hit after {n - 1} answers")
+        check(big("/big/b") == n, f"/big/b was a hit after {n - 1} answers")
+    check(y.metric("cache_total", 'result="hit"') == 0,
+          "a hit although only one of the answers fits in cache-memory 1")
+    notes.append("cache-memory 1 MiB with 600 KB answers: no hit for the evicted entry")
+
+    # A reload that takes the cache off the route stops hits at once.
+    reloads = x.metric("reload_total", 'result="success"')
+    kept = get("/app/reload")
+    check(get("/app/reload") == kept, "the answer was not stored before the reload")
+    write(x.policy, CACHE_OFF)
+    wait(lambda: x.metric("reload_total", 'result="success"') > reloads, "policy reload")
+    before, counted = hits(), Cached.counts["/app/reload"]
+    fresh = get("/app/reload")
+    check(Cached.counts["/app/reload"] == counted + 1,
+          "the request after the reload did not reach the upstream")
+    check(fresh != kept, "the old answer was given after the cache was taken off")
+    check(hits() == before, "a hit after the reload that took the cache off")
 
 
 def audit():
@@ -648,7 +811,7 @@ def main():
     with REPORT.open("w") as report:
         print("# Synthetic drills\n\nOne paced loopback client per drill. Status 0 means no complete reply.\n",
               file=report)
-        for case in [snapshots, inspection, limits, geo, keys, audit, upstream, transform, shadow, admin]:
+        for case in [snapshots, inspection, limits, geo, keys, audit, upstream, transform, cache, shadow, admin]:
             notes = []
             result = "PASS"
             root = Path.cwd()

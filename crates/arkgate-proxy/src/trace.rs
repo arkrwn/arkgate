@@ -77,6 +77,42 @@ pub fn begin(s: &mut Session) -> Option<String> {
     Some(id)
 }
 
+/// The trace ID of a W3C `traceparent` value: version `00`, 32 hex digits
+/// of the trace, 16 of the caller, 2 of flags, all in lower case, and
+/// neither ID all zero.
+pub fn parent(value: &str) -> Option<&str> {
+    let hex = |text: &str, len: usize| {
+        text.len() == len
+            && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && text.bytes().any(|b| b != b'0')
+    };
+    let mut parts = value.split('-');
+    let (version, trace, caller, flags) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let flags_ok = flags.len() == 2 && flags.bytes().all(|b| b.is_ascii_hexdigit());
+    (version == "00" && parts.next().is_none() && hex(trace, 32) && hex(caller, 16) && flags_ok)
+        .then_some(trace)
+}
+
+/// Reads the trace context that the caller sent. A good one goes on to the
+/// upstream as it is, and its trace ID is what the audit record keeps. One
+/// that is not in the form of the standard, or that is there twice, is
+/// taken away together with `tracestate`, as the standard asks of a
+/// receiver, so that nothing but a checked value reaches the upstream or
+/// the record.
+pub fn context(s: &mut Session) -> Option<String> {
+    let req = s.req_header_mut();
+    let mut sent = req.headers.get_all("traceparent").iter();
+    let first = sent.next()?;
+    let good = sent.next().is_none().then(|| first.to_str().ok()).flatten();
+    if let Some(trace) = good.and_then(parent) {
+        return Some(trace.to_owned());
+    }
+    req.remove_header("traceparent");
+    req.remove_header("tracestate");
+    None
+}
+
 /// Takes away what a client sent under the name, without giving an ID.
 /// For a request that failed before `begin` ran: nothing of the client
 /// may come back as the ID of an answer.
@@ -143,6 +179,32 @@ mod tests {
 
     /// The same bytes give the same ID, and the fixed parts do not depend
     /// on anything but those bytes.
+    #[test]
+    fn a_trace_context_is_taken_only_in_the_form_of_the_standard() {
+        let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let good = format!("00-{trace}-00f067aa0ba902b7-01");
+        assert_eq!(parent(&good), Some(trace));
+        for bad in [
+            "",
+            "00",
+            &format!("01-{trace}-00f067aa0ba902b7-01"),
+            &format!("ff-{trace}-00f067aa0ba902b7-01"),
+            &format!("00-{trace}-00f067aa0ba902b7"),
+            &format!("00-{trace}-00f067aa0ba902b7-01-extra"),
+            &format!("00-{}-00f067aa0ba902b7-01", trace.to_uppercase()),
+            &format!("00-{}-00f067aa0ba902b7-01", &trace[1..]),
+            &format!("00-{trace}0-00f067aa0ba902b7-01"),
+            &format!("00-{}-00f067aa0ba902b7-01", "0".repeat(32)),
+            &format!("00-{trace}-{}-01", "0".repeat(16)),
+            &format!("00-{trace}-00f067aa0ba902b7-0"),
+            &format!("00-{trace}-00f067aa0ba902b7-zz"),
+            &format!(" 00-{trace}-00f067aa0ba902b7-01"),
+            &format!("00-{trace}-00f067aa0ba902b7-01\"}}"),
+        ] {
+            assert_eq!(parent(bad), None, "{bad}");
+        }
+    }
+
     #[test]
     fn an_id_is_made_of_its_random_bytes_alone() {
         assert_eq!(written([0; 8]), "a00000000000002b");

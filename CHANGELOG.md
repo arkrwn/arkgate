@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- A release also has a CycloneDX list of the packages of the image for each architecture and `release-metadata.json` with the commit, the compiler, the hash of `Cargo.lock` and the digest of the base image. The image is signed with cosign without a stored key, and the release is built with a pinned compiler. Nothing claims that a build can be reproduced bit for bit, see [the release guide](docs/release.md#verify)
+- A W3C `traceparent` of the caller is checked, goes on to the upstream as it is, and its trace ID is in the audit record as `trace_context`. One in another form is removed together with `tracestate`, see [the configuration reference](docs/config-kdl.md#w3c-trace-context)
 - The ClickHouse guide documents the `cache` column of the audit table, next to `transform` and `trace`
 - The web UI and the analytics API find a request by its trace ID: the filter field `trace` with the operator `is`, and the details of an event show the ID. A ClickHouse table needs the new column `trace`, see [the admin guide](docs/admin.md#find-a-request-by-its-trace-id)
 - The Events page offers **Search the whole history** when a trace ID is not found in the chosen period, and names the likely causes when no stored request has the ID
@@ -52,6 +54,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- A response transformation could write a decimal with another last digit than the upstream sent, as in `626626662666363.3` that went out as `626626662666363.2`. Such a number is now refused like every other number that would change
 - A `request-header` edit of a name that Arkgate writes itself, or of `Content-Length` and the other refused names, is now also refused when the name is written with underscores, as in `x_arkgate_client_ip`
 - A path that upstreams read in more than one way is refused with `400`: with a backslash, also as `%5C`, with a dot segment written as `%2E`, and with `..` together with `%2F`, or with an empty segment or a segment of path parameters alone before it. Before, the proxy took one reading, and a route or rule for a place could miss a request that an upstream with the other reading serves there. See [ADR 0047](docs/adr/0047-ambiguous-dot-segments-are-refused.md)
 - At most 8 Analytics questions run or wait at the same time. One more gets a `503`. Before, somebody who may only read could pile them up until no thread was left
