@@ -1,6 +1,6 @@
 # 0054. CRS at every paranoia level
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-20
 
 ## Context
