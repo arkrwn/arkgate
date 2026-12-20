@@ -90,6 +90,16 @@ impl Drop for Process {
     }
 }
 
+/// Asks the process to stop and waits for it. Records are written by a
+/// thread of their own after the answer is sent, and a process that is
+/// killed takes the unwritten ones with it. One that is asked to stop
+/// writes them first.
+fn stopped(mut process: Process) {
+    let pid = process.0.id().to_string();
+    Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    eventually(|| process.0.try_wait().is_ok_and(|out| out.is_some()));
+}
+
 fn eventually(mut ok: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ok() {
@@ -417,7 +427,7 @@ fn imported_rules_block_before_the_upstream_is_contacted() {
         };
         assert_eq!(names, expected, "{path}");
     }
-    drop(process);
+    stopped(process);
     let log = fs::read_to_string(root.join("out")).unwrap();
     let events: Vec<serde_json::Value> = log
         .lines()
