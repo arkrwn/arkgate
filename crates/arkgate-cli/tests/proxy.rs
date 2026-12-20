@@ -1315,6 +1315,7 @@ fn counting_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
                 ),
                 // An account page under a name that looks like a public file.
                 "/me/style.json" => ("text/html", String::new(), format!("<p>{number} {who}</p>")),
+                "/ctype" => ("text/html", String::new(), format!("<p>{number}</p>")),
                 "/session" => (
                     "application/json",
                     "Set-Cookie: sid=secret\r\n".to_owned(),
@@ -1727,6 +1728,27 @@ route "app" {
         !chunked.to_ascii_lowercase().contains("\r\nage:"),
         "{chunked}"
     );
+
+    // An answer whose type the route does not allow is not stored.
+    let before = upstream();
+    let first_type = get("/ctype", "");
+    let second_type = get("/ctype", "");
+    assert_ne!(first_type, second_type, "{first_type} {second_type}");
+    assert_eq!(upstream(), before + 2);
+    // The audit thread writes after the answer, so wait for the record.
+    let mut cache = String::new();
+    eventually(|| {
+        let log = fs::read_to_string(root.join("out")).unwrap_or_default();
+        let found: Option<serde_json::Value> = log
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .find(|event: &serde_json::Value| event["path"] == "/ctype");
+        found.is_some_and(|event| {
+            cache = event["cache"].as_str().unwrap_or("none").to_owned();
+            true
+        })
+    });
+    assert!(cache != "hit" && cache != "stored", "{cache}");
 
     // An answer of another kind than the route names is not stored, also
     // for requests without a cookie.
@@ -2197,4 +2219,71 @@ fn a_route_without_transform_is_unchanged() {
     let empty = String::from_utf8(ask("GET", "/empty")).unwrap();
     assert!(empty.contains(" 204 "), "{empty}");
     assert!(empty.to_ascii_lowercase().contains("etag"), "{empty}");
+}
+
+#[test]
+fn a_gateway_listener_limits_only_cors_preflights() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let app = Mock::start();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        r#"schema-version 1
+route "budget" {
+    match path="/budget"
+    upstream "app"
+    on-engine-error "fail-closed"
+    cors {
+        origins "https://app.example"
+        methods "GET"
+        headers "origin"
+    }
+    rate-limit "one" {
+        key "client-ip"
+        limit 1 per="1m"
+        scope "local"
+        on-store-error "local"
+        action "block" status=429 reason="ONE"
+    }
+}
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"gateway\"\nupstream name=\"app\" address=\"{}\"\n",
+            app.addr
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    let call = |method: &str, extra: &str| {
+        send(
+            gateway,
+            &format!(
+                "{method} /budget HTTP/1.1\r\nHost: example.com\r\n{extra}Connection: close\r\n\r\n"
+            ),
+        )
+    };
+    let preflight = "Origin: https://app.example\r\nAccess-Control-Request-Method: GET\r\n";
+    assert_eq!(status(&call("OPTIONS", preflight)), 204);
+    let limited = call("OPTIONS", preflight);
+    assert_eq!(status(&limited), 429, "{limited}");
+    assert!(
+        limited.to_ascii_lowercase().contains("retry-after:"),
+        "{limited}"
+    );
+    // An ordinary request on the same route is not limited in gateway mode.
+    for _ in 0..2 {
+        assert_eq!(status(&call("GET", "")), 200);
+    }
 }
