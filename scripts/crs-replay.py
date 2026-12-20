@@ -93,6 +93,18 @@ def exchange(port, raw):
     return received
 
 
+def hit(case, matched):
+    """True when the rules a case is about are among the matched names."""
+    watch = case.get("watch")
+    if watch is None:
+        return f"crs-{case['rule']}" in matched
+    if watch == "any":
+        # A case of the exclusion file: no imported rule may match.
+        return any(name.startswith("crs-") for name in matched)
+    found = [f"crs-{rule}" in matched for rule in watch]
+    return all(found) if case["expected"] else any(found)
+
+
 def wire(request):
     method, uri, version, headers, body = request
     head = "".join(f"{name}: {value}\r\n" for name, value in headers)
@@ -148,7 +160,7 @@ try:
         if record is None or record["decision"] == "block":
             outcome = "rejected before the rules"
         else:
-            matched = f"crs-{case['rule']}" in record["matched"]
+            matched = hit(case, record["matched"])
             incomplete = any("INCOMPLETE" in reason for reason in record["shadow_reasons"])
             if incomplete and not matched:
                 outcome = "not fully inspected"
