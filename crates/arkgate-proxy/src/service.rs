@@ -2,7 +2,7 @@
 use crate::{
     Adapter, AuditRecord,
     audit::Audit,
-    config::{Config, Listener},
+    config::{Config, Listener, Target},
     enforce,
     metrics::Metrics,
     request::Inspection,
@@ -20,7 +20,6 @@ use pingora::{
     services::listening::Service,
 };
 use std::{
-    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -39,12 +38,17 @@ const FETCH_LIMIT: Duration = Duration::from_secs(60);
 /// Interim answers before the final one. An upstream has no use for more.
 const MAX_INTERIM: usize = 16;
 
-fn plain_peer(addr: SocketAddr) -> HttpPeer {
-    let mut peer = HttpPeer::new(addr, false, String::new());
+/// The only place that builds the peer of an upstream.
+fn peer(target: Target) -> Result<HttpPeer> {
+    if target.tls.is_some() {
+        // Never in plain to an upstream that asks for TLS.
+        return Error::e_explain(ErrorType::InternalError, "TLS to an upstream");
+    }
+    let mut peer = HttpPeer::new(target.address, false, String::new());
     peer.options.connection_timeout = Some(Duration::from_secs(3));
     peer.options.read_timeout = Some(Duration::from_secs(30));
     peer.options.idle_timeout = Some(UPSTREAM_IDLE);
-    peer
+    Ok(peer)
 }
 
 struct Proxy {
@@ -120,7 +124,7 @@ struct Context {
     start: Instant,
     inspection: Option<Inspection>,
     audit: Option<AuditRecord>,
-    authorized: Option<SocketAddr>,
+    authorized: Option<Target>,
     response: Option<Held>,
     cors_route: Option<std::num::NonZeroUsize>,
     _open: Request,
@@ -159,7 +163,7 @@ impl Proxy {
         &self,
         s: &mut Session,
         audit: &mut AuditRecord,
-        addr: SocketAddr,
+        target: Target,
         rules: ResponseRules<'_>,
         engine: &arkgate_engine::Engine,
         cors: Option<&arkgate_engine::ir::Cors>,
@@ -168,7 +172,7 @@ impl Proxy {
         use arkgate_engine::{Mode, ir::BodyFailure};
         let (settings, transform) = (rules.settings, rules.transform);
         let mut cache = rules.cache;
-        let peer = plain_peer(addr);
+        let peer = peer(target)?;
         let (mut upstream, _) = self.connector.get_http_session(&peer).await?;
         let mut request = s.req_header().clone();
         // The upstream speaks HTTP/1.1. A request of HTTP/2 names its host
@@ -924,10 +928,10 @@ impl ProxyHttp for Proxy {
     }
 
     async fn upstream_peer(&self, _: &mut Session, ctx: &mut Context) -> Result<Box<HttpPeer>> {
-        let Some(addr) = ctx.authorized else {
+        let Some(target) = ctx.authorized else {
             return Error::e_explain(ErrorType::HTTPStatus(403), "no forwarding decision");
         };
-        Ok(Box::new(plain_peer(addr)))
+        Ok(Box::new(peer(target)?))
     }
 
     async fn fail_to_proxy(&self, s: &mut Session, _: &Error, ctx: &mut Context) -> FailToProxy {
