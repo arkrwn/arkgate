@@ -13,6 +13,30 @@ use std::{
 /// An upstream that came with a snapshot.
 pub type Added = arkgate_state::Upstream;
 
+/// An aggregate route that reserves more than `aggregate-memory` holds, so
+/// that no request of it could ever be served. Its words are the name of
+/// the route, written so that no character of it leaves the line, and two
+/// numbers. Unlike other reasons it has nothing else of the policy in it,
+/// and so it is shown to the operator.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OverBudget {
+    route: String,
+    needed: u32,
+    budget: u32,
+}
+
+impl std::fmt::Display for OverBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the aggregate route {:?} reserves {} KiB and aggregate-memory is {} KiB",
+            self.route, self.needed, self.budget
+        )
+    }
+}
+
+impl std::error::Error for OverBudget {}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -633,6 +657,11 @@ impl Config {
         Ok(())
     }
 
+    /// The kibibytes that all fan outs together may hold.
+    pub fn aggregate_budget(&self) -> u32 {
+        self.aggregate_memory.unwrap_or(64) * 1024
+    }
+
     pub fn check_policy(&self, p: &CompiledPolicy, added: &[Added]) -> Result<()> {
         self.check_upstreams(added)?;
         if self
@@ -666,6 +695,20 @@ impl Config {
                 if self.peer_with(added, &backend.upstream, false).is_none() {
                     return Err("unknown aggregate backend".into());
                 }
+            }
+            // A route that can never get its reservation would answer 503
+            // to every request. It is refused where the operator sees it.
+            let (needed, budget) = (
+                crate::aggregate::reserve(aggregate),
+                self.aggregate_budget(),
+            );
+            if needed > budget {
+                return Err(OverBudget {
+                    route: route.id.clone(),
+                    needed,
+                    budget,
+                }
+                .into());
             }
         }
         for rule in p.rules.iter().chain(p.routes.iter().flat_map(|r| &r.rules)) {
@@ -998,6 +1041,67 @@ route "orders" {
         // Only a gateway listener serves the block.
         let waf = Config::parse(Format::Kdl, KDL).unwrap();
         assert!(waf.check_policy(&compiled(), &[]).is_err());
+    }
+
+    #[test]
+    fn an_aggregate_route_fits_the_aggregate_memory() {
+        // Two backends of 256 KiB each and an answer of `total` bytes.
+        let policy = |total: u32| {
+            let text = format!(
+                r#"schema-version 1
+route "orders" {{
+    match path="/dashboard"
+    upstream "app"
+    on-engine-error "fail-closed"
+    aggregate-response {{
+        timeout "2s"
+        max-bytes 262144
+        max-total-bytes {total}
+        backend "app" path="/a" key="a"
+        backend "second" path="/b" key="b"
+    }}
+}}
+"#
+            );
+            arkgate_policy::compile::compile(
+                &arkgate_config::kdl::from_str(&text).unwrap(),
+                Path::new("."),
+            )
+            .unwrap()
+        };
+        let added = || Added {
+            name: "second".into(),
+            address: "10.1.2.3:8080".parse().unwrap(),
+            honeypot: false,
+        };
+        let config = |memory: &str| {
+            let text = KDL.replace("mode=\"waf\" fixed=\"app\"", "mode=\"gateway\"")
+                + "upstream_network \"10.0.0.0/8\"\n"
+                + memory;
+            Config::parse(Format::Kdl, &text).unwrap()
+        };
+        // Exactly the budget of one mebibyte. The start and every
+        // snapshot go through this check, here with an upstream that a
+        // snapshot adds.
+        let one = config("aggregate-memory 1\n");
+        assert!(one.check_policy(&policy(524_288), &[added()]).is_ok());
+        // One byte more is one kibibyte more than there is.
+        let error = one.check_policy(&policy(524_289), &[added()]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the aggregate route \"orders\" reserves 1025 KiB and aggregate-memory is 1024 KiB"
+        );
+        // The default is 64 MiB, which every route fits.
+        assert!(
+            config("")
+                .check_policy(&policy(1 << 20), &[added()])
+                .is_ok()
+        );
+        assert!(
+            config("aggregate-memory 2\n")
+                .check_policy(&policy(524_289), &[added()])
+                .is_ok()
+        );
     }
 
     #[test]

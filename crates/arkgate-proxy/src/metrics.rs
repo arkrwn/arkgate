@@ -231,8 +231,9 @@ impl Metrics {
         self.active.reset();
         self.active.with_label_values(&[version]).set(1);
     }
-    /// What an aggregate route did: `applied`, `partial`, `failed` or
-    /// `refused` before a backend was contacted.
+    /// What an aggregate route did: `applied`, `partial`, `failed` after a
+    /// backend was contacted, `refused` before one was, or `abandoned`
+    /// when the client went away.
     pub fn aggregate(&self, result: &str) {
         self.aggregate.with_label_values(&[result]).inc();
     }

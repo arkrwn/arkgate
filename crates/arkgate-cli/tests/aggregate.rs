@@ -728,13 +728,10 @@ async fn an_aggregate_over_http2_shares_the_byte_budget() {
     assert_eq!(status, 200);
 }
 
-/// A client that leaves gives its reservation back.
-///
-/// The proxy reads the state of a client connection only on Linux
-/// (`client_gone` in `service.rs`). So only there the fan-out is cancelled
-/// while its backends still hold their answers. On every other system the
-/// fan-out runs to its end, and what holds there is that the reservation
-/// comes back when it has ended, although the answer has nobody to go to.
+/// A client that leaves ends its fan-out and gives its reservation back,
+/// while every backend still holds its answer and long before the timeout
+/// of the route. The proxy learns it from Pingora on every system. A client
+/// that only ends its sending half is taken as gone too.
 #[test]
 fn an_aggregate_gives_its_reservation_back_when_the_client_leaves() {
     let gate = Gate::default();
@@ -776,34 +773,300 @@ fn an_aggregate_gives_its_reservation_back_when_the_client_leaves() {
     }
     eventually(|| gateway.reserved() == 4 * 3 * 65536);
     eventually(|| app.count() == 8);
+    // One ends its sending half and waits, the others go.
+    let mut waits = clients.pop().unwrap();
+    waits.set_read_timeout(Some(LIMIT)).unwrap();
+    waits.shutdown(std::net::Shutdown::Write).unwrap();
     drop(clients);
-
-    // Linux: the fan-outs are dropped while every backend still holds its
-    // answer and long before the timeout of 30 seconds.
-    #[cfg(target_os = "linux")]
-    {
-        eventually(|| gateway.reserved() == 0);
-        assert!(!*gate.0.0.lock().unwrap(), "a backend was let go");
-    }
-    // Elsewhere the proxy cannot see that the clients left: the
-    // reservations stay while the backends hold, and come back at the end.
-    #[cfg(not(target_os = "linux"))]
-    {
-        thread::sleep(Duration::from_millis(300));
-        assert_eq!(gateway.reserved(), 4 * 3 * 65536);
-        gate.open();
-        eventually(|| gateway.reserved() == 0);
-    }
+    eventually(|| gateway.reserved() == 0);
+    assert!(!*gate.0.0.lock().unwrap(), "a backend was let go");
+    // Each is counted and written down as what it was.
+    eventually(|| gateway.results("abandoned") == 4);
+    eventually(|| {
+        gateway
+            .audit()
+            .matches("\"aggregate\":\"abandoned\"")
+            .count()
+            == 4
+    });
+    assert_eq!(
+        (gateway.results("failed"), gateway.results("applied")),
+        (0, 0)
+    );
+    // Nothing was written to the one that waits.
+    let mut rest = Vec::new();
+    let _ = waits.read_to_end(&mut rest);
+    assert!(rest.is_empty(), "{}", String::from_utf8_lossy(&rest));
     gate.open();
     // The budget is whole: a new client is served.
     assert_eq!(gateway.get("/", "").status, 200);
 }
 
-/// The per-backend timeout and the total one, on the head and on the body,
-/// and what the client is told: a partial answer, 504 for a timeout and 502
-/// for every other failure, always with a fixed body.
+/// A stream of an HTTP/2 connection that is reset ends its fan-out too,
+/// and its reservation comes back while the backends still hold. Without
+/// that, streams that are opened and reset at once kept the whole budget
+/// until the timeout of the route, and other clients got 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aggregate_stops_when_its_http2_stream_is_reset() {
+    let gate = Gate::default();
+    let _opens = Opens(gate.clone());
+    let app = {
+        let gate = gate.clone();
+        Backend::start(move |_, socket| {
+            gate.wait();
+            say(socket, &ok(r#"{"n":1}"#))
+        })
+    };
+    let gateway = Gateway::start(
+        // The resets of this test are not the subject of that limit.
+        &format!("{H2} http2-max-resets=1000"),
+        "aggregate-memory 1\n",
+        &policy(&[route(
+            "app",
+            "/",
+            "app",
+            &[
+                // Longer than this test waits.
+                "timeout \"30s\"",
+                "max-bytes 65536",
+                "max-total-bytes 65536",
+                "backend \"app\" path=\"/a\" key=\"a\"",
+                "backend \"app\" path=\"/b\" key=\"b\"",
+            ],
+        )]),
+        &[("app", app.addr)],
+    );
+    let authority = format!("localhost:{}", gateway.addr.port());
+    let fields = [
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        (":authority", authority.as_str()),
+    ];
+    const CANCEL: u32 = 8;
+    let mut raw = h2wire::RawClient::connect(gateway.addr).await;
+    // Five fan-outs are the whole budget, and each has asked its backends.
+    let mut held = Vec::new();
+    for _ in 0..5 {
+        held.push(raw.request(&fields).await);
+    }
+    tokio::task::block_in_place(|| {
+        eventually(|| gateway.reserved() == 5 * 3 * 65536);
+        eventually(|| app.count() == 10);
+    });
+    for stream in held {
+        raw.reset(stream, CANCEL).await;
+    }
+    tokio::task::block_in_place(|| {
+        eventually(|| gateway.reserved() == 0);
+        eventually(|| gateway.results("abandoned") == 5);
+    });
+    // The sequence of the review: 40 times a request and at once its reset.
+    for _ in 0..40 {
+        let stream = raw.request(&fields).await;
+        raw.reset(stream, CANCEL).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // A client on another connection gets its reservation, the only one
+    // that is left, and its answer.
+    let mut client = h2wire::Client::connect(gateway.addr).await;
+    let response = client.start_get("/").unwrap();
+    tokio::task::block_in_place(|| eventually(|| gateway.reserved() == 3 * 65536));
+    assert!(!*gate.0.0.lock().unwrap(), "a backend was let go");
+    gate.open();
+    let (status, _, body) = whole(response).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, br#"{"a":{"n":1},"b":{"n":1}}"#);
+    tokio::task::block_in_place(|| {
+        eventually(|| gateway.reserved() == 0);
+        assert_eq!(gateway.results("applied"), 1);
+        assert_eq!(gateway.results("failed"), 0);
+        assert!(gateway.audit().contains("\"aggregate\":\"abandoned\""));
+    });
+}
+
+/// A client that asks and does not read holds no reservation: the answer
+/// is built and within its limit when the write starts, so the reservation
+/// is given back before it, and other clients are served. The write has
+/// the timeout of the route as its limit, after which the request is over.
+///
+/// Over HTTP/1.1 it depends on the buffers of the connection how much of
+/// the answer the proxy can write to a client that reads nothing. On macOS
+/// the megabyte of this test fits into them in about every second run,
+/// and then nothing waits and this test shows nothing. The test after this
+/// one does the same over HTTP/2, where the client decides how much it is.
 #[test]
-fn an_aggregate_times_out_per_backend_and_as_a_whole() {
+fn an_aggregate_does_not_wait_for_a_client_that_does_not_read() {
+    let half: &'static str = Box::leak(format!("\"{}\"", "a".repeat(500_000)).into_boxed_str());
+    let app = Backend::start(move |_, socket| say(socket, &ok(half)));
+    let gateway = Gateway::start(
+        "mode=\"waf+gateway\"",
+        // One fan-out of this route is the whole budget.
+        "aggregate-memory 3\n",
+        &policy(&[route(
+            "app",
+            "/",
+            "app",
+            &[
+                // Also the limit of the write, and far from what the test
+                // waits for the reservation.
+                "timeout \"6s\"",
+                "max-bytes 1048576",
+                "max-total-bytes 1048576",
+                "backend \"app\" path=\"/a\" key=\"a\"",
+                "backend \"app\" path=\"/b\" key=\"b\"",
+            ],
+        )]),
+        &[("app", app.addr)],
+    );
+    let whole = format!(r#"{{"a":{half},"b":{half}}}"#);
+    let mut lazy = TcpStream::connect(gateway.addr).unwrap();
+    lazy.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .unwrap();
+    eventually(|| app.count() == 2);
+    let asked = Instant::now();
+    // The answer is on its way to a client that takes nothing of it, and
+    // the next client is served, long before that write is given up.
+    eventually(|| gateway.reserved() == 0);
+    let answer = gateway.get("/", "");
+    assert_eq!(answer.status, 200, "{}", answer.status);
+    assert_eq!(answer.body.len(), whole.len());
+    assert!(
+        asked.elapsed() < Duration::from_secs(4),
+        "the reservation came back with the end of the write"
+    );
+    // The request of the one that does not read ends without it.
+    let complete = "\"aggregate\":\"complete\"";
+    eventually(|| gateway.audit().matches(complete).count() == 2);
+    // Where the answer did not fit into the buffers of the connection, the
+    // proxy has closed it: what is left to read is less than the answer,
+    // and it ends.
+    lazy.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut got = Vec::new();
+    let end = lazy.read_to_end(&mut got);
+    if got.len() < whole.len() {
+        let waited = end.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            )
+        });
+        assert!(!waited, "the connection stayed open after {}", got.len());
+    }
+}
+
+/// The same over HTTP/2, where it does not depend on a buffer: a client
+/// that never opens its window gets the head and 65,535 bytes of a
+/// megabyte. Its reservation is back at once, another client is served,
+/// and at the timeout of the route the proxy gives the stream up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aggregate_does_not_wait_for_an_http2_client_that_gives_no_window() {
+    let half: &'static str = Box::leak(format!("\"{}\"", "a".repeat(500_000)).into_boxed_str());
+    let app = Backend::start(move |_, socket| say(socket, &ok(half)));
+    let gateway = Gateway::start(
+        H2,
+        // One fan-out of this route is the whole budget.
+        "aggregate-memory 3\n",
+        &policy(&[route(
+            "app",
+            "/",
+            "app",
+            &[
+                // Also the limit of the write, and far from what the test
+                // waits for the reservation.
+                "timeout \"6s\"",
+                "max-bytes 1048576",
+                "max-total-bytes 1048576",
+                "backend \"app\" path=\"/a\" key=\"a\"",
+                "backend \"app\" path=\"/b\" key=\"b\"",
+            ],
+        )]),
+        &[("app", app.addr)],
+    );
+    let whole = format!(r#"{{"a":{half},"b":{half}}}"#);
+    let authority = format!("localhost:{}", gateway.addr.port());
+    // This client sends no WINDOW_UPDATE, for the stream or the connection.
+    let mut lazy = h2wire::RawClient::connect(gateway.addr).await;
+    lazy.request(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        (":authority", authority.as_str()),
+    ])
+    .await;
+    // The head says that the answer is ready. Its body cannot come.
+    assert_eq!(lazy.read_event().await, h2wire::Event::Status(200));
+    let ready = Instant::now();
+    tokio::task::block_in_place(|| eventually(|| gateway.reserved() == 0));
+    let mut other = h2wire::Client::connect(gateway.addr).await;
+    let (status, _, body) = self::whole(other.start_get("/").unwrap()).await;
+    assert_eq!(status, 200);
+    assert_eq!(body.len(), whole.len());
+    assert!(
+        ready.elapsed() < Duration::from_secs(4),
+        "the reservation came back with the end of the write"
+    );
+    // The request of the one that takes nothing ends without it, and its
+    // stream is ended by the proxy.
+    let complete = "\"aggregate\":\"complete\"";
+    tokio::task::block_in_place(|| {
+        eventually(|| gateway.audit().matches(complete).count() == 2);
+    });
+    let end = lazy.read_event().await;
+    assert!(matches!(end, h2wire::Event::Reset(_)), "{end:?}");
+}
+
+/// A backend may send interim answers before its answer, 16 of them as ADR
+/// 0049 says. With one more its answer is not read.
+#[test]
+fn an_aggregate_reads_at_most_16_interim_answers() {
+    let good = Backend::fixed(r#"{"n":1}"#);
+    let early = Backend::start(|asked, socket| {
+        let count: usize = asked.path.trim_start_matches('/').parse().unwrap();
+        let hints = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n";
+        say(socket, &(hints.repeat(count) + &ok(r#"{"n":2}"#)))
+    });
+    let make = |id: &str, count: usize| {
+        route(
+            id,
+            &format!("/{id}"),
+            "good",
+            &[
+                "timeout \"9s\"",
+                "backend \"good\" path=\"/ok\" key=\"good\"",
+                &format!("backend \"early\" path=\"/{count}\" key=\"early\""),
+            ],
+        )
+    };
+    let gateway = Gateway::start(
+        "mode=\"waf+gateway\"",
+        "",
+        &policy(&[make("none", 0), make("most", 16), make("more", 17)]),
+        &[("good", good.addr), ("early", early.addr)],
+    );
+    for path in ["/none", "/most"] {
+        let answer = gateway.get(path, "");
+        assert_eq!(answer.status, 200, "{path}: {}", answer.raw);
+        assert_eq!(answer.body, r#"{"early":{"n":2},"good":{"n":1}}"#);
+        assert!(!answer.raw.contains("style.css"), "{}", answer.raw);
+    }
+    let answer = gateway.get("/more", "");
+    assert_eq!(answer.status, 502, "{}", answer.raw);
+    assert_eq!(answer.body, FAILED);
+    assert_eq!(gateway.backends("error"), 1);
+}
+
+/// A backend that is late is cut, on the head and on the body, and what the
+/// client is told: a partial answer, 504 for a timeout and 502 for every
+/// other failure, always with a fixed body.
+///
+/// It is always the timeout of the backend that cuts. Every backend starts
+/// with the fan-out, and a policy whose `backend-timeout` is above its
+/// `timeout` does not load, so the timeout of the whole is never the
+/// earlier one. A route with `timeout` alone is cut by it through that
+/// rule, and this test does not tell the two apart.
+#[test]
+fn an_aggregate_cuts_a_backend_that_is_late() {
     let gate = Gate::default();
     let _opens = Opens(gate.clone());
     let good = Backend::fixed(r#"{"n":1}"#);
@@ -1080,6 +1343,11 @@ fn an_aggregate_takes_only_a_get_without_a_body() {
         assert_eq!(answer.all("cache-control"), ["no-store"]);
     }
     assert_eq!(app.count(), 0, "a refused request reached a backend");
+    // Refused, which is before a backend was contacted, and not failed.
+    assert_eq!(
+        (gateway.results("refused"), gateway.results("failed")),
+        (7, 0)
+    );
     // A length of zero is no body.
     let answer = gateway.send(&format!("GET / {head}Content-Length: 0\r\n\r\n"));
     assert_eq!(answer.status, 200, "{}", answer.raw);
@@ -1450,6 +1718,64 @@ fn an_undeclared_aggregate_backend_refuses_the_start() {
     assert_eq!(gateway.get("/", "").status, 200);
 }
 
+/// A route that reserves more than `aggregate-memory` holds could never be
+/// served. It refuses the start, and as a new version of the policy it is
+/// refused while the old one stays. Both times the operator is told the
+/// route and the two numbers.
+#[test]
+fn an_aggregate_route_above_the_aggregate_memory_is_refused() {
+    let app = Backend::fixed(r#"{"n":1}"#);
+    let with = |total: u32| {
+        policy(&[route(
+            "app",
+            "/",
+            "app",
+            &[
+                "timeout \"2s\"",
+                "max-bytes 262144",
+                &format!("max-total-bytes {total}"),
+                "backend \"app\" path=\"/a\" key=\"a\"",
+                "backend \"app\" path=\"/b\" key=\"b\"",
+            ],
+        )])
+    };
+    let said = "the aggregate route \"app\" reserves 1025 KiB and aggregate-memory is 1024 KiB";
+    // One byte above a megabyte, at the start.
+    let (dir, addr, _) = Gateway::files(
+        "mode=\"waf+gateway\"",
+        "aggregate-memory 1\n",
+        &with(524_289),
+        &[("app", app.addr)],
+    );
+    let mut process = Gateway::spawn(dir.path());
+    let mut status = None;
+    eventually(|| {
+        status = process.0.try_wait().unwrap();
+        status.is_some()
+    });
+    assert!(!status.unwrap().success());
+    let error = fs::read_to_string(dir.path().join("err")).unwrap();
+    assert!(error.contains(said), "{error}");
+    assert!(TcpStream::connect(addr).is_err(), "the listener was opened");
+    // Exactly a megabyte starts and serves.
+    let gateway = Gateway::start(
+        "mode=\"waf+gateway\"",
+        "aggregate-memory 1\n",
+        &with(524_288),
+        &[("app", app.addr)],
+    );
+    assert_eq!(gateway.get("/", "").status, 200);
+    // The same route with one byte more, as the next version.
+    let error = || fs::read_to_string(gateway.dir.path().join("err")).unwrap();
+    assert!(!error().contains("reserves"), "{}", error());
+    fs::write(gateway.dir.path().join("policy.kdl"), with(524_289)).unwrap();
+    eventually(|| error().contains(said));
+    assert!(error().contains("the old one stays active"), "{}", error());
+    assert_eq!(gateway.get("/", "").status, 200);
+    assert_eq!(gateway.results("refused"), 0);
+    assert_eq!(app.count(), 4);
+}
+
 /// A forwarded header is at most 8 KiB. A longer one refuses the request
 /// with 400 before any backend is asked, also the backends that would not
 /// get the header: an answer made without what the client sent would look
@@ -1514,6 +1840,10 @@ fn an_aggregate_forwards_a_header_of_at_most_8_kib() {
         assert_eq!(answer.all("cache-control"), ["no-store"]);
     }
     assert_eq!((one.count(), two.count()), (2, 2), "a backend was asked");
+    assert_eq!(
+        (gateway.results("refused"), gateway.results("failed")),
+        (3, 0)
+    );
     eventually(|| gateway.audit().contains("\"aggregate\":\"failed:header\""));
     assert!(!gateway.audit().contains("kkkk"));
 }
@@ -1567,15 +1897,15 @@ fn an_aggregate_error_is_not_stored_and_has_the_cors_of_its_route() {
                     "backend \"bad\" path=\"/500\" key=\"bad\"",
                 ],
             ),
-            // Three megabytes can never be reserved from a budget of one.
+            // One fan-out of this route is the whole budget of a megabyte.
             make(
                 "busy",
                 &[
-                    "timeout \"9s\"",
-                    "max-bytes 1048576",
-                    "max-total-bytes 1048576",
+                    "timeout \"30s\"",
+                    "max-bytes 262144",
+                    "max-total-bytes 524288",
                     "backend \"good\" path=\"/ok\" key=\"good\"",
-                    "backend \"bad\" path=\"/500\" key=\"bad\"",
+                    "backend \"bad\" path=\"/silent\" key=\"bad\"",
                 ],
             ),
             make(
@@ -1594,18 +1924,7 @@ fn an_aggregate_error_is_not_stored_and_has_the_cors_of_its_route() {
     let head =
         "HTTP/1.1\r\nHost: example.com\r\nOrigin: https://app.example\r\nConnection: close\r\n";
     let long = "k".repeat(8193);
-    for (status, request) in [
-        (502, format!("GET /failed {head}\r\n")),
-        (504, format!("GET /slow {head}\r\n")),
-        (200, format!("GET /partial {head}\r\n")),
-        (503, format!("GET /busy {head}\r\n")),
-        (405, format!("POST /failed {head}Content-Length: 0\r\n\r\n")),
-        (
-            400,
-            format!("GET /failed {head}Content-Length: 2\r\n\r\n{{}}"),
-        ),
-        (400, format!("GET /header {head}X-Key: {long}\r\n\r\n")),
-    ] {
+    let check = |status: u16, request: String| {
         let answer = gateway.send(&request);
         let line = request.lines().next().unwrap();
         assert_eq!(answer.status, status, "{line}: {}", answer.raw);
@@ -1617,7 +1936,30 @@ fn an_aggregate_error_is_not_stored_and_has_the_cors_of_its_route() {
             answer.raw
         );
         assert_eq!(answer.all("content-type"), ["application/json"], "{line}");
+    };
+    for (status, request) in [
+        (502, format!("GET /failed {head}\r\n")),
+        (504, format!("GET /slow {head}\r\n")),
+        (200, format!("GET /partial {head}\r\n")),
+        (405, format!("POST /failed {head}Content-Length: 0\r\n\r\n")),
+        (
+            400,
+            format!("GET /failed {head}Content-Length: 2\r\n\r\n{{}}"),
+        ),
+        (400, format!("GET /header {head}X-Key: {long}\r\n\r\n")),
+    ] {
+        check(status, request);
     }
+    // While one fan-out holds the whole budget, the next one is told to
+    // come back.
+    let mut holds = TcpStream::connect(gateway.addr).unwrap();
+    holds
+        .write_all(b"GET /busy HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .unwrap();
+    eventually(|| gateway.reserved() == 1 << 20);
+    check(503, format!("GET /busy {head}\r\n"));
+    drop(holds);
+    eventually(|| gateway.reserved() == 0);
     // Another origin is told nothing more than before.
     let answer = gateway.send(
         "GET /failed HTTP/1.1\r\nHost: example.com\r\nOrigin: https://other.example\r\nConnection: close\r\n\r\n",
