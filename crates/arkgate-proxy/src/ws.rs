@@ -52,6 +52,8 @@ pub enum Event {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct FeedResult {
+    /// Bytes consumed, including the byte that first reported an error. The
+    /// safe forwarding prefix ends at the last emitted event, not here.
     pub consumed: usize,
     pub error: Option<ProtocolError>,
 }
@@ -86,6 +88,7 @@ pub struct Parser {
     failed: Option<ProtocolError>,
     stream_offset: u64,
     frame_start: u64,
+    message_start: u64,
 }
 
 impl Parser {
@@ -119,12 +122,15 @@ impl Parser {
             failed: None,
             stream_offset: 0,
             frame_start: 0,
+            message_start: 0,
         }
     }
 
     /// Feeds bytes and reports exactly how many input bytes were consumed.
     /// `Frame` payloads are held by the parser up to `max_frame`; only
     /// `MessageEnd` means a complete message is valid for policy or forwarding.
+    /// Control frames outside an open message are the caller's responsibility
+    /// to rate-limit. `max_controls == 0` rejects controls inside a fragmented message.
     pub fn feed(&mut self, input: &[u8], mut emit: impl FnMut(Event)) -> FeedResult {
         if let Some(error) = self.failed.clone() {
             return FeedResult {
@@ -151,19 +157,33 @@ impl Parser {
         }
     }
 
+    /// Number of control frames seen since the current fragmented message began.
+    pub fn control_count(&self) -> u64 {
+        self.controls
+    }
+    /// Bytes currently retained by the parser, measured by allocation capacity.
+    pub fn held_capacity(&self) -> usize {
+        self.payload.capacity()
+    }
+
     /// Ends input. A partial frame or fragmented message is rejected.
     pub fn finish(&mut self) -> Result<(), ProtocolError> {
         if let Some(error) = self.failed.clone() {
             return Err(error);
         }
-        if self.header_read != 0
+        let error = if self.header_read != 0
             || self.mask_read != 0
             || (self.payload_read != 0 && self.payload_read < self.payload_len)
         {
-            return Err(ProtocolError::TruncatedFrame);
-        }
-        if self.fragment_opcode.is_some() {
-            return Err(ProtocolError::TruncatedMessage);
+            Some(ProtocolError::TruncatedFrame)
+        } else if self.fragment_opcode.is_some() {
+            Some(ProtocolError::TruncatedMessage)
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            self.failed = Some(error.clone());
+            return Err(error);
         }
         Ok(())
     }
@@ -320,6 +340,7 @@ impl Parser {
             if self.fragment_opcode.is_some() {
                 return Err(ProtocolError::NewDataDuringFragment);
             }
+            self.message_start = start;
             if !fin {
                 if self.max_fragments == 0 {
                     return Err(ProtocolError::TooManyFragments);
@@ -336,6 +357,7 @@ impl Parser {
         if fin && self.utf8_need != 0 {
             return Err(ProtocolError::InvalidUtf8);
         }
+        self.payload.shrink_to_fit();
         emit(Event::Frame {
             start,
             end,
@@ -345,7 +367,10 @@ impl Parser {
             payload,
         });
         if fin {
-            emit(Event::MessageEnd { start, end });
+            emit(Event::MessageEnd {
+                start: self.message_start,
+                end,
+            });
             self.fragment_opcode = None;
             self.fragments = 0;
             self.message_len = 0;
@@ -516,10 +541,11 @@ mod tests {
     #[test]
     fn utf8_fragments_and_control() {
         let mut x = f(false, 1, &[0xe2]);
-        x.extend(f(true, 0, &[0x82, 0xac]));
         x.extend(f(true, 9, b"x"));
+        x.extend(f(true, 0, &[0x82, 0xac]));
         let e = p(&x, (32, 64, 8, 4), &[1, 2, 3, 4, 5]).unwrap();
-        assert!(matches!(e[3], Event::Control { opcode: 9, .. }));
+        assert!(matches!(e[1], Event::Control { opcode: 9, .. }));
+        assert!(matches!(e[3], Event::MessageEnd { start: 0, .. }));
         assert_eq!(
             p(&f(true, 1, &[255]), (32, 64, 8, 4), &[1]),
             Err(ProtocolError::InvalidUtf8)
@@ -556,5 +582,208 @@ mod tests {
             p(&c, (4, 4, 2, 4), &[99]),
             Err(ProtocolError::DataAfterClose)
         );
+    }
+    fn wire(fin: bool, op: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+        let mut x = vec![((fin as u8) * 128) | op];
+        if payload.len() < 126 {
+            x.push(128 | payload.len() as u8);
+        } else if payload.len() <= u16::MAX as usize {
+            x.push(254);
+            x.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            x.push(255);
+            x.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        x.extend(mask);
+        x.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i & 3]));
+        x
+    }
+    fn finish(x: &[u8], lim: (usize, u64, u64, u64)) -> Result<Vec<Event>, ProtocolError> {
+        let e = p(x, lim, &[x.len()]);
+        let mut q = Parser::new(lim.0, lim.1, lim.2, lim.3);
+        let mut out = Vec::new();
+        let r = q.feed(x, |v| out.push(v));
+        if let Some(err) = r.error {
+            return Err(err);
+        }
+        q.finish()
+            .map(|_| out)
+            .or_else(|err| if e.is_err() { e } else { Err(err) })
+    }
+    #[test]
+    fn length_table_and_limits() {
+        for n in [125, 126, 65535, 65536] {
+            let x = wire(true, 2, &vec![7; n], [0; 4]);
+            assert!(finish(&x, (n + 1, n as u64 + 1, 8, 4)).is_ok(), "{n}");
+        }
+        let mut high = vec![0x82, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        assert_eq!(
+            p(&high, (70000, 70000, 8, 4), &[99]),
+            Err(ProtocolError::LengthTooLarge)
+        );
+        high[2] = 0;
+        high[3] = 0;
+        high[4] = 0;
+        high[5] = 0;
+        high[6] = 0;
+        high[7] = 0;
+        high[8] = 0;
+        high[9] = 125;
+        assert_eq!(
+            p(&high, (70000, 70000, 8, 4), &[99]),
+            Err(ProtocolError::NonMinimalLength)
+        );
+        assert!(finish(&wire(true, 2, &[0; 4], [0; 4]), (4, 4, 8, 4)).is_ok());
+        assert_eq!(
+            finish(&wire(true, 2, &[0; 5], [0; 4]), (4, 4, 8, 4)),
+            Err(ProtocolError::FrameTooLarge)
+        );
+    }
+    #[test]
+    fn framing_opcode_and_control_table() {
+        for b in [0x40, 0x20, 0x10] {
+            let mut x = f(true, 1, b"x");
+            x[0] |= b;
+            assert_eq!(
+                p(&x, (32, 32, 8, 4), &[99]),
+                Err(ProtocolError::ReservedBits)
+            );
+        }
+        for op in 3..=7 {
+            assert_eq!(
+                p(&f(true, op, b""), (32, 32, 8, 4), &[99]),
+                Err(ProtocolError::UnknownOpcode)
+            );
+        }
+        for op in 0xb..=0xf {
+            assert_eq!(
+                p(&f(true, op, b""), (32, 32, 8, 4), &[99]),
+                Err(ProtocolError::UnknownOpcode)
+            );
+        }
+        assert_eq!(
+            p(&f(false, 9, b""), (32, 32, 8, 4), &[99]),
+            Err(ProtocolError::FragmentedControl)
+        );
+        assert_eq!(
+            p(&wire(true, 9, &[0; 126], [0; 4]), (200, 200, 8, 4), &[99]),
+            Err(ProtocolError::ControlTooLarge)
+        );
+        let mut x = f(false, 1, &[0xe2]);
+        x.extend(f(true, 9, b"p"));
+        x.extend(f(true, 0, &[0x82, 0xac]));
+        assert!(p(&x, (32, 32, 8, 1), &[1, 2, 3]).is_ok());
+    }
+    #[test]
+    fn utf8_binary_close_and_fragment_table() {
+        for bytes in [
+            &b"\xc0\x80"[..],
+            &b"\xe0\x80\x80"[..],
+            &b"\xed\xa0\x80"[..],
+            &b"\xf4\x90\x80\x80"[..],
+        ] {
+            assert_eq!(
+                p(&f(true, 1, bytes), (32, 32, 8, 4), &[99]),
+                Err(ProtocolError::InvalidUtf8)
+            );
+        }
+        let trunc = f(false, 1, &[0xe2]);
+        let mut q = Parser::new(32, 32, 8, 4);
+        let mut e = Vec::new();
+        assert!(q.feed(&trunc, |v| e.push(v)).error.is_none());
+        assert_eq!(q.finish(), Err(ProtocolError::TruncatedMessage));
+        assert!(p(&f(true, 2, &[0xff, 0xfe]), (32, 32, 8, 4), &[99]).is_ok());
+        assert_eq!(
+            p(&f(true, 0, b""), (32, 32, 8, 4), &[99]),
+            Err(ProtocolError::UnexpectedContinuation)
+        );
+        let mut n = f(false, 1, b"a");
+        n.extend(f(true, 1, b"b"));
+        assert_eq!(
+            p(&n, (32, 32, 8, 4), &[99]),
+            Err(ProtocolError::NewDataDuringFragment)
+        );
+        for code in [0, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000] {
+            let x = wire(true, 8, &(code as u16).to_be_bytes(), [0; 4]);
+            assert_eq!(
+                p(&x, (32, 32, 8, 4), &[99]),
+                Err(ProtocolError::InvalidClose)
+            );
+        }
+        for code in [1000, 1003, 1007, 1012, 1014, 3000, 4999] {
+            let x = wire(true, 8, &(code as u16).to_be_bytes(), [0; 4]);
+            assert!(p(&x, (32, 32, 8, 4), &[99]).is_ok());
+        }
+        assert_eq!(
+            p(
+                &wire(true, 8, &[3, 232, 0xff], [0; 4]),
+                (32, 32, 8, 4),
+                &[99]
+            ),
+            Err(ProtocolError::InvalidClose)
+        );
+    }
+    #[test]
+    fn finish_and_error_state_are_sticky_and_bounded() {
+        let x = f(true, 1, b"hello");
+        let mut q = Parser::new(32, 32, 8, 4);
+        let mut e = Vec::new();
+        assert!(q.feed(&x, |v| e.push(v)).error.is_none());
+        assert!(q.finish().is_ok());
+        assert!(q.finish().is_ok());
+        let mut q = Parser::new(4, 4, 8, 4);
+        let r = q.feed(&f(true, 1, b"12345"), |_| {});
+        assert_eq!(r.error, Some(ProtocolError::FrameTooLarge));
+        let again = q.feed(&[0; 64], |_| {});
+        assert_eq!(again.consumed, 0);
+        assert_eq!(again.error, r.error);
+        let mut q = Parser::new(32, 32, 8, 4);
+        let r = q.feed(&[0x81, 0], |_| {});
+        assert_eq!(r.consumed, 2);
+        assert_eq!(r.error, Some(ProtocolError::ClientNotMasked));
+        let mut e = Vec::new();
+        let x = wire(true, 1, &vec![7; 65536], [0; 4]);
+        let mut q = Parser::new(65536, 65536, 8, 4);
+        assert!(q.feed(&x, |v| e.push(v)).error.is_none());
+        if let Event::Frame { payload, .. } = &e[0] {
+            assert_eq!(payload.capacity(), payload.len());
+        }
+        assert_eq!(q.held_capacity(), 0);
+    }
+
+    #[test]
+    fn mask_restart_finish_and_random_cuts() {
+        let mut x = wire(true, 1, b"a", [0; 4]);
+        x.extend(wire(true, 2, b"b", [9, 8, 7, 6]));
+        assert!(p(&x, (32, 32, 8, 4), &[99]).is_ok());
+        let whole = p(&x, (32, 32, 8, 4), &[x.len()]).unwrap();
+        let mut seed = 7usize;
+        let mut cuts = Vec::new();
+        for _ in 0..x.len() {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            cuts.push(seed % 5 + 1);
+        }
+        assert_eq!(whole, p(&x, (32, 32, 8, 4), &cuts).unwrap());
+        for i in 1..x.len() {
+            let mut q = Parser::new(32, 32, 8, 4);
+            let mut e = Vec::new();
+            let r = q.feed(&x[..i], |v| e.push(v));
+            if r.error.is_none() {
+                assert!(matches!(
+                    q.finish(),
+                    Err(ProtocolError::TruncatedFrame | ProtocolError::TruncatedMessage) | Ok(())
+                ));
+            }
+        }
+        let z = f(false, 1, b"a");
+        for i in 1..z.len() {
+            let mut q = Parser::new(32, 32, 8, 4);
+            let mut e = Vec::new();
+            q.feed(&z[..i], |v| e.push(v));
+            assert!(matches!(
+                q.finish(),
+                Err(ProtocolError::TruncatedFrame | ProtocolError::TruncatedMessage)
+            ));
+        }
     }
 }
