@@ -185,6 +185,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ws_frame"
+path = "fuzz_targets/ws_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "behavior_sketch"
 path = "fuzz_targets/behavior_sketch.rs"
 test = false

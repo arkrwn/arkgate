@@ -1,4 +1,19 @@
 //! Incremental, bounded RFC 6455 frame parsing. This module performs no I/O.
+//!
+//! The contract for the code that drives a [`Parser`]:
+//!
+//! - Only [`Event::MessageEnd`] means a data message is complete and valid. A
+//!   `Frame` event alone is a fragment that may still be refused.
+//! - Forward bytes by the range of a `Frame` or `Control` event only.
+//!   `MessageEnd` has no range, so a control frame between two fragments is
+//!   never sent twice.
+//! - After an error the forwardable prefix ends at the `end` of the last event,
+//!   not at [`FeedResult::consumed`]. All later input is refused.
+//! - `max_controls` limits control frames inside a fragmented message only. The
+//!   caller rate-limits those outside a message and enforces the message
+//!   deadline: the parser has no clock.
+//! - Held bytes are counted by capacity, see [`Parser::held_capacity`]. A
+//!   payload in an event has no spare capacity and is the caller's to count.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -38,9 +53,16 @@ pub enum Event {
         message: MessageKind,
         payload: Vec<u8>,
     },
+    /// The message that the preceding final `Frame` closes is complete and
+    /// valid. It has no byte range on purpose: the bytes of a message are the
+    /// ranges of its `Frame` events, and the stretch from its first to its last
+    /// fragment can contain control frames that were reported on their own.
     MessageEnd {
-        start: u64,
-        end: u64,
+        message: MessageKind,
+        /// Payload bytes of all fragments together.
+        len: u64,
+        /// Number of frames the message arrived in, `1` when not fragmented.
+        fragments: u64,
     },
     Control {
         start: u64,
@@ -57,6 +79,10 @@ pub struct FeedResult {
     pub consumed: usize,
     pub error: Option<ProtocolError>,
 }
+
+/// Capacity taken when the first payload byte of a frame arrives, or the frame
+/// length when that is smaller.
+const FIRST_RESERVE: usize = 64;
 
 #[derive(Debug)]
 pub struct Parser {
@@ -88,7 +114,6 @@ pub struct Parser {
     failed: Option<ProtocolError>,
     stream_offset: u64,
     frame_start: u64,
-    message_start: u64,
 }
 
 impl Parser {
@@ -122,7 +147,6 @@ impl Parser {
             failed: None,
             stream_offset: 0,
             frame_start: 0,
-            message_start: 0,
         }
     }
 
@@ -143,7 +167,7 @@ impl Parser {
             match self.byte(byte, &mut emit) {
                 Ok(()) => {}
                 Err(error) => {
-                    self.failed = Some(error.clone());
+                    self.fail(&error);
                     return FeedResult {
                         consumed: index + 1,
                         error: Some(error),
@@ -162,6 +186,11 @@ impl Parser {
         self.controls
     }
     /// Bytes currently retained by the parser, measured by allocation capacity.
+    /// This is the payload of the frame that is arriving and nothing else: it
+    /// is zero between frames and after an error, never more than `max_frame`,
+    /// and never more than twice the payload bytes received so far or
+    /// 64 bytes, whichever is larger. A length in a header reserves
+    /// nothing.
     pub fn held_capacity(&self) -> usize {
         self.payload.capacity()
     }
@@ -182,10 +211,31 @@ impl Parser {
             None
         };
         if let Some(error) = error {
-            self.failed = Some(error.clone());
+            self.fail(&error);
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Stops the parser for good and gives the partial payload back.
+    fn fail(&mut self, error: &ProtocolError) {
+        self.failed = Some(error.clone());
+        self.payload = Vec::new();
+    }
+
+    /// Stores one payload byte. The buffer doubles as bytes arrive and never
+    /// passes the frame length, so that it ends exactly as long as the payload
+    /// without a copy at the end, and an announced length alone holds nothing.
+    fn push_payload(&mut self, byte: u8) {
+        let len = self.payload.len();
+        if len == self.payload.capacity() {
+            let frame = usize::try_from(self.payload_len)
+                .unwrap_or(usize::MAX)
+                .min(self.max_frame);
+            let want = len.saturating_mul(2).max(FIRST_RESERVE).min(frame);
+            self.payload.reserve_exact(want.saturating_sub(len));
+        }
+        self.payload.push(byte);
     }
 
     fn byte(&mut self, byte: u8, emit: &mut impl FnMut(Event)) -> Result<(), ProtocolError> {
@@ -260,8 +310,7 @@ impl Parser {
             }
             return self.finish_payload(Vec::new(), emit);
         }
-        self.payload
-            .push(byte ^ self.mask[(self.payload_read as usize) & 3]);
+        self.push_payload(byte ^ self.mask[(self.payload_read as usize) & 3]);
         self.payload_read += 1;
         if self.payload_read < self.payload_len {
             return Ok(());
@@ -272,9 +321,12 @@ impl Parser {
 
     fn finish_payload(
         &mut self,
-        payload: Vec<u8>,
+        mut payload: Vec<u8>,
         emit: &mut impl FnMut(Event),
     ) -> Result<(), ProtocolError> {
+        // `push_payload` already ends at the exact length. This only does work
+        // if an allocator handed out more than was asked for.
+        payload.shrink_to_fit();
         let opcode = self.opcode;
         let fin = self.fin;
         let end = self.stream_offset;
@@ -340,7 +392,6 @@ impl Parser {
             if self.fragment_opcode.is_some() {
                 return Err(ProtocolError::NewDataDuringFragment);
             }
-            self.message_start = start;
             if !fin {
                 if self.max_fragments == 0 {
                     return Err(ProtocolError::TooManyFragments);
@@ -357,7 +408,6 @@ impl Parser {
         if fin && self.utf8_need != 0 {
             return Err(ProtocolError::InvalidUtf8);
         }
-        self.payload.shrink_to_fit();
         emit(Event::Frame {
             start,
             end,
@@ -368,8 +418,9 @@ impl Parser {
         });
         if fin {
             emit(Event::MessageEnd {
-                start: self.message_start,
-                end,
+                message: kind,
+                len: self.message_len,
+                fragments: self.fragments.max(1),
             });
             self.fragment_opcode = None;
             self.fragments = 0;
@@ -536,7 +587,14 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(a[1], Event::MessageEnd { start: 0, end: 11 }));
+        assert_eq!(
+            a[1],
+            Event::MessageEnd {
+                message: MessageKind::Text,
+                len: 5,
+                fragments: 1
+            }
+        );
     }
     #[test]
     fn utf8_fragments_and_control() {
@@ -545,7 +603,14 @@ mod tests {
         x.extend(f(true, 0, &[0x82, 0xac]));
         let e = p(&x, (32, 64, 8, 4), &[1, 2, 3, 4, 5]).unwrap();
         assert!(matches!(e[1], Event::Control { opcode: 9, .. }));
-        assert!(matches!(e[3], Event::MessageEnd { start: 0, .. }));
+        assert_eq!(
+            e[3],
+            Event::MessageEnd {
+                message: MessageKind::Text,
+                len: 3,
+                fragments: 2
+            }
+        );
         assert_eq!(
             p(&f(true, 1, &[255]), (32, 64, 8, 4), &[1]),
             Err(ProtocolError::InvalidUtf8)
@@ -776,26 +841,495 @@ mod tests {
             cuts.push(seed % 5 + 1);
         }
         assert_eq!(whole, p(&x, (32, 32, 8, 4), &cuts).unwrap());
-        for i in 1..x.len() {
-            let mut q = Parser::new(32, 32, 8, 4);
-            let mut e = Vec::new();
-            let r = q.feed(&x[..i], |v| e.push(v));
-            if r.error.is_none() {
-                assert!(matches!(
-                    q.finish(),
-                    Err(ProtocolError::TruncatedFrame | ProtocolError::TruncatedMessage) | Ok(())
-                ));
-            }
+        let first = wire(true, 1, b"a", [0; 4]).len();
+        for i in 0..=x.len() {
+            let (mut q, e, r) = feed_all(&x[..i], (32, 32, 8, 4));
+            assert_eq!(r.error, None);
+            let want = if i == 0 || i == first || i == x.len() {
+                Ok(())
+            } else {
+                Err(ProtocolError::TruncatedFrame)
+            };
+            assert_eq!(q.finish(), want, "cut at {i}");
+            assert_eq!(e.len(), 2 * (i / first), "cut at {i}");
         }
         let z = f(false, 1, b"a");
-        for i in 1..z.len() {
-            let mut q = Parser::new(32, 32, 8, 4);
-            let mut e = Vec::new();
-            q.feed(&z[..i], |v| e.push(v));
-            assert!(matches!(
-                q.finish(),
-                Err(ProtocolError::TruncatedFrame | ProtocolError::TruncatedMessage)
-            ));
+        for i in 1..=z.len() {
+            let (mut q, _, r) = feed_all(&z[..i], (32, 32, 8, 4));
+            assert_eq!(r.error, None);
+            let want = if i == z.len() {
+                ProtocolError::TruncatedMessage
+            } else {
+                ProtocolError::TruncatedFrame
+            };
+            assert_eq!(q.finish(), Err(want), "cut at {i}");
         }
+    }
+
+    type Lim = (usize, u64, u64, u64);
+
+    fn feed_all(x: &[u8], lim: Lim) -> (Parser, Vec<Event>, FeedResult) {
+        let mut q = Parser::new(lim.0, lim.1, lim.2, lim.3);
+        let mut e = Vec::new();
+        let r = q.feed(x, |v| e.push(v));
+        (q, e, r)
+    }
+
+    /// Every byte range an event carries.
+    fn range(event: &Event) -> Option<(u64, u64)> {
+        match event {
+            Event::Frame { start, end, .. } | Event::Control { start, end, .. } => {
+                Some((*start, *end))
+            }
+            Event::MessageEnd { .. } => None,
+        }
+    }
+
+    fn join(frames: &[Vec<u8>]) -> Vec<u8> {
+        frames.concat()
+    }
+
+    #[test]
+    fn payload_capacity_matches_length_at_every_size() {
+        let max = 70000usize;
+        let mut wrong = Vec::new();
+        for n in [1usize, 17, 129, 1025, 32769, 65537, max] {
+            let x = wire(true, 2, &vec![7; n], [5, 6, 7, 8]);
+            let (q, e, r) = feed_all(&x, (max, max as u64, 8, 4));
+            assert_eq!(r.error, None, "{n}");
+            let Event::Frame { payload, .. } = &e[0] else {
+                panic!("a frame at {n}");
+            };
+            assert_eq!(payload.len(), n);
+            if payload.capacity() != n {
+                wrong.push((n, payload.capacity()));
+            }
+            assert_eq!(q.held_capacity(), 0, "{n}");
+        }
+        for n in [1usize, 17, 125] {
+            let (q, e, r) = feed_all(&wire(true, 9, &vec![7; n], [5, 6, 7, 8]), (125, 4, 8, 4));
+            assert_eq!(r.error, None, "{n}");
+            let Event::Control { payload, .. } = &e[0] else {
+                panic!("a control frame at {n}");
+            };
+            if payload.capacity() != n {
+                wrong.push((n, payload.capacity()));
+            }
+            assert_eq!(q.held_capacity(), 0, "{n}");
+        }
+        assert!(wrong.is_empty(), "length:capacity {wrong:?}");
+    }
+
+    #[test]
+    fn held_capacity_follows_received_bytes_not_the_header() {
+        let max = 70000usize;
+        let x = wire(true, 2, &vec![7; max], [0; 4]);
+        let head = x.len() - max;
+        let mut q = Parser::new(max, max as u64, 8, 4);
+        assert!(q.feed(&x[..head], |_| {}).error.is_none());
+        assert_eq!(q.held_capacity(), 0, "the header alone reserves nothing");
+        let mut got = 0usize;
+        let mut events = Vec::new();
+        for step in [1usize, 16, 47, 64, 900, 31741, 32768, max] {
+            let end = (got + step).min(max);
+            let r = q.feed(&x[head + got..head + end], |v| events.push(v));
+            assert!(r.error.is_none());
+            got = end;
+            if got < max {
+                let held = q.held_capacity();
+                assert!(held >= got, "{got}: {held}");
+                assert!(held <= (got * 2).max(64).min(max), "{got}: {held}");
+            }
+        }
+        assert_eq!(q.held_capacity(), 0);
+        assert_eq!(events.len(), 2);
+        // A frame shorter than the first step never reserves past its length.
+        let small = wire(true, 2, &[7; 9], [0; 4]);
+        let mut q = Parser::new(max, max as u64, 8, 4);
+        assert!(q.feed(&small[..7], |_| {}).error.is_none());
+        assert_eq!(q.held_capacity(), 9);
+    }
+
+    #[test]
+    fn event_ranges_never_cover_a_byte_twice() {
+        let ping = |n: u8| f(true, 9, &[n]);
+        let (a, b, c) = (f(false, 1, b"a"), f(false, 0, b"b"), f(true, 0, b"c"));
+        let cases = [
+            (
+                "ping before the message",
+                vec![ping(1), a.clone(), b.clone(), c.clone()],
+            ),
+            (
+                "ping after the first fragment",
+                vec![a.clone(), ping(1), b.clone(), c.clone()],
+            ),
+            (
+                "ping in the middle",
+                vec![a.clone(), b.clone(), ping(1), c.clone()],
+            ),
+            (
+                "ping after the last fragment",
+                vec![a.clone(), b.clone(), c.clone(), ping(1)],
+            ),
+            (
+                "several pings in a row",
+                vec![
+                    a.clone(),
+                    ping(1),
+                    ping(2),
+                    ping(3),
+                    b.clone(),
+                    ping(4),
+                    f(true, 10, b"5"),
+                    c.clone(),
+                ],
+            ),
+        ];
+        let mut twice = Vec::new();
+        for (name, frames) in cases {
+            let x = join(&frames);
+            let (mut q, e, r) = feed_all(&x, (8, 8, 8, 8));
+            assert_eq!(r.error, None, "{name}");
+            assert_eq!(q.finish(), Ok(()), "{name}");
+            let mut at = 0;
+            let mut overlap = false;
+            for event in &e {
+                if let Some((start, end)) = range(event) {
+                    overlap |= start != at || end <= start;
+                    at = at.max(end);
+                }
+            }
+            if overlap {
+                twice.push(name);
+            }
+            assert_eq!(at, x.len() as u64, "{name}");
+            let ends: Vec<usize> = (0..e.len())
+                .filter(|&i| matches!(e[i], Event::MessageEnd { .. }))
+                .collect();
+            assert_eq!(ends.len(), 1, "{name}");
+            assert!(
+                matches!(e[ends[0] - 1], Event::Frame { fin: true, .. }),
+                "{name}: the end follows the final fragment"
+            );
+            assert_eq!(
+                e[ends[0]],
+                Event::MessageEnd {
+                    message: MessageKind::Text,
+                    len: 3,
+                    fragments: 3
+                },
+                "{name}"
+            );
+        }
+        assert!(
+            twice.is_empty(),
+            "a range repeats forwarded bytes: {twice:?}"
+        );
+    }
+
+    #[test]
+    fn utf8_four_byte_sequences() {
+        let lim = (32, 32, 8, 4);
+        for text in ["\u{10000}", "\u{1F600}", "\u{10FFFF}", "a\u{1F600}b"] {
+            let bytes = text.as_bytes();
+            let (_, e, r) = feed_all(&f(true, 1, bytes), lim);
+            assert_eq!(r.error, None, "{text:?}");
+            assert!(matches!(&e[0], Event::Frame { payload, .. } if payload == bytes));
+            for cut in 1..bytes.len() {
+                let x = join(&[f(false, 1, &bytes[..cut]), f(true, 0, &bytes[cut..])]);
+                let (mut q, _, r) = feed_all(&x, lim);
+                assert_eq!(r.error, None, "{text:?} cut at {cut}");
+                assert_eq!(q.finish(), Ok(()));
+            }
+        }
+        assert_eq!(
+            feed_all(&f(true, 1, &[0xf0, 0x8f, 0xbf, 0xbf]), lim)
+                .2
+                .error,
+            Some(ProtocolError::InvalidUtf8)
+        );
+        for bad in [
+            &[0xf0u8, 0x90, 0x80][..],
+            &[0xf4, 0x90, 0x80, 0x80],
+            &[0xf5, 0x80, 0x80, 0x80],
+            &[0xf0, 0x9f, 0x98, 0x41],
+        ] {
+            assert_eq!(
+                feed_all(&f(true, 1, bad), lim).2.error,
+                Some(ProtocolError::InvalidUtf8),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn controls_in_a_message_stop_at_the_exact_limit_and_reset() {
+        let lim = (8, 8, 8, 2);
+        let (a, c) = (f(false, 2, b"a"), f(true, 0, b"c"));
+        let ping = f(true, 9, b"");
+        let at_limit = join(&[a.clone(), ping.clone(), ping.clone(), c.clone()]);
+        let (mut q, e, r) = feed_all(&at_limit, lim);
+        assert_eq!(r.error, None);
+        assert_eq!(q.finish(), Ok(()));
+        assert_eq!(e.len(), 5);
+        let over = join(&[
+            a.clone(),
+            ping.clone(),
+            ping.clone(),
+            ping.clone(),
+            c.clone(),
+        ]);
+        let (q, e, r) = feed_all(&over, lim);
+        assert_eq!(r.error, Some(ProtocolError::TooManyControls));
+        assert_eq!(r.consumed, a.len() + 3 * ping.len());
+        assert_eq!(e.len(), 3, "the first fragment and two controls");
+        assert_eq!(q.control_count(), 3);
+        // The count starts again with every message, and controls between
+        // messages are not counted against the next one.
+        let mut again = at_limit.clone();
+        for _ in 0..5 {
+            again.extend(&ping);
+        }
+        again.extend(&at_limit);
+        again.extend(f(true, 1, b"x"));
+        again.extend(&at_limit);
+        let (mut q, _, r) = feed_all(&again, lim);
+        assert_eq!(r.error, None);
+        assert_eq!(q.finish(), Ok(()));
+        let (_, e, r) = feed_all(&join(&[a.clone(), ping.clone(), c.clone()]), (8, 8, 8, 0));
+        assert_eq!(r.error, Some(ProtocolError::TooManyControls));
+        assert_eq!(e.len(), 1);
+        let (_, _, r) = feed_all(&join(&[ping.clone(), a, c, ping]), (8, 8, 8, 0));
+        assert_eq!(r.error, None);
+    }
+
+    #[test]
+    fn close_payload_of_one_byte_is_refused() {
+        for byte in [0u8, 3, 0xe8, 0xff] {
+            let (_, e, r) = feed_all(&f(true, 8, &[byte]), (32, 32, 8, 4));
+            assert_eq!(r.error, Some(ProtocolError::InvalidClose));
+            assert!(e.is_empty());
+        }
+        assert_eq!(feed_all(&f(true, 8, b""), (32, 32, 8, 4)).2.error, None);
+    }
+
+    #[test]
+    fn every_frame_kind_after_close_is_refused() {
+        let close = f(true, 8, &[3, 232]);
+        for (fin, op) in [
+            (true, 1),
+            (false, 1),
+            (true, 2),
+            (false, 2),
+            (true, 0),
+            (false, 0),
+            (true, 9),
+            (true, 10),
+            (true, 8),
+        ] {
+            for payload in [&b""[..], &b"x"[..]] {
+                let x = join(&[close.clone(), f(fin, op, payload)]);
+                let (mut q, e, r) = feed_all(&x, (32, 32, 8, 4));
+                assert_eq!(r.error, Some(ProtocolError::DataAfterClose), "{op}");
+                assert_eq!(r.consumed, close.len() + 2, "{op}");
+                assert_eq!(e.len(), 1, "{op}");
+                assert!(matches!(e[0], Event::Control { opcode: 8, .. }));
+                assert_eq!(q.finish(), Err(ProtocolError::DataAfterClose));
+            }
+        }
+        // A close inside a fragmented message leaves the message unfinished.
+        let x = join(&[f(false, 1, b"a"), close.clone()]);
+        let (mut q, _, r) = feed_all(&x, (32, 32, 8, 4));
+        assert_eq!(r.error, None);
+        assert_eq!(q.finish(), Err(ProtocolError::TruncatedMessage));
+        let x = join(&[f(false, 1, b"a"), close, f(true, 0, b"b")]);
+        assert_eq!(
+            feed_all(&x, (32, 32, 8, 4)).2.error,
+            Some(ProtocolError::DataAfterClose)
+        );
+    }
+
+    #[test]
+    fn message_size_and_fragment_count_at_the_boundary() {
+        let lim = (16, 8, 3, 4);
+        assert_eq!(feed_all(&f(true, 2, &[0; 8]), lim).2.error, None);
+        assert_eq!(
+            feed_all(&f(true, 2, &[0; 9]), lim).2.error,
+            Some(ProtocolError::MessageTooLarge)
+        );
+        let exact = join(&[f(false, 2, &[0; 4]), f(true, 0, &[0; 4])]);
+        let (mut q, e, r) = feed_all(&exact, lim);
+        assert_eq!(r.error, None);
+        assert_eq!(q.finish(), Ok(()));
+        assert_eq!(e.len(), 3);
+        let over = join(&[f(false, 2, &[0; 4]), f(true, 0, &[0; 5])]);
+        let (_, e, r) = feed_all(&over, lim);
+        assert_eq!(r.error, Some(ProtocolError::MessageTooLarge));
+        assert_eq!(e.len(), 1, "the fragment over the limit is not handed out");
+        let three = join(&[
+            f(false, 2, &[0; 3]),
+            f(false, 0, &[0; 3]),
+            f(true, 0, &[0; 2]),
+        ]);
+        let (mut q, e, r) = feed_all(&three, lim);
+        assert_eq!(r.error, None);
+        assert_eq!(q.finish(), Ok(()));
+        assert_eq!(e.len(), 4);
+        let four = join(&[
+            f(false, 2, b"a"),
+            f(false, 0, b"b"),
+            f(false, 0, b"c"),
+            f(true, 0, b"d"),
+        ]);
+        let (_, e, r) = feed_all(&four, lim);
+        assert_eq!(r.error, Some(ProtocolError::TooManyFragments));
+        assert_eq!(r.consumed, four.len());
+        assert_eq!(e.len(), 3, "the fragment over the limit is not handed out");
+        // The limits start again with the next message.
+        let (mut q, _, r) = feed_all(&join(&[three.clone(), exact, three]), lim);
+        assert_eq!(r.error, None);
+        assert_eq!(q.finish(), Ok(()));
+        let (_, _, r) = feed_all(&f(false, 2, b"a"), (16, 8, 0, 4));
+        assert_eq!(r.error, Some(ProtocolError::TooManyFragments));
+        assert_eq!(feed_all(&f(true, 2, b"a"), (16, 8, 0, 4)).2.error, None);
+    }
+
+    #[test]
+    fn offsets_are_contiguous_across_frames() {
+        let frames = [
+            wire(true, 9, b"", [1, 2, 3, 4]),
+            wire(false, 1, b"ab", [0; 4]),
+            wire(true, 10, &[1; 125], [9; 4]),
+            wire(false, 0, &[b'x'; 126], [4, 3, 2, 1]),
+            wire(true, 0, b"", [0; 4]),
+            wire(true, 2, &[0; 65536], [7; 4]),
+            wire(true, 8, b"", [0; 4]),
+        ];
+        let x = join(&frames);
+        for cuts in [vec![x.len()], vec![1; x.len()], vec![5; x.len()]] {
+            let e = p(&x, (65536, 65536, 8, 4), &cuts).unwrap();
+            let got: Vec<(u64, u64)> = e.iter().filter_map(range).collect();
+            let mut want = Vec::new();
+            let mut at = 0u64;
+            for frame in &frames {
+                want.push((at, at + frame.len() as u64));
+                at += frame.len() as u64;
+            }
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn nothing_grows_when_bytes_follow_an_error() {
+        use ProtocolError as E;
+        let lim = (16, 16, 2, 1);
+        let ping = f(true, 9, b"");
+        let cases: Vec<(E, Vec<u8>, bool)> = vec![
+            (E::FrameTooLarge, wire(true, 2, &[0; 17], [0; 4]), false),
+            (
+                E::MessageTooLarge,
+                join(&[f(false, 2, &[0; 10]), f(true, 0, &[0; 10])]),
+                false,
+            ),
+            (
+                E::LengthTooLarge,
+                vec![0x82, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0],
+                false,
+            ),
+            (E::NonMinimalLength, vec![0x82, 0xfe, 0, 125], false),
+            (E::ReservedBits, vec![0xc2, 0x80], false),
+            (E::UnknownOpcode, vec![0x83, 0x80], false),
+            (E::ClientNotMasked, vec![0x82, 0x01], false),
+            (E::FragmentedControl, vec![0x09, 0x80], false),
+            (E::ControlTooLarge, vec![0x89, 0xfe], false),
+            (E::UnexpectedContinuation, f(true, 0, b"a"), false),
+            (
+                E::NewDataDuringFragment,
+                join(&[f(false, 1, b"a"), f(true, 1, b"b")]),
+                false,
+            ),
+            (E::InvalidUtf8, f(true, 1, &[b'a', 0xff, b'b']), false),
+            (
+                E::TooManyFragments,
+                join(&[f(false, 2, b"a"), f(false, 0, b"b"), f(true, 0, b"c")]),
+                false,
+            ),
+            (
+                E::DataAfterClose,
+                join(&[f(true, 8, b""), ping.clone()]),
+                false,
+            ),
+            (E::InvalidClose, f(true, 8, &[3]), false),
+            (
+                E::TooManyControls,
+                join(&[f(false, 2, b"a"), ping.clone(), ping.clone()]),
+                false,
+            ),
+            (E::TruncatedFrame, f(true, 2, &[7; 16])[..15].to_vec(), true),
+            (E::TruncatedMessage, f(false, 2, &[7; 16]), true),
+        ];
+        assert_eq!(cases.len(), 18, "one case for every error kind");
+        let mut tail = vec![0u8; 512];
+        while tail.len() < 8192 {
+            tail.extend(wire(true, 2, &[9; 16], [1, 2, 3, 4]));
+            tail.extend(wire(true, 9, b"p", [4, 3, 2, 1]));
+        }
+        for (want, x, at_finish) in cases {
+            let (mut q, e, r) = feed_all(&x, lim);
+            if at_finish {
+                assert_eq!(r.error, None, "{want:?}");
+                assert_eq!(q.finish(), Err(want.clone()));
+            } else {
+                assert_eq!(r.error, Some(want.clone()));
+                assert!(r.consumed <= x.len());
+            }
+            let end = e.iter().filter_map(range).map(|v| v.1).max().unwrap_or(0);
+            assert!(end <= r.consumed as u64, "{want:?}");
+            assert_eq!(q.held_capacity(), 0, "{want:?} keeps a buffer");
+            let rest = [&x[r.consumed..], &tail[..]].concat();
+            for width in [1usize, 7, rest.len()] {
+                for chunk in rest.chunks(width).take(600) {
+                    let mut seen = 0;
+                    let again = q.feed(chunk, |_| seen += 1);
+                    assert_eq!(again.consumed, 0, "{want:?}");
+                    assert_eq!(again.error, Some(want.clone()));
+                    assert_eq!(seen, 0, "{want:?}");
+                    assert_eq!(q.held_capacity(), 0, "{want:?}");
+                }
+            }
+            assert_eq!(q.finish(), Err(want.clone()));
+            assert_eq!(q.finish(), Err(want));
+        }
+    }
+
+    #[test]
+    fn finish_after_a_full_control_frame() {
+        for op in [9u8, 10] {
+            let x = wire(true, op, &[7; 125], [1, 2, 3, 4]);
+            assert_eq!(x.len(), 131);
+            let (mut q, e, r) = feed_all(&x, (125, 4, 8, 4));
+            assert_eq!(r.error, None);
+            assert_eq!(e.len(), 1);
+            assert_eq!(q.finish(), Ok(()));
+            assert_eq!(q.held_capacity(), 0);
+            for cut in 1..x.len() {
+                let (mut q, e, r) = feed_all(&x[..cut], (125, 4, 8, 4));
+                assert_eq!(r.error, None);
+                assert!(e.is_empty());
+                assert_eq!(q.finish(), Err(ProtocolError::TruncatedFrame), "{cut}");
+            }
+        }
+        // The frame limit covers control frames as well.
+        assert_eq!(
+            feed_all(&wire(true, 9, &[7; 125], [0; 4]), (124, 4, 8, 4))
+                .2
+                .error,
+            Some(ProtocolError::FrameTooLarge)
+        );
+        let mut reason = vec![3, 232];
+        reason.extend([b'r'; 123]);
+        let (mut q, _, r) = feed_all(&wire(true, 8, &reason, [0; 4]), (125, 4, 8, 4));
+        assert_eq!(r.error, None);
+        assert_eq!(q.finish(), Ok(()));
     }
 }
