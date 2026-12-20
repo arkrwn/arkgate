@@ -23,6 +23,8 @@ use std::{
 /// balancers on the way drop idle connections without a word, often after a few
 /// minutes, and the next request on such a connection would fail.
 pub const IDLE: Duration = Duration::from_secs(60);
+/// How long the proxy waits for a connection to an upstream.
+const CONNECT: Duration = Duration::from_secs(3);
 /// Most bytes of a CA file.
 const MAX_CA_BYTES: usize = 65536;
 /// Most certificates in a CA file.
@@ -169,11 +171,12 @@ impl Trust {
                 peer.options.set_http_version(1, 1);
                 peer.options.ca = roots.certs.clone();
                 peer.group_key = roots.group;
+                // The handshake shares the time to connect.
+                peer.options.total_connection_timeout = Some(CONNECT);
                 peer
             }
         };
-        // The handshake of TLS shares the time to connect.
-        peer.options.connection_timeout = Some(Duration::from_secs(3));
+        peer.options.connection_timeout = Some(CONNECT);
         peer.options.read_timeout = Some(Duration::from_secs(30));
         peer.options.idle_timeout = Some(IDLE);
         Ok(peer)
@@ -297,6 +300,31 @@ mod tests {
         assert_eq!(seen, [("app".to_owned(), false, true)]);
         assert_ne!(hash, first);
         assert!(subject.contains("two"));
+    }
+
+    #[test]
+    fn a_tls_upstream_takes_no_connection_below_tls_1_2() {
+        use pingora::protocols::{Digest, tls::SslDigest};
+        let trust = Trust::load(&[upstream("app", "app.internal", None)]).unwrap();
+        let (tls, plain) = (trust.peer(target(Some(0))), trust.peer(target(None)));
+        let (tls, plain) = (tls.unwrap(), plain.unwrap());
+        let with = |version: &'static str| Digest {
+            ssl_digest: Some(Arc::new(SslDigest::new("", version, None, None, vec![]))),
+            ..Default::default()
+        };
+        for (version, ok) in [
+            ("TLSv1.3", true),
+            ("TLSv1.2", true),
+            ("TLSv1.1", false),
+            ("TLSv1", false),
+            ("SSLv3", false),
+            ("", false),
+        ] {
+            assert_eq!(usable(&tls, Some(&with(version))), ok, "{version}");
+        }
+        // A connection without TLS state is a plain one.
+        assert!(!usable(&tls, Some(&Digest::default())));
+        assert!(usable(&plain, Some(&Digest::default())));
     }
 
     #[test]

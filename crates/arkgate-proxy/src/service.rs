@@ -1,4 +1,5 @@
 //! Pingora transport for the file-backed data plane.
+use crate::upstream::IDLE as UPSTREAM_IDLE;
 use crate::{
     Adapter, AuditRecord,
     audit::Audit,
@@ -28,27 +29,21 @@ use std::{
 };
 use tokio::sync::broadcast::error::RecvError;
 
-/// A connection that nobody uses is closed after this time. Firewalls and load
-/// balancers on the way drop idle connections without a word, often after a few
-/// minutes, and the next request on such a connection would fail.
-const UPSTREAM_IDLE: Duration = Duration::from_secs(60);
-
 /// How long an answer that the proxy holds whole may take from its upstream.
 const FETCH_LIMIT: Duration = Duration::from_secs(60);
 /// Interim answers before the final one. An upstream has no use for more.
 const MAX_INTERIM: usize = 16;
 
-/// The only place that builds the peer of an upstream.
-fn peer(target: Target) -> Result<HttpPeer> {
-    if target.tls.is_some() {
-        // Never in plain to an upstream that asks for TLS.
-        return Error::e_explain(ErrorType::InternalError, "TLS to an upstream");
+/// The audit reason of a request that failed at the TLS of its upstream.
+const REASON_UPSTREAM_TLS: &str = "UPSTREAM_TLS_ERROR";
+
+/// Refuses a connection that may not carry a request to this peer: one to
+/// a TLS upstream without TLS 1.2 or later. Nothing was written on it yet.
+fn secured(peer: &HttpPeer, digest: Option<&pingora::protocols::Digest>) -> Result<()> {
+    if crate::upstream::usable(peer, digest) {
+        return Ok(());
     }
-    let mut peer = HttpPeer::new(target.address, false, String::new());
-    peer.options.connection_timeout = Some(Duration::from_secs(3));
-    peer.options.read_timeout = Some(Duration::from_secs(30));
-    peer.options.idle_timeout = Some(UPSTREAM_IDLE);
-    Ok(peer)
+    Error::e_explain(ErrorType::TLSHandshakeFailure, "less than TLS 1.2")
 }
 
 struct Proxy {
@@ -62,6 +57,8 @@ struct Proxy {
     /// Upstream connections for responses that are fetched whole before
     /// anything is sent to the client.
     connector: Arc<pingora::connectors::http::Connector>,
+    /// Whom each TLS upstream is verified against.
+    trust: Arc<crate::upstream::Trust>,
     /// The response cache of this process, shared by its listeners.
     cache: Arc<crate::cache::Store>,
     open: Open,
@@ -172,8 +169,9 @@ impl Proxy {
         use arkgate_engine::{Mode, ir::BodyFailure};
         let (settings, transform) = (rules.settings, rules.transform);
         let mut cache = rules.cache;
-        let peer = peer(target)?;
+        let peer = self.trust.peer(target)?;
         let (mut upstream, _) = self.connector.get_http_session(&peer).await?;
+        secured(&peer, upstream.digest())?;
         let mut request = s.req_header().clone();
         // The upstream speaks HTTP/1.1. A request of HTTP/2 names its host
         // in its target and may have no Host field, and a strict upstream
@@ -931,10 +929,28 @@ impl ProxyHttp for Proxy {
         let Some(target) = ctx.authorized else {
             return Error::e_explain(ErrorType::HTTPStatus(403), "no forwarding decision");
         };
-        Ok(Box::new(peer(target)?))
+        Ok(Box::new(self.trust.peer(target)?))
     }
 
-    async fn fail_to_proxy(&self, s: &mut Session, _: &Error, ctx: &mut Context) -> FailToProxy {
+    async fn connected_to_upstream(
+        &self,
+        _: &mut Session,
+        _: bool,
+        peer: &HttpPeer,
+        #[cfg(unix)] _: std::os::unix::io::RawFd,
+        #[cfg(windows)] _: std::os::windows::io::RawSocket,
+        digest: Option<&pingora::protocols::Digest>,
+        _: &mut Context,
+    ) -> Result<()> {
+        secured(peer, digest)
+    }
+
+    async fn fail_to_proxy(&self, s: &mut Session, e: &Error, ctx: &mut Context) -> FailToProxy {
+        use ErrorType::{InvalidCert, TLSHandshakeFailure, TLSHandshakeTimedout};
+        let tls = matches!(
+            e.etype(),
+            InvalidCert | TLSHandshakeFailure | TLSHandshakeTimedout
+        );
         let mut status = 502;
         if let Some(a) = ctx.audit.as_mut() {
             if a.decision == "divert" {
@@ -942,7 +958,12 @@ impl ProxyHttp for Proxy {
                 a.decision = "block";
                 a.reasons.push("DIVERT_FALLBACK_BLOCK".into());
             } else if ctx.response.is_none() || a.decision != "block" {
-                a.reasons.push("PROXY_ERROR".into());
+                let reason = if tls {
+                    REASON_UPSTREAM_TLS
+                } else {
+                    "PROXY_ERROR"
+                };
+                a.reasons.push(reason.into());
             }
         } else {
             // The request failed before it got an ID.
@@ -1083,6 +1104,7 @@ pub fn serve(config: Config) -> Startup<()> {
     let keys = Arc::new(crate::auth::Keys::load(&cfg.jwt)?);
     let governor = Arc::new(crate::limits::Governor::new(cfg.replicas.unwrap_or(1)));
     let connector = Arc::new(pingora::connectors::http::Connector::new(None));
+    let trust = Arc::new(crate::upstream::Trust::load(&cfg.upstreams)?);
     let waf = cfg
         .listeners
         .iter()
@@ -1155,6 +1177,7 @@ pub fn serve(config: Config) -> Startup<()> {
             keys: keys.clone(),
             governor: governor.clone(),
             connector: connector.clone(),
+            trust: trust.clone(),
             cache: cache.clone(),
             open: open.clone(),
         };
@@ -1207,6 +1230,17 @@ pub fn serve(config: Config) -> Startup<()> {
                 std::thread::sleep(Duration::from_secs(1));
                 metrics.geo_age(live.get().geo.age());
                 keys.refresh();
+                trust.refresh(|upstream, refused, news| {
+                    metrics.upstream_ca(upstream, refused);
+                    if news && refused {
+                        eprintln!(
+                            "upstream {upstream}: the CA file is refused and the last good one \
+                             stays in use"
+                        );
+                    } else if news {
+                        eprintln!("upstream {upstream}: the CA file is in use again");
+                    }
+                });
                 let result = match live.reload() {
                     Ok(false) => {
                         refused = false;
