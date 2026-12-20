@@ -11,7 +11,7 @@ use crate::{
     journal::Entry,
     now, random_hex,
 };
-use arkgate_state::deadline::Deadline;
+use arkgate_state::{address, deadline::Deadline};
 use openssl::{
     hash::MessageDigest,
     pkey::PKey,
@@ -25,7 +25,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
+    net::{SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
@@ -49,6 +49,11 @@ const GIVE_UP: u64 = 24 * 3600;
 /// One delivery: the connection, the TLS handshake, the message and the
 /// status of the answer together.
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// What the account that set the address sees when the name was not found
+/// and when no address of the answer is allowed. One text for both, so that
+/// a webhook does not tell which names exist inside the network.
+const UNREACHABLE: &str =
+    "The address of the receiver was not found or is not allowed for webhooks.";
 /// The longest that one address gets to accept the connection. Each one
 /// gets a share of the time that is left, see `Deadline::connect_any`.
 const CONNECT: Duration = Duration::from_millis(2500);
@@ -145,13 +150,29 @@ struct Inner {
     wrong: HashMap<String, VecDeque<u64>>,
 }
 
+/// What the process file says about the receivers of webhooks.
+#[derive(Clone, Debug, Default)]
+pub struct Receivers {
+    /// Private addresses are allowed as receivers.
+    pub private: bool,
+    /// Networks whose addresses are receivers, loopback included when a
+    /// network names it.
+    pub networks: Vec<ipnet::IpNet>,
+    /// The sockets of the admin role itself, which are never a receiver.
+    pub used: Vec<SocketAddr>,
+}
+
+/// Looks a name up. The answer is checked and one of its addresses gets the
+/// connection, so a name is looked up once for a delivery.
+type Lookup = Box<dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync>;
+
 pub struct Hooks {
     path: PathBuf,
     journal: PathBuf,
     inner: Mutex<Inner>,
     tls: SslConnector,
-    /// Private addresses are allowed as receivers.
-    private: bool,
+    receivers: Receivers,
+    lookup: Lookup,
     started: Instant,
 }
 
@@ -162,45 +183,6 @@ pub struct Change {
     pub url: Option<String>,
     pub events: Option<Vec<String>>,
     pub enabled: Option<bool>,
-}
-
-/// Whether an address is one of the internet. Everything else is refused
-/// unless the process file allows it, so that a webhook cannot be used to
-/// reach a service next to the admin role.
-fn public(ip: IpAddr) -> bool {
-    let v4 = |v: Ipv4Addr| {
-        let [a, b, c, _] = v.octets();
-        !(v.is_private()
-            || v.is_loopback()
-            || v.is_link_local()
-            || v.is_unspecified()
-            || v.is_broadcast()
-            || v.is_multicast()
-            || v.is_documentation()
-            || a == 0
-            || a >= 240
-            || (a == 100 && (64..128).contains(&b))
-            || (a == 192 && b == 0 && c == 0)
-            || (a == 198 && (18..20).contains(&b)))
-    };
-    match ip {
-        IpAddr::V4(v) => v4(v),
-        IpAddr::V6(v) => match v.to_ipv4_mapped() {
-            Some(inner) => v4(inner),
-            None => {
-                let first = v.segments()[0];
-                !(v.is_loopback()
-                    || v.is_unspecified()
-                    || v.is_multicast()
-                    || first & 0xfe00 == 0xfc00
-                    || first & 0xffc0 == 0xfe80
-                    // Addresses that stand for an IPv4 address.
-                    || (first == 0x64 && v.segments()[1] == 0xff9b)
-                    || first == 0x2002
-                    || (first == 0x2001 && v.segments()[1] == 0xdb8))
-            }
-        },
-    }
 }
 
 /// Host, port and path of a receiver. HTTPS only, and no credentials in it.
@@ -285,7 +267,7 @@ pub fn signature(secret: &str, id: &str, time: u64, body: &str) -> Result<String
 
 impl Hooks {
     /// `ca` adds authorities for receivers inside the organisation.
-    pub fn open(state: &Path, private: bool, ca: Option<&Path>) -> Result<Self> {
+    pub fn open(state: &Path, receivers: Receivers, ca: Option<&Path>) -> Result<Self> {
         let path = state.join("webhooks.json");
         let stored = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -306,7 +288,8 @@ impl Hooks {
                 ..Inner::default()
             }),
             tls: tls.build(),
-            private,
+            receivers,
+            lookup: Box::new(|host, port| Ok((host, port).to_socket_addrs()?.collect())),
             started: Instant::now(),
         })
     }
@@ -344,7 +327,7 @@ impl Hooks {
                     "firing": a.firing, "count": a.count})
             })
             .collect();
-        Ok(json!({ "webhooks": hooks, "alerts": alerts, "private": self.private }))
+        Ok(json!({ "webhooks": hooks, "alerts": alerts, "private": self.receivers.private }))
     }
 
     pub fn has(&self, id: &str) -> bool {
@@ -716,21 +699,26 @@ impl Hooks {
         deadline: &Deadline,
     ) -> std::result::Result<u16, String> {
         let (host, port, path) = address(&hook.url).map_err(str::to_string)?;
-        let found: Vec<SocketAddr> = (host.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|_| "The name of the receiver was not found.".to_string())?
-            .collect();
-        // Checked after the name is looked up, and the same address is used.
-        let allowed: Vec<_> = found
-            .iter()
-            .filter(|a| self.private || public(a.ip()))
-            .take(3)
-            .copied()
-            .collect();
-        if allowed.is_empty() {
-            return Err(
-                "The receiver has a private address, which the process file does not allow.".into(),
+        // The log of the operator tells the two cases apart. The account
+        // that set the address gets one text for both.
+        let found = (self.lookup)(&host, port).map_err(|_| {
+            eprintln!(
+                "webhook {:?}: the name of the receiver was not found",
+                hook.name
             );
+            UNREACHABLE.to_string()
+        })?;
+        // Checked after the name is looked up, and the same address is used.
+        let rule = &self.receivers;
+        let passes =
+            |a: &&SocketAddr| address::receiver(**a, rule.private, &rule.networks, &rule.used);
+        let allowed: Vec<_> = found.iter().filter(passes).take(3).copied().collect();
+        if allowed.is_empty() {
+            eprintln!(
+                "webhook {:?}: the process file allows no address of the receiver, see webhook-private and webhook-network",
+                hook.name
+            );
+            return Err(UNREACHABLE.into());
         }
         let socket = deadline
             .connect_any(&allowed, CONNECT)
@@ -920,8 +908,39 @@ mod tests {
     use crate::slow::{self, Slow};
     use std::{io::BufRead, net::TcpListener, sync::mpsc};
 
+    /// A process file that allows receivers on loopback, as the receivers
+    /// of these tests are.
+    fn local() -> Receivers {
+        Receivers {
+            private: true,
+            networks: vec!["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()],
+            used: Vec::new(),
+        }
+    }
+
+    /// A listener that nothing may connect to. It tells whether somebody did.
+    fn forbidden() -> (u16, impl Fn() -> bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (port, move || listener.accept().is_ok())
+    }
+
+    /// The newest delivery of the first webhook, as the page shows it.
+    fn latest(hooks: &Hooks) -> Value {
+        hooks.list().unwrap()["webhooks"][0]["deliveries"][0].clone()
+    }
+
     /// A receiver on loopback that answers each request with the next status.
     fn receiver(dir: &Path, answers: Vec<u16>) -> (u16, mpsc::Receiver<String>) {
+        receiver_to(dir, answers, "https://example.com/".into())
+    }
+
+    fn receiver_to(
+        dir: &Path,
+        answers: Vec<u16>,
+        location: String,
+    ) -> (u16, mpsc::Receiver<String>) {
         let acceptor = slow::acceptor(dir);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -946,7 +965,7 @@ mod tests {
                 let mut body = vec![0; length];
                 stream.read_exact(&mut body).unwrap();
                 let answer = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nLocation: https://example.com/\r\n\r\n"
+                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nLocation: {location}\r\n\r\n"
                 );
                 stream.get_mut().write_all(answer.as_bytes()).unwrap();
                 send.send(head + &String::from_utf8(body).unwrap()).unwrap();
@@ -982,7 +1001,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (port, got) = receiver(dir.path(), vec![500, 302, 200]);
         entry(dir.path(), "old", "approve", "1");
-        let hooks = Hooks::open(dir.path(), true, Some(&dir.path().join("ca.pem"))).unwrap();
+        let hooks = Hooks::open(dir.path(), local(), Some(&dir.path().join("ca.pem"))).unwrap();
         let url = format!("https://localhost:{port}/in?room=1");
         let (id, secret) = hooks.create(hook(url, &["change"])).unwrap();
         let time = now();
@@ -1024,7 +1043,7 @@ mod tests {
         hooks.tick(&[], time + 10).unwrap();
         assert_eq!(field(&got.recv().unwrap(), "Arkgate-Id"), id_of);
         // The queue is on disk, so a restart sends what waits.
-        let again = Hooks::open(dir.path(), true, Some(&dir.path().join("ca.pem"))).unwrap();
+        let again = Hooks::open(dir.path(), local(), Some(&dir.path().join("ca.pem"))).unwrap();
         again.tick(&[], time + 40).unwrap();
         assert_eq!(field(&got.recv().unwrap(), "Arkgate-Id"), id_of);
         assert_eq!(shown(&again)["waiting"], 0);
@@ -1040,15 +1059,19 @@ mod tests {
     fn private_receivers_and_bad_addresses_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let (port, got) = receiver(dir.path(), vec![200]);
-        let hooks = Hooks::open(dir.path(), false, Some(&dir.path().join("ca.pem"))).unwrap();
+        let hooks = Hooks::open(
+            dir.path(),
+            Receivers::default(),
+            Some(&dir.path().join("ca.pem")),
+        )
+        .unwrap();
         let (id, _) = hooks
             .create(hook(format!("https://localhost:{port}/"), &["account"]))
             .unwrap();
         hooks.test(&id, "ada").unwrap();
         hooks.tick(&[], now()).unwrap();
         assert!(got.try_recv().is_err());
-        let shown = hooks.list().unwrap()["webhooks"][0]["deliveries"][0].clone();
-        assert!(shown["error"].as_str().unwrap().contains("private address"));
+        assert_eq!(latest(&hooks)["error"], UNREACHABLE);
         for ip in [
             "10.0.0.1",
             "127.0.0.1",
@@ -1062,10 +1085,12 @@ mod tests {
             "64:ff9b::a00:1",
             "224.0.0.1",
         ] {
-            assert!(!public(ip.parse().unwrap()), "{ip}");
+            let socket = SocketAddr::new(ip.parse().unwrap(), 443);
+            assert!(!address::receiver(socket, false, &[], &[]), "{ip}");
         }
         for ip in ["1.1.1.1", "8.8.8.8", "2606:4700::1111"] {
-            assert!(public(ip.parse().unwrap()), "{ip}");
+            let socket = SocketAddr::new(ip.parse().unwrap(), 443);
+            assert!(address::receiver(socket, false, &[], &[]), "{ip}");
         }
         for url in [
             "http://example.com/",
@@ -1101,7 +1126,7 @@ mod tests {
     fn an_alert_tells_when_it_starts_and_when_it_ends() {
         let dir = tempfile::tempdir().unwrap();
         let history = History::open(dir.path(), 31).unwrap();
-        let hooks = Hooks::open(dir.path(), false, None).unwrap();
+        let hooks = Hooks::open(dir.path(), Receivers::default(), None).unwrap();
         hooks
             .create(hook("https://localhost:9/".into(), &["alert"]))
             .unwrap();
@@ -1150,7 +1175,7 @@ mod tests {
     #[test]
     fn proxies_and_wrong_passwords_become_events() {
         let dir = tempfile::tempdir().unwrap();
-        let hooks = Hooks::open(dir.path(), false, None).unwrap();
+        let hooks = Hooks::open(dir.path(), Receivers::default(), None).unwrap();
         // The receiver is never reached, so the messages stay in the queue.
         let url = "https://localhost:9/".to_string();
         hooks
@@ -1195,6 +1220,119 @@ mod tests {
         );
     }
 
+    /// Sends one test message to a receiver at `url` and returns what the
+    /// page then shows.
+    fn tried(hooks: &Hooks, url: String) -> Value {
+        let (id, _) = hooks.create(hook(url, &["account"])).unwrap();
+        hooks.test(&id, "ada").unwrap();
+        hooks.tick(&[], now()).unwrap();
+        latest(hooks)
+    }
+
+    #[test]
+    fn the_private_setting_does_not_allow_loopback_or_the_role_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        let (port, got) = receiver(dir.path(), vec![200, 200]);
+        let url = format!("https://localhost:{port}/");
+        // `webhook-private` alone.
+        let private = Receivers {
+            private: true,
+            ..Receivers::default()
+        };
+        let hooks = Hooks::open(dir.path(), private, Some(&ca)).unwrap();
+        assert_eq!(tried(&hooks, url.clone())["error"], UNREACHABLE);
+        assert!(got.try_recv().is_err());
+        // A network of the file allows loopback, but not a socket that the
+        // admin role uses itself.
+        let other = tempfile::tempdir().unwrap();
+        let mut own = local();
+        // `localhost` is both loopback addresses.
+        own.used = vec![
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+        ];
+        let hooks = Hooks::open(other.path(), own, Some(&ca)).unwrap();
+        assert_eq!(tried(&hooks, url.clone())["error"], UNREACHABLE);
+        assert!(got.try_recv().is_err());
+        let third = tempfile::tempdir().unwrap();
+        let hooks = Hooks::open(third.path(), local(), Some(&ca)).unwrap();
+        assert_eq!(tried(&hooks, url)["status"], 200);
+        assert!(got.recv().is_ok());
+    }
+
+    #[test]
+    fn a_name_that_is_not_found_reads_like_an_address_that_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut hooks = Hooks::open(dir.path(), Receivers::default(), None).unwrap();
+        hooks.lookup = Box::new(|_, _| Err(std::io::ErrorKind::NotFound.into()));
+        let missing = tried(&hooks, "https://missing.example/".into());
+        hooks.lookup = Box::new(|_, port| Ok(vec![SocketAddr::from(([10, 0, 0, 1], port))]));
+        let refused = tried(&hooks, "https://inside.example/".into());
+        assert_eq!(missing["error"], UNREACHABLE);
+        assert_eq!(refused["error"], UNREACHABLE);
+        assert_eq!(missing["status"], refused["status"]);
+        assert_eq!(missing["waits"], refused["waits"]);
+    }
+
+    #[test]
+    fn a_name_is_looked_up_once_and_the_checked_address_gets_the_connection() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (port, got) = receiver(dir.path(), vec![200]);
+        let (other, reached) = forbidden();
+        let mut hooks = Hooks::open(dir.path(), local(), Some(&dir.path().join("ca.pem"))).unwrap();
+        // The first answer is the receiver. Every later answer is another
+        // place, as a name does that changes between check and use.
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        hooks.lookup = Box::new(move |_, _| {
+            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+            let to = if first { port } else { other };
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], to))])
+        });
+        assert_eq!(tried(&hooks, "https://localhost/".into())["status"], 200);
+        assert!(got.recv().is_ok());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(!reached());
+        // Of several answers only those that pass get a connection.
+        let dir = tempfile::tempdir().unwrap();
+        let (port, got) = receiver(dir.path(), vec![200]);
+        let only = Receivers {
+            networks: vec!["127.0.0.1/32".parse().unwrap()],
+            ..Receivers::default()
+        };
+        let mut hooks = Hooks::open(dir.path(), only, Some(&dir.path().join("ca.pem"))).unwrap();
+        hooks.lookup = Box::new(move |_, _| {
+            let at = |ip: [u8; 4], port| SocketAddr::from((ip, port));
+            Ok(vec![
+                at([10, 0, 0, 1], other),
+                at([169, 254, 169, 254], other),
+                at([127, 0, 0, 1], port),
+            ])
+        });
+        assert_eq!(tried(&hooks, "https://localhost/".into())["status"], 200);
+        assert!(got.recv().is_ok());
+        assert!(!reached());
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (other, reached) = forbidden();
+        let location = format!("https://127.0.0.1:{other}/");
+        let (port, got) = receiver_to(dir.path(), vec![307], location);
+        let hooks = Hooks::open(dir.path(), local(), Some(&dir.path().join("ca.pem"))).unwrap();
+        let shown = tried(&hooks, format!("https://localhost:{port}/"));
+        assert!(got.recv().is_ok());
+        assert_eq!(shown["status"], 307);
+        assert_eq!(shown["error"], "The receiver did not answer with success.");
+        assert!(!reached());
+    }
+
     /// A delivery ends at its deadline wherever the receiver turns slow.
     fn held(slow: Slow) {
         let dir = tempfile::tempdir().unwrap();
@@ -1203,7 +1341,7 @@ mod tests {
             slow::padding()
         );
         let peer = slow::peer(Some(slow::acceptor(dir.path())), slow, &head, b"");
-        let hooks = Hooks::open(dir.path(), true, Some(&dir.path().join("ca.pem"))).unwrap();
+        let hooks = Hooks::open(dir.path(), local(), Some(&dir.path().join("ca.pem"))).unwrap();
         let url = format!("https://localhost:{}/in", peer.port);
         let (id, _) = hooks.create(hook(url, &["change"])).unwrap();
         let hook = hooks.lock().unwrap().stored.hooks[0].clone();

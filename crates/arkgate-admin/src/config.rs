@@ -53,6 +53,10 @@ pub struct Config {
     /// the internet are receivers.
     #[serde(default)]
     pub webhook_private: bool,
+    /// Networks whose addresses are receivers of webhooks, whatever kind
+    /// of address they hold. The only way to a receiver on loopback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub webhook_networks: Vec<ipnet::IpNet>,
     /// The networks that an upstream in a proposal may be in. Without one,
     /// no proposal can carry upstreams. Each proxy has its own list too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -114,6 +118,7 @@ fn kdl_config(text: &str) -> Result<Config> {
     let mut proxies = Vec::new();
     let mut maps = Vec::new();
     let mut networks = Vec::new();
+    let mut receivers = Vec::new();
     for node in kdl::KdlDocument::parse_v2(text)?.nodes() {
         if node.ty().is_some() || node.children().is_some() {
             return Err("unexpected node type or children".into());
@@ -144,6 +149,8 @@ fn kdl_config(text: &str) -> Result<Config> {
                     names.push(value);
                 } else if name == "upstream-network" {
                     networks.push(value);
+                } else if name == "webhook-network" {
+                    receivers.push(value);
                 } else if object.insert(name.into(), value).is_some() {
                     return Err("repeated setting".into());
                 }
@@ -158,6 +165,12 @@ fn kdl_config(text: &str) -> Result<Config> {
     }
     if networks.len() > 64 {
         return Err("at most 64 upstream networks".into());
+    }
+    if receivers.len() > 64 {
+        return Err("at most 64 webhook networks".into());
+    }
+    if !receivers.is_empty() {
+        object.insert("webhook-networks".into(), Value::Array(receivers));
     }
     object.insert("upstream-networks".into(), Value::Array(networks));
     object.insert("names".into(), Value::Array(names));
@@ -174,6 +187,13 @@ fn private(ip: IpAddr) -> bool {
 }
 
 impl Config {
+    /// The sockets that this role uses itself: where it listens, and the
+    /// metrics of the proxies that the file names by address.
+    pub fn used(&self) -> Vec<std::net::SocketAddr> {
+        let metrics = self.proxies.iter().filter_map(|proxy| proxy.metrics);
+        metrics.chain([self.bind]).collect()
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let extension = path.extension().and_then(|v| v.to_str());
         let format = Format::from_extension(extension.ok_or("missing extension")?)?;
@@ -258,6 +278,8 @@ public-key "trust/signing.pub"
 snapshot-token "token"
 history-days 7
 webhook-private #true
+webhook-network "127.0.0.0/8"
+webhook-network "10.9.0.0/16"
 webhook-ca "trust/hooks.pem"
 bind "127.0.0.1:443"
 name "waf.example.com"
@@ -271,6 +293,19 @@ proxy name="pod" find="arkgate-metrics.waf.svc:9090"
     fn formats_agree_and_paths_are_relative_to_the_file() {
         let config = Config::parse(Format::Kdl, KDL).unwrap();
         assert!(config.tls.as_ref().unwrap().hsts);
+        let receivers: Vec<String> = config
+            .webhook_networks
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        assert_eq!(receivers, ["127.0.0.0/8", "10.9.0.0/16"]);
+        let used: Vec<String> = config.used().iter().map(|s| s.to_string()).collect();
+        assert_eq!(used, ["127.0.0.1:9090", "127.0.0.1:9091", "127.0.0.1:443"]);
+        let many: String = (0..65)
+            .map(|n| format!("webhook-network \"10.{n}.0.0/16\"\n"))
+            .collect();
+        assert!(Config::parse(Format::Kdl, &format!("{KDL}{many}")).is_err());
+        assert!(Config::parse(Format::Kdl, &format!("{KDL}webhook-network \"ten\"\n")).is_err());
         let plain = KDL.replace(" hsts=#true", "");
         assert!(
             !Config::parse(Format::Kdl, &plain)

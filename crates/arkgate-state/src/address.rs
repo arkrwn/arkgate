@@ -335,7 +335,8 @@ pub fn upstream(
 
 /// Whether a webhook may be sent to an address. Only an address of the
 /// internet passes, written plainly or as `::ffff:a.b.c.d`. With `private`,
-/// which the operator sets, the private and unique local ranges pass too.
+/// which the operator sets, the private and unique local ranges pass too,
+/// and the range of carrier NAT, where mesh networks place their hosts.
 /// Loopback, link-local, a metadata address, the unspecified address and
 /// every other class or form never pass.
 pub fn webhook(address: IpAddr, private: bool) -> bool {
@@ -345,9 +346,43 @@ pub fn webhook(address: IpAddr, private: bool) -> bool {
     }
     match seen.class {
         Class::Public => true,
-        Class::Private | Class::UniqueLocal => private,
+        Class::Private | Class::UniqueLocal | Class::CarrierNat => private,
         _ => false,
     }
+}
+
+/// Whether a webhook may be sent to a socket, with everything that the
+/// process file says about receivers.
+///
+/// - A socket of `used`, which the role itself listens on or asks, is
+///   never a receiver.
+/// - What `webhook` allows is a receiver.
+/// - Everything else needs one of `networks`, under the rule for an
+///   upstream: a loopback or link-local address only inside a network that
+///   lies wholly in that range, and never the unspecified address,
+///   multicast or broadcast. A metadata address needs a network of its own
+///   here, also the one in the link-local range.
+pub fn receiver(
+    address: SocketAddr,
+    private: bool,
+    networks: &[IpNet],
+    used: &[SocketAddr],
+) -> bool {
+    if own(address, used) {
+        return false;
+    }
+    let ip = address.ip();
+    if webhook(ip, private) {
+        return true;
+    }
+    if metadata(ip) {
+        let canonical = ip.to_canonical();
+        let single = |network: IpNet| {
+            network.contains(&canonical) && network.prefix_len() == network.max_prefix_len()
+        };
+        return networks.iter().map(plain).any(single);
+    }
+    upstream(address, networks, &[]).is_ok()
 }
 
 /// Whether an address is inside the organisation, as the shared store and
@@ -1089,7 +1124,9 @@ mod tests {
             ("100.100.100.200", false, false),
             ("0.0.0.0", false, false),
             ("::", false, false),
-            ("100.64.0.1", false, false),
+            ("100.64.0.1", false, true),
+            ("100.127.255.255", false, true),
+            ("::ffff:100.64.0.1", false, true),
             ("224.0.0.1", false, false),
             ("ff02::1", false, false),
             ("255.255.255.255", false, false),
@@ -1116,6 +1153,88 @@ mod tests {
                 private,
                 "{address} with private"
             );
+        }
+    }
+
+    #[test]
+    fn a_receiver_is_what_the_file_allows_and_never_the_role_itself() {
+        let used: Vec<SocketAddr> = ["127.0.0.1:8443", "10.0.0.4:9000", "0.0.0.0:7000"]
+            .iter()
+            .map(|text| text.parse().unwrap())
+            .collect();
+        let local = nets(&[
+            "127.0.0.0/8",
+            "::1/128",
+            "10.9.0.0/16",
+            "100.100.100.200/32",
+        ]);
+        let wide = nets(&["0.0.0.0/0", "::/0"]);
+        let link = nets(&["169.254.0.0/16", "169.254.169.254/32"]);
+        // (socket, private, networks, allowed)
+        for (socket, private, networks, allowed) in [
+            ("1.1.1.1:443", false, &[][..], true),
+            ("10.0.0.1:443", false, &[][..], false),
+            ("10.0.0.1:443", true, &[][..], true),
+            ("100.64.0.1:443", true, &[][..], true),
+            ("[fd00::1]:443", true, &[][..], true),
+            // `private` is not loopback, link-local or a provider endpoint.
+            ("127.0.0.1:443", true, &[][..], false),
+            ("[::1]:443", true, &[][..], false),
+            ("169.254.169.254:443", true, &[][..], false),
+            ("[fe80::1]:443", true, &[][..], false),
+            ("100.100.100.200:443", true, &[][..], false),
+            ("[fd00:ec2::254]:443", true, &[][..], false),
+            ("0.0.0.0:443", true, &[][..], false),
+            // A network of the file allows what lies inside it.
+            ("127.0.0.1:443", false, &local[..], true),
+            ("[::ffff:127.0.0.1]:443", false, &local[..], true),
+            ("[::1]:443", false, &local[..], true),
+            ("10.9.1.1:443", false, &local[..], true),
+            ("10.8.1.1:443", false, &local[..], false),
+            ("100.100.100.200:443", false, &local[..], true),
+            // A wide network allows no special range and no endpoint.
+            ("127.0.0.1:443", true, &wide[..], false),
+            ("[::1]:443", true, &wide[..], false),
+            ("169.254.1.1:443", true, &wide[..], false),
+            ("169.254.169.254:443", true, &wide[..], false),
+            ("100.100.100.200:443", true, &wide[..], false),
+            ("168.63.129.16:443", true, &wide[..], false),
+            ("[fd00:ec2::254]:443", true, &wide[..], false),
+            ("0.0.0.0:443", true, &wide[..], false),
+            ("224.0.0.1:443", true, &wide[..], false),
+            ("192.0.2.1:443", false, &wide[..], true),
+            // Link-local by its range, the endpoint in it only by itself.
+            ("169.254.1.1:443", false, &link[..1], true),
+            ("169.254.169.254:443", false, &link[..1], false),
+            ("169.254.169.254:443", false, &link[..], true),
+            // What the role uses itself, whatever else allows it.
+            ("127.0.0.1:8443", true, &local[..], false),
+            ("[::ffff:127.0.0.1]:8443", true, &local[..], false),
+            ("127.0.0.1:7000", true, &local[..], false),
+            ("10.0.0.4:9000", true, &[][..], false),
+            ("[::ffff:10.0.0.4]:9000", true, &[][..], false),
+            ("10.0.0.4:9001", true, &[][..], true),
+        ] {
+            let socket: SocketAddr = socket.parse().unwrap();
+            let got = receiver(socket, private, networks, &used);
+            assert_eq!(got, allowed, "{socket} private={private} {networks:?}");
+        }
+        // Every form of a special address stays refused by `private` and by
+        // a wide network.
+        for inner in ["127.0.0.1", "169.254.169.254", "10.0.0.1"] {
+            for (form, address) in forms(inner.parse().unwrap()) {
+                let got = receiver(SocketAddr::new(address, 443), true, &wide, &[]);
+                let fine = form == Form::Mapped && inner == "10.0.0.1";
+                // A translator form of a private address is the choice of
+                // the operator who allows `::/0`.
+                let chosen = inner == "10.0.0.1" && form != Form::Mapped;
+                assert_eq!(got, fine || chosen, "{address}");
+                assert_eq!(
+                    receiver(SocketAddr::new(address, 443), true, &[], &[]),
+                    fine,
+                    "{address}"
+                );
+            }
         }
     }
 

@@ -191,7 +191,8 @@ Paths are relative to the file. JSON and TOML work as well. Start it with
 | `public-key "trust/signing.pub"` | A copy of the public key for proxies that cannot read `state`. Not allowed inside `store` |
 | `snapshot-token "token"` | File with a token of 32 to 256 visible characters. Lets proxies on other hosts fetch snapshots |
 | `history-days 31` | Days that requests stay in the history, 1 to 366 |
-| `webhook-private #true` | Lets webhooks go to private addresses, for a receiver in the same network |
+| `webhook-private #true` | Lets webhooks go to private addresses, for a receiver in the same network. Not to loopback, see [Receivers of webhooks](#receivers-of-webhooks) |
+| `webhook-network "127.0.0.0/8"` | A network whose addresses are receivers of webhooks, one line for each, at most 64. The only way to a receiver on loopback |
 | `webhook-ca "trust/hooks.pem"` | Extra certificate authorities for the receivers of webhooks |
 | `any-address #true` | Allows `0.0.0.0` or `[::]`, for a container whose port is published on a private address |
 | `name "waf.example.com"` | An extra name or address in the self-signed certificate. Can be repeated |
@@ -466,9 +467,36 @@ sent again with growing pauses for a day, so a message can arrive twice. A
 redirect is not followed. The page shows the last attempts with their
 answers, and **Test** sends a message of the event `webhook.test`.
 
-A receiver with a private address is refused unless the process file has
-`webhook-private #true`. The reasons are in
-[ADR 0036](adr/0036-webhooks.md).
+### Receivers of webhooks
+
+The name of a receiver is looked up once for each attempt. Every address of
+the answer is checked, and the connection goes to an address that passed,
+never to the name again. The reasons are in
+[ADR 0036](adr/0036-webhooks.md) and
+[ADR 0057](adr/0057-receivers-of-webhooks.md).
+
+- Without a setting only an address of the internet is a receiver.
+- `webhook-private #true` adds the private ranges `10.0.0.0/8`,
+  `172.16.0.0/12` and `192.168.0.0/16`, the unique local range `fc00::/7`
+  and the range of carrier NAT `100.64.0.0/10`, where mesh networks place
+  their hosts.
+- `webhook-network` names a network whose addresses are receivers, as in
+  `webhook-network "127.0.0.1/32"` for a relay on the same host. JSON and
+  TOML use a list `webhook-networks`. A loopback or link-local address is
+  allowed only by a network that lies wholly inside that range, so
+  `0.0.0.0/0` does not allow one.
+- An address where a provider serves the credentials or the settings of a
+  machine is a receiver only with a `webhook-network` of its own, with
+  `/32` or `/128`. The addresses are those of
+  [Upstreams from a snapshot](config-kdl.md#upstreams-from-a-snapshot), and
+  `169.254.169.254` is one of them here. The list is not complete.
+- Never a receiver: the address and port where the admin role listens, the
+  `metrics` address of a `proxy` line, the unspecified address, multicast
+  and broadcast.
+- An address in a form that carries another address, such as
+  `64:ff9b::/96`, is a receiver only inside a `webhook-network`.
+- The page shows one text when the name was not found and when no address
+  is allowed. The log of the admin role says which of the two it was.
 
 ## Upstreams of the proxies
 
