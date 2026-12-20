@@ -1,0 +1,4 @@
+# The twin of `burst-slow`: a failed login every 60 seconds for an hour.
+# At most 6 fall into a window, so nothing fires. Stage 1 does not see this
+# rate: `low-and-slow` is a later stage.
+t=0 ip=patient role=login status=403 account=alice times=60 step=600

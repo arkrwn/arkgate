@@ -562,6 +562,13 @@ impl Table {
 
 #[cfg(any(test, fuzzing))]
 impl Shard {
+    /// Breaks the shard as no sequence of calls can: the free list is
+    /// lost, so a new key finds no slot.
+    #[doc(hidden)]
+    pub fn lose_free_list(&mut self) {
+        self.free = NIL;
+    }
+
     /// The capacities of the three allocations.
     #[doc(hidden)]
     pub fn allocated(&self) -> [usize; 3] {
