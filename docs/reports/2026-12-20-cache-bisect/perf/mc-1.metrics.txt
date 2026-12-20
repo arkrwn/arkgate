@@ -1,0 +1,59 @@
+# HELP arkgate_abandoned_requests_total Requests dropped before inspection because the client had closed the connection
+# TYPE arkgate_abandoned_requests_total counter
+arkgate_abandoned_requests_total 0
+# HELP arkgate_cache_total Requests on routes with a response cache
+# TYPE arkgate_cache_total counter
+arkgate_cache_total{result="bypass"} 30000
+arkgate_cache_total{result="hit"} 90001
+arkgate_cache_total{result="stored"} 2
+# HELP arkgate_decisions_total Request outcomes by reason
+# TYPE arkgate_decisions_total counter
+arkgate_decisions_total{decision="allow",mode="waf+gateway",reason="NONE",route="all"} 120003
+# HELP arkgate_downstream_connections Downstream connections that are served
+# TYPE arkgate_downstream_connections gauge
+arkgate_downstream_connections{listener="127.0.0.1:18200"} 0
+# HELP arkgate_engine_seconds Evaluation time
+# TYPE arkgate_engine_seconds histogram
+arkgate_engine_seconds_bucket{le="0.00001"} 0
+arkgate_engine_seconds_bucket{le="0.0001"} 109
+arkgate_engine_seconds_bucket{le="0.001"} 117873
+arkgate_engine_seconds_bucket{le="0.005"} 119988
+arkgate_engine_seconds_bucket{le="0.05"} 120003
+arkgate_engine_seconds_bucket{le="0.5"} 120003
+arkgate_engine_seconds_bucket{le="+Inf"} 120003
+arkgate_engine_seconds_sum 25.904574999999497
+arkgate_engine_seconds_count 120003
+# HELP arkgate_geo_age_seconds Age of oldest active MMDB
+# TYPE arkgate_geo_age_seconds gauge
+arkgate_geo_age_seconds 0
+# HELP arkgate_limit_evictions Cumulative counter evictions
+# TYPE arkgate_limit_evictions gauge
+arkgate_limit_evictions 0
+# HELP arkgate_policy_info Current policy
+# TYPE arkgate_policy_info gauge
+arkgate_policy_info{version="1-53f250de431c2de484681fb2e8c86933f5a14ac15adae14ee54a873add0f3186"} 1
+# HELP arkgate_reload_total Policy updates
+# TYPE arkgate_reload_total counter
+arkgate_reload_total{result="startup"} 1
+# HELP arkgate_request_seconds End to end request latency
+# TYPE arkgate_request_seconds histogram
+arkgate_request_seconds_bucket{le="0.005"} 119988
+arkgate_request_seconds_bucket{le="0.01"} 119990
+arkgate_request_seconds_bucket{le="0.025"} 119997
+arkgate_request_seconds_bucket{le="0.05"} 120003
+arkgate_request_seconds_bucket{le="0.1"} 120003
+arkgate_request_seconds_bucket{le="0.25"} 120003
+arkgate_request_seconds_bucket{le="0.5"} 120003
+arkgate_request_seconds_bucket{le="1"} 120003
+arkgate_request_seconds_bucket{le="2.5"} 120003
+arkgate_request_seconds_bucket{le="5"} 120003
+arkgate_request_seconds_bucket{le="10"} 120003
+arkgate_request_seconds_bucket{le="+Inf"} 120003
+arkgate_request_seconds_sum 45.98638100000074
+arkgate_request_seconds_count 120003
+# HELP arkgate_store_up Last counter synchronization succeeded
+# TYPE arkgate_store_up gauge
+arkgate_store_up 0
+# HELP process_start_time_seconds Start time of the process in seconds since 1970
+# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1797762586
