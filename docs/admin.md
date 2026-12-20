@@ -192,7 +192,7 @@ Paths are relative to the file. JSON and TOML work as well. Start it with
 | `snapshot-token "token"` | File with a token of 32 to 256 visible characters. Lets proxies on other hosts fetch snapshots |
 | `history-days 31` | Days that requests stay in the history, 1 to 366 |
 | `webhook-private #true` | Lets webhooks go to private addresses, for a receiver in the same network. Not to loopback, see [Receivers of webhooks](#receivers-of-webhooks) |
-| `webhook-network "127.0.0.0/8"` | A network whose addresses are receivers of webhooks, one line for each, at most 64. The only way to a receiver on loopback |
+| `webhook-network "127.0.0.1/32" port=8443` | A network whose addresses are receivers of webhooks, one line for each, at most 64. With `port` only at that port. The only way to a receiver on loopback |
 | `webhook-ca "trust/hooks.pem"` | Extra certificate authorities for the receivers of webhooks |
 | `any-address #true` | Allows `0.0.0.0` or `[::]`, for a container whose port is published on a private address |
 | `name "waf.example.com"` | An extra name or address in the self-signed certificate. Can be repeated |
@@ -481,10 +481,23 @@ never to the name again. The reasons are in
   and the range of carrier NAT `100.64.0.0/10`, where mesh networks place
   their hosts.
 - `webhook-network` names a network whose addresses are receivers, as in
-  `webhook-network "127.0.0.1/32"` for a relay on the same host. JSON and
-  TOML use a list `webhook-networks`. A loopback or link-local address is
-  allowed only by a network that lies wholly inside that range, so
-  `0.0.0.0/0` does not allow one.
+  `webhook-network "127.0.0.1/32"` for a relay on the same host. A loopback
+  or link-local address is allowed only by a network that lies wholly
+  inside that range, so `0.0.0.0/0` does not allow one. The network is
+  written without bits after its prefix: `127.0.0.5/8` is refused at the
+  start. There are at most 64 networks in every format.
+- `port=` on that line allows the network for receivers at one port, as in
+  `webhook-network "127.0.0.1/32" port=8443` for one relay, so that the
+  other ports of the host stay closed. A second line with the same network
+  allows a second port. Without `port` every port is allowed.
+  `webhook-private` has no list of ports: it stands for the networks of an
+  organisation as a whole. Where that is too wide, leave it out and name
+  the networks and their ports.
+- JSON and TOML use a list `webhook-networks`. An entry is a text such as
+  `"127.0.0.1/32"` or a table such as
+  `{ "network": "127.0.0.1/32", "port": 8443 }`.
+- The address of a webhook has a port from 1 to 65535, or none for 443.
+  Another port is refused when the webhook is saved.
 - An address where a provider serves the credentials or the settings of a
   machine is a receiver only with a `webhook-network` of its own, with
   `/32` or `/128`. The addresses are those of
@@ -492,13 +505,45 @@ never to the name again. The reasons are in
   `169.254.169.254` is one of them here. The list is not complete.
 - Never a receiver: the address and port where the admin role listens, the
   `metrics` address of a `proxy` line, the unspecified address, multicast
-  and broadcast.
+  and broadcast. The admin role knows the sockets of its own file and no
+  other address of its host. With `bind` at `0.0.0.0` or `[::]` it knows
+  the loopback addresses at that port as its own. The same port at another
+  address of the host is not recognised, so do not allow the addresses of
+  the host itself with `webhook-private` or a `webhook-network`.
+- Every address of the answer is checked, and of those that pass the
+  first three are tried. A name with more than three allowed addresses is
+  delivered to one of the first three.
 - An address in a form that carries another address, such as
   `64:ff9b::/96`, is a receiver only inside a `webhook-network`.
 - The page shows one text when the name was not found and when no address
   is allowed. The log of the admin role says which of the two it was, with
   one line for each attempt, so the line repeats while a delivery is tried
   again.
+
+What an account with the permission `notify` learns through a webhook
+depends on these settings. The page shows the result of each delivery, and
+that is the same for every receiver that the process file allows.
+
+- Without `webhook-private` and without a `webhook-network` the account
+  learns nothing about an address inside the organisation: every such
+  address, and every name that leads to one, gives the one text of a
+  receiver that is not allowed.
+- With one of them, and only for the addresses and ports that they allow,
+  the account learns from the results whether a name resolves to an
+  allowed address, whether a port accepts a connection, whether it speaks
+  TLS, whether its certificate is trusted for the name, and which status
+  the service gives to a `POST` at the path of the webhook. It does not see
+  the body of an answer, and it does not choose the method or the headers.
+- So grant `notify` like the permission to see which services run in the
+  networks that the file allows, and keep those networks narrow: one
+  `webhook-network` with a `port` for a relay tells an account about one
+  port, and `webhook-private` tells it about every port of every private
+  address that the admin role can reach.
+- The account can also slow the deliveries of others. All webhooks are
+  sent by one thread, one after the other, and the lookup of a name takes
+  as long as the resolver of the system allows. Three webhooks whose names
+  take 3 seconds to look up hold the other deliveries back for 9 seconds
+  in each run. Nothing is lost, the deliveries are late.
 
 ## How the proxies are read
 
@@ -513,19 +558,24 @@ sent to a proxy.
   An address of the internet, a link-local address and an address where a
   provider serves the credentials or the settings of a machine, such as
   `100.100.100.200`, are refused. Such an address in the answer of the
-  resolver is left out, the log of the admin role says so once, and the
-  proxy behind it does not appear on the Overview.
+  resolver is left out and the log of the admin role says so once. When
+  other addresses of the name remain, the Overview shows only those. When
+  every address of the name is refused, the Overview shows the `proxy`
+  line as not answering and the event `proxy.unreachable` is sent, as for
+  a proxy that is down. The log line tells the two cases apart.
 - Both pages of one proxy have 3 seconds together, from before the
   connection to the last byte, and a connection attempt has at most 1 of
   them. A proxy that answers more slowly counts as not answering.
 - A `/metrics` page of more than 2 MiB and an `/events` page of more than
   6 MiB is not read. A page with 500 series of requests has about 50 KiB,
   and 1000 events with every field at its limit have about 4.5 MiB.
-- All proxies of one round have 10 seconds together. A proxy whose turn
-  does not come in a round is the first of the next one, so many proxies
-  that do not answer delay the others and do not stop them. The lookup of a
-  name is outside this limit and takes as long as the resolver of the
-  system allows.
+- All proxies of one round have 10 seconds together. A turn begins only
+  while 3 whole seconds of the round are left, so a proxy that answers
+  within its time is never cut short. A proxy whose turn does not come in
+  a round keeps what it said last and is the first of the next one, so
+  many proxies that do not answer delay the others and do not stop them.
+  The lookup of a name is outside this limit and takes as long as the
+  resolver of the system allows.
 
 ## Upstreams of the proxies
 
@@ -748,8 +798,9 @@ less for the rest, but a lookup that hangs is ended by the resolver of the
 system and not by Arkgate. Give an IP address or use a resolver on the same
 host where that matters.
 
-The admin role reads the metrics of the proxies with a timeout for each
-wait, not with one limit like these.
+The admin role reads the two pages of a proxy with one limit of 3 seconds
+for both, and a connection attempt has at most 1 of them, see
+[How the proxies are read](#how-the-proxies-are-read).
 
 ## Not there yet
 
