@@ -10,6 +10,7 @@
 //! A snapshot can also carry settings of the proxies, which are then part
 //! of what is signed. See `docs/adr/0037-proxy-settings-in-the-snapshot.md`.
 
+pub mod address;
 pub mod file;
 pub mod remote;
 

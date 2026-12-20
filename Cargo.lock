@@ -228,6 +228,7 @@ dependencies = [
  "arkgate-engine",
  "arkgate-policy",
  "http",
+ "ipnet",
  "openssl",
  "serde",
  "serde_json",

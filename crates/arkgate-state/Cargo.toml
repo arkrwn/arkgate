@@ -12,6 +12,7 @@ publish.workspace = true
 arkgate-engine.workspace = true
 arkgate-policy.workspace = true
 http = "1"
+ipnet.workspace = true
 openssl = "0.10"
 serde.workspace = true
 serde_json.workspace = true
