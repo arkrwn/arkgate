@@ -2486,12 +2486,18 @@ fn an_aggregate_does_not_multiply_the_memory_of_a_body() {
                         _ => return,
                     }
                 }
-                let _ = write!(
-                    socket,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                // Hold the answer so that the peak lasts long enough to see.
+                let _ = socket.write_all(head.as_bytes());
+                // Slow enough that a fan out lasts, and the peak is seen.
+                for chunk in body.as_bytes().chunks(64 * 1024) {
+                    if socket.write_all(chunk).is_err() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
                 thread::sleep(Duration::from_millis(500));
             });
         }
@@ -2613,14 +2619,21 @@ fn an_aggregate_does_not_multiply_the_memory_of_a_body() {
         for client in clients {
             client.join().unwrap();
         }
-        thread::sleep(Duration::from_millis(200));
-        let after = send(
-            gateway,
-            "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
-        );
-        assert!(
-            !after.starts_with("HTTP/1.1 503"),
-            "the reservation was not given back: {after}"
-        );
+        // A fan out lasts about 1.6 s, so the budget is back only when the
+        // fan outs were dropped.
+        let started = Instant::now();
+        let mut given_back = false;
+        while started.elapsed() < Duration::from_millis(600) {
+            let after = send(
+                gateway,
+                "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+            );
+            if !after.starts_with("HTTP/1.1 503") {
+                given_back = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(given_back, "the reservation was not given back");
     }
 }
