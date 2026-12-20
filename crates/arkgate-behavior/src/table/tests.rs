@@ -466,3 +466,22 @@ fn pinned_cells_survive_random_floods_until_their_end() {
         shard.check();
     }
 }
+
+#[test]
+fn a_shard_without_a_free_slot_refuses_the_key_and_does_not_panic() {
+    let mut shard = shard(8);
+    assert_eq!(see(&mut shard, key(1), 0), 1);
+    // A fault that the lists rule out: the free list is lost while the
+    // probation list is not full and the protected list is empty.
+    shard.free = NIL;
+    let before = shard.stats();
+    // The closure still runs, on a cell that is not kept.
+    assert_eq!(see(&mut shard, key(2), 1), 1);
+    assert_eq!(see(&mut shard, key(2), 2), 1);
+    assert!(shard.get(&key(2), 2).is_none());
+    let after = shard.stats();
+    assert_eq!(after.refused, 2);
+    assert_eq!((after.cells(), after.evicted), (before.cells(), 0));
+    // A key that has a cell is still served.
+    assert_eq!(see(&mut shard, key(1), 3), 2);
+}
