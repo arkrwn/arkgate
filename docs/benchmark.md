@@ -49,6 +49,14 @@ identical T0 listeners in an external sandbox. Its
 answer. The short shared-machine run is not a sizing estimate or a claim that
 one protocol is faster in production.
 
+## Response cache
+
+The [response cache A/B report](reports/2026-12-20-cache-ab.md) compares a
+policy without a cache block on the commit before the cache and on `main`,
+in an external sandbox. The median p50 is 0.014 ms higher on `main`, outside
+the spread between rounds, and the difference of the median p99 is inside
+it. The short shared-machine run is not a sizing estimate.
+
 ## Soak test
 
 The [soak workflow](https://github.com/arkrwn/arkgate/actions/workflows/soak.yml)

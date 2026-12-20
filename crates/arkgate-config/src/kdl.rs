@@ -321,6 +321,9 @@ fn write_route(route: &Route) -> KdlNode {
         }
         push_child(&mut node, child);
     }
+    if let Some(aggregate) = &route.aggregate_response {
+        push_child(&mut node, write_aggregate_response(aggregate));
+    }
     if let Some(crs) = &route.crs {
         let mut child = KdlNode::new("crs");
         write_crs(&mut child, crs);
@@ -387,6 +390,34 @@ fn write_transform_response(transform: &TransformResponse) -> KdlNode {
         );
     }
     push_child(&mut node, json);
+    node
+}
+
+fn write_aggregate_response(aggregate: &AggregateResponse) -> KdlNode {
+    let mut node = KdlNode::new("aggregate-response");
+    push_child(&mut node, leaf("timeout", text(&aggregate.timeout)));
+    if let Some(timeout) = &aggregate.backend_timeout {
+        push_child(&mut node, leaf("backend-timeout", text(timeout)));
+    }
+    if let Some(max_bytes) = aggregate.max_bytes {
+        push_child(&mut node, leaf("max-bytes", int(max_bytes)));
+    }
+    if let Some(max_bytes) = aggregate.max_total_bytes {
+        push_child(&mut node, leaf("max-total-bytes", int(max_bytes)));
+    }
+    if aggregate.on_failure == AggregateFailure::Partial {
+        push_child(&mut node, leaf("on-failure", text("partial")));
+    }
+    for backend in &aggregate.backends {
+        let mut child = KdlNode::new("backend");
+        child.push(text(&backend.upstream));
+        prop_text(&mut child, "path", &backend.path);
+        prop_text(&mut child, "key", &backend.key);
+        for header in &backend.forward_headers {
+            push_child(&mut child, leaf("forward-header", text(header)));
+        }
+        push_child(&mut node, child);
+    }
     node
 }
 
@@ -1054,6 +1085,7 @@ impl Reader<'_> {
         let mut rewrite = None;
         let mut transform = None;
         let mut cache = None;
+        let mut aggregate = None;
         for child in self.children(node)? {
             match child.name().value() {
                 "cors" => {
@@ -1118,6 +1150,10 @@ impl Reader<'_> {
                     let value = self.cache_response(child)?;
                     self.set_once(&mut cache, child, value)?;
                 }
+                "aggregate-response" => {
+                    let value = self.aggregate_response(child)?;
+                    self.set_once(&mut aggregate, child, value)?;
+                }
                 _ => return self.unknown(child, "route"),
             }
         }
@@ -1135,6 +1171,7 @@ impl Reader<'_> {
             rewrite,
             transform_response: transform,
             cache_response: cache,
+            aggregate_response: aggregate,
         })
     }
 
@@ -1171,6 +1208,89 @@ impl Reader<'_> {
             max_bytes,
             content_types: self.require(content_types, node, "content-type")?,
             vary: vary.unwrap_or_default(),
+        })
+    }
+
+    fn aggregate_response(&self, node: &KdlNode) -> Res<AggregateResponse> {
+        self.entries(node, 0, 0, &[])?;
+        let (mut timeout, mut backend_timeout) = (None, None);
+        let (mut max_bytes, mut max_total_bytes) = (None, None);
+        let mut on_failure = None;
+        let mut backends = Vec::new();
+        for child in self.children(node)? {
+            match child.name().value() {
+                "backend" => backends.push(self.aggregate_backend(child)?),
+                "on-failure" => {
+                    let value = match self.single_string(child)?.as_str() {
+                        "all" => AggregateFailure::All,
+                        "partial" => AggregateFailure::Partial,
+                        other => {
+                            return self.at_node(
+                                child,
+                                format!("expected \"all\" or \"partial\", found \"{other}\""),
+                            );
+                        }
+                    };
+                    self.set_once(&mut on_failure, child, value)?;
+                }
+                name @ ("timeout" | "backend-timeout") => {
+                    let entries = self.entries(child, 1, 1, &[])?;
+                    self.no_children(child)?;
+                    let value = self.string(entries.args[0])?;
+                    let slot = if name == "timeout" {
+                        &mut timeout
+                    } else {
+                        &mut backend_timeout
+                    };
+                    self.set_once(slot, child, value)?;
+                }
+                name @ ("max-bytes" | "max-total-bytes") => {
+                    let entries = self.entries(child, 1, 1, &[])?;
+                    self.no_children(child)?;
+                    let value = self.integer::<u64>(entries.args[0])?;
+                    let slot = if name == "max-bytes" {
+                        &mut max_bytes
+                    } else {
+                        &mut max_total_bytes
+                    };
+                    self.set_once(slot, child, value)?;
+                }
+                _ => return self.unknown(child, "aggregate-response"),
+            }
+        }
+        Ok(AggregateResponse {
+            timeout: self.require(timeout, node, "timeout")?,
+            backend_timeout,
+            max_bytes,
+            max_total_bytes,
+            on_failure: on_failure.unwrap_or_default(),
+            backends,
+        })
+    }
+
+    fn aggregate_backend(&self, node: &KdlNode) -> Res<AggregateBackend> {
+        let entries = self.entries(node, 1, 1, &["path", "key"])?;
+        let upstream = self.string(entries.args[0])?;
+        let (mut path, mut key) = (None, None);
+        for (name, entry) in entries.props {
+            let value = self.string(entry)?;
+            let slot = if name == "path" { &mut path } else { &mut key };
+            self.set_once(slot, node, value)?;
+        }
+        let mut forward_headers = Vec::new();
+        if let Some(children) = node.children() {
+            for child in children.nodes() {
+                match child.name().value() {
+                    "forward-header" => forward_headers.push(self.single_string(child)?),
+                    _ => return self.unknown(child, "backend"),
+                }
+            }
+        }
+        Ok(AggregateBackend {
+            upstream,
+            path: self.require(path, node, "path")?,
+            key: self.require(key, node, "key")?,
+            forward_headers,
         })
     }
 
@@ -2055,6 +2175,17 @@ mod tests {
         let policy = full_policy();
         let text = to_string(&policy).unwrap();
         assert_eq!(from_str(&text), Ok(policy), "{text}");
+    }
+
+    #[test]
+    fn an_aggregate_round_trips() {
+        let text = "schema-version 1\nroute \"a\" {\n match path=\"/a\"\n \
+                    upstream \"u\"\n on-engine-error \"fail-closed\"\n \
+                    aggregate-response {\n timeout \"2s\"\n on-failure partial\n \
+                    backend \"u\" path=\"/x\" key=\"x\" {\n forward-header \"X-Key\"\n }\n \
+                    backend \"v\" path=\"/y\" key=\"y\"\n }\n}\n";
+        let policy = from_str(text).unwrap();
+        assert_eq!(from_str(&to_string(&policy).unwrap()), Ok(policy));
     }
 
     #[test]
