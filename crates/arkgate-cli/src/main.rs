@@ -44,9 +44,12 @@ enum Command {
         /// them may exist.
         #[arg(long)]
         out: PathBuf,
-        /// Also write the routes of endpoints with an `unsafe` entry.
-        #[arg(long)]
-        allow_unsafe: bool,
+        /// The kinds of `unsafe` entries to accept, separated by commas,
+        /// such as `header-allow-list,path-variable`. An endpoint gets its
+        /// route when every unsafe kind it has is named. Without a value the
+        /// command names the kinds of this file and writes nothing.
+        #[arg(long, num_args = 0..=1, value_delimiter = ',')]
+        allow_unsafe: Option<Vec<String>>,
     },
     /// Run a role from its process file.
     Serve {
@@ -102,7 +105,7 @@ fn main() -> ExitCode {
             file,
             out,
             allow_unsafe,
-        } => import_krakend(file, out, *allow_unsafe),
+        } => import_krakend(file, out, allow_unsafe.as_deref()),
         Command::Serve { file, role } => serve(file, role),
         Command::Account { file, action } => account(file, action),
         Command::Check { file } => check(file),
@@ -141,7 +144,7 @@ fn import_crs(paths: &[PathBuf], xml_attributes: bool) -> Result<(), Failed> {
 
 /// Exit 0 when every endpoint became a route, 1 when the files are written
 /// and at least one endpoint has no route, 2 when nothing is written.
-fn import_krakend(file: &Path, out: &Path, allow_unsafe: bool) -> Result<(), Failed> {
+fn import_krakend(file: &Path, out: &Path, allow: Option<&[String]>) -> Result<(), Failed> {
     use arkgate_policy::krakend;
     use std::io::{Read, Write};
     let usage = |message: &str| {
@@ -156,8 +159,26 @@ fn import_krakend(file: &Path, out: &Path, allow_unsafe: bool) -> Result<(), Fai
                 .read_to_end(&mut source)
         })
         .map_err(|_| usage("cannot read the KrakenD file"))?;
-    let output =
-        krakend::translate(&source, allow_unsafe).map_err(|error| usage(&error.to_string()))?;
+    let kinds: Vec<&str> = allow
+        .unwrap_or_default()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let output = krakend::translate(&source, &kinds).map_err(|error| usage(&error.to_string()))?;
+    if allow.is_some_and(<[String]>::is_empty) {
+        // One flag for everything would hide what is given up. The kinds
+        // are fixed words of the translator, not text of the file.
+        let found = |kind: &&str| output.report.entries.iter().any(|e| e.code == *kind);
+        let found: Vec<&str> = krakend::UNSAFE_KINDS.into_iter().filter(found).collect();
+        return Err(usage(&format!(
+            "--allow-unsafe needs the kinds to allow, nothing was written. This file has: {}",
+            if found.is_empty() {
+                "none".to_owned()
+            } else {
+                found.join(",")
+            }
+        )));
+    }
     let json = |value: Result<Vec<u8>, serde_json::Error>| {
         value
             .map(|mut bytes| {

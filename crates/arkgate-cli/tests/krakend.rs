@@ -42,14 +42,30 @@ fn report(dir: &Path) -> Value {
 
 #[test]
 fn the_files_are_read_by_the_compiler_and_the_process_file_reader() {
-    for (flags, code, routes) in [(&[][..], 1, 1), (&["--allow-unsafe"][..], 0, 3)] {
+    let all = &["--allow-unsafe", "path-variable,header-allow-list"][..];
+    let one = &["--allow-unsafe", "path-variable"][..];
+    for (flags, code, routes) in [(&[][..], 1, 1), (one, 1, 2), (all, 0, 3)] {
         let dir = tempfile::tempdir().unwrap();
         let output = import(dir.path(), SOURCE.as_bytes(), flags);
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         let report = report(dir.path());
         assert_eq!(report["format"], "arkgate-krakend-report");
         assert_eq!(report["summary"]["routes"], routes);
-        assert_eq!(report["allow-unsafe"], !flags.is_empty());
+        assert_eq!(report["allow-unsafe"].as_array().unwrap().len(), routes - 1);
+        // Each route says which kinds it used, and no other route does.
+        let endpoints = report["endpoints"].as_array().unwrap();
+        assert_eq!(endpoints[0]["allowed"], serde_json::json!([]));
+        let used = |index: usize, kind: &str, written: bool| {
+            let kinds = if written {
+                serde_json::json!([kind])
+            } else {
+                serde_json::json!([])
+            };
+            assert_eq!(endpoints[index]["allowed"], kinds, "{flags:?}");
+            assert_eq!(endpoints[index]["route"].is_string(), written, "{flags:?}");
+        };
+        used(1, "path-variable", routes >= 2);
+        used(2, "header-allow-list", routes == 3);
 
         let policy = dir.path().join("out/policy.json");
         let check = arkgate(&["check"], &[&policy]);
@@ -80,8 +96,13 @@ fn the_output_is_the_same_bytes_every_time() {
             .map(|name| std::fs::read(dir.path().join("out").join(name)).unwrap())
     };
     assert_eq!(read(&[]), read(&[]));
-    assert_eq!(read(&["--allow-unsafe"]), read(&["--allow-unsafe"]));
-    assert_ne!(read(&[]), read(&["--allow-unsafe"]));
+    let flag = ["--allow-unsafe", "header-allow-list,path-variable"];
+    assert_eq!(read(&flag), read(&flag));
+    assert_eq!(
+        read(&flag),
+        read(&["--allow-unsafe", "path-variable,header-allow-list"])
+    );
+    assert_ne!(read(&[]), read(&flag));
 }
 
 #[test]
@@ -92,7 +113,11 @@ fn a_result_that_exists_is_never_replaced() {
         Some(1)
     );
     let before = std::fs::read(dir.path().join("out/policy.json")).unwrap();
-    let again = import(dir.path(), SOURCE.as_bytes(), &["--allow-unsafe"]);
+    let again = import(
+        dir.path(),
+        SOURCE.as_bytes(),
+        &["--allow-unsafe", "path-variable"],
+    );
     assert_eq!(again.status.code(), Some(2));
     assert_eq!(
         std::fs::read(dir.path().join("out/policy.json")).unwrap(),
@@ -131,7 +156,7 @@ fn a_file_that_is_refused_writes_nothing_and_shows_none_of_its_text() {
     ];
     for source in cases {
         let dir = tempfile::tempdir().unwrap();
-        let output = import(dir.path(), source, &["--allow-unsafe"]);
+        let output = import(dir.path(), source, &["--allow-unsafe", "path-variable"]);
         assert_eq!(output.status.code(), Some(2));
         assert!(!dir.path().join("out").exists());
         let said = String::from_utf8_lossy(&output.stderr);
@@ -148,4 +173,43 @@ fn a_file_that_is_refused_writes_nothing_and_shows_none_of_its_text() {
     );
     assert_eq!(missing.status.code(), Some(2));
     assert!(!dir.path().join("out").exists());
+}
+
+#[test]
+fn the_flag_alone_is_refused_and_names_the_kinds_of_the_file() {
+    // `--out` follows the flag here, so the flag has no value.
+    let dir = tempfile::tempdir().unwrap();
+    let output = import(dir.path(), SOURCE.as_bytes(), &["--allow-unsafe"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(!dir.path().join("out").exists());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains("This file has: header-allow-list,path-variable\n"),
+        "{said}"
+    );
+
+    // A file with nothing unsafe is told so, and is not written either.
+    let plain = SOURCE
+        .replace("[\"Authorization\"]", "[\"*\"]")
+        .replace("/{id}", "");
+    let output = import(dir.path(), plain.as_bytes(), &["--allow-unsafe"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("This file has: none"));
+
+    // A word that is no kind is refused with the list of kinds.
+    for kinds in [
+        "all",
+        "path-variable,everything",
+        "unsafe",
+        "path-variable,",
+    ] {
+        let output = import(dir.path(), SOURCE.as_bytes(), &["--allow-unsafe", kinds]);
+        assert_eq!(output.status.code(), Some(2), "{kinds}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            said.contains("kinds from this list: answer-not-rewritten,"),
+            "{said}"
+        );
+        assert!(!dir.path().join("out").exists());
+    }
 }

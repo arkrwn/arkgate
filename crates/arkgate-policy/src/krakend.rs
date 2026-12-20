@@ -23,8 +23,24 @@ pub const MAX_BYTES: usize = 1 << 20;
 pub const MAX_DEPTH: u8 = 32;
 /// Most endpoints of one source.
 pub const MAX_ENDPOINTS: usize = 1024;
-/// Most pointers that one endpoint lists as the cause of its status.
+/// Most entries of one report. A source with more settings is refused.
+pub const MAX_ENTRIES: usize = 65_536;
+/// Most pointers that one endpoint lists as the cause of its status, and
+/// the longest pointer that is listed there.
 const MAX_BECAUSE: usize = 8;
+const MAX_BECAUSE_BYTES: usize = 256;
+
+/// The codes of the `unsafe` entries. A caller allows them one by one.
+pub const UNSAFE_KINDS: [&str; 8] = [
+    "answer-not-rewritten",
+    "body-filter-not-translated",
+    "header-allow-list",
+    "jwt-needs-the-operator",
+    "path-variable",
+    "query-allow-list",
+    "restriction-not-translated",
+    "unknown-namespace",
+];
 
 /// Why a source was refused as a whole. No variant carries source text.
 #[derive(Debug, PartialEq, Eq)]
@@ -34,6 +50,9 @@ pub enum Error {
     Syntax(String),
     NotVersion3,
     TooManyEndpoints,
+    TooManySettings,
+    /// A kind to allow that is not in [`UNSAFE_KINDS`].
+    UnknownKind,
 }
 
 impl fmt::Display for Error {
@@ -45,6 +64,12 @@ impl fmt::Display for Error {
                 f.write_str("the file is not an object with `version` 3 and a list of `endpoints`")
             }
             Self::TooManyEndpoints => write!(f, "more than {MAX_ENDPOINTS} endpoints"),
+            Self::TooManySettings => write!(f, "more than {MAX_ENTRIES} settings to report"),
+            Self::UnknownKind => write!(
+                f,
+                "--allow-unsafe takes kinds from this list: {}",
+                UNSAFE_KINDS.join(",")
+            ),
         }
     }
 }
@@ -171,8 +196,12 @@ pub struct Endpoint {
     pub pointer: String,
     pub status: Status,
     pub route: Option<String>,
-    /// The first entries that caused the status, at most eight.
+    /// The first entries that caused the status, at most eight, and none
+    /// whose pointer is longer than 256 bytes.
     pub because: Vec<String>,
+    /// The unsafe kinds that the caller allowed for the route that was
+    /// written. Empty for every other status.
+    pub allowed: Vec<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -201,7 +230,8 @@ pub struct Report {
     pub format: &'static str,
     pub schema: u32,
     pub source_sha256: String,
-    pub allow_unsafe: bool,
+    /// The unsafe kinds that the caller allowed, in order.
+    pub allow_unsafe: Vec<&'static str>,
     pub summary: Summary,
     pub upstreams: Vec<Upstream>,
     pub endpoints: Vec<Endpoint>,
@@ -284,12 +314,12 @@ verdicts! {
     PLUGIN: ManualAction PASSES KNOWN "not-run" "Scripts, plugins and modifiers are never loaded or run. Decide what replaces this one.";
     NOT_RUN: ManualAction BLOCKS KNOWN "not-run" "Scripts, plugins and modifiers are never loaded or run. Decide what replaces this one.";
     TEMPLATE: ManualAction BLOCKS KNOWN "template-marker" "Looks like a template that was not rendered. Templates are never rendered here. Render the file first.";
-    VARIABLE: Unsafe PASSES KNOWN "path-variable" "Arkgate has no matcher with a variable segment. With --allow-unsafe the route takes the prefix in front of the first variable, and a rule refuses with 404 what the pattern does not take. Rules do not run on a `gateway` listener: use `waf+gateway`, or the route is wider than the endpoint.";
-    HEADER_LIST: Unsafe PASSES ASSUMED "header-allow-list" "KrakenD forwards only the listed request headers, and none without a list. Arkgate forwards all and has no allow list. With --allow-unsafe the route removes Authorization and Cookie unless they are listed, and every other header passes.";
+    VARIABLE: Unsafe PASSES KNOWN "path-variable" "Arkgate has no matcher with a variable segment. When the kind is allowed, the route takes the prefix in front of the first variable, and a rule refuses with 404 what the pattern does not take. Rules do not run on a `gateway` listener: use `waf+gateway`, or the route is wider than the endpoint.";
+    HEADER_LIST: Unsafe PASSES ASSUMED "header-allow-list" "KrakenD forwards only the listed request headers, and none without a list. Arkgate forwards all and has no allow list. When the kind is allowed, the route removes Authorization and Cookie unless they are listed, and every other header passes.";
     QUERY_LIST: Unsafe PASSES ASSUMED "query-allow-list" "KrakenD forwards only the listed query parameters, and none without a list. Arkgate forwards the whole query and cannot drop a part of it.";
     REWRITTEN: Unsafe PASSES ASSUMED "answer-not-rewritten" "KrakenD decodes the answer and writes its own, without the status and the headers of the backend. Arkgate passes the answer as it is, so a client would see them.";
     FILTER: Unsafe PASSES ASSUMED "body-filter-not-translated" "KrakenD removes members of the answer here. Arkgate would pass them. `transform-response` can do this and is not written in this version.";
-    JWT: Unsafe PASSES ASSUMED "jwt-needs-the-operator" "KrakenD checks a token here. Arkgate checks one per route from a `jwt` line in the process file with a local key file. The key URL is never fetched. Add that line for this route before using --allow-unsafe.";
+    JWT: Unsafe PASSES ASSUMED "jwt-needs-the-operator" "KrakenD checks a token here. Arkgate checks one per route from a `jwt` line in the process file with a local key file. The key URL is never fetched. Add that line for this route before allowing the kind.";
     NOT_CARRIED: Unsafe PASSES ASSUMED "restriction-not-translated" "This setting refuses or limits requests, or adds protection to answers. It is not carried over in this version, so the route would be more open.";
     UNKNOWN_NAMESPACE: Unsafe PASSES ASSUMED "unknown-namespace" "This version does not know the namespace. It may restrict requests, so the route is held back.";
 }
@@ -434,6 +464,27 @@ fn address(host: &str) -> Result<SocketAddr, Verdict> {
     }
 }
 
+/// The pointer, below this node, of its first string with a template
+/// marker. Member names count too.
+fn marker(node: &Node) -> Option<String> {
+    match node {
+        Node::Text(text) => text.contains("{{").then(String::new),
+        Node::List(items) => {
+            let inside = |(index, item)| Some(format!("/{index}{}", marker(item)?));
+            items.iter().enumerate().find_map(inside)
+        }
+        Node::Object(members) => members.iter().find_map(|(name, value)| {
+            let rest = if name.contains("{{") {
+                String::new()
+            } else {
+                marker(value)?
+            };
+            Some(step("", name) + &rest)
+        }),
+        _ => None,
+    }
+}
+
 /// A route that could be written, before it is known whether it may be.
 struct Candidate {
     index: usize,
@@ -482,27 +533,16 @@ impl Translator<'_> {
         }
     }
 
-    /// Every string with a template marker, in member names too.
-    fn templates(&mut self, pointer: &str, node: &Node) {
-        match node {
-            Node::Text(text) if text.contains("{{") => {
-                self.note(pointer.to_owned(), "", false, TEMPLATE);
-            }
-            Node::List(items) => {
-                for (index, item) in items.iter().enumerate() {
-                    self.templates(&format!("{pointer}/{index}"), item);
-                }
-            }
-            Node::Object(members) => {
-                for (name, value) in members {
-                    let inner = step(pointer, name);
-                    if name.contains("{{") {
-                        self.note(inner.clone(), "", false, TEMPLATE);
-                    }
-                    self.templates(&inner, value);
-                }
-            }
-            _ => {}
+    /// Notes the first template marker in a member, if it has one. One
+    /// entry per member holds the route back and keeps the report small.
+    fn template(&mut self, base: &str, name: &str, value: &Node) {
+        let found = if name.contains("{{") {
+            Some(String::new())
+        } else {
+            marker(value)
+        };
+        if let Some(rest) = found {
+            self.note(step(base, name) + &rest, "", false, TEMPLATE);
         }
     }
 
@@ -765,12 +805,19 @@ impl Translator<'_> {
     }
 }
 
-/// Translates a KrakenD version 3 configuration. `allow_unsafe` writes the
-/// routes of endpoints that have an `unsafe` entry, which stay marked.
-pub fn translate(source: &[u8], allow_unsafe: bool) -> Result<Output, Error> {
+/// Translates a KrakenD version 3 configuration. `allow` names the kinds
+/// of [`UNSAFE_KINDS`] that the caller accepts: an endpoint with `unsafe`
+/// entries gets its route only when every kind among them is named. The
+/// entries stay `unsafe` and the report says which kinds each route used.
+pub fn translate(source: &[u8], allow: &[&str]) -> Result<Output, Error> {
     if source.len() > MAX_BYTES {
         return Err(Error::TooLarge);
     }
+    if allow.iter().any(|kind| !UNSAFE_KINDS.contains(kind)) {
+        return Err(Error::UnknownKind);
+    }
+    let allowed = |kind: &&str| allow.contains(kind);
+    let allow: Vec<&'static str> = UNSAFE_KINDS.into_iter().filter(allowed).collect();
     let tree = parse(source)?;
     let root = match &tree {
         Node::Object(root) if root.get("version") == Some(&Node::Number(Some(3))) => root,
@@ -791,13 +838,16 @@ pub fn translate(source: &[u8], allow_unsafe: bool) -> Result<Output, Error> {
     };
     for (name, value) in root {
         match name.as_str() {
-            "endpoints" => {}
+            "endpoints" => continue,
             "extra_config" => t.namespaces("/extra_config", value),
             _ => t.member("", name, true, find(ROOT, name, UNKNOWN_MEMBER)),
         }
+        t.template("", name, value);
     }
-    t.templates("", &tree);
-    let build = |(index, node)| t.endpoint(index, node);
+    let build = |(index, node): (usize, &Node)| {
+        t.template("/endpoints", &index.to_string(), node);
+        t.endpoint(index, node)
+    };
     let mut candidates: Vec<Candidate> = endpoints.iter().enumerate().filter_map(build).collect();
 
     // The first route that matches wins, so two routes must not take the
@@ -820,11 +870,14 @@ pub fn translate(source: &[u8], allow_unsafe: bool) -> Result<Output, Error> {
     candidates.retain(|c| !clash.contains(&c.index));
     candidates.sort_by_key(|c| (c.prefix, c.index));
 
-    // What holds each endpoint back: whether something blocks, whether
-    // something is unsafe, and the pointers. An entry outside `endpoints`
-    // counts for all of them.
-    let mut held = vec![(false, false, Vec::new()); endpoints.len()];
-    let mut all = (false, false, Vec::new());
+    if t.entries.len() > MAX_ENTRIES {
+        return Err(Error::TooManySettings);
+    }
+    // What holds each endpoint back: whether something blocks, the unsafe
+    // kinds, and the pointers. An entry outside `endpoints` counts for all
+    // of them.
+    let mut held = vec![(false, Vec::new(), Vec::new()); endpoints.len()];
+    let mut all = (false, Vec::new(), Vec::new());
     for entry in t.entries.iter().filter(|e| e.blocking || e.class == Unsafe) {
         let inside = entry.pointer.strip_prefix("/endpoints/");
         let index = inside.and_then(|rest| rest.split('/').next()?.parse::<usize>().ok());
@@ -832,20 +885,28 @@ pub fn translate(source: &[u8], allow_unsafe: bool) -> Result<Output, Error> {
             .and_then(|index| held.get_mut(index))
             .unwrap_or(&mut all);
         slot.0 |= entry.blocking;
-        slot.1 |= entry.class == Unsafe;
-        if slot.2.len() < MAX_BECAUSE && slot.2.last() != Some(&entry.pointer) {
+        if entry.class == Unsafe && !slot.1.contains(&entry.code) {
+            slot.1.push(entry.code);
+        }
+        let short = entry.pointer.len() <= MAX_BECAUSE_BYTES;
+        if short && slot.2.len() < MAX_BECAUSE && slot.2.last() != Some(&entry.pointer) {
             slot.2.push(entry.pointer.clone());
         }
     }
     let mut report_endpoints = Vec::new();
-    for (index, (blocking, risky, mut because)) in held.into_iter().enumerate() {
+    for (index, (blocking, own, mut because)) in held.into_iter().enumerate() {
         because.extend(all.2.iter().take(MAX_BECAUSE - because.len()).cloned());
         let built = candidates.iter().any(|c| c.index == index);
-        let status = match (blocking || all.0 || !built, risky || all.1) {
+        // The kinds of this endpoint and of the root, in the fixed order.
+        let risky = |kind: &&str| own.contains(kind) || all.1.contains(kind);
+        let kinds: Vec<&'static str> = UNSAFE_KINDS.into_iter().filter(risky).collect();
+        let status = match (blocking || all.0 || !built, kinds.is_empty()) {
             (true, _) => Status::NotTranslatable,
-            (false, true) if allow_unsafe => Status::EmittedUnsafe,
-            (false, true) => Status::WithheldUnsafe,
-            (false, false) => Status::Emitted,
+            (false, true) => Status::Emitted,
+            (false, false) if kinds.iter().all(|kind| allow.contains(kind)) => {
+                Status::EmittedUnsafe
+            }
+            (false, false) => Status::WithheldUnsafe,
         };
         let emitted = matches!(status, Status::Emitted | Status::EmittedUnsafe);
         report_endpoints.push(Endpoint {
@@ -853,6 +914,7 @@ pub fn translate(source: &[u8], allow_unsafe: bool) -> Result<Output, Error> {
             status,
             route: emitted.then(|| format!("kd-e{index}")),
             because,
+            allowed: if emitted { kinds } else { Vec::new() },
         });
     }
     let written = |index: usize| {
@@ -891,7 +953,7 @@ pub fn translate(source: &[u8], allow_unsafe: bool) -> Result<Output, Error> {
             format: "arkgate-krakend-report",
             schema: 1,
             source_sha256: digest.iter().map(|b| format!("{b:02x}")).collect(),
-            allow_unsafe,
+            allow_unsafe: allow,
             summary,
             upstreams,
             endpoints: report_endpoints,

@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Experimental: `arkgate import-krakend <file> --out <dir>` reads a KrakenD version 3 configuration in JSON and writes a policy, upstream lines and a compatibility report with the classes supported, translated, emulated, unsupported, unsafe and manual action. An endpoint with a setting that cannot be carried over safely gets no route unless `--allow-unsafe` is given, see [the guide](docs/krakend.md) and [ADR 0055](docs/adr/0055-krakend-translation.md)
+- Experimental: `arkgate import-krakend <file> --out <dir>` reads a KrakenD version 3 configuration in JSON and writes a policy, upstream lines and a compatibility report with the classes supported, translated, emulated, unsupported, unsafe and manual action. An endpoint with a setting that cannot be carried over safely gets no route unless each unsafe kind it has is named in `--allow-unsafe <kinds>`, see [the guide](docs/krakend.md) and [ADR 0055](docs/adr/0055-krakend-translation.md)
 - A W3C `traceparent` of the caller is checked, goes on to the upstream as it is, and its trace ID is in the audit record as `trace_context`. One in another form is removed together with `tracestate`, see [the configuration reference](docs/config-kdl.md#w3c-trace-context)
 - The ClickHouse guide documents the `cache` column of the audit table, next to `transform` and `trace`
 - The web UI and the analytics API find a request by its trace ID: the filter field `trace` with the operator `is`, and the details of an event show the ID. A ClickHouse table needs the new column `trace`, see [the admin guide](docs/admin.md#find-a-request-by-its-trace-id)

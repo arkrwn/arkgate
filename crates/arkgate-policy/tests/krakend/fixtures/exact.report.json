@@ -2,7 +2,7 @@
   "format": "arkgate-krakend-report",
   "schema": 1,
   "source-sha256": "9b00c46d5a5d2b0a4b173902b0c80688dd55d5d27751339099c25d7eae8e939a",
-  "allow-unsafe": false,
+  "allow-unsafe": [],
   "summary": {
     "supported": 21,
     "translated": 5,
@@ -28,19 +28,22 @@
       "pointer": "/endpoints/0",
       "status": "emitted",
       "route": "kd-e0",
-      "because": []
+      "because": [],
+      "allowed": []
     },
     {
       "pointer": "/endpoints/1",
       "status": "emitted",
       "route": "kd-e1",
-      "because": []
+      "because": [],
+      "allowed": []
     },
     {
       "pointer": "/endpoints/2",
       "status": "emitted",
       "route": "kd-e2",
-      "because": []
+      "because": [],
+      "allowed": []
     }
   ],
   "entries": [

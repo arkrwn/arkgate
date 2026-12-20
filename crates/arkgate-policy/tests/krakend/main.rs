@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use arkgate_config::model::{Expect, ExpectAction, TestCase, TestRequest};
 use arkgate_policy::compile::compile;
 use arkgate_policy::krakend::{
-    Class, Error, MAX_BYTES, MAX_DEPTH, MAX_ENDPOINTS, Output, Status, translate,
+    Class, Error, MAX_BYTES, MAX_DEPTH, MAX_ENDPOINTS, MAX_ENTRIES, Output, Status, UNSAFE_KINDS,
+    translate,
 };
 use arkgate_policy::selftest;
 use serde_json::{Value, json};
@@ -21,8 +22,12 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(fixtures().join(name)).expect("the fixture exists")
 }
 
-fn run(source: &Value, allow_unsafe: bool) -> Output {
-    translate(source.to_string().as_bytes(), allow_unsafe).expect("the source is read")
+/// No unsafe kind is allowed, and all of them.
+const NONE: &[&str] = &[];
+const ALL: &[&str] = &UNSAFE_KINDS;
+
+fn run(source: &Value, allow: &[&str]) -> Output {
+    translate(source.to_string().as_bytes(), allow).expect("the source is read")
 }
 
 /// The three files as the command writes them.
@@ -55,8 +60,8 @@ fn codes(output: &Output) -> Vec<&str> {
     output.report.entries.iter().map(|e| e.code).collect()
 }
 
-fn golden(name: &str, allow_unsafe: bool, expected: &str) {
-    let output = translate(&fixture(name), allow_unsafe).unwrap();
+fn golden(name: &str, allow: &[&str], expected: &str) {
+    let output = translate(&fixture(name), allow).unwrap();
     compile(&output.policy, Path::new(".")).expect("the emitted policy compiles");
     let text = serde_json::to_string_pretty(&output.report).unwrap() + "\n";
     let path = fixtures().join(expected);
@@ -69,14 +74,14 @@ fn golden(name: &str, allow_unsafe: bool, expected: &str) {
 
 #[test]
 fn the_reports_match_the_golden_files() {
-    golden("exact.json", false, "exact.report.json");
-    golden("mixed.json", false, "mixed.report.json");
-    golden("mixed.json", true, "mixed.unsafe.report.json");
+    golden("exact.json", NONE, "exact.report.json");
+    golden("mixed.json", NONE, "mixed.report.json");
+    golden("mixed.json", ALL, "mixed.unsafe.report.json");
 }
 
 #[test]
 fn an_exact_configuration_becomes_routes_with_no_flag() {
-    let output = translate(&fixture("exact.json"), false).unwrap();
+    let output = translate(&fixture("exact.json"), NONE).unwrap();
     let summary = &output.report.summary;
     assert_eq!((summary.endpoints, summary.routes), (3, 3));
     assert_eq!((summary.unsafe_, summary.manual_action), (0, 0));
@@ -101,9 +106,9 @@ fn an_exact_configuration_becomes_routes_with_no_flag() {
 #[test]
 fn the_same_input_gives_the_same_bytes() {
     for name in ["exact.json", "mixed.json"] {
-        for allow_unsafe in [false, true] {
-            let first = rendered(&translate(&fixture(name), allow_unsafe).unwrap());
-            let second = rendered(&translate(&fixture(name), allow_unsafe).unwrap());
+        for allow in [NONE, ALL] {
+            let first = rendered(&translate(&fixture(name), allow).unwrap());
+            let second = rendered(&translate(&fixture(name), allow).unwrap());
             assert_eq!(first, second);
         }
     }
@@ -111,7 +116,7 @@ fn the_same_input_gives_the_same_bytes() {
     let a = br#"{"version":3,"name":"n","port":1,"endpoints":[]}"#;
     let b = br#"{"endpoints":[],"port":1,"name":"n","version":3}"#;
     let entries = |source: &[u8]| {
-        serde_json::to_string(&translate(source, false).unwrap().report.entries).unwrap()
+        serde_json::to_string(&translate(source, NONE).unwrap().report.entries).unwrap()
     };
     assert_eq!(entries(a), entries(b));
 }
@@ -151,7 +156,7 @@ fn a_restriction_that_is_not_carried_over_never_gives_an_open_route() {
             endpoint["backend"][0]["url_pattern"] = value.clone();
         }
         let source = file(vec![endpoint]);
-        let closed = run(&source, false);
+        let closed = run(&source, NONE);
         assert!(closed.policy.routes.is_empty(), "{name} {value}");
         assert_eq!(
             closed.report.endpoints[0].status,
@@ -161,19 +166,47 @@ fn a_restriction_that_is_not_carried_over_never_gives_an_open_route() {
         assert_eq!(closed.report.endpoints[0].route, None);
         assert!(!closed.report.endpoints[0].because.is_empty());
 
-        // The flag writes the route, and the report still says unsafe.
-        let open = run(&source, true);
+        assert!(closed.report.endpoints[0].allowed.is_empty());
+
+        // Allowing exactly the kinds of this endpoint writes the route. The
+        // entries still say unsafe and the route says what was allowed.
+        let unsafe_codes = |output: &Output| {
+            let entries = output.report.entries.iter();
+            let codes = entries.filter(|e| e.class == Class::Unsafe).map(|e| e.code);
+            let mut codes: Vec<_> = codes.collect();
+            codes.sort_unstable();
+            codes.dedup();
+            codes
+        };
+        let kinds = unsafe_codes(&closed);
+        assert!(!kinds.is_empty() && kinds.iter().all(|k| UNSAFE_KINDS.contains(k)));
+        let open = run(&source, &kinds);
         assert_eq!(open.policy.routes.len(), 1, "{name} {value}");
         assert_eq!(open.report.endpoints[0].status, Status::EmittedUnsafe);
-        assert!(open.report.summary.unsafe_ > 0);
+        assert_eq!(open.report.endpoints[0].allowed, kinds);
+        assert_eq!(open.report.allow_unsafe, kinds);
+        assert_eq!(unsafe_codes(&open), kinds);
         compile(&open.policy, Path::new(".")).expect("the emitted policy compiles");
+
+        // Every other kind together does not write it: one kind that was
+        // not named is enough to hold the route back.
+        for missing in &kinds {
+            let others: Vec<&str> = ALL.iter().copied().filter(|k| k != missing).collect();
+            let held = run(&source, &others);
+            assert!(
+                held.policy.routes.is_empty(),
+                "{name} {value} without {missing}"
+            );
+            assert_eq!(held.report.endpoints[0].status, Status::WithheldUnsafe);
+            assert!(held.report.endpoints[0].allowed.is_empty());
+        }
     }
     // The member that is not there is a setting too.
     let mut bare = exact("", Value::Null);
     for name in ["input_headers", "input_query_strings", "output_encoding"] {
         bare.as_object_mut().unwrap().remove(name);
     }
-    let output = run(&file(vec![bare]), false);
+    let output = run(&file(vec![bare]), NONE);
     assert!(output.policy.routes.is_empty());
     let implied = output
         .report
@@ -184,11 +217,79 @@ fn a_restriction_that_is_not_carried_over_never_gives_an_open_route() {
 }
 
 #[test]
+fn each_unsafe_kind_is_allowed_by_its_own_name() {
+    // An allow list for headers and one for the query are two decisions.
+    let mut endpoint = exact("input_headers", json!(["X-A"]));
+    endpoint["input_query_strings"] = json!(["page"]);
+    let source = file(vec![endpoint, exact("endpoint", json!("/b"))]);
+    for allow in [&["header-allow-list"][..], &["query-allow-list"][..]] {
+        let output = run(&source, allow);
+        assert_eq!(
+            output.report.endpoints[0].status,
+            Status::WithheldUnsafe,
+            "{allow:?}"
+        );
+        assert_eq!(output.policy.routes.len(), 1);
+    }
+    // The order and a repeat make no difference, and the report has one order.
+    let output = run(
+        &source,
+        &["query-allow-list", "header-allow-list", "query-allow-list"],
+    );
+    assert_eq!(
+        output.report.allow_unsafe,
+        ["header-allow-list", "query-allow-list"]
+    );
+    assert_eq!(
+        output.report.endpoints[0].allowed,
+        ["header-allow-list", "query-allow-list"]
+    );
+    assert_eq!(output.report.endpoints[0].status, Status::EmittedUnsafe);
+    // A route with nothing unsafe used nothing, whatever was allowed.
+    assert_eq!(output.report.endpoints[1].status, Status::Emitted);
+    assert!(output.report.endpoints[1].allowed.is_empty());
+    // A kind at the root is a kind of every route.
+    let mut rooted = source.clone();
+    rooted["extra_config"] = json!({ "security/http": {} });
+    let both = ["header-allow-list", "query-allow-list"];
+    assert!(run(&rooted, &both).policy.routes.is_empty());
+    let output = run(&rooted, &["restriction-not-translated"]);
+    assert_eq!(
+        output.report.endpoints[1].allowed,
+        ["restriction-not-translated"]
+    );
+    assert_eq!(output.report.endpoints[0].status, Status::WithheldUnsafe);
+    // A word that is no kind is refused, also a class or a code that is not unsafe.
+    for kind in [
+        "",
+        "all",
+        "*",
+        "unsafe",
+        "path-lenient",
+        "wrong-type",
+        "Header-Allow-List",
+    ] {
+        let result = translate(source.to_string().as_bytes(), &[kind]);
+        assert_eq!(result.unwrap_err(), Error::UnknownKind, "{kind}");
+    }
+    // The list of kinds is every unsafe code and nothing else.
+    let mixed = translate(&fixture("mixed.json"), NONE).unwrap();
+    for entry in &mixed.report.entries {
+        assert_eq!(
+            entry.class == Class::Unsafe,
+            UNSAFE_KINDS.contains(&entry.code),
+            "{}",
+            entry.code
+        );
+    }
+}
+
+#[test]
 fn a_restriction_at_the_root_holds_every_endpoint_back() {
     let mut source = file(vec![exact("", Value::Null), exact("endpoint", json!("/b"))]);
-    assert_eq!(run(&source, false).policy.routes.len(), 2);
+    assert_eq!(run(&source, NONE).policy.routes.len(), 2);
     source["extra_config"] = json!({ "security/http": { "allowed_hosts": ["a.test"] } });
-    let output = run(&source, false);
+    let output = run(&source, NONE);
     assert!(output.policy.routes.is_empty());
     for endpoint in &output.report.endpoints {
         assert_eq!(endpoint.status, Status::WithheldUnsafe);
@@ -196,14 +297,14 @@ fn a_restriction_at_the_root_holds_every_endpoint_back() {
     }
     // A plugin of the server is never run, and no flag writes its routes.
     source["extra_config"] = json!({ "plugin/http-server": { "name": ["x"] } });
-    let output = run(&source, true);
+    let output = run(&source, ALL);
     assert!(output.policy.routes.is_empty());
     assert_eq!(output.report.endpoints[0].status, Status::NotTranslatable);
 }
 
 #[test]
 fn no_emitted_route_has_an_unsafe_entry_without_the_flag() {
-    let output = translate(&fixture("mixed.json"), false).unwrap();
+    let output = translate(&fixture("mixed.json"), NONE).unwrap();
     for endpoint in &output.report.endpoints {
         let inside = format!("{}/", endpoint.pointer);
         let risky = output.report.entries.iter().any(|entry| {
@@ -235,7 +336,7 @@ fn no_emitted_route_has_an_unsafe_entry_without_the_flag() {
 
 #[test]
 fn a_variable_segment_is_narrowed_by_a_rule() {
-    let mut output = translate(&fixture("mixed.json"), true).unwrap();
+    let mut output = translate(&fixture("mixed.json"), ALL).unwrap();
     let route = output
         .policy
         .routes
@@ -304,7 +405,7 @@ fn endpoints_that_would_share_a_matcher_get_no_route() {
         exact("endpoint", json!("/same")),
         exact("endpoint", json!("/other")),
     ]);
-    let output = run(&source, true);
+    let output = run(&source, ALL);
     let ids: Vec<_> = output.policy.routes.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, ["kd-e4"]);
     assert_eq!(
@@ -342,13 +443,13 @@ fn paths_that_are_not_plain_are_not_routed() {
         "/a\n",
         "/\u{e9}",
     ] {
-        let output = run(&file(vec![exact("endpoint", json!(path))]), true);
+        let output = run(&file(vec![exact("endpoint", json!(path))]), ALL);
         assert!(output.policy.routes.is_empty(), "{path:?}");
         assert!(codes(&output).contains(&"path-not-plain"), "{path:?}");
     }
     let long = format!("/{}", "a".repeat(1024));
     assert!(
-        run(&file(vec![exact("endpoint", json!(long))]), true)
+        run(&file(vec![exact("endpoint", json!(long))]), ALL)
             .policy
             .routes
             .is_empty()
@@ -357,13 +458,13 @@ fn paths_that_are_not_plain_are_not_routed() {
     for pattern in ["/x/{id}/y", "/a/{other}", "/a?debug=1", "/{id}/a"] {
         let mut endpoint = exact("endpoint", json!("/a/{id}"));
         endpoint["backend"][0]["url_pattern"] = json!(pattern);
-        let output = run(&file(vec![endpoint]), true);
+        let output = run(&file(vec![endpoint]), ALL);
         assert!(output.policy.routes.is_empty(), "{pattern}");
     }
     // The root cannot get a prefix without a slash at its end.
     let mut root = exact("endpoint", json!("/"));
     root["backend"][0]["url_pattern"] = json!("/x");
-    assert!(run(&file(vec![root]), true).policy.routes.is_empty());
+    assert!(run(&file(vec![root]), ALL).policy.routes.is_empty());
 }
 
 #[test]
@@ -386,7 +487,7 @@ fn hosts_are_addresses_and_never_names_or_secrets() {
     for (host, code) in cases {
         let mut endpoint = exact("", Value::Null);
         endpoint["backend"][0]["host"] = json!([host]);
-        let output = run(&file(vec![endpoint]), true);
+        let output = run(&file(vec![endpoint]), ALL);
         assert!(output.policy.routes.is_empty(), "{host}");
         assert!(output.upstreams.is_empty(), "{host}");
         assert!(
@@ -403,13 +504,13 @@ fn hosts_are_addresses_and_never_names_or_secrets() {
     ] {
         let mut endpoint = exact("", Value::Null);
         endpoint["backend"][0]["host"] = json!([host]);
-        let output = run(&file(vec![endpoint]), false);
+        let output = run(&file(vec![endpoint]), NONE);
         assert_eq!(output.report.upstreams[0].address.to_string(), address);
     }
     // Two hosts are a pool, and nobody picks one of them.
     let mut pool = exact("", Value::Null);
     pool["backend"][0]["host"] = json!(["http://10.0.0.1:80", "http://10.0.0.2:80"]);
-    let output = run(&file(vec![pool]), true);
+    let output = run(&file(vec![pool]), ALL);
     assert!(output.policy.routes.is_empty() && codes(&output).contains(&"pool-planned"));
 }
 
@@ -422,7 +523,7 @@ fn no_text_of_the_source_reaches_a_name_or_a_value() {
         json!({ "auth/validator": { "jwk_url": "https://hunter2secret.test/k" } });
     let mut source = file(vec![endpoint]);
     source["name"] = json!("../../hunter2secret");
-    let output = run(&source, true);
+    let output = run(&source, ALL);
     let text = rendered(&output);
     assert!(
         !text.contains("hunter2secret") && !text.contains(".."),
@@ -445,7 +546,7 @@ fn no_text_of_the_source_reaches_a_name_or_a_value() {
 fn a_template_marker_is_never_rendered() {
     let mut endpoint = exact("", Value::Null);
     endpoint["backend"][0]["host"] = json!(["{{ .service.host }}"]);
-    let output = run(&file(vec![endpoint, exact("endpoint", json!("/b"))]), true);
+    let output = run(&file(vec![endpoint, exact("endpoint", json!("/b"))]), ALL);
     assert_eq!(output.policy.routes.len(), 1);
     assert_eq!(output.report.endpoints[0].status, Status::NotTranslatable);
     let entry = output
@@ -459,10 +560,10 @@ fn a_template_marker_is_never_rendered() {
     // A marker outside the endpoints may mean anything, so nothing is written.
     let mut source = file(vec![exact("", Value::Null)]);
     source["extra_config"] = json!({ "{{ include \"x\" }}": {} });
-    assert!(run(&source, true).policy.routes.is_empty());
+    assert!(run(&source, ALL).policy.routes.is_empty());
     // A raw template is not JSON and is refused as a whole.
     let raw = br#"{"version": 3, "endpoints": [{{ range .e }}{}{{ end }}]}"#;
-    assert!(matches!(translate(raw, true), Err(Error::Syntax(_))));
+    assert!(matches!(translate(raw, ALL), Err(Error::Syntax(_))));
 }
 
 #[test]
@@ -478,7 +579,7 @@ fn wrong_types_are_reported_and_never_panic() {
         json!(true),
         json!(-1.5),
     ] {
-        let whole = run(&file(vec![value.clone()]), true);
+        let whole = run(&file(vec![value.clone()]), ALL);
         assert!(whole.policy.routes.is_empty(), "{value}");
         for name in [
             "endpoint",
@@ -487,13 +588,13 @@ fn wrong_types_are_reported_and_never_panic() {
             "output_encoding",
             "input_headers",
         ] {
-            let output = run(&file(vec![exact(name, value.clone())]), false);
+            let output = run(&file(vec![exact(name, value.clone())]), NONE);
             assert!(output.policy.routes.is_empty(), "{name} {value}");
         }
         for name in ["host", "url_pattern", "method", "encoding", "extra_config"] {
             let mut endpoint = exact("", Value::Null);
             endpoint["backend"][0][name] = value.clone();
-            let output = run(&file(vec![endpoint]), false);
+            let output = run(&file(vec![endpoint]), NONE);
             let fine = name == "extra_config" && value.is_object();
             assert_eq!(
                 output.policy.routes.is_empty(),
@@ -504,7 +605,7 @@ fn wrong_types_are_reported_and_never_panic() {
         let mut source = file(vec![exact("", Value::Null)]);
         source["extra_config"] = value.clone();
         assert_eq!(
-            run(&source, true).policy.routes.is_empty(),
+            run(&source, ALL).policy.routes.is_empty(),
             !value.is_object(),
             "root {value}"
         );
@@ -517,7 +618,7 @@ fn wrong_types_are_reported_and_never_panic() {
         "input_headers",
         "extra_config",
     ] {
-        let output = run(&file(vec![exact(name, json!(1))]), true);
+        let output = run(&file(vec![exact(name, json!(1))]), ALL);
         assert!(output.policy.routes.is_empty(), "{name}");
         assert!(codes(&output).contains(&"wrong-type"), "{name}");
     }
@@ -530,7 +631,7 @@ fn wrong_types_are_reported_and_never_panic() {
         json!([3]),
         json!(3),
     ] {
-        let result = translate(source.to_string().as_bytes(), true);
+        let result = translate(source.to_string().as_bytes(), ALL);
         assert_eq!(result.unwrap_err(), Error::NotVersion3, "{source}");
     }
     for source in [
@@ -542,16 +643,16 @@ fn wrong_types_are_reported_and_never_panic() {
         "{\"version\":3,}",
     ] {
         assert!(
-            matches!(translate(source.as_bytes(), true), Err(Error::Syntax(_))),
+            matches!(translate(source.as_bytes(), ALL), Err(Error::Syntax(_))),
             "{source}"
         );
     }
     assert!(matches!(
-        translate(&[0xff, 0xfe, 0x00], true),
+        translate(&[0xff, 0xfe, 0x00], ALL),
         Err(Error::Syntax(_))
     ));
     // A file without endpoints is read and gives an empty policy.
-    let empty = translate(br#"{"version":3}"#, false).unwrap();
+    let empty = translate(br#"{"version":3}"#, NONE).unwrap();
     assert!(empty.policy.routes.is_empty() && empty.report.endpoints.is_empty());
 }
 
@@ -563,7 +664,7 @@ fn a_repeated_member_name_is_refused() {
         r#"{"version":3,"extra_config":{"a":1,"a":2}}"#,
         r#"{"version":3,"a":1,"a":2}"#,
     ] {
-        let Err(Error::Syntax(problem)) = translate(source.as_bytes(), true) else {
+        let Err(Error::Syntax(problem)) = translate(source.as_bytes(), ALL) else {
             panic!("{source} was read");
         };
         assert!(problem.contains("repeated"), "{problem}");
@@ -575,10 +676,10 @@ fn the_size_is_bounded_at_the_bound_and_one_above() {
     let head = r#"{"version":3,"endpoints":[]"#;
     let padded = |size: usize| format!("{head}{}}}", " ".repeat(size - head.len() - 1));
     assert_eq!(padded(MAX_BYTES).len(), MAX_BYTES);
-    assert!(translate(padded(MAX_BYTES).as_bytes(), false).is_ok());
-    let result = translate(padded(MAX_BYTES + 1).as_bytes(), false);
+    assert!(translate(padded(MAX_BYTES).as_bytes(), NONE).is_ok());
+    let result = translate(padded(MAX_BYTES + 1).as_bytes(), NONE);
     assert_eq!(result.unwrap_err(), Error::TooLarge);
-    // A file full of members stays inside the bound of time and memory.
+    // A file full of settings is refused before a report is made of it.
     let mut many = String::from(r#"{"version":3"#);
     for index in 0.. {
         let member = format!(",\"k{index}\":0");
@@ -588,36 +689,69 @@ fn the_size_is_bounded_at_the_bound_and_one_above() {
         many.push_str(&member);
     }
     many.push('}');
-    assert!(
-        translate(many.as_bytes(), false)
-            .unwrap()
-            .report
-            .entries
-            .len()
-            > 50_000
+    assert_eq!(
+        translate(many.as_bytes(), NONE).unwrap_err(),
+        Error::TooManySettings
     );
+}
+
+#[test]
+fn the_entries_are_bounded_at_the_bound_and_one_above() {
+    // `version` is one entry, and each other member is one more.
+    let members = |count: usize| {
+        let more: String = (1..count).map(|i| format!(",\"k{i}\":0")).collect();
+        format!("{{\"version\":3{more}}}")
+    };
+    let at = translate(members(MAX_ENTRIES).as_bytes(), NONE).unwrap();
+    assert_eq!(at.report.entries.len(), MAX_ENTRIES);
+    let above = translate(members(MAX_ENTRIES + 1).as_bytes(), NONE);
+    assert_eq!(above.unwrap_err(), Error::TooManySettings);
+}
+
+#[test]
+fn a_long_name_is_not_repeated_for_everything_below_it() {
+    // One marker per member is reported, so a long name above many markers
+    // cannot multiply into a report that is far larger than the source.
+    let long = "n".repeat(50_000);
+    let markers = vec![json!("{{ x }}"); 20_000];
+    let mut source = file(vec![exact("", Value::Null)]);
+    source[long.as_str()] = json!({ "inner": markers });
+    let output = run(&source, ALL);
+    assert!(output.policy.routes.is_empty());
+    let found = output
+        .report
+        .entries
+        .iter()
+        .filter(|e| e.code == "template-marker");
+    let found: Vec<_> = found.collect();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].pointer, format!("/{long}/inner/0"));
+    assert!(serde_json::to_vec(&output.report).unwrap().len() < 4 * source.to_string().len());
+    // A pointer that long is in its entry and not in the list of each endpoint.
+    assert!(output.report.endpoints[0].because.is_empty());
+    assert_eq!(output.report.endpoints[0].status, Status::NotTranslatable);
 }
 
 #[test]
 fn the_nesting_is_bounded_at_the_bound_and_one_above() {
     let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
     // At the bound the value is read, and then it is not a configuration.
-    let at = translate(nested(usize::from(MAX_DEPTH)).as_bytes(), false);
+    let at = translate(nested(usize::from(MAX_DEPTH)).as_bytes(), NONE);
     assert_eq!(at.unwrap_err(), Error::NotVersion3);
     let Err(Error::Syntax(problem)) =
-        translate(nested(usize::from(MAX_DEPTH) + 1).as_bytes(), false)
+        translate(nested(usize::from(MAX_DEPTH) + 1).as_bytes(), NONE)
     else {
         panic!("one level too deep was read");
     };
     assert!(problem.contains("nesting"), "{problem}");
     let objects = "{\"a\":".repeat(40) + "1" + &"}".repeat(40);
     assert!(matches!(
-        translate(objects.as_bytes(), false),
+        translate(objects.as_bytes(), NONE),
         Err(Error::Syntax(_))
     ));
     let deep = nested(100_000);
     assert!(matches!(
-        translate(deep.as_bytes(), false),
+        translate(deep.as_bytes(), NONE),
         Err(Error::Syntax(_))
     ));
 }
@@ -630,11 +764,11 @@ fn the_endpoints_are_bounded_at_the_bound_and_one_above() {
             .collect();
         file(endpoints).to_string()
     };
-    let at = translate(many(MAX_ENDPOINTS).as_bytes(), false).unwrap();
+    let at = translate(many(MAX_ENDPOINTS).as_bytes(), NONE).unwrap();
     assert_eq!(at.policy.routes.len(), MAX_ENDPOINTS);
     assert_eq!(at.report.upstreams.len(), 1);
     compile(&at.policy, Path::new(".")).expect("the emitted policy compiles");
-    let above = translate(many(MAX_ENDPOINTS + 1).as_bytes(), false);
+    let above = translate(many(MAX_ENDPOINTS + 1).as_bytes(), NONE);
     assert_eq!(above.unwrap_err(), Error::TooManyEndpoints);
     // A restriction at the root is named by every endpoint, eight at most.
     let mut source = file(vec![exact("", Value::Null)]);
@@ -642,5 +776,5 @@ fn the_endpoints_are_bounded_at_the_bound_and_one_above() {
         .map(|i| (format!("security/n{i}"), json!({})))
         .collect();
     source["extra_config"] = Value::Object(namespaces);
-    assert_eq!(run(&source, false).report.endpoints[0].because.len(), 8);
+    assert_eq!(run(&source, NONE).report.endpoints[0].because.len(), 8);
 }

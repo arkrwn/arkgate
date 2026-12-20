@@ -27,9 +27,10 @@ arkgate check translated/policy.json
 | --- | --- |
 | 0 | Every endpoint became a route |
 | 1 | The files are written and at least one endpoint has no route. Read the report |
-| 2 | Nothing is written: the file cannot be read, is too large, is not JSON, repeats a member name, nests too deep, is not version 3, or a result is already in `--out` |
+| 2 | Nothing is written: the file cannot be read, is too large, is not JSON, repeats a member name, nests too deep, is not version 3, has too many settings, a result is already in `--out`, or `--allow-unsafe` has no kind or a word that is no kind |
 
-- The source is at most 1 MiB, 32 levels deep and has at most 1024 endpoints.
+- The source is at most 1 MiB, 32 levels deep, has at most 1024 endpoints
+  and gives at most 65536 report entries.
 - Only the JSON form is read. Convert YAML or TOML first, and render a
   flexible configuration template first. A string with `{{` is reported and
   its endpoint gets no route.
@@ -55,10 +56,34 @@ Every setting has one entry in `report.json` and one class.
 | `manual-action` | Needs your decision, a file or a secret |
 | `unsafe` | Without this setting the route would be more open than the endpoint was |
 
-An endpoint with an `unsafe` entry gets no route. `--allow-unsafe` writes
-the route anyway. The entry stays `unsafe` and the endpoint is listed as
-`emitted-unsafe`. Read each such entry before you use the flag: the flag does
-not make anything safe, it records that you decided.
+An endpoint with an `unsafe` entry gets no route. Each `unsafe` entry has a
+kind, which is its `code`, and you accept kinds one by one:
+
+```bash
+arkgate import-krakend krakend.json --out translated --allow-unsafe path-variable,header-allow-list
+```
+
+| Kind | What you accept |
+| --- | --- |
+| `header-allow-list` | Every request header reaches the backend, except `Authorization` and `Cookie` when the list did not name them |
+| `query-allow-list` | The whole query string reaches the backend |
+| `path-variable` | A prefix route with a rule that answers `404` outside the pattern. The rule does not run on a `gateway` listener |
+| `answer-not-rewritten` | The client sees the status, the headers and the body of the backend as they are |
+| `body-filter-not-translated` | Members that `allow` or `deny` removed reach the client |
+| `jwt-needs-the-operator` | The route has no token check unless you add a `jwt` line for it |
+| `restriction-not-translated` | A rate limit, a validation or a security setting is dropped |
+| `unknown-namespace` | A namespace the translator does not know is dropped |
+
+- An endpoint gets its route only when every unsafe kind it has was named.
+  One kind that is missing holds the route back. A kind at the root, such as
+  `security/http`, is a kind of every endpoint.
+- The entries stay `unsafe`. The endpoint is listed as `emitted-unsafe` and
+  its `allowed` names the kinds that its route used. `allow-unsafe` at the
+  top of the report names what the command was given.
+- `--allow-unsafe` without a value is refused, names the kinds that the file
+  has and writes nothing. There is no word for all kinds, so that one flag
+  cannot hide what is given up. A word that is no kind is refused too.
+- Allowing a kind makes nothing safe. It records that you decided.
 
 An entry can also be `blocking`: the route could not reach the right place
 at all. No flag writes such a route.
@@ -83,8 +108,10 @@ at all. No flag writes such a route.
 - `unverified: true` marks an entry that rests on a KrakenD behavior nobody
   has checked against a running KrakenD.
 - `endpoints` lists each endpoint with `emitted`, `emitted-unsafe`,
-  `withheld-unsafe` or `not-translatable`, and up to eight pointers that
-  caused it.
+  `withheld-unsafe` or `not-translatable`, the kinds its route used in
+  `allowed`, and in `because` up to eight pointers that caused the status. A
+  pointer longer than 256 bytes is left out there and is still in its entry.
+- A member with a template marker gets one entry, for the first marker in it.
 - The report repeats no value of the source, so a credential in the source
   does not end up in it.
 
@@ -93,7 +120,7 @@ at all. No flag writes such a route.
 | KrakenD | Result | Class |
 | --- | --- | --- |
 | `endpoint` of plain segments | `match path`, which also takes another case, a slash at the end and path parameters | `emulated` |
-| `endpoint` with `{name}` | With the flag: `match path-prefix` and a rule that answers `404` outside the pattern. The rule needs a `waf+gateway` listener | `unsafe` |
+| `endpoint` with `{name}` | With `path-variable` allowed: `match path-prefix` and a rule that answers `404` outside the pattern. The rule needs a `waf+gateway` listener | `unsafe` |
 | `method`, or `GET` without one | `match methods` | `supported` |
 | One backend with `host` as `http://` and an IP address | `upstream` line | `translated` |
 | `url_pattern` equal to the endpoint | Nothing to do | `supported` |
@@ -105,7 +132,7 @@ at all. No flag writes such a route.
 
 | KrakenD | Class | Route |
 | --- | --- | --- |
-| `input_headers` as a list or absent | `unsafe`. With the flag the route removes `Authorization` and `Cookie` unless listed, every other header passes | Held back |
+| `input_headers` as a list or absent | `unsafe`. With `header-allow-list` allowed the route removes `Authorization` and `Cookie` unless listed, every other header passes | Held back |
 | `input_query_strings` as a list or absent | `unsafe` | Held back |
 | Any encoding other than `no-op` | `unsafe`: the client would see the status and headers of the backend | Held back |
 | `allow`, `deny` | `unsafe` | Held back |
@@ -128,7 +155,7 @@ at all. No flag writes such a route.
 An `unsafe` or blocking entry outside the endpoints, such as `security/http`
 at the root, counts for every endpoint.
 
-Without `--allow-unsafe` only an endpoint with `no-op` encoding that forwards
+With no kind allowed only an endpoint with `no-op` encoding that forwards
 every header and the whole query becomes a route. That is the state of the
 gateway today, not a limit of the translator: Arkgate has no allow list for
 headers or the query and no matcher with a variable segment.
