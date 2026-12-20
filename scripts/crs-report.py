@@ -30,6 +30,9 @@ cases = []
 pending = []
 wire = []
 CORAZA = "target/coraza-diff"
+# The detection level the reference engine runs at. The importer translates
+# level 1, so a higher level only shows what the reference would add.
+LEVEL = os.environ.get("CRS_PARANOIA_LEVEL", "1")
 # Differences that are understood and kept. Any other difference fails the job.
 ACCEPTED = {}
 BODY_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -101,8 +104,6 @@ def evaluate(case, test):
     rid = case["rule"]
     if case["pl"] is None:
         return "unclassified paranoia level"
-    if case["pl"] != 1:
-        return "outside PL1"
     if rid not in rules:
         outcome = entries.get(rid, {}).get("outcome", {})
         return outcome.get("reason") or outcome.get("effect") or "no translation"
@@ -157,7 +158,7 @@ result = subprocess.run(["target/debug/examples/crs-eval"],
 # The reference engine evaluates the same messages when its adapter was built.
 reference = [None] * len(pending)
 if pathlib.Path(CORAZA).exists():
-    other = subprocess.run([CORAZA, "corpus"], input="\n".join(inputs[1:]) + "\n",
+    other = subprocess.run([CORAZA, "corpus", LEVEL], input="\n".join(inputs[1:]) + "\n",
                            text=True, capture_output=True, check=True)
     reference = [json.loads(line) for line in other.stdout.splitlines()]
 translated = set(rules)
@@ -228,6 +229,25 @@ summary = [
 for (family, phase, pl), counts in sorted(totals.items(), key=lambda item: str(item[0])):
     summary.append(f"| {family} | {phase} | {pl} | {counts['passed']} | "
                    f"{counts['failed']} | {counts['skipped']} |")
+# Every case of the suite, so that the whole denominator is in view.
+by_level = collections.defaultdict(collections.Counter)
+for case in cases:
+    by_level[case["direction"], case["pl"]][case["status"]] += 1
+done = collections.Counter(case["status"] for case in cases)
+summary += [
+    "", "## Cases at every paranoia level", "",
+    f"All cases: {len(cases)}. Passed: {done['passed']}. Failed: {done['failed']}. "
+    f"Skipped: {done['skipped']}.",
+    "A case whose rule was not translated is skipped with the reason from the import report.",
+    "", "| Direction | PL | Cases | Passed | Failed | Skipped |",
+    "| --- | --- | --- | --- | --- | --- |",
+]
+for (direction, pl), counts in sorted(by_level.items(), key=lambda item: str(item[0])):
+    summary.append(f"| {direction} | {pl} | {counts.total()} | {counts['passed']} | "
+                   f"{counts['failed']} | {counts['skipped']} |")
+skipped = collections.Counter(c["reason"] for c in cases if c["status"] == "skipped")
+summary += ["", "| Reason for a skip, all levels | Cases |", "| --- | --- |"]
+summary += [f"| {reason} | {count} |" for reason, count in skipped.most_common()]
 summary += ["", "## PL1 cases that did not pass", "", "| Reason | Cases |", "| --- | --- |"]
 reasons.update(c["reason"] for c in response if c["status"] != "passed")
 summary += [f"| {reason} | {count} |" for reason, count in reasons.most_common()]
