@@ -402,6 +402,18 @@ fn stages_are_bounded_and_ordered() {
         );
     }
 
+    // `leave` rises with the stages too: equal and one below are refused.
+    accepts(set(vec![stage(100, 20), stage(200, 21)]));
+    accepts(set(vec![stage(100, 0), stage(200, 1)]));
+    for second in [20, 19, 0] {
+        let stages = vec![stage(100, 20), stage(200, second)];
+        refuses(
+            set(stages),
+            &format!("{at}[1].leave"),
+            "leaves above the stage before",
+        );
+    }
+
     let reason =
         |text: String| move |p: &mut Policy| block(p).scores[0].stages[0].action.reason = text;
     accepts(reason("B".repeat(64)));

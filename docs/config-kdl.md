@@ -771,7 +771,7 @@ route "auth-login" {
 | `on-error` | What will happen to a request when the layer itself fails: `"allow"` (default) or `"route"`, which follows `on-engine-error` of the route |
 | `signal` | Turns one signal on. A signal that is not named is off, and at least one is needed |
 | `score` | Sets the half-life and the stages of `"auth"`, `"bot"` or `"recon"`. A score that a named signal feeds exists also without this node |
-| `stage` | Up to 4 per score, each entering above the one before. `action` is `"detect"` with a reason code |
+| `stage` | Up to 4 per score, each entering and leaving above the one before. `action` is `"detect"` with a reason code |
 | `behavior` in a route | `role` is `"api"` (default) or `"login"`. At most 64 routes carry the node, and the policy must have the block |
 | `account` | On a `login` route with a `body` section: the JSON Pointer of the account name, 1 to 256 bytes. `lowercase` defaults to `#false` |
 | `failure-status` | On a `login` route: up to 8 statuses from 400 to 599 that mean a failed login. Defaults to `401 403` |
@@ -792,6 +792,7 @@ Limits that the compiler enforces:
 - `distinct` is from 1 to 150. A client's distinct values are kept as 128 bits, and above 150 such a set cannot tell a count from a full set.
 - `weight` is required, from 0 to 100. A score is from 0 to 1000 and sums stop there.
 - `enter` is from 1 to 1000 and `leave` is at most half of `enter`.
+- Each stage of a score has a higher `enter` and a higher `leave` than the stage before it.
 - A signal or a score is named once, and a `score` that no named signal feeds is refused.
 
 What is fixed and cannot be set:
@@ -799,6 +800,14 @@ What is fixed and cannot be set:
 - The size of the table of clients belongs to the process file, not to the policy. A full table will never fail a request: the client that was seen longest ago leaves.
 - State will be dropped after twice the longest window without a request of that client, so after 48 hours at the most, and it will not outlive a restart.
 - An address, a token subject and an account name will only be counted as a keyed hash of 16 bytes. No setting keeps or logs one as text.
+
+Known limits of the signals as they are planned. Read them before a later
+version lets a stage do more than record:
+
+- **An office reads as credential stuffing.** `credential-stuffing` counts failed logins and their accounts and does not look at the successes beside them. Ten or more typing errors by five or more people behind one address within 10 minutes meet its test. Nothing in this stage tells a shared address from one client.
+- **A client with a stale password reads as an attack.** A program that retries one wrong password every 20 seconds has ten failures in 5 minutes for as long as it runs. `auth-failure-burst` fires in every part of the window and the `auth` score climbs through every stage.
+- **A slow attack is not seen.** Fewer than `min-samples` failures per window, for example one a minute, never fire.
+- **A burst counts once.** A signal adds to its scores once per sixth of its window, at the moment its test first holds. Forty failures within seconds add what ten do.
 
 A policy without the block compiles to the same bytes and the same hash as
 before.
