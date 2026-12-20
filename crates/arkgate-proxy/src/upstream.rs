@@ -48,16 +48,49 @@ struct Entry {
     refused: AtomicBool,
 }
 
-/// The TLS settings of the upstreams, at the place each has in the file.
-#[derive(Default)]
-pub struct Trust(Vec<Option<Entry>>);
+/// A version of TLS that a connection to an upstream may have.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub enum Version {
+    Tls12,
+    Tls13,
+}
 
-/// At most `MAX_CA_BYTES` of a regular file. A pipe or a device would hold
-/// the thread that reloads.
+/// The lowest version that carries a request to an upstream.
+pub const FLOOR: Version = Version::Tls12;
+
+impl Version {
+    /// By the name that OpenSSL gives a connection. Older ones have none here.
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "TLSv1.2" => Some(Self::Tls12),
+            "TLSv1.3" => Some(Self::Tls13),
+            _ => None,
+        }
+    }
+}
+
+/// The TLS settings of the upstreams, at the place each has in the file.
+pub struct Trust {
+    entries: Vec<Option<Entry>>,
+    /// `FLOOR` in a proxy. Nothing in a file or a request reaches it.
+    floor: Version,
+}
+
+/// At most `MAX_CA_BYTES` of a regular file. To open a pipe waits for its
+/// other end, with no limit, and that would hold the start or the thread
+/// that reloads. So the kind is asked by path before the file is opened,
+/// and once more on the handle, which is what is then read. Both follow
+/// a symbolic link. Between the two questions the file can be replaced by
+/// a pipe: only by somebody who can write the directory, and who can so
+/// replace the authorities as well.
 fn read(path: &Path) -> Result<Vec<u8>> {
+    let regular = "the CA of an upstream is not a regular file";
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(regular.into());
+    }
     let file = File::open(path)?;
     if !file.metadata()?.is_file() {
-        return Err("the CA of an upstream is not a regular file".into());
+        return Err(regular.into());
     }
     let mut bytes = Vec::new();
     file.take(MAX_CA_BYTES as u64 + 1).read_to_end(&mut bytes)?;
@@ -114,6 +147,11 @@ impl Entry {
 impl Trust {
     /// Reads every CA file. One that cannot be used stops the start.
     pub fn load(upstreams: &[Upstream]) -> Result<Self> {
+        Self::above(upstreams, FLOOR)
+    }
+
+    /// As `load`, for a floor that is named. Only `load` and tests call it.
+    pub(crate) fn above(upstreams: &[Upstream], floor: Version) -> Result<Self> {
         let entry = |u: &Upstream| -> Result<Option<Entry>> {
             let Some(tls) = &u.tls else { return Ok(None) };
             let mut entry = Entry {
@@ -130,14 +168,15 @@ impl Trust {
             entry.roots = ArcSwap::from_pointee(roots);
             Ok(Some(entry))
         };
-        Ok(Self(upstreams.iter().map(entry).collect::<Result<_>>()?))
+        let entries = upstreams.iter().map(entry).collect::<Result<_>>()?;
+        Ok(Self { entries, floor })
     }
 
     /// Reads the CA files again. A file that cannot be used leaves the last
     /// good set in place. Says for each upstream with a file whether its
     /// file is refused now, and whether that is news.
     pub fn refresh(&self, mut report: impl FnMut(&str, bool, bool)) {
-        for entry in self.0.iter().flatten().filter(|e| e.ca.is_some()) {
+        for entry in self.entries.iter().flatten().filter(|e| e.ca.is_some()) {
             let refused = match entry.read(Some(entry.roots.load().group)) {
                 Ok(Some(roots)) => {
                     entry.roots.store(Arc::new(roots));
@@ -159,7 +198,11 @@ impl Trust {
             Some(index) => {
                 // Pingora does not verify a peer with an empty name.
                 let known = |e: &&Entry| !e.server_name.is_empty();
-                let entry = self.0.get(index).and_then(Option::as_ref).filter(known);
+                let entry = self
+                    .entries
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .filter(known);
                 let Some(entry) = entry else {
                     return Error::e_explain(ErrorType::InternalError, "upstream TLS settings");
                 };
@@ -181,26 +224,46 @@ impl Trust {
         peer.options.idle_timeout = Some(IDLE);
         Ok(peer)
     }
+
+    /// Refuses a connection that may not carry a request to this peer: one
+    /// to a TLS upstream without TLS 1.2 or later. Pingora has no lowest
+    /// version for one peer, so every place that takes a connection asks
+    /// here before it writes a byte.
+    pub fn admit(
+        &self,
+        peer: &HttpPeer,
+        digest: Option<&pingora::protocols::Digest>,
+    ) -> pingora::Result<()> {
+        if usable(peer, digest, self.floor) {
+            return Ok(());
+        }
+        Error::e_explain(ErrorType::TLSHandshakeFailure, "less than TLS 1.2")
+    }
 }
 
 /// Whether a connection to a peer may carry a request: any plain one, and
-/// one with TLS 1.2 or later for a peer that asks for TLS.
-pub fn usable(peer: &HttpPeer, digest: Option<&pingora::protocols::Digest>) -> bool {
+/// one with TLS of `floor` or later for a peer that asks for TLS.
+fn usable(peer: &HttpPeer, digest: Option<&pingora::protocols::Digest>, floor: Version) -> bool {
     use pingora::upstreams::peer::Peer;
     let version = digest
         .and_then(|d| d.ssl_digest.as_ref())
-        .map(|d| &*d.version);
-    !peer.tls() || matches!(version, Some("TLSv1.2" | "TLSv1.3"))
+        .and_then(|d| Version::named(&d.version));
+    !peer.tls() || version.is_some_and(|version| version >= floor)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::UpstreamTls;
     use openssl::{asn1::Asn1Time, hash::MessageDigest, pkey::PKey, rsa::Rsa, x509::X509Name};
     use pingora::upstreams::peer::Peer;
 
     fn authority(name: &str) -> Vec<u8> {
+        identity(name).0
+    }
+
+    /// A certificate that signed itself, as PEM, and its key.
+    pub(crate) fn identity(name: &str) -> (Vec<u8>, PKey<openssl::pkey::Private>) {
         let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
         let mut subject = X509Name::builder().unwrap();
         subject.append_entry_by_text("CN", name).unwrap();
@@ -214,10 +277,60 @@ mod tests {
         cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
             .unwrap();
         cert.sign(&key, MessageDigest::sha256()).unwrap();
-        cert.build().to_pem().unwrap()
+        (cert.build().to_pem().unwrap(), key)
     }
 
-    fn upstream(name: &str, server_name: &str, ca: Option<&Path>) -> Upstream {
+    /// An upstream on loopback that speaks only `version` of TLS as
+    /// `name`, answers every request and counts them. Gives its address,
+    /// the file with its certificate and the count.
+    pub(crate) fn server(
+        dir: &Path,
+        name: &str,
+        version: openssl::ssl::SslVersion,
+    ) -> (
+        std::net::SocketAddr,
+        PathBuf,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use openssl::ssl::{SslAcceptor, SslMethod};
+        use std::io::{BufRead, BufReader, Write};
+        let (pem, key) = identity(name);
+        let file = dir.join(format!("{name}.pem"));
+        std::fs::write(&file, &pem).unwrap();
+        let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        tls.set_certificate(&X509::from_pem(&pem).unwrap()).unwrap();
+        tls.set_private_key(&key).unwrap();
+        tls.set_min_proto_version(Some(version)).unwrap();
+        tls.set_max_proto_version(Some(version)).unwrap();
+        let tls = tls.build();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = count.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                let Ok(stream) = tls.accept(socket) else {
+                    continue;
+                };
+                let mut reader = BufReader::new(stream);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    if !reader.read_line(&mut head).is_ok_and(|n| n > 0) {
+                        break;
+                    }
+                }
+                if head.ends_with("\r\n\r\n") {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let answer =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = reader.get_mut().write_all(answer);
+                }
+            }
+        });
+        (address, file, count)
+    }
+
+    pub(crate) fn upstream(name: &str, server_name: &str, ca: Option<&Path>) -> Upstream {
         Upstream {
             name: name.into(),
             address: "192.0.2.1:443".parse().unwrap(),
@@ -266,6 +379,69 @@ mod tests {
         assert!(Trust::load(&[upstream("app", "a", Some(&missing))]).is_err());
         // Without a file there is nothing to read: the system roots hold.
         assert!(Trust::load(&[upstream("app", "a", None)]).is_ok());
+    }
+
+    /// The result of `work`, which must not take longer than a few seconds.
+    fn soon<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(work()));
+        let limit = Duration::from_secs(5);
+        wait.recv_timeout(limit).expect("reading a CA file hangs")
+    }
+
+    #[test]
+    fn a_pipe_in_place_of_a_ca_file_is_refused_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        // Nobody writes to it: to open it would wait for ever.
+        let link = dir.path().join("link.pem");
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        for path in [pipe.clone(), link] {
+            let at_start = soon(move || Trust::load(&[upstream("app", "a", Some(&path))]).is_ok());
+            assert!(!at_start);
+        }
+        // A link to a regular file is followed as before.
+        let real = dir.path().join("real.pem");
+        std::fs::write(&real, authority("one")).unwrap();
+        let path = dir.path().join("ca.pem");
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        let trust = Arc::new(Trust::load(&[upstream("app", "a", Some(&path))]).unwrap());
+        // The file becomes a pipe while the proxy runs.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&pipe, &path).unwrap();
+        let again = trust.clone();
+        let seen = soon(move || {
+            let mut seen = Vec::new();
+            again.refresh(|_, refused, news| seen.push((refused, news)));
+            seen
+        });
+        assert_eq!(seen, [(true, true)]);
+        assert!(trust.peer(target(Some(0))).unwrap().get_ca().is_some());
+    }
+
+    #[test]
+    fn the_pool_key_tells_upstreams_names_and_authorities_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.pem");
+        std::fs::write(&path, authority("one")).unwrap();
+        let pairs = [
+            ("a", "a.internal"),
+            ("a", "b.internal"),
+            ("b", "a.internal"),
+            ("ab", "c"),
+            ("a", "bc"),
+        ];
+        let all: Vec<_> = pairs
+            .iter()
+            .map(|(name, server)| upstream(name, server, Some(&path)))
+            .collect();
+        let trust = Trust::load(&all).unwrap();
+        let keys: std::collections::HashSet<u64> = (0..pairs.len())
+            .map(|index| trust.peer(target(Some(index))).unwrap().group_key)
+            .collect();
+        assert_eq!(keys.len(), pairs.len());
     }
 
     #[test]
@@ -320,11 +496,14 @@ mod tests {
             ("SSLv3", false),
             ("", false),
         ] {
-            assert_eq!(usable(&tls, Some(&with(version))), ok, "{version}");
+            assert_eq!(usable(&tls, Some(&with(version)), FLOOR), ok, "{version}");
+            let last = version == "TLSv1.3";
+            assert_eq!(usable(&tls, Some(&with(version)), Version::Tls13), last);
+            assert_eq!(trust.admit(&tls, Some(&with(version))).is_ok(), ok);
         }
         // A connection without TLS state is a plain one.
-        assert!(!usable(&tls, Some(&Digest::default())));
-        assert!(usable(&plain, Some(&Digest::default())));
+        assert!(!usable(&tls, Some(&Digest::default()), FLOOR));
+        assert!(usable(&plain, Some(&Digest::default()), Version::Tls13));
     }
 
     #[test]
@@ -350,16 +529,16 @@ mod tests {
             assert_eq!(peer.get_ca().is_some(), index != 2);
             assert_eq!(peer.get_alpn().unwrap().get_max_http_version(), 1);
             // Not usable until a connection says that it has TLS 1.2.
-            assert!(!usable(&peer, None));
+            assert!(!usable(&peer, None, FLOOR));
             assert!(hashes.insert(peer.reuse_hash()));
         }
         let peer = trust.peer(target(None)).unwrap();
-        assert!(!peer.tls() && peer.sni().is_empty() && usable(&peer, None));
+        assert!(!peer.tls() && peer.sni().is_empty() && usable(&peer, None, FLOOR));
         assert!(hashes.insert(peer.reuse_hash()));
         // No settings, no peer: never a plain one in their place.
         for index in [3, 4] {
             assert!(trust.peer(target(Some(index))).is_err());
         }
-        assert!(Trust::default().peer(target(Some(0))).is_err());
+        assert!(Trust::load(&[]).unwrap().peer(target(Some(0))).is_err());
     }
 }
