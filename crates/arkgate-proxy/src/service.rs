@@ -538,7 +538,7 @@ impl Proxy {
         let wait = Duration::from_millis(aggregate.backend_timeout_ms);
         let until = tokio::time::Instant::now() + Duration::from_millis(aggregate.timeout_ms);
         let mut pending: Vec<BackendFuture> = Vec::with_capacity(aggregate.backends.len());
-        for backend in &aggregate.backends {
+        for (index, backend) in aggregate.backends.iter().enumerate() {
             // The load check refused an unknown backend already. A policy
             // that reaches this point another way fails closed.
             let Some(addr) = self.config.peer_with(upstreams, &backend.upstream, false) else {
@@ -556,19 +556,22 @@ impl Proxy {
                 // The whole fan out has a limit too, also when a backend
                 // starts late.
                 let limit = until.min(tokio::time::Instant::now() + wait);
-                tokio::time::timeout_at(
+                let answer = tokio::time::timeout_at(
                     limit,
                     one(connector, &client, &backend, addr, &host, &trace, max),
                 )
                 .await
-                .unwrap_or(Err("timeout"))
+                .unwrap_or(Err("timeout"));
+                (index, answer)
             }));
         }
-        let answers = all(pending).await;
+        // The futures finish in any order, but a key belongs to a backend.
+        let mut answers = all(pending).await;
+        answers.sort_by_key(|(index, _)| *index);
         let timed_out = answers
             .iter()
-            .any(|answer| matches!(answer, Err("timeout")));
-        let answers = answers.into_iter().map(Result::ok).collect();
+            .any(|(_, answer)| matches!(answer, Err("timeout")));
+        let answers = answers.into_iter().map(|(_, answer)| answer.ok()).collect();
         match crate::aggregate::answer(aggregate, answers) {
             Ok(crate::aggregate::Answer::Complete(body)) => {
                 aggregate_answer(s, body, false, cors).await
@@ -673,11 +676,11 @@ async fn aggregate_answer(
 
 /// One backend answer, before it is combined.
 type BackendAnswer = std::result::Result<serde_json::Value, &'static str>;
-type BackendFuture = Pin<Box<dyn Future<Output = BackendAnswer> + Send>>;
+type BackendFuture = Pin<Box<dyn Future<Output = (usize, BackendAnswer)> + Send>>;
 
 /// Waits for every future at once in this task. There is no `futures`
 /// dependency, and work of the same runtime needs no spawn.
-async fn all(mut pending: Vec<BackendFuture>) -> Vec<BackendAnswer> {
+async fn all(mut pending: Vec<BackendFuture>) -> Vec<(usize, BackendAnswer)> {
     let mut done = Vec::new();
     while !pending.is_empty() {
         std::future::poll_fn(|cx| {
