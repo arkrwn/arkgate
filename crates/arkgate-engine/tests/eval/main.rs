@@ -915,3 +915,102 @@ fn engine_is_shareable_across_threads() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Engine>();
 }
+
+/// A program with a request rule at level 1 and at level 2, and a response
+/// rule at level 2. Each looks for one word.
+fn leveled_program() -> arkgate_engine::crs::Program {
+    let rule = |id: u32, phase: u8, variable: &str, word: &str, level: &str| {
+        format!(
+            r#"{{"id":{id},"phase":{phase},"links":[{{"include":[{{"variable":"{variable}",
+            "key":null,"count":false}}],"exclude":[],"transforms":[],
+            "operator":{{"contains":"{word}"}},"negated":false,"multi_match":false,
+            "removals":[],"derive":[],"operand_header":null}}],"unless":[],
+            "forces_request_body":false,"points":5{level}}}"#
+        )
+    };
+    let rules = [
+        rule(1001, 1, "request-headers", "blocked", ""),
+        rule(1002, 1, "request-headers", "strict", r#","level":2"#),
+        rule(1003, 4, "response-body", "leak", r#","level":2"#),
+    ];
+    let text = format!(
+        r#"{{"inbound":5,"outbound":4,"rules":[{}]}}"#,
+        rules.join(",")
+    );
+    serde_json::from_str(&text).unwrap()
+}
+
+fn leveled_policy(detection_level: u8, blocking_level: u8) -> CompiledPolicy {
+    let mut p = policy();
+    p.crs = Some(leveled_program());
+    p.routes.push(Route {
+        crs: Some(CrsRoute {
+            mode: Mode::Enforce,
+            max_bytes: 1024,
+            max_inspect_ms: 5,
+            on_incomplete: BodyFailure::Pass,
+            inspect_responses: true,
+            detection_level,
+            blocking_level,
+        }),
+        ..route("app", "", PathMatch::Any)
+    });
+    p
+}
+
+#[test]
+fn crs_levels_of_a_route_choose_the_rules_and_the_scores_that_block() {
+    let outcome = |detection: u8, blocking: u8, value: &str| {
+        let request = Request::new("GET", "/").header("x-test", value);
+        let decision = run(leveled_policy(detection, blocking), &request);
+        let blocked = matches!(decision.action, Action::Block { status: 403 });
+        (decision.matched, decision.score, blocked)
+    };
+    let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+    // At level 1 the rule of level 2 does not run.
+    assert_eq!(outcome(1, 1, "strict"), (ids(&[]), Some(0), false));
+    assert_eq!(
+        outcome(1, 1, "blocked strict"),
+        (ids(&["crs-1001"]), Some(5), true)
+    );
+    // Detected at level 2, and it blocks only when the blocking level says so.
+    assert_eq!(
+        outcome(2, 1, "strict"),
+        (ids(&["crs-1002"]), Some(5), false)
+    );
+    assert_eq!(outcome(2, 2, "strict"), (ids(&["crs-1002"]), Some(5), true));
+    assert_eq!(
+        outcome(2, 1, "blocked strict"),
+        (ids(&["crs-1001", "crs-1002"]), Some(10), true)
+    );
+
+    // The response rules run at the levels of the route too.
+    let verdict = |detection: u8, blocking: u8| {
+        let p = leveled_policy(detection, blocking);
+        let settings = p.routes[0].crs.clone().unwrap();
+        let engine = Engine::new(p).unwrap();
+        let verdict = engine.evaluate_response(200, &[], Some(b"a leak"), &settings);
+        let verdict = verdict.unwrap();
+        (verdict.matched.len(), verdict.score, verdict.over_threshold)
+    };
+    assert_eq!(verdict(1, 1), (0, 0, false));
+    assert_eq!(verdict(2, 1), (1, 5, false));
+    assert_eq!(verdict(2, 2), (1, 5, true));
+}
+
+#[test]
+fn a_policy_with_a_crs_level_outside_the_range_does_not_load() {
+    for (detection, blocking) in [(0, 0), (0, 1), (1, 0), (5, 1), (1, 2), (255, 255)] {
+        let result = Engine::new(leveled_policy(detection, blocking));
+        assert!(
+            matches!(result, Err(EngineError::Rejected(_))),
+            "levels {detection} and {blocking}"
+        );
+    }
+    // A compiled route that was written before levels is at level 1.
+    let mut json = serde_json::to_value(leveled_policy(1, 1)).unwrap();
+    let crs = json["routes"][0]["crs"].as_object_mut().unwrap();
+    assert!(!crs.contains_key("detection_level") && !crs.contains_key("blocking_level"));
+    let old: CompiledPolicy = serde_json::from_value(json).unwrap();
+    assert_eq!(old, leveled_policy(1, 1));
+}

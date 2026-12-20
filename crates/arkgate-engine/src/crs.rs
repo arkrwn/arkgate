@@ -23,6 +23,40 @@ use std::{
 pub use transaction::Transaction;
 pub use transform::Transform;
 
+/// The highest paranoia level a rule can carry.
+pub const MAX_LEVEL: u8 = 4;
+
+pub(crate) fn first_level() -> u8 {
+    1
+}
+
+pub(crate) fn is_first_level(level: &u8) -> bool {
+    *level == 1
+}
+
+/// The paranoia levels one evaluation runs at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Levels {
+    /// Rules above this level are not evaluated.
+    pub detection: u8,
+    /// Only the scores up to this level are compared with the threshold.
+    pub blocking: u8,
+}
+
+impl Levels {
+    /// Every rule of the program runs and counts.
+    pub const ALL: Self = Self {
+        detection: MAX_LEVEL,
+        blocking: MAX_LEVEL,
+    };
+
+    /// Whether both levels are from 1 to [`MAX_LEVEL`] and the blocking
+    /// level does not exceed the detection level.
+    pub fn valid(self) -> bool {
+        1 <= self.blocking && self.blocking <= self.detection && self.detection <= MAX_LEVEL
+    }
+}
+
 /// Upper bound on the compiled size of one imported expression, in bytes.
 pub const REGEX_SIZE_LIMIT: usize = 64 << 20;
 
@@ -225,6 +259,10 @@ pub struct Rule {
     /// A match exposes a parsed body as raw bytes to the rules that follow.
     pub forces_request_body: bool,
     pub points: NonZeroU32,
+    /// The paranoia level, 1 to [`MAX_LEVEL`]. Level 1 is not written, so
+    /// a program of level 1 rules keeps the form it had before levels.
+    #[serde(default = "first_level", skip_serializing_if = "is_first_level")]
+    pub level: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,7 +275,10 @@ pub struct Program {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Score {
+    /// The points of every matched rule.
     pub points: u32,
+    /// The points by paranoia level, level 1 first.
+    pub levels: [u32; MAX_LEVEL as usize],
     pub matched: Vec<NonZeroU32>,
     pub blocked: bool,
 }
@@ -1087,6 +1128,9 @@ impl Program {
                 3 | 4 => true,
                 _ => return Err(EngineError::Rejected("CRS rule phase")),
             };
+            if !(1..=MAX_LEVEL).contains(&rule.level) {
+                return Err(EngineError::Rejected("CRS rule paranoia level"));
+            }
             let mut unless = Vec::with_capacity(rule.unless.len());
             for condition in &rule.unless {
                 unless.push(prepare_links(
@@ -1166,12 +1210,18 @@ impl Prepared {
     /// matches, including for a negated operator.
     /// The result says nothing about parts the transaction marks incomplete.
     pub fn evaluate(&self, tx: &Transaction) -> Score {
+        self.evaluate_at(tx, Levels::ALL)
+    }
+
+    /// As [`Self::evaluate`], at the levels of a route. A rule above the
+    /// detection level is not evaluated, so it costs no matching.
+    pub fn evaluate_at(&self, tx: &Transaction, at: Levels) -> Score {
         let threshold = if tx.is_response() {
             self.program.outbound
         } else {
             self.program.inbound
         };
-        let mut points = 0u32;
+        let mut levels = [0u32; MAX_LEVEL as usize];
         let mut matched = Vec::new();
         let mut forced = false;
         let count = self.sources.expected.len();
@@ -1183,13 +1233,18 @@ impl Prepared {
             lines: RefCell::default(),
             bases: RefCell::default(),
         };
-        for &at in &self.order {
-            let (rule, prepared) = (&self.program.rules[at], &self.rules[at]);
-            if prepared.response == tx.is_response()
+        for &index in &self.order {
+            let (rule, prepared) = (&self.program.rules[index], &self.rules[index]);
+            // `prepare` refused a level outside 1 to `MAX_LEVEL`.
+            let Some(score) = levels.get_mut(usize::from(rule.level.wrapping_sub(1))) else {
+                continue;
+            };
+            if rule.level <= at.detection
+                && prepared.response == tx.is_response()
                 && chain(&prepared.links, tx, forced, &cache)
                 && !prepared.unless.iter().any(|c| chain(c, tx, forced, &cache))
             {
-                points = points.saturating_add(rule.points.get());
+                *score = score.saturating_add(rule.points.get());
                 matched.push(rule.id);
                 forced |= rule.forces_request_body;
             }
@@ -1206,10 +1261,13 @@ impl Prepared {
                 clean.learn(base.values());
             }
         }
+        let sum = |scores: &[u32]| scores.iter().fold(0u32, |all, s| all.saturating_add(*s));
+        let counted = levels.len().min(usize::from(at.blocking));
         Score {
-            points,
+            points: sum(&levels),
+            blocked: sum(&levels[..counted]) >= threshold.get(),
+            levels,
             matched,
-            blocked: points >= threshold.get(),
         }
     }
 
@@ -1273,6 +1331,7 @@ mod tests {
             unless: vec![],
             forces_request_body: false,
             points: n(5),
+            level: 1,
         }
     }
 
@@ -1918,8 +1977,77 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_above_the_detection_level_does_not_run() {
+        let at = |id: u32, level: u8, word: &str| {
+            let mut found = rule(id, vec![link(vec![sel(Variable::Args)], rx(word))]);
+            found.level = level;
+            found
+        };
+        let rules = vec![
+            at(1, 1, "one"),
+            at(2, 2, "two"),
+            at(3, 3, "three"),
+            at(4, 4, "four"),
+        ];
+        // Level 1 is not written, and a rule without a level is at level 1.
+        let json = serde_json::to_value(&rules).unwrap();
+        assert!(json[0].get("level").is_none());
+        assert_eq!(json[1]["level"], 2);
+        let engine = program(rules);
+        let run = |uri: &str, detection: u8, blocking: u8| {
+            let levels = Levels {
+                detection,
+                blocking,
+            };
+            let score = engine.evaluate_at(&request(uri, &[], None), levels);
+            let matched: Vec<u32> = score.matched.iter().map(|id| id.get()).collect();
+            (matched, score.levels, score.points, score.blocked)
+        };
+        let all = "/?a=one+two+three+four";
+        assert_eq!(run(all, 1, 1), (vec![1], [5, 0, 0, 0], 5, true));
+        assert_eq!(run(all, 2, 1), (vec![1, 2], [5, 5, 0, 0], 10, true));
+        assert_eq!(run(all, 4, 4), (vec![1, 2, 3, 4], [5; 4], 20, true));
+        // A match above the blocking level is reported and does not block.
+        let second = "/?a=two+three";
+        assert_eq!(run(second, 1, 1), (vec![], [0; 4], 0, false));
+        assert_eq!(run(second, 2, 1), (vec![2], [0, 5, 0, 0], 5, false));
+        assert_eq!(run(second, 3, 1), (vec![2, 3], [0, 5, 5, 0], 10, false));
+        assert_eq!(run(second, 3, 2), (vec![2, 3], [0, 5, 5, 0], 10, true));
+        assert_eq!(run("/?a=three", 3, 2), (vec![3], [0, 0, 5, 0], 5, false));
+        // Without levels every rule of the program runs and counts.
+        let score = engine.evaluate(&request("/?a=four", &[], None));
+        assert_eq!((score.levels, score.blocked), ([0, 0, 0, 5], true));
+        for (detection, blocking, valid) in [
+            (1, 1, true),
+            (4, 4, true),
+            (4, 1, true),
+            (1, 2, false),
+            (0, 0, false),
+            (1, 0, false),
+            (5, 1, false),
+            (u8::MAX, u8::MAX, false),
+        ] {
+            let levels = Levels {
+                detection,
+                blocking,
+            };
+            assert_eq!(levels.valid(), valid, "{levels:?}");
+        }
+    }
+
+    #[test]
     fn invalid_programs_fail_before_evaluation() {
         let good = || rule(1, vec![link(vec![sel(Variable::Args)], rx("a"))]);
+        for level in [0, MAX_LEVEL + 1, u8::MAX] {
+            let mut leveled = good();
+            leveled.level = level;
+            let program = Program {
+                inbound: n(5),
+                outbound: n(4),
+                rules: vec![leveled],
+            };
+            assert!(program.prepare().is_err(), "level {level}");
+        }
         let reject = |rules: Vec<Rule>| {
             let program = Program {
                 inbound: n(5),

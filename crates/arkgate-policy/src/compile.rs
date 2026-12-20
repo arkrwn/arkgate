@@ -98,6 +98,7 @@ pub fn compile(policy: &m::Policy, base_dir: &Path) -> Result<CompiledPolicy, Po
         base_dir,
         diagnostics: Vec::new(),
         crs_default: None,
+        crs_levels: Vec::new(),
         reserved: [
             "x-forwarded-for",
             "forwarded",
@@ -202,6 +203,8 @@ struct Compiler<'a> {
     diagnostics: Vec<Diagnostic>,
     /// The CRS setting of routes that do not set their own.
     crs_default: Option<ir::CrsRoute>,
+    /// Where each CRS setting names its detection level, and the level.
+    crs_levels: Vec<(String, u8)>,
     /// Headers that Arkgate writes itself, so a rewrite must not set them.
     reserved: HashSet<String>,
 }
@@ -332,7 +335,19 @@ impl Compiler<'_> {
         let crs = policy
             .crs
             .as_ref()
-            .and_then(|path| self.crs_program(path, "crs"));
+            .and_then(|path| self.crs_program(path, "crs"))
+            .map(|(program, imported)| {
+                // A level that the report lacks would run fewer rules than
+                // the policy asks for.
+                for (location, level) in std::mem::take(&mut self.crs_levels) {
+                    if level > imported {
+                        let message =
+                            format!("the CRS report was imported at paranoia level {imported}");
+                        self.error(&location, message);
+                    }
+                }
+                program
+            });
         if policy.crs.is_none() {
             for route in policy.routes.iter().filter(|route| route.crs.is_some()) {
                 self.error(
@@ -1037,6 +1052,28 @@ impl Compiler<'_> {
         }
         let time_location = format!("{location}.max-inspect-time");
         let inspect_ms = self.duration(&crs.max_inspect_time, &time_location);
+        let levels = arkgate_engine::crs::Levels {
+            detection: crs.detection_level,
+            blocking: crs.blocking_level,
+        };
+        let range = 1..=arkgate_engine::crs::MAX_LEVEL;
+        for (name, level) in [
+            ("detection-level", levels.detection),
+            ("blocking-level", levels.blocking),
+        ] {
+            if !range.contains(&level) {
+                let message = format!("must be from 1 to {}", range.end());
+                self.error(&format!("{location}.{name}"), message);
+            }
+        }
+        if levels.blocking > levels.detection {
+            self.error(
+                &format!("{location}.blocking-level"),
+                "may not exceed the detection level",
+            );
+        }
+        self.crs_levels
+            .push((format!("{location}.detection-level"), levels.detection));
         ir::CrsRoute {
             mode: mode(crs.mode),
             max_bytes: crs.max_bytes,
@@ -1047,15 +1084,18 @@ impl Compiler<'_> {
             on_incomplete: self
                 .body_failure(crs.on_incomplete, &format!("{location}.on-incomplete")),
             inspect_responses: crs.inspect_responses,
+            detection_level: levels.detection,
+            blocking_level: levels.blocking,
         }
     }
 
-    /// Reads the program from an `arkgate import-crs` report.
+    /// Reads the program from an `arkgate import-crs` report, and the
+    /// highest paranoia level that the report was imported at.
     fn crs_program(
         &mut self,
         relative: &str,
         location: &str,
-    ) -> Option<arkgate_engine::crs::Program> {
+    ) -> Option<(arkgate_engine::crs::Program, u8)> {
         let path = Path::new(relative);
         let stays_inside = path
             .components()
@@ -1087,13 +1127,22 @@ impl Compiler<'_> {
                 return None;
             }
         };
-        let program = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|mut report| report.get_mut("program").map(Value::take))
+        let mut report = serde_json::from_str::<Value>(&text).ok();
+        // A report at level 1 does not name its level.
+        let imported = match report.as_ref().and_then(|r| r.get("paranoia_level")) {
+            None => Some(1),
+            Some(level) => level
+                .as_u64()
+                .and_then(|level| u8::try_from(level).ok())
+                .filter(|level| (1..=arkgate_engine::crs::MAX_LEVEL).contains(level)),
+        };
+        let program = report
+            .as_mut()
+            .and_then(|report| report.get_mut("program").map(Value::take))
             .and_then(|program| {
                 serde_json::from_value::<arkgate_engine::crs::Program>(program).ok()
             });
-        let Some(program) = program else {
+        let (Some(program), Some(imported)) = (program, imported) else {
             self.error(
                 location,
                 format!("`{relative}` is not a report written by `arkgate import-crs`"),
@@ -1107,7 +1156,7 @@ impl Compiler<'_> {
             );
             return None;
         }
-        Some(program)
+        Some((program, imported))
     }
 
     fn route_path(&mut self, path: &str, location: &str) {

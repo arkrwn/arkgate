@@ -715,6 +715,8 @@ fn crs() -> Crs {
         max_inspect_time: "20ms".into(),
         on_incomplete: BodyFailure::Block { status: 400 },
         inspect_responses: false,
+        detection_level: 1,
+        blocking_level: 1,
     }
 }
 
@@ -1426,4 +1428,117 @@ fn an_aggregate_is_not_combined_with_a_skipped_response_step() {
         ..crs()
     });
     assert_problem(&p, AT, "inspection of responses");
+}
+
+#[test]
+fn hash_of_a_policy_at_the_first_level_is_unchanged() {
+    // The hash of this policy on main at 26c5cb8, before a rule and a route
+    // carried a paranoia level.
+    const BEFORE: &str = "e85497cdffa5d5cfc2ab396421882c5dd3452ccb1b2d8219b883fec891a0883c";
+    let mut p = policy();
+    p.crs = Some("crs-report.json".into());
+    p.crs_default = Some(crs());
+    let mut own = p.routes[0].clone();
+    own.id = "own".into();
+    own.matcher.path = Some("/own".into());
+    own.matcher.path_prefix = None;
+    own.rules.clear();
+    own.rate_limits.clear();
+    own.crs = Some(Crs {
+        mode: Mode::Enforce,
+        ..crs()
+    });
+    p.routes.push(own);
+    let compiled = compile(&p, &fixtures()).unwrap();
+    assert_eq!(policy_hash(&compiled).unwrap(), BEFORE);
+}
+
+#[test]
+fn crs_levels_are_checked_and_a_route_overrides_the_default() {
+    let mut p = policy();
+    p.crs = Some("crs-report-level-2.json".into());
+    p.crs_default = Some(Crs {
+        detection_level: 2,
+        ..crs()
+    });
+    let mut own = p.routes[0].clone();
+    own.id = "own".into();
+    own.matcher.path = Some("/own".into());
+    own.matcher.path_prefix = None;
+    own.rules.clear();
+    own.rate_limits.clear();
+    own.crs = Some(Crs {
+        detection_level: 2,
+        blocking_level: 2,
+        ..crs()
+    });
+    let mut first = own.clone();
+    first.id = "first".into();
+    first.matcher.path = Some("/first".into());
+    first.crs = Some(crs());
+    p.routes.push(own);
+    p.routes.push(first);
+    let compiled = compile(&p, &fixtures()).unwrap();
+    let levels = |at: usize| {
+        let crs = compiled.routes[at].crs.as_ref().unwrap();
+        (crs.detection_level, crs.blocking_level)
+    };
+    assert_eq!((levels(0), levels(1), levels(2)), ((2, 1), (2, 2), (1, 1)));
+    let rules = &compiled.crs.as_ref().unwrap().rules;
+    assert_eq!((rules[0].level, rules[1].level), (1, 2));
+    // Only a level above 1 is written into the compiled form.
+    let json = serde_json::to_value(&compiled).unwrap();
+    assert_eq!(json["routes"][0]["crs"]["detection_level"], 2);
+    assert!(json["routes"][0]["crs"].get("blocking_level").is_none());
+    assert!(json["routes"][2]["crs"].get("detection_level").is_none());
+    arkgate_engine::Engine::new(compiled).unwrap();
+
+    let set = |p: &mut Policy, detection: u8, blocking: u8| {
+        let crs = p.routes[1].crs.as_mut().unwrap();
+        (crs.detection_level, crs.blocking_level) = (detection, blocking);
+    };
+    for (detection, blocking, part, fragment) in [
+        (0, 1, "detection-level", "must be from 1 to 4"),
+        (5, 1, "detection-level", "must be from 1 to 4"),
+        (255, 1, "detection-level", "must be from 1 to 4"),
+        (2, 0, "blocking-level", "must be from 1 to 4"),
+        (4, 5, "blocking-level", "must be from 1 to 4"),
+        (1, 2, "blocking-level", "may not exceed the detection level"),
+        // The report holds no rule above level 2.
+        (3, 1, "detection-level", "imported at paranoia level 2"),
+        (4, 4, "detection-level", "imported at paranoia level 2"),
+    ] {
+        set(&mut p, detection, blocking);
+        assert_problem(&p, &format!("routes[own].crs.{part}"), fragment);
+    }
+    set(&mut p, 2, 2);
+    p.crs_default.as_mut().unwrap().detection_level = 3;
+    assert_problem(
+        &p,
+        "crs-default.detection-level",
+        "imported at paranoia level 2",
+    );
+    // A report without a level is a report at level 1.
+    p.crs_default.as_mut().unwrap().detection_level = 1;
+    p.crs = Some("crs-report.json".into());
+    assert_problem(
+        &p,
+        "routes[own].crs.detection-level",
+        "imported at paranoia level 1",
+    );
+    // A level that the importer cannot have written.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("crs-levels");
+    std::fs::create_dir_all(&dir).unwrap();
+    let report = std::fs::read_to_string(fixtures().join("crs-report-level-2.json")).unwrap();
+    for bad in ["0", "5", "\"2\"", "-1", "2.5"] {
+        let text = report.replace("\"paranoia_level\":2", &format!("\"paranoia_level\":{bad}"));
+        std::fs::write(dir.join("crs-report.json"), text).unwrap();
+        let Err(PolicyError::Invalid(found)) = compile(&p, &dir) else {
+            panic!("level {bad} was accepted");
+        };
+        let refused = |d: &arkgate_policy::Diagnostic| {
+            d.location == "crs" && d.message.contains("not a report written by")
+        };
+        assert!(found.iter().any(refused), "{bad}: {found:?}");
+    }
 }
