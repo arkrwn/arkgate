@@ -1698,15 +1698,20 @@ route "app" {
     let second_type = get("/ctype", "");
     assert_ne!(first_type, second_type, "{first_type} {second_type}");
     assert_eq!(upstream(), before + 2);
-    let log = fs::read_to_string(root.join("out")).unwrap();
-    let last: serde_json::Value = log
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .find(|event: &serde_json::Value| event["path"] == "/ctype")
-        .unwrap();
-    let cache = last["cache"].as_str().unwrap_or("none");
+    // The audit thread writes after the answer, so wait for the record.
+    let mut cache = String::new();
+    eventually(|| {
+        let log = fs::read_to_string(root.join("out")).unwrap_or_default();
+        let found: Option<serde_json::Value> = log
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .find(|event: &serde_json::Value| event["path"] == "/ctype");
+        found.is_some_and(|event| {
+            cache = event["cache"].as_str().unwrap_or("none").to_owned();
+            true
+        })
+    });
     assert!(cache != "hit" && cache != "stored", "{cache}");
-    eprintln!("content-type audit: {cache}");
 
     // An answer of another kind than the route names is not stored, also
     // for requests without a cookie.
