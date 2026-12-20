@@ -557,7 +557,7 @@ impl Compiler<'_> {
             })
             .collect();
 
-        ir::Route {
+        let compiled = ir::Route {
             id: route.id.clone(),
             matcher: ir::RouteMatch {
                 // A request host loses the dot at its end before it is
@@ -837,7 +837,23 @@ impl Compiler<'_> {
                     vary: lower(&c.vary),
                 }
             }),
+        };
+        if compiled.aggregate.is_some() {
+            // The answer of an aggregate is built here, so a step that would
+            // change it after the fact is refused rather than skipped.
+            let field = format!("{location}.aggregate-response");
+            if compiled.transform.is_some() {
+                self.error(&field, "cannot be used with `transform-response`");
+            }
+            if compiled
+                .crs
+                .as_ref()
+                .is_some_and(|crs| crs.inspect_responses)
+            {
+                self.error(&field, "cannot be used with the inspection of responses");
+            }
         }
+        compiled
     }
 
     /// Validates the `aggregate-response` block of a route. See ADR 0049.

@@ -1368,3 +1368,16 @@ fn a_policy_without_aggregation_keeps_its_hash() {
         policy_hash(&with_block).unwrap()
     );
 }
+
+#[test]
+fn an_aggregate_is_not_combined_with_a_skipped_response_step() {
+    let mut p = with_aggregate(|_| {});
+    p.routes[0].transform_response = Some(transform(vec![remove("/a")], None));
+    assert_problem(&p, AT, "transform-response");
+    let mut p = with_aggregate(|_| {});
+    p.routes[0].crs = Some(Crs {
+        inspect_responses: true,
+        ..crs()
+    });
+    assert_problem(&p, AT, "inspection of responses");
+}
