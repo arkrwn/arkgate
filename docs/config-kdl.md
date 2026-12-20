@@ -561,6 +561,111 @@ JSON and TOML use an object `tls` with `server-name` and `ca`.
   TLS protects the connection to the upstream that is named.
 - To go back, remove the block and start the proxy again.
 
+## Upstream pools
+
+Experimental, and **read but not served yet**. The process file can describe
+an upstream with several endpoints and a split between upstreams, as
+[ADR 0052](adr/0052-upstream-pools.md) plans them. This release reads and
+checks these blocks and does nothing else with them: **there are no health
+checks, no outlier detection, no circuit breaker, no retries, no limits, no
+DNS lookups and no traffic split.** A proxy does not start with a file that
+asks for one of them. The command line prints its general start error for
+that, without the name of the pool or the split. The one pool that is
+served is a pool of one `endpoint` with no other line than `tls`, which
+behaves exactly as a single upstream with that address. A `weight` on that
+endpoint and a `split-key` without a split are read and have no effect. An
+`upstream` with an `address` is unchanged in every way.
+
+```kdl
+upstream_network "10.20.0.0/16"
+split-key "split.key"
+
+upstream name="app-stable" {
+    dns "app.prod.svc.cluster.local." port=8080 refresh=30 keep=600 max=16
+    health path="/healthz" host="app.internal" interval=10 timeout=2 fail=3 pass=2
+    outlier failures=5 eject=30 max-eject=300 max-share=50 timeouts=#false
+    outlier-status 502 503 504
+    breaker window=10 min-requests=20 failures=50 open=5 max-open=60
+    retry attempts=2 budget=10 within=5 timeouts=#false
+    retry-method "PUT"
+    retry-status 503
+    limit requests=2048 endpoint-requests=256
+    on-no-healthy "refuse"
+}
+
+upstream name="app-canary" {
+    endpoint "10.20.7.10:8080" weight=2
+    endpoint "10.20.7.11:8080"
+    tls { server-name "app.internal" }
+}
+
+split name="app" key="client" epoch=1 {
+    to "app-stable" weight=95
+    to "app-canary" weight=5
+}
+```
+
+An `upstream` with a block and no `address` is a pool. JSON and TOML use a
+list `pools` beside `upstreams`, a list `splits` and a path `split-key`. In
+`pools` the endpoints are a list `endpoints` of `address` and `weight`, and
+the lines below are fields with the same names. In `splits` the lines `to`
+are a list `targets` of `upstream` and `weight`. A file without these blocks
+is read and written as before.
+
+| Line of a pool | Settings, with default and range | State |
+| --- | --- | --- |
+| `endpoint "address:port"` | `weight` 1, 1 to 100. 1 to 32 lines | Served for a pool of one endpoint |
+| `tls { }` | As for [a single upstream](#tls-to-an-upstream): one `server-name` and one optional `ca` for every endpoint of the pool | Served for a pool of one endpoint |
+| `dns "name" port=N` | `refresh` 30, 5 to 300 seconds. `keep` 600, 0 to 3600 seconds. `max` 16, 1 to 32 addresses. The name is a host name of at most 253 bytes, with or without a dot at its end, and never an address. In place of `endpoint` lines, never beside them | Read only |
+| `health path="/p" host="h"` | `interval` 10, 1 to 300 seconds. `timeout` 2, 1 second to `interval`. `fail` 3 and `pass` 2, 1 to 10. `path` starts with `/` and has at most 256 visible ASCII bytes without `#`. `host` has 1 to 253 visible ASCII bytes | Read only |
+| `on-no-healthy "refuse"` | `refuse` or `use-all`. Needs `health` | Read only |
+| `outlier` | `failures` 5, 1 to 100. `eject` 30, 1 to 3600 seconds. `max-eject` 300, `eject` to 3600. `max-share` 50, 1 to 100 percent. `timeouts` `#false` | Read only |
+| `outlier-status` | Any of 502, 503 and 504, each once. Needs `outlier` | Read only |
+| `breaker` | `window` 10, 1 to 300 seconds. `min-requests` 20, 1 to 65536. `failures` 50, 1 to 100 percent. `open` 5, 1 to 300 seconds. `max-open` 60, `open` to 3600 | Read only |
+| `retry` | `attempts` 2, 2 or 3. `budget` 10, 1 to 50. `within` 5, 1 to 60 seconds. `timeouts` `#false` | Read only |
+| `retry-method`, `retry-status` | `PUT` and `DELETE`, and 502, 503 and 504, each once. Need `retry` | Read only |
+| `limit` | `endpoint-requests` 1024, 1 to 65536. `requests` without a default, 1 to 2097152 | Read only |
+
+- Each line except `endpoint` appears at most once. An unknown line or
+  setting is refused, and so is a value outside its range.
+- **An endpoint is an address, not a name.** Nothing looks a name up in this
+  release. The `dns` line is read and checked, and a proxy does not start
+  with it.
+- A pool needs at least one `upstream_network`, and every endpoint must be
+  inside these networks under the rules of
+  [Upstreams from a snapshot](#upstreams-from-a-snapshot): no loopback or
+  link-local address under a wide network, never the unspecified address,
+  multicast or broadcast, and never a socket that the proxy itself uses.
+  This is stricter than for an `upstream` with an `address`, which is not
+  checked against the networks.
+- No two endpoints share an address, in one pool or across pools, and no
+  endpoint has the address of a single upstream. `10.20.0.7:80` and
+  `[::ffff:10.20.0.7]:80` are one address. Unlike two single upstreams with
+  `tls`, different server names do not let an endpoint share an address.
+- A honeypot is always a single upstream. `honeypot` on a pool is refused,
+  and a honeypot is never the target of a split.
+- A split has 2 to 4 `to` lines. A target is a pool or a single upstream that
+  is no honeypot, never another split, and it is named once. A weight is 0
+  to 10000 and at least one is positive. `key` is `client`, the default, or
+  `subject`. No header, cookie, query or path can be named. `epoch` is a
+  number, 0 by default.
+- Single upstreams, pools and splits share their names: a name is used once.
+  The name of a pool or a split has at most 64 bytes and no control
+  character.
+- `split-key` names a file relative to the process file. It must be a
+  regular file of 32 to 4096 bytes that only its owner can read, mode 600.
+  The proxy checks this at start and does not read the key in this release.
+- At most 64 pools, 32 endpoints in one pool, 512 endpoints in all pools
+  together, 16 pools with a `dns` line and 32 splits. A `dns` line counts
+  with its `max`.
+- A snapshot cannot take a pool or a split. One with an upstream that has
+  the name of a pool or a split, or the address of an endpoint, is refused
+  as a whole. For a pool with `tls` that also holds for a name in another
+  case or with spaces around it and for any port of the host of an endpoint,
+  as for a single upstream with `tls`.
+- To go back, write the pool as an `upstream` with an `address` again and
+  remove the splits.
+
 ## Upstreams from a snapshot
 
 A proxy that follows the admin role can take the addresses of its upstreams

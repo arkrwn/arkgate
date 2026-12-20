@@ -247,6 +247,9 @@ fn process(config: &Config) -> Value {
     for network in &config.upstream_networks {
         add("upstream-network", Some(network.to_string()));
     }
+    for network in &config.webhook_networks {
+        add("webhook-network", Some(network.to_string()));
+    }
     add(
         "name",
         (!config.names.is_empty()).then(|| config.names.join(", ")),
@@ -401,7 +404,11 @@ impl Api {
             file_history_days: config.history_days,
             hooks: Arc::new(crate::hooks::Hooks::open(
                 &config.state,
-                config.webhook_private,
+                crate::hooks::Receivers {
+                    private: config.webhook_private,
+                    networks: config.webhook_networks.clone(),
+                    used: config.used(),
+                },
                 config.webhook_ca.as_deref(),
             )?),
             sign_ins: AtomicUsize::new(0),

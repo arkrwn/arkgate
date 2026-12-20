@@ -2,12 +2,13 @@
 
 use crate::Result;
 use arkgate_config::Format;
+use arkgate_state::address;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::HashSet,
     fs,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
@@ -53,6 +54,10 @@ pub struct Config {
     /// the internet are receivers.
     #[serde(default)]
     pub webhook_private: bool,
+    /// Networks whose addresses are receivers of webhooks, whatever kind
+    /// of address they hold. The only way to a receiver on loopback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub webhook_networks: Vec<WebhookNetwork>,
     /// The networks that an upstream in a proposal may be in. Without one,
     /// no proposal can carry upstreams. Each proxy has its own list too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -67,6 +72,82 @@ pub struct Config {
 
 fn month() -> u16 {
     31
+}
+
+/// A network whose addresses are receivers of webhooks, on every port or
+/// on one. JSON and TOML write it as a text or, with a port, as a table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WebhookNetwork {
+    pub network: ipnet::IpNet,
+    /// The only port of a receiver in this network. Without it every port.
+    pub port: Option<u16>,
+}
+
+/// Read by hand, so that a mistake is named and nothing of the entry is
+/// repeated in the error.
+impl<'de> Deserialize<'de> for WebhookNetwork {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
+        const FORM: &str = "a webhook network is a text or a table with network and port";
+        const NETWORK: &str =
+            "a webhook network is an address with a prefix, as in \"127.0.0.1/32\"";
+        const PORT: &str = "the port of a webhook network is a whole number from 1 to 65535";
+        const KEYS: &str = "a webhook network has the keys network and port and no other";
+        let wrong = |text: &'static str| <D::Error as serde::de::Error>::custom(text);
+        let network = |value: &Value| {
+            let text = value.as_str().ok_or(NETWORK)?;
+            text.parse::<ipnet::IpNet>().map_err(|_| NETWORK)
+        };
+        match Value::deserialize(from)? {
+            text @ Value::String(_) => Ok(network(&text).map_err(wrong)?.into()),
+            Value::Object(mut fields) => {
+                let named = fields.remove("network").ok_or_else(|| wrong(NETWORK))?;
+                let port = match fields.remove("port") {
+                    None => None,
+                    Some(value) => {
+                        let number = value.as_u64().and_then(|port| u16::try_from(port).ok());
+                        Some(number.filter(|port| *port > 0).ok_or_else(|| wrong(PORT))?)
+                    }
+                };
+                if !fields.is_empty() {
+                    return Err(wrong(KEYS));
+                }
+                let network = network(&named).map_err(wrong)?;
+                Ok(Self { network, port })
+            }
+            _ => Err(wrong(FORM)),
+        }
+    }
+}
+
+impl Serialize for WebhookNetwork {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let Some(port) = self.port else {
+            return to.collect_str(&self.network);
+        };
+        let mut table = to.serialize_map(Some(2))?;
+        table.serialize_entry("network", &self.network.to_string())?;
+        table.serialize_entry("port", &port)?;
+        table.end()
+    }
+}
+
+impl From<ipnet::IpNet> for WebhookNetwork {
+    fn from(network: ipnet::IpNet) -> Self {
+        Self {
+            network,
+            port: None,
+        }
+    }
+}
+
+impl std::fmt::Display for WebhookNetwork {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.port {
+            Some(port) => write!(out, "{} port={port}", self.network),
+            None => write!(out, "{}", self.network),
+        }
+    }
 }
 
 /// A certificate supplied by the operator.
@@ -95,9 +176,9 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         let place = match (&self.metrics, &self.find) {
-            (Some(addr), None) => private(addr.ip()) && addr.port() != 0,
+            (Some(addr), None) => address::replica(addr.ip()) && addr.port() != 0,
             (None, Some(service)) => service.rsplit_once(':').is_some_and(|(host, port)| {
                 let part = |c: char| c.is_ascii_alphanumeric() || ".-_".contains(c);
                 !host.is_empty() && host.chars().all(part) && port.parse().is_ok_and(|p: u16| p > 0)
@@ -114,6 +195,7 @@ fn kdl_config(text: &str) -> Result<Config> {
     let mut proxies = Vec::new();
     let mut maps = Vec::new();
     let mut networks = Vec::new();
+    let mut receivers = Vec::new();
     for node in kdl::KdlDocument::parse_v2(text)?.nodes() {
         if node.ty().is_some() || node.children().is_some() {
             return Err("unexpected node type or children".into());
@@ -138,12 +220,19 @@ fn kdl_config(text: &str) -> Result<Config> {
             "tls" | "oidc" | "clickhouse" if !object.contains_key(name) => {
                 object.insert(name.into(), Value::Object(fields));
             }
+            "webhook-network" if fields.len() == 2 && fields.contains_key("port") => {
+                let network = fields.remove("").ok_or("expected a positional value")?;
+                fields.insert("network".into(), network);
+                receivers.push(Value::Object(fields));
+            }
             _ if fields.len() == 1 => {
                 let value = fields.remove("").ok_or("expected a positional value")?;
                 if name == "name" {
                     names.push(value);
                 } else if name == "upstream-network" {
                     networks.push(value);
+                } else if name == "webhook-network" {
+                    receivers.push(value);
                 } else if object.insert(name.into(), value).is_some() {
                     return Err("repeated setting".into());
                 }
@@ -156,8 +245,8 @@ fn kdl_config(text: &str) -> Result<Config> {
         let oidc = oidc.ok_or("oidc-group needs the oidc setting")?;
         oidc.insert("groups".into(), Value::Array(maps));
     }
-    if networks.len() > 64 {
-        return Err("at most 64 upstream networks".into());
+    if !receivers.is_empty() {
+        object.insert("webhook-networks".into(), Value::Array(receivers));
     }
     object.insert("upstream-networks".into(), Value::Array(networks));
     object.insert("names".into(), Value::Array(names));
@@ -165,15 +254,14 @@ fn kdl_config(text: &str) -> Result<Config> {
     Ok(serde_json::from_value(Value::Object(object))?)
 }
 
-fn private(ip: IpAddr) -> bool {
-    ip.is_loopback()
-        || match ip {
-            IpAddr::V4(v) => v.is_private(),
-            IpAddr::V6(v) => v.is_unique_local(),
-        }
-}
-
 impl Config {
+    /// The sockets that this role uses itself: where it listens, and the
+    /// metrics of the proxies that the file names by address.
+    pub fn used(&self) -> Vec<std::net::SocketAddr> {
+        let metrics = self.proxies.iter().filter_map(|proxy| proxy.metrics);
+        metrics.chain([self.bind]).collect()
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let extension = path.extension().and_then(|v| v.to_str());
         let format = Format::from_extension(extension.ok_or("missing extension")?)?;
@@ -226,9 +314,45 @@ impl Config {
             return Err("state holds private keys and cannot be the store".into());
         }
         let ip = config.bind.ip();
-        if config.bind.port() == 0 || !(private(ip) || (config.any_address && ip.is_unspecified()))
+        if config.bind.port() == 0
+            || !(address::internal(ip) || (config.any_address && ip.is_unspecified()))
         {
             return Err("the admin listener needs a loopback or private address".into());
+        }
+        if config.upstream_networks.len() > 64 {
+            return Err("at most 64 upstream networks".into());
+        }
+        if config.webhook_networks.len() > 64 {
+            return Err("at most 64 webhook networks".into());
+        }
+        for one in &config.webhook_networks {
+            if one.network.trunc() != one.network {
+                return Err(format!(
+                    "the webhook network {} has bits after its prefix, write {}",
+                    one.network,
+                    one.network.trunc()
+                )
+                .into());
+            }
+            if one.port == Some(0) {
+                return Err("the port of a webhook network is between 1 and 65535".into());
+            }
+        }
+        // The entries add up, so one that another entry already covers
+        // changes nothing and is a mistake of the file.
+        for (at, one) in config.webhook_networks.iter().enumerate() {
+            if config.webhook_networks[..at].contains(one) {
+                return Err(format!("the webhook network {one} is written twice").into());
+            }
+            let covers = |open: &&WebhookNetwork| {
+                open.port.is_none() && one.port.is_some() && open.network.contains(&one.network)
+            };
+            if let Some(open) = config.webhook_networks.iter().find(covers) {
+                return Err(format!(
+                    "the webhook network {one} lies inside {open}, which allows every port"
+                )
+                .into());
+            }
         }
         if !(1..=366).contains(&config.history_days) {
             return Err("history-days must be between 1 and 366".into());
@@ -250,6 +374,198 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// The list of webhook networks in JSON or TOML, around a file that is
+    /// valid without it.
+    fn listed(format: Format, list: &str) -> Result<Vec<String>> {
+        let text = match format {
+            Format::Json => format!(
+                r#"{{"state":"a","store":"b","files":"c","bind":"127.0.0.1:443","webhook-networks":{list}}}"#
+            ),
+            _ => format!(
+                "state = \"a\"\nstore = \"b\"\nfiles = \"c\"\nbind = \"127.0.0.1:443\"\nwebhook-networks = {list}\n"
+            ),
+        };
+        let config = Config::parse(format, &text)?;
+        Ok(config
+            .webhook_networks
+            .iter()
+            .map(|n| n.to_string())
+            .collect())
+    }
+
+    fn webhook_networks_are_strict_in_every_format() {
+        let kdl = |lines: &str| -> Result<Vec<String>> {
+            let config = Config::parse(Format::Kdl, &format!("{KDL}{lines}\n"))?;
+            let shown = |n: &WebhookNetwork| n.to_string();
+            Ok(config.webhook_networks.iter().skip(2).map(shown).collect())
+        };
+        // A port for the receivers of a network, in each format.
+        assert_eq!(
+            kdl("webhook-network \"192.0.2.1/32\" port=8443\nwebhook-network \"::1/128\"").unwrap(),
+            ["192.0.2.1/32 port=8443", "::1/128"]
+        );
+        for format in [Format::Json, Format::Toml] {
+            let table = match format {
+                Format::Json => {
+                    r#"["10.9.0.0/16", {"network":"127.0.0.1/32","port":8443}, {"network":"::1/128"}]"#
+                }
+                _ => r#"["10.9.0.0/16", {network="127.0.0.1/32",port=8443}, {network="::1/128"}]"#,
+            };
+            assert_eq!(
+                listed(format, table).unwrap(),
+                ["10.9.0.0/16", "127.0.0.1/32 port=8443", "::1/128"]
+            );
+            // What is written is read again.
+            let config = Config::parse(
+                Format::Kdl,
+                &format!("{KDL}webhook-network \"192.0.2.1/32\" port=8443\n"),
+            )
+            .unwrap();
+            let json = serde_json::to_string(&config).unwrap();
+            assert_eq!(Config::parse(Format::Json, &json).unwrap(), config);
+            // At most 64 networks.
+            let many = |count: usize| {
+                let all: Vec<String> = (0..count).map(|n| format!("\"10.{n}.0.0/16\"")).collect();
+                format!("[{}]", all.join(","))
+            };
+            assert_eq!(listed(format, &many(64)).unwrap().len(), 64);
+            assert!(listed(format, &many(65)).is_err());
+            // A network is written without bits after its prefix, and a
+            // port is a number from 1 to 65535.
+            for bad in [
+                r#"["127.0.0.5/8"]"#,
+                r#"["10.0.0.1/24"]"#,
+                r#"["fd00::1/64"]"#,
+                r#"["127.0.0.1"]"#,
+                r#"[{"network":"127.0.0.5/8"}]"#,
+                r#"[{"network":"127.0.0.1/32","port":0}]"#,
+                r#"[{"network":"127.0.0.1/32","port":65536}]"#,
+                r#"[{"network":"127.0.0.1/32","port":"8443"}]"#,
+                r#"[{"network":"127.0.0.1/32","ports":[8443]}]"#,
+                r#"[{"port":8443}]"#,
+                // Entries that another entry makes pointless.
+                r#"["10.9.0.0/16", "10.9.0.0/16"]"#,
+                r#"[{"network":"127.0.0.1/32","port":8443}, {"network":"127.0.0.1/32","port":8443}]"#,
+                r#"["127.0.0.0/8", {"network":"127.0.0.1/32","port":8443}]"#,
+                r#"[{"network":"127.0.0.0/8","port":8443}, "127.0.0.0/8"]"#,
+                r#"[{"network":"fd00::/64","port":8443}, "fd00::/8"]"#,
+            ] {
+                let bad = match format {
+                    Format::Json => bad.to_owned(),
+                    _ => bad
+                        .replace("\":", "\"=")
+                        .replace("{\"", "{")
+                        .replace(",\"", ",")
+                        .replace("\"=", "="),
+                };
+                assert!(listed(format, &bad).is_err(), "{bad}");
+            }
+        }
+        // A mistake is named, in the words of the file and without the
+        // text of the entry.
+        for (bad, named) in [
+            (
+                r#"[{"network":"127.0.0.1/32","port":65536}]"#,
+                "whole number from 1 to 65535",
+            ),
+            (
+                r#"[{"network":"127.0.0.1/32","port":0}]"#,
+                "whole number from 1 to 65535",
+            ),
+            (
+                r#"[{"network":"127.0.0.1/32","port":-1}]"#,
+                "whole number from 1 to 65535",
+            ),
+            (
+                r#"[{"network":"127.0.0.1/32","port":8443.5}]"#,
+                "whole number from 1 to 65535",
+            ),
+            (
+                r#"[{"network":"127.0.0.1/32","port":"p8443"}]"#,
+                "whole number from 1 to 65535",
+            ),
+            (
+                r#"[{"network":"127.0.0.1/32","port":[8443]}]"#,
+                "whole number from 1 to 65535",
+            ),
+            (
+                r#"[{"network":"127.0.0.1/32","secret-key":1}]"#,
+                "the keys network and port",
+            ),
+            (r#"["127.0.0.1"]"#, "an address with a prefix"),
+            (r#"["secret-text"]"#, "an address with a prefix"),
+            (r#"[{"network":"127.0.0.1"}]"#, "an address with a prefix"),
+            (r#"[{"network":7}]"#, "an address with a prefix"),
+            (r#"[{"port":8443}]"#, "an address with a prefix"),
+            (r#"[7]"#, "a text or a table"),
+            (r#"[["127.0.0.1/32"]]"#, "a text or a table"),
+        ] {
+            for format in [Format::Json, Format::Toml] {
+                let text = match format {
+                    Format::Json => bad.to_owned(),
+                    _ => bad.replace("\":", "\"="),
+                };
+                let error = listed(format, &text).unwrap_err().to_string();
+                assert!(error.contains(named), "{text}: {error}");
+                assert!(!error.contains("untagged"), "{text}: {error}");
+                if format == Format::Json {
+                    assert!(
+                        !error.contains("secret") && !error.contains("p8443"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+        // JSON has a value for nothing, and it is not a port.
+        let null = listed(Format::Json, r#"[{"network":"127.0.0.1/32","port":null}]"#);
+        assert!(
+            null.unwrap_err()
+                .to_string()
+                .contains("whole number from 1 to 65535")
+        );
+        let twice = listed(Format::Json, r#"["10.9.0.0/16", "10.9.0.0/16"]"#);
+        assert!(
+            twice
+                .unwrap_err()
+                .to_string()
+                .contains("10.9.0.0/16 is written twice")
+        );
+        let inside = listed(
+            Format::Json,
+            r#"["127.0.0.0/8", {"network":"127.0.0.1/32","port":8443}]"#,
+        );
+        let inside = inside.unwrap_err().to_string();
+        assert!(
+            inside.contains("127.0.0.1/32 port=8443 lies inside 127.0.0.0/8"),
+            "{inside}"
+        );
+        // Two ports of one network, and a port beside another network.
+        let two = r#"[{"network":"127.0.0.1/32","port":8443}, {"network":"127.0.0.1/32","port":8444}, "10.9.0.0/16", {"network":"10.8.0.0/16","port":1}]"#;
+        assert_eq!(listed(Format::Json, two).unwrap().len(), 4);
+        for bad in [
+            "webhook-network \"192.0.2.1/32\" port=8443\nwebhook-network \"192.0.2.1/32\" port=8443",
+            "webhook-network \"192.0.2.1/32\" port=8443\nwebhook-network \"192.0.2.0/24\"",
+            "webhook-network \"10.9.0.0/16\"",
+            "webhook-network \"192.0.2.1/32\" port=#null",
+            "webhook-network \"127.0.0.5/8\"",
+            "webhook-network \"192.0.2.1/32\" port=0",
+            "webhook-network \"192.0.2.1/32\" port=65536",
+            "webhook-network \"192.0.2.1/32\" port=\"8443\"",
+            "webhook-network \"192.0.2.1/32\" port=8443 port=8444",
+            "webhook-network \"192.0.2.1/32\" ports=8443",
+            "webhook-network port=8443",
+        ] {
+            assert!(kdl(bad).is_err(), "{bad}");
+        }
+        // The limit holds for the networks of upstreams as well.
+        let many: Vec<String> = (0..65).map(|n| format!("\"10.{n}.0.0/16\"")).collect();
+        let text = format!(
+            r#"{{"state":"a","store":"b","files":"c","bind":"127.0.0.1:443","upstream-networks":[{}]}}"#,
+            many.join(",")
+        );
+        assert!(Config::parse(Format::Json, &text).is_err());
+    }
+
     const KDL: &str = r#"state "admin"
 store "store"
 files "policy"
@@ -258,6 +574,8 @@ public-key "trust/signing.pub"
 snapshot-token "token"
 history-days 7
 webhook-private #true
+webhook-network "127.0.0.0/8"
+webhook-network "10.9.0.0/16"
 webhook-ca "trust/hooks.pem"
 bind "127.0.0.1:443"
 name "waf.example.com"
@@ -271,6 +589,20 @@ proxy name="pod" find="arkgate-metrics.waf.svc:9090"
     fn formats_agree_and_paths_are_relative_to_the_file() {
         let config = Config::parse(Format::Kdl, KDL).unwrap();
         assert!(config.tls.as_ref().unwrap().hsts);
+        let receivers: Vec<String> = config
+            .webhook_networks
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        assert_eq!(receivers, ["127.0.0.0/8", "10.9.0.0/16"]);
+        let used: Vec<String> = config.used().iter().map(|s| s.to_string()).collect();
+        assert_eq!(used, ["127.0.0.1:9090", "127.0.0.1:9091", "127.0.0.1:443"]);
+        let many: String = (0..65)
+            .map(|n| format!("webhook-network \"10.{n}.0.0/16\"\n"))
+            .collect();
+        assert!(Config::parse(Format::Kdl, &format!("{KDL}{many}")).is_err());
+        assert!(Config::parse(Format::Kdl, &format!("{KDL}webhook-network \"ten\"\n")).is_err());
+        webhook_networks_are_strict_in_every_format();
         let plain = KDL.replace(" hsts=#true", "");
         assert!(
             !Config::parse(Format::Kdl, &plain)

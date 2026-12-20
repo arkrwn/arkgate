@@ -191,14 +191,15 @@ Paths are relative to the file. JSON and TOML work as well. Start it with
 | `public-key "trust/signing.pub"` | A copy of the public key for proxies that cannot read `state`. Not allowed inside `store` |
 | `snapshot-token "token"` | File with a token of 32 to 256 visible characters. Lets proxies on other hosts fetch snapshots |
 | `history-days 31` | Days that requests stay in the history, 1 to 366 |
-| `webhook-private #true` | Lets webhooks go to private addresses, for a receiver in the same network |
+| `webhook-private #true` | Lets webhooks go to private addresses, for a receiver in the same network. Not to loopback, see [Receivers of webhooks](#receivers-of-webhooks) |
+| `webhook-network "127.0.0.1/32" port=8443` | A network whose addresses are receivers of webhooks, one line for each, at most 64 lines. With `port` only at that port. The only way to a receiver on loopback |
 | `webhook-ca "trust/hooks.pem"` | Extra certificate authorities for the receivers of webhooks |
 | `any-address #true` | Allows `0.0.0.0` or `[::]`, for a container whose port is published on a private address |
 | `name "waf.example.com"` | An extra name or address in the self-signed certificate. Can be repeated |
 | `tls cert="..." key="..."` | Your own certificate chain and key in PEM form |
 | `tls cert="..." key="..." hsts=#true` | Also sends `Strict-Transport-Security` for a year. Browsers then use HTTPS only for this host name, on every port. Leave it off when the same name serves plain HTTP elsewhere, such as a metrics listener that people open in a browser |
 | `proxy name="..." metrics="..."` | A proxy whose status the dashboard shows. Only its metrics listener is read |
-| `proxy name="..." find="name:port"` | The same for every address behind a name, such as a headless Kubernetes service. The name is looked up every 5 seconds |
+| `proxy name="..." find="name:port"` | The same for every address behind a name, such as a headless Kubernetes service. The name is looked up every 5 seconds. See [How the proxies are read](#how-the-proxies-are-read) |
 
 Ports below 1024 need a privilege on most systems. On Linux give the
 process `CAP_NET_BIND_SERVICE`. macOS does not let a normal user bind
@@ -466,9 +467,150 @@ sent again with growing pauses for a day, so a message can arrive twice. A
 redirect is not followed. The page shows the last attempts with their
 answers, and **Test** sends a message of the event `webhook.test`.
 
-A receiver with a private address is refused unless the process file has
-`webhook-private #true`. The reasons are in
-[ADR 0036](adr/0036-webhooks.md).
+### Receivers of webhooks
+
+The name of a receiver is looked up once for each attempt. Every address of
+the answer is checked, and the connection goes to an address that passed,
+never to the name again. The reasons are in
+[ADR 0036](adr/0036-webhooks.md) and
+[ADR 0057](adr/0057-receivers-of-webhooks.md).
+
+- Without a setting only an address of the internet is a receiver.
+- `webhook-private #true` adds the private ranges `10.0.0.0/8`,
+  `172.16.0.0/12` and `192.168.0.0/16`, the unique local range `fc00::/7`
+  and the range of carrier NAT `100.64.0.0/10`, where mesh networks place
+  their hosts.
+- `webhook-network` names a network whose addresses are receivers, as in
+  `webhook-network "127.0.0.1/32"` for a relay on the same host. A loopback
+  or link-local address is allowed only by a network that lies wholly
+  inside that range, so `0.0.0.0/0` does not allow one. The network is
+  written without bits after its prefix: `127.0.0.5/8` is refused at the
+  start. There are at most 64 entries in every format, and a network
+  with two ports is two entries.
+- `port=` on that line allows the network for receivers at one port, as in
+  `webhook-network "127.0.0.1/32" port=8443` for one relay, so that the
+  other ports of the host stay closed. A second line with the same network
+  allows a second port. Without `port` every port is allowed.
+- The rules add up and the widest one wins. A line with a port narrows
+  nothing that another rule allows: an address of the internet is a
+  receiver at every port, `webhook-private` allows the private ranges at
+  every port, and a line without a port allows its network at every port.
+  So a port line is of use only for addresses that no such rule covers,
+  as on loopback. The admin role does not start with a port line whose
+  network lies inside a line without a port, or with the same entry
+  twice. It does not compare a port line with `webhook-private`.
+  `webhook-private` has no list of ports: it stands for the networks of an
+  organisation as a whole. Where that is too wide, leave it out and name
+  the networks and their ports.
+- JSON and TOML use a list `webhook-networks`. An entry is a text such as
+  `"127.0.0.1/32"` or a table such as
+  `{ "network": "127.0.0.1/32", "port": 8443 }`.
+- The address of a webhook has a port from 1 to 65535, written without a
+  zero in front, or none for 443. Another port is refused when the webhook
+  is saved.
+- An address where a provider serves the credentials or the settings of a
+  machine is a receiver only with a `webhook-network` of its own, with
+  `/32` or `/128`. The addresses are those of
+  [Upstreams from a snapshot](config-kdl.md#upstreams-from-a-snapshot), and
+  `169.254.169.254` is one of them here. The list is not complete.
+- Never a receiver: the address and port where the admin role listens, the
+  `metrics` address of a `proxy` line, the unspecified address, multicast
+  and broadcast. The admin role knows the sockets of its own file and no
+  other address of its host. With `bind` at `0.0.0.0` or `[::]` it knows
+  the loopback addresses at that port as its own. The same port at another
+  address of the host is not recognised, so do not allow the addresses of
+  the host itself with `webhook-private` or a `webhook-network`.
+- Every address of the answer is checked, and of those that pass the
+  first three are tried. A name with more than three allowed addresses is
+  delivered to one of the first three.
+- An address in a form that carries another address, such as
+  `64:ff9b::/96`, is a receiver only inside a `webhook-network`.
+- The page shows one text when the name was not found and when no address
+  is allowed. The log of the admin role says which of the two it was, with
+  one line for each attempt, so the line repeats while a delivery is tried
+  again.
+
+What an account with the permission `notify` learns through a webhook
+depends on these settings. The page shows the result of each delivery, and
+that is the same for every receiver that the process file allows.
+
+- Without `webhook-private` and without a `webhook-network` the account
+  learns nothing about an address inside the organisation: every such
+  address, and every name that leads to one, gives the one text of a
+  receiver that is not allowed.
+- With one of them, and only for the addresses and ports that they allow,
+  the account learns from the results whether a name resolves to an
+  allowed address, whether a port accepts a connection, whether it speaks
+  TLS, whether its certificate is trusted for the name, and which status
+  the service gives to a `POST` at the path of the webhook. It does not see
+  the body of an answer, and it does not choose the method or the headers.
+- So grant `notify` like the permission to see which services run in the
+  networks that the file allows, and keep those networks narrow: one
+  `webhook-network` with a `port` for a relay tells an account about one
+  port, and `webhook-private` tells it about every port of every private
+  address that the admin role can reach.
+- The account can also slow the deliveries of others. All webhooks are
+  sent by one thread, one after the other, and the lookup of a name takes
+  as long as the resolver of the system allows. Three webhooks whose names
+  take 3 seconds to look up hold the other deliveries back for 9 seconds
+  in each run. Nothing is lost, the deliveries are late.
+
+## How the proxies are read
+
+The admin role reads `/events` and `/metrics` from the metrics listener of
+each proxy every 5 seconds, over plain HTTP inside the network. Nothing is
+sent to a proxy.
+
+- A `metrics` address in the file is loopback, private (`10.0.0.0/8`,
+  `172.16.0.0/12`, `192.168.0.0/16`), unique local (`fc00::/7`) or in the
+  range of carrier NAT `100.64.0.0/10`, which clusters use as a second
+  range for pods. The same holds for every address behind a `find` name.
+  An address of the internet, a link-local address and an address where a
+  provider serves the credentials or the settings of a machine, such as
+  `100.100.100.200`, are refused. Such an address in the answer of the
+  resolver is left out and the log of the admin role says so once. When
+  other addresses of the name remain, the Overview shows only those. When
+  every address of the name is refused, the Overview shows the `proxy`
+  line as not answering and the event `proxy.unreachable` is sent, as for
+  a proxy that is down. The log line tells the two cases apart.
+- Both pages of one proxy have 3 seconds together, from before the
+  connection to the last byte, and a connection attempt has at most 1 of
+  them. A proxy that answers more slowly counts as not answering.
+- A `/metrics` page of more than 2 MiB and an `/events` page of more than
+  6 MiB is not read. A page with 500 series of requests has about 50 KiB,
+  and 1000 events with every field at its limit have about 4.5 MiB.
+- The admin role reads five series of a `/metrics` page:
+  `arkgate_decisions_total`, `arkgate_engine_seconds_bucket`,
+  `arkgate_reload_total`, `arkgate_policy_info` and
+  `process_start_time_seconds`. Every value of these is a whole number
+  from 0 to 2^53, with or without a time stamp after it, and the page
+  holds one of the four series of Arkgate. Otherwise the page is not
+  taken and the address shows as a proxy that does not answer, as another
+  service at the address does. The other series of the page are not read
+  and not checked. Of one `/events` page the first 500 allowed requests
+  and the first 500 others are taken, which is what a proxy serves.
+- All proxies of one round have 10 seconds together. A turn begins only
+  while 3 whole seconds of the round are left, so the admin role never
+  ends a turn before its 3 seconds are over. The proxy whose last turn is
+  the longest ago has the first turn, and one that is new in the list
+  comes before all others, wherever it stands in the answer of a lookup.
+  A proxy whose turn does not come in a round keeps what it said last.
+- A proxy that answers takes little of a round. One that is silent takes
+  its 3 seconds, so a round has 3 turns when every proxy is silent, and
+  with the pause a round takes about 15 seconds. All proxies have had a
+  turn after about 4 minutes with 50 silent ones and after about 16
+  minutes with 200. So long a healthy proxy among them can wait for its
+  next reading, and its events and counts arrive that much later.
+- What a proxy said counts for the time in which all proxies have a turn
+  when every one is silent, and one round more: 30 seconds with up to 3
+  proxies, 4.5 minutes with 50, 17 minutes with 200. A proxy that had no
+  turn for longer shows as not answering, and `proxy.unreachable` is sent
+  for it. This happens when the lookups of names take long, because the
+  lookup of a name is outside every limit here and takes as long as the
+  resolver of the system allows.
+- All `proxy` lines together have at most 200 proxies, which is also the
+  most that one `find` name stands for. The log says once when there are
+  more, and the lines at the end of the file are then not read.
 
 ## Upstreams of the proxies
 
@@ -700,8 +842,9 @@ less for the rest, but a lookup that hangs is ended by the resolver of the
 system and not by Arkgate. Give an IP address or use a resolver on the same
 host where that matters.
 
-The admin role reads the metrics of the proxies with a timeout for each
-wait, not with one limit like these.
+The admin role reads the two pages of a proxy with one limit of 3 seconds
+for both, and a connection attempt has at most 1 of them, see
+[How the proxies are read](#how-the-proxies-are-read).
 
 ## Not there yet
 

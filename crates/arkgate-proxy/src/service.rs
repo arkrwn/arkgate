@@ -1711,6 +1711,9 @@ fn over_budget<'a>(
 }
 
 pub fn serve(config: Config) -> Startup<()> {
+    if let Some(reason) = config.unserved() {
+        return Err(reason.into());
+    }
     let cfg = Arc::new(config);
     let check = cfg.clone();
     let geo = std::sync::Mutex::new(crate::geo::Geo::default());
@@ -1759,7 +1762,7 @@ pub fn serve(config: Config) -> Startup<()> {
     let keys = Arc::new(crate::auth::Keys::load(&cfg.jwt)?);
     let governor = Arc::new(crate::limits::Governor::new(cfg.replicas.unwrap_or(1)));
     let connector = Arc::new(pingora::connectors::http::Connector::new(None));
-    let trust = Arc::new(crate::upstream::Trust::load(&cfg.upstreams)?);
+    let trust = Arc::new(crate::upstream::Trust::of(&cfg)?);
     let waf = cfg
         .listeners
         .iter()

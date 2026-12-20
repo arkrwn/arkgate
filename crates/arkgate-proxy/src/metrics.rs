@@ -399,3 +399,58 @@ impl ServeHttp for Metrics {
             .expect("static response headers")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The series that the admin role reads from this page. Its parser is
+    /// tested against the file, so a change of what the renderer writes for
+    /// them fails here first: write the new lines to the file and see that
+    /// `crates/arkgate-admin/src/fleet.rs` still reads them.
+    #[test]
+    fn the_series_that_the_admin_role_reads_are_rendered_as_the_fixture_says() {
+        const READ: [&str; 5] = [
+            "arkgate_decisions_total",
+            "arkgate_engine_seconds_bucket",
+            "arkgate_reload_total",
+            "arkgate_policy_info",
+            "process_start_time_seconds",
+        ];
+        let metrics = Metrics::new().unwrap();
+        let count = |labels: [&str; 4], by: u64| {
+            metrics.decisions.with_label_values(&labels).inc_by(by);
+        };
+        count(["a", "waf", "allow", "NONE"], 4);
+        count(["a", "gateway", "allow", "NONE"], 1);
+        count(["a", "waf", "block", "R\"1"], 3);
+        count(["", "waf+gateway", "allow", "NONE"], 1);
+        for seconds in [0.00005, 0.0005, 0.0006, 0.02] {
+            metrics.engine.observe(seconds);
+        }
+        metrics.reload("startup", "6-aaa");
+        metrics.reload("failure", "6-aaa");
+        metrics.reload("failure", "6-aaa");
+        metrics.reload("success", "7-abc");
+        let page = String::from_utf8(metrics.render().unwrap()).unwrap();
+        let read = |line: &&str| READ.contains(&line.split(['{', ' ']).next().unwrap_or(""));
+        let mut lines: Vec<String> = page.lines().filter(read).map(str::to_owned).collect();
+        // The start of the process is the one number that differs.
+        for line in &mut lines {
+            if line.starts_with("process_start_time_seconds ") {
+                let value: u64 = line.rsplit(' ').next().unwrap().parse().unwrap();
+                assert!(value > 1_700_000_000);
+                *line = "process_start_time_seconds 1700000000".into();
+            }
+        }
+        let rendered = lines.join("\n") + "\n";
+        if std::env::var_os("ARKGATE_WRITE_FIXTURES").is_some() {
+            let file = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/metrics-read.txt"
+            );
+            std::fs::write(file, &rendered).unwrap();
+        }
+        assert_eq!(rendered, include_str!("../tests/fixtures/metrics-read.txt"));
+    }
+}
