@@ -86,6 +86,7 @@ impl AuditRecord {
             timestamp: now(),
             request_id: SEQUENCE.fetch_add(1, Ordering::Relaxed),
             trace: None,
+            trace_context: None,
             policy,
             mode,
             method: String::new(),
