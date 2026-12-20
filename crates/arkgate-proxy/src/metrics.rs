@@ -33,6 +33,7 @@ pub struct Metrics {
     connections: IntGaugeVec,
     refused: IntCounterVec,
     head_timeouts: IntCounterVec,
+    upstream_ca: IntGaugeVec,
     engine: Histogram,
     total: Histogram,
 }
@@ -119,6 +120,14 @@ impl Metrics {
         registry.register(Box::new(connections.clone()))?;
         registry.register(Box::new(refused.clone()))?;
         registry.register(Box::new(head_timeouts.clone()))?;
+        let upstream_ca = IntGaugeVec::new(
+            Opts::new(
+                "arkgate_upstream_ca_refused",
+                "The CA file of a TLS upstream cannot be used and the last good one is",
+            ),
+            &["upstream"],
+        )?;
+        registry.register(Box::new(upstream_ca.clone()))?;
         let engine = Histogram::with_opts(
             HistogramOpts::new("arkgate_engine_seconds", "Evaluation time")
                 .buckets(vec![0.00001, 0.0001, 0.001, 0.005, 0.05, 0.5]),
@@ -169,6 +178,7 @@ impl Metrics {
             connections,
             refused,
             head_timeouts,
+            upstream_ca,
             engine,
             total,
         })
@@ -184,6 +194,11 @@ impl Metrics {
     /// A request head that did not arrive in time.
     pub fn head_timeout(&self, listener: &str) {
         self.head_timeouts.with_label_values(&[listener]).inc();
+    }
+    /// Whether the CA file of an upstream on disk is refused at this moment.
+    pub fn upstream_ca(&self, upstream: &str, refused: bool) {
+        let gauge = self.upstream_ca.with_label_values(&[upstream]);
+        gauge.set(i64::from(refused));
     }
     /// Keeps an audit line for `/events`. It holds no more than the log does.
     pub fn remember(&self, line: &str, allowed: bool) {

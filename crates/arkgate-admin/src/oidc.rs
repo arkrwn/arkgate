@@ -1,6 +1,6 @@
 //! One explicitly configured OpenID provider. Never follow a URL from a token.
 use crate::{Result, accounts::Role, hex, now, random_hex, sessions::same};
-use arkgate_state::remote::address;
+use arkgate_state::{deadline::Deadline, remote::address};
 use openssl::{
     base64::{decode_block, encode_block},
     bn::BigNum,
@@ -18,7 +18,7 @@ use std::{
     collections::HashMap,
     fs,
     io::Write,
-    net::{IpAddr, TcpStream, ToSocketAddrs},
+    net::{IpAddr, ToSocketAddrs},
     path::PathBuf,
     sync::Mutex,
     time::{Duration, Instant},
@@ -438,17 +438,23 @@ impl Provider {
 
     // HTTP/1.1 with bounded replies. No redirects or ambient credentials.
     fn exchange(&self, url: &str, body: Option<&str>) -> Result<Value> {
+        self.exchange_within(url, body, TIMEOUT)
+    }
+
+    fn exchange_within(&self, url: &str, body: Option<&str>, total: Duration) -> Result<Value> {
+        // The clock starts before the connection is made. No part of the
+        // request has time of its own.
+        let deadline = Deadline::new(total);
+        self.ask(url, body, &deadline)
+            .map_err(|error| if deadline.late() { LATE.into() } else { error })
+    }
+
+    fn ask(&self, url: &str, body: Option<&str>, deadline: &Deadline) -> Result<Value> {
         let uri = endpoint(url)?;
         let authority = uri.authority().ok_or(REFUSED)?;
         let (host, port) = address(&format!("https://{authority}"))?;
-        let timeout = Duration::from_secs(5);
-        let socket = (host.as_str(), port)
-            .to_socket_addrs()?
-            .take(3)
-            .find_map(|addr| TcpStream::connect_timeout(&addr, timeout).ok())
-            .ok_or(REFUSED)?;
-        socket.set_read_timeout(Some(timeout))?;
-        socket.set_write_timeout(Some(timeout))?;
+        let found: Vec<_> = (host.as_str(), port).to_socket_addrs()?.take(3).collect();
+        let socket = deadline.connect_any(&found, CONNECT).map_err(|_| REFUSED)?;
         let mut stream = self.tls.connect(&host, socket).map_err(|_| REFUSED)?;
         let method = if body.is_some() { "POST" } else { "GET" };
         let mut request = format!(
@@ -464,9 +470,17 @@ impl Provider {
             );
         }
         stream.write_all(format!("{request}\r\n{}", body.unwrap_or_default()).as_bytes())?;
-        super::provider_http::receive(&mut stream, timeout)
+        super::provider_http::receive(&mut stream)
     }
 }
+
+/// One request to the provider: the connection, the TLS handshake, the
+/// request and the whole reply together.
+const TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest that one address gets to accept the connection. Each one
+/// gets a share of the time that is left, see `Deadline::connect_any`.
+const CONNECT: Duration = Duration::from_millis(2500);
+const LATE: &str = "the OpenID provider answers too slowly";
 
 /// Sign-ins that are under way at the same time, and those of one address.
 const MAX_FLOWS: usize = 4096;
@@ -543,6 +557,7 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slow::{self, Slow};
     use openssl::{hash::MessageDigest, pkey::PKey, rsa::Rsa, sign::Signer};
     use serde_json::json;
 
@@ -659,5 +674,67 @@ mod tests {
         assert!(cache.refresh(later, || Err(REFUSED.into())).is_err());
         cache.refresh(later, || panic!("too soon")).unwrap();
         assert!(cache.keys.is_empty());
+    }
+
+    /// A provider on loopback and what its answer is.
+    fn provider(dir: &std::path::Path, slow: Slow) -> (Provider, slow::Peer, String) {
+        let body = json!({"keys": [], "pad": "a".repeat(800)}).to_string();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\n{}Content-Length: {}\r\n\r\n",
+            slow::padding(),
+            body.len()
+        );
+        let tls = Some(slow::acceptor(dir));
+        let peer = slow::peer(tls, slow, &head, body.as_bytes());
+        fs::write(dir.join("secret"), "secret\n").unwrap();
+        let at = format!("https://localhost:{}", peer.port);
+        let settings: Settings = serde_json::from_value(json!({
+            "issuer": at, "authorize": format!("{at}/authorize"), "token": format!("{at}/token"),
+            "jwks": format!("{at}/jwks"), "client-id": "c", "secret": dir.join("secret"),
+            "ca": dir.join("ca.pem"), "redirect": "https://admin.example/oidc/callback", "claim": "g",
+        }))
+        .unwrap();
+        (Provider::open(settings).unwrap(), peer, body)
+    }
+
+    #[test]
+    fn a_provider_that_is_not_slow_is_read_with_and_without_a_body() {
+        for form in [None, Some("grant_type=authorization_code")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (provider, _peer, body) = provider(dir.path(), Slow::Never);
+            let url = &provider.cfg.token;
+            let answer = provider.exchange(url, form).unwrap();
+            assert_eq!(answer, serde_json::from_str::<Value>(&body).unwrap());
+        }
+    }
+
+    /// A request ends at its deadline wherever the provider turns slow.
+    fn held(slow: Slow) {
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, peer, _) = provider(dir.path(), slow);
+        let start = Instant::now();
+        let result = provider.exchange_within(&provider.cfg.jwks, None, slow::TOTAL);
+        peer.held(start.elapsed());
+        assert_eq!(result.unwrap_err().to_string(), LATE);
+    }
+
+    #[test]
+    fn a_silent_provider_ends_at_the_deadline() {
+        held(Slow::Silent);
+    }
+
+    #[test]
+    fn a_slow_handshake_ends_at_the_deadline() {
+        held(Slow::Handshake);
+    }
+
+    #[test]
+    fn a_slow_head_ends_at_the_deadline() {
+        held(Slow::Head);
+    }
+
+    #[test]
+    fn a_slow_body_ends_at_the_deadline() {
+        held(Slow::Body);
     }
 }
