@@ -1,0 +1,103 @@
+{
+  "$schema": "synthetic",
+  "version": 3,
+  "name": "synthetic mixed",
+  "port": 8080,
+  "timeout": "2s",
+  "cache_ttl": "300s",
+  "host": ["http://10.20.0.5:8080"],
+  "tls": { "public_key": "cert.pem", "private_key": "key.pem" },
+  "plugin": { "folder": "./plugins/", "pattern": ".so" },
+  "extra_config": {
+    "security/cors": { "allow_origins": ["https://shop.test"] },
+    "telemetry/logging": { "level": "INFO" },
+    "router": { "return_error_msg": true }
+  },
+  "endpoints": [
+    {
+      "endpoint": "/open/ping",
+      "output_encoding": "no-op",
+      "input_headers": ["*"],
+      "input_query_strings": ["*"],
+      "backend": [{ "url_pattern": "/ping", "encoding": "no-op" }]
+    },
+    {
+      "endpoint": "/users/{id}",
+      "output_encoding": "no-op",
+      "input_headers": ["*"],
+      "input_query_strings": ["*"],
+      "backend": [{ "url_pattern": "/api/users/{id}", "encoding": "no-op" }]
+    },
+    {
+      "endpoint": "/account",
+      "method": "GET",
+      "output_encoding": "no-op",
+      "input_headers": ["Authorization", "X-Request-Id"],
+      "input_query_strings": ["page"],
+      "extra_config": {
+        "auth/validator": { "alg": "RS256", "jwk_url": "https://id.test/keys", "audience": ["api"] },
+        "qos/ratelimit/router": { "max_rate": 50, "client_max_rate": 5, "strategy": "ip" }
+      },
+      "backend": [
+        {
+          "url_pattern": "/account",
+          "encoding": "no-op",
+          "extra_config": { "qos/circuit-breaker": { "interval": 60, "timeout": 10, "max_errors": 1 } }
+        }
+      ]
+    },
+    {
+      "endpoint": "/catalog",
+      "cache_ttl": "60s",
+      "concurrent_calls": 2,
+      "backend": [
+        {
+          "url_pattern": "/catalog",
+          "deny": ["internal_cost"],
+          "mapping": { "items": "products" },
+          "extra_config": { "qos/http-cache": {} }
+        }
+      ]
+    },
+    {
+      "endpoint": "/dashboard",
+      "backend": [
+        { "url_pattern": "/users/me", "group": "user" },
+        { "host": ["http://10.20.0.6:8080"], "url_pattern": "/orders/mine", "group": "orders" }
+      ]
+    },
+    {
+      "endpoint": "/named",
+      "output_encoding": "no-op",
+      "input_headers": ["*"],
+      "input_query_strings": ["*"],
+      "backend": [{ "host": ["http://orders.internal:8080"], "url_pattern": "/named", "encoding": "no-op" }]
+    },
+    {
+      "endpoint": "/secure",
+      "output_encoding": "no-op",
+      "input_headers": ["*"],
+      "input_query_strings": ["*"],
+      "backend": [{ "host": ["https://10.20.0.9:8443"], "url_pattern": "/secure", "encoding": "no-op" }]
+    },
+    {
+      "endpoint": "/scripted",
+      "output_encoding": "no-op",
+      "input_headers": ["*"],
+      "input_query_strings": ["*"],
+      "extra_config": {
+        "modifier/lua-endpoint": { "pre": "print('never run')" },
+        "x-vendor/unknown": {}
+      },
+      "backend": [{ "url_pattern": "/scripted", "encoding": "no-op", "sd": "dns" }]
+    },
+    {
+      "endpoint": "/reports/{year}/summary",
+      "method": "PUT",
+      "output_encoding": "no-op",
+      "input_headers": ["*"],
+      "input_query_strings": ["*"],
+      "backend": [{ "url_pattern": "/summary/{year}", "encoding": "no-op", "method": "POST" }]
+    }
+  ]
+}

@@ -14,6 +14,7 @@ arkgate-admin = { path = "../crates/arkgate-admin" }
 arkgate-behavior = { path = "../crates/arkgate-behavior" }
 arkgate-config = { path = "../crates/arkgate-config" }
 arkgate-engine = { path = "../crates/arkgate-engine" }
+arkgate-policy = { path = "../crates/arkgate-policy" }
 arkgate-proxy = { path = "../crates/arkgate-proxy" }
 arkgate-state = { path = "../crates/arkgate-state" }
 http = "1"
@@ -208,6 +209,13 @@ bench = false
 [[bin]]
 name = "behavior_table"
 path = "fuzz_targets/behavior_table.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "krakend_import"
+path = "fuzz_targets/krakend_import.rs"
 test = false
 doc = false
 bench = false

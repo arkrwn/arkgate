@@ -278,6 +278,7 @@ they started with. Process file changes require a restart.
 | `arkgate explain <policy>` | Print the compiled representation and hash |
 | `arkgate serve <process-file>` | Start Pingora listeners and watch the referenced policy |
 | `arkgate import-crs <files>...` | Translate local SecRule files into a JSON program and diagnostic report |
+| `arkgate import-krakend <file> --out <dir>` | Experimental: translate a KrakenD version 3 JSON file into a policy, upstream lines and a [compatibility report](docs/krakend.md) |
 
 The offline policy evaluator has no shared counters. The proxy enforces rate
 limits. Importing a CRS file does not activate it.
@@ -408,6 +409,7 @@ No production traffic has run through any of it yet.
 | [Response transformation](docs/config-kdl.md#response-transformation) | Removes, renames or keeps fields of a JSON answer by declaration, off by default | | Yes | Yes | |
 | [Response cache](docs/config-kdl.md#response-cache) | Keeps answers that are for everybody, in memory with a bound. A blocked request never reaches it, off by default | | Yes | Yes | |
 | [Response aggregation](docs/config-kdl.md#response-aggregation) | One JSON answer from 2 to 8 backends for one `GET`, with a timeout and a byte limit for each and a byte budget for all. On a `gateway` listener nothing but that budget limits the fan-outs, off by default | | Yes | Yes | |
+| [KrakenD translation](docs/krakend.md) | Offline command that turns a KrakenD version 3 file into routes and a report of what is supported, translated, emulated, unsupported, unsafe or needs manual action. Not compared with a running KrakenD yet | No | Yes | Yes | |
 | [TLS to an upstream](docs/config-kdl.md#tls-to-an-upstream) | TLS 1.2 or 1.3 to an upstream, always verified against the configured name and authorities, a failure is a 502 and never a request in plain. No HTTP/2 and no client certificate to an upstream, off by default | | Yes | Yes | |
 | [Trace ID](docs/config-kdl.md#trace-id) | 16 random hex digits per request, for the client, the upstream and the audit record | Yes | Yes | | |
 | **Detection** | | | | | |

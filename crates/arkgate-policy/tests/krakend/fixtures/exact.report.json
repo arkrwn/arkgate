@@ -1,0 +1,371 @@
+{
+  "format": "arkgate-krakend-report",
+  "schema": 1,
+  "source-sha256": "9b00c46d5a5d2b0a4b173902b0c80688dd55d5d27751339099c25d7eae8e939a",
+  "allow-unsafe": [],
+  "summary": {
+    "supported": 21,
+    "translated": 5,
+    "emulated": 3,
+    "unsupported": 3,
+    "manual-action": 0,
+    "unsafe": 0,
+    "endpoints": 3,
+    "routes": 3
+  },
+  "upstreams": [
+    {
+      "name": "kd-u0",
+      "address": "10.20.0.5:8080"
+    },
+    {
+      "name": "kd-u1",
+      "address": "[fd00:20::7]:9000"
+    }
+  ],
+  "endpoints": [
+    {
+      "pointer": "/endpoints/0",
+      "status": "emitted",
+      "route": "kd-e0",
+      "because": [],
+      "allowed": []
+    },
+    {
+      "pointer": "/endpoints/1",
+      "status": "emitted",
+      "route": "kd-e1",
+      "because": [],
+      "allowed": []
+    },
+    {
+      "pointer": "/endpoints/2",
+      "status": "emitted",
+      "route": "kd-e2",
+      "because": [],
+      "allowed": []
+    }
+  ],
+  "entries": [
+    {
+      "pointer": "/host",
+      "setting": "host",
+      "implied": false,
+      "class": "supported",
+      "code": "default-of-the-file",
+      "detail": "Read where an endpoint or a backend does not set its own.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/name",
+      "setting": "name",
+      "implied": false,
+      "class": "supported",
+      "code": "no-effect",
+      "detail": "Has no effect on a request.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/output_encoding",
+      "setting": "output_encoding",
+      "implied": false,
+      "class": "supported",
+      "code": "default-of-the-file",
+      "detail": "Read where an endpoint or a backend does not set its own.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/version",
+      "setting": "version",
+      "implied": false,
+      "class": "supported",
+      "code": "read",
+      "detail": "Read as written.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/0/timeout",
+      "setting": "timeout",
+      "implied": false,
+      "class": "unsupported",
+      "code": "timeout-fixed",
+      "detail": "Arkgate has no time limit per route toward an upstream: 3 seconds to connect and 30 to read are fixed.",
+      "blocking": false,
+      "unverified": true
+    },
+    {
+      "pointer": "/endpoints/0/endpoint",
+      "setting": "endpoint",
+      "implied": false,
+      "class": "emulated",
+      "code": "path-lenient",
+      "detail": "Arkgate also takes this path in another case, with a slash at the end and with path parameters, see ADR 0046.",
+      "blocking": false,
+      "unverified": true
+    },
+    {
+      "pointer": "/endpoints/0/method",
+      "setting": "method",
+      "implied": false,
+      "class": "supported",
+      "code": "read",
+      "detail": "Read as written.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/0",
+      "setting": "output_encoding",
+      "implied": true,
+      "class": "supported",
+      "code": "pass-through",
+      "detail": "The answer passes as the backend wrote it.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/0/input_headers",
+      "setting": "input_headers",
+      "implied": false,
+      "class": "supported",
+      "code": "forward-all",
+      "detail": "Everything is forwarded, as Arkgate does.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/0/input_query_strings",
+      "setting": "input_query_strings",
+      "implied": false,
+      "class": "supported",
+      "code": "forward-all",
+      "detail": "Everything is forwarded, as Arkgate does.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/0/backend/0",
+      "setting": "host",
+      "implied": true,
+      "class": "translated",
+      "code": "upstream-address",
+      "detail": "Written as an `upstream` line. Arkgate sends the Host header of the client, compare what the backend expects.",
+      "blocking": false,
+      "unverified": true
+    },
+    {
+      "pointer": "/endpoints/0/backend/0/encoding",
+      "setting": "encoding",
+      "implied": false,
+      "class": "supported",
+      "code": "pass-through",
+      "detail": "The answer passes as the backend wrote it.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/0/backend/0/url_pattern",
+      "setting": "url_pattern",
+      "implied": false,
+      "class": "translated",
+      "code": "path-prefix-swap",
+      "detail": "Written as a `rewrite` that strips one prefix and prepends another. A path in another case matches the route and is then answered with 500.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/1/endpoint",
+      "setting": "endpoint",
+      "implied": false,
+      "class": "emulated",
+      "code": "path-lenient",
+      "detail": "Arkgate also takes this path in another case, with a slash at the end and with path parameters, see ADR 0046.",
+      "blocking": false,
+      "unverified": true
+    },
+    {
+      "pointer": "/endpoints/1",
+      "setting": "timeout",
+      "implied": true,
+      "class": "unsupported",
+      "code": "timeout-fixed",
+      "detail": "Arkgate has no time limit per route toward an upstream: 3 seconds to connect and 30 to read are fixed.",
+      "blocking": false,
+      "unverified": true
+    },
+    {
+      "pointer": "/endpoints/1/method",
+      "setting": "method",
+      "implied": false,
+      "class": "supported",
+      "code": "read",
+      "detail": "Read as written.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/1",
+      "setting": "output_encoding",
+      "implied": true,
+      "class": "supported",
+      "code": "pass-through",
+      "detail": "The answer passes as the backend wrote it.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/1/input_headers",
+      "setting": "input_headers",
+      "implied": false,
+      "class": "supported",
+      "code": "forward-all",
+      "detail": "Everything is forwarded, as Arkgate does.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/1/input_query_strings",
+      "setting": "input_query_strings",
+      "implied": false,
+      "class": "supported",
+      "code": "forward-all",
+      "detail": "Everything is forwarded, as Arkgate does.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/1/backend/0/host",
+      "setting": "host",
+      "implied": false,
+      "class": "translated",
+      "code": "upstream-address",
+      "detail": "Written as an `upstream` line. Arkgate sends the Host header of the client, compare what the backend expects.",
+      "blocking": false,
+      "unverified": true
+    },
+    {
+      "pointer": "/endpoints/1/backend/0/encoding",
+      "setting": "encoding",
+      "implied": false,
+      "class": "supported",
+      "code": "pass-through",
+      "detail": "The answer passes as the backend wrote it.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/1/backend/0/method",
+      "setting": "method",
+      "implied": false,
+      "class": "supported",
+      "code": "read",
+      "detail": "Read as written.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/1/backend/0/url_pattern",
+      "setting": "url_pattern",
+      "implied": false,
+      "class": "translated",
+      "code": "path-prefix-swap",
+      "detail": "Written as a `rewrite` that strips one prefix and prepends another. A path in another case matches the route and is then answered with 500.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/2/endpoint",
+      "setting": "endpoint",
+      "implied": false,
+      "class": "emulated",
+      "code": "path-lenient",
+      "detail": "Arkgate also takes this path in another case, with a slash at the end and with path parameters, see ADR 0046.",
+      "blocking": false,
+      "unverified": true
+    },
+    {
+      "pointer": "/endpoints/2",
+      "setting": "timeout",
+      "implied": true,
+      "class": "unsupported",
+      "code": "timeout-fixed",
+      "detail": "Arkgate has no time limit per route toward an upstream: 3 seconds to connect and 30 to read are fixed.",
+      "blocking": false,
+      "unverified": true
+    },
+    {
+      "pointer": "/endpoints/2",
+      "setting": "method",
+      "implied": true,
+      "class": "supported",
+      "code": "read",
+      "detail": "Read as written.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/2",
+      "setting": "output_encoding",
+      "implied": true,
+      "class": "supported",
+      "code": "pass-through",
+      "detail": "The answer passes as the backend wrote it.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/2/input_headers",
+      "setting": "input_headers",
+      "implied": false,
+      "class": "supported",
+      "code": "forward-all",
+      "detail": "Everything is forwarded, as Arkgate does.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/2/input_query_strings",
+      "setting": "input_query_strings",
+      "implied": false,
+      "class": "supported",
+      "code": "forward-all",
+      "detail": "Everything is forwarded, as Arkgate does.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/2/backend/0/host",
+      "setting": "host",
+      "implied": false,
+      "class": "translated",
+      "code": "upstream-address",
+      "detail": "Written as an `upstream` line. Arkgate sends the Host header of the client, compare what the backend expects.",
+      "blocking": false,
+      "unverified": true
+    },
+    {
+      "pointer": "/endpoints/2/backend/0/encoding",
+      "setting": "encoding",
+      "implied": false,
+      "class": "supported",
+      "code": "pass-through",
+      "detail": "The answer passes as the backend wrote it.",
+      "blocking": false,
+      "unverified": false
+    },
+    {
+      "pointer": "/endpoints/2/backend/0/url_pattern",
+      "setting": "url_pattern",
+      "implied": false,
+      "class": "supported",
+      "code": "read",
+      "detail": "Read as written.",
+      "blocking": false,
+      "unverified": false
+    }
+  ]
+}

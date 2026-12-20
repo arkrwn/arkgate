@@ -11,6 +11,7 @@ pub mod compile;
 pub mod crs;
 pub mod error;
 pub mod hash;
+pub mod krakend;
 pub mod selftest;
 
 pub use error::{Diagnostic, PolicyError};
