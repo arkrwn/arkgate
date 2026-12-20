@@ -50,6 +50,8 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0046](0046-places-are-matched-leniently.md) | A place is matched as a lenient upstream reads it | Accepted |
 | [0047](0047-ambiguous-dot-segments-are-refused.md) | A dot segment that upstreams read differently is refused | Accepted |
 | [0048](0048-the-cache-takes-requests-with-known-headers.md) | The cache takes only requests whose headers it knows | Accepted |
+| [0050](0050-websocket-message-inspection.md) | Inspection of WebSocket messages | Accepted |
+| [0051](0051-behavior-analysis.md) | Behavior analysis across requests | Accepted |
 | [0052](0052-upstream-pools.md) | An upstream can be a pool of endpoints | Accepted |
 
 ## Template

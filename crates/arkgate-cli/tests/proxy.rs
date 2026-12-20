@@ -1315,6 +1315,7 @@ fn counting_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
                 ),
                 // An account page under a name that looks like a public file.
                 "/me/style.json" => ("text/html", String::new(), format!("<p>{number} {who}</p>")),
+                "/ctype" => ("text/html", String::new(), format!("<p>{number}</p>")),
                 "/session" => (
                     "application/json",
                     "Set-Cookie: sid=secret\r\n".to_owned(),
@@ -1470,6 +1471,43 @@ fn a_request_has_one_trace_id_for_client_upstream_and_audit() {
         [&id, &other, &third]
             .iter()
             .all(|id| audit.matches(&format!("\"trace\":\"{id}\"")).count() == 1)
+    });
+
+    // A trace context of the caller in the form of the standard goes on
+    // as it is, and the record keeps its trace ID.
+    let context = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let parent = format!("00-{context}-00f067aa0ba902b7-01");
+    let passed = get(
+        "/app",
+        &format!("traceparent: {parent}\r\ntracestate: vendor=1\r\n"),
+    );
+    assert!(passed.starts_with("HTTP/1.1 200"), "{passed}");
+    let head = seen.lock().unwrap()[2].to_ascii_lowercase();
+    assert!(
+        head.contains(&format!("traceparent: {parent}\r\n")),
+        "{head}"
+    );
+    assert!(head.contains("tracestate: vendor=1\r\n"), "{head}");
+    // One in another form, or two of them, reach neither the upstream nor
+    // the record, and the state that belongs to them goes too.
+    for (at, bad) in [
+        format!("traceparent: 00-{context}-00f067aa0ba902b7-01\"}},{{\"x\":\"\r\n"),
+        format!("traceparent: {parent}\r\ntraceparent: {parent}\r\n"),
+        "traceparent: 00-00000000000000000000000000000000-00f067aa0ba902b7-01\r\n".to_owned(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let answer = get("/app", &format!("{bad}tracestate: vendor=2\r\n"));
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let head = seen.lock().unwrap()[3 + at].to_ascii_lowercase();
+        assert!(!head.contains("traceparent"), "{head}");
+        assert!(!head.contains("tracestate"), "{head}");
+    }
+    eventually(|| {
+        let audit = fs::read_to_string(root.join("out")).unwrap();
+        audit.matches("\"trace_context\":").count() == 1
+            && audit.contains(&format!("\"trace_context\":\"{context}\""))
     });
 }
 
@@ -1690,6 +1728,27 @@ route "app" {
         !chunked.to_ascii_lowercase().contains("\r\nage:"),
         "{chunked}"
     );
+
+    // An answer whose type the route does not allow is not stored.
+    let before = upstream();
+    let first_type = get("/ctype", "");
+    let second_type = get("/ctype", "");
+    assert_ne!(first_type, second_type, "{first_type} {second_type}");
+    assert_eq!(upstream(), before + 2);
+    // The audit thread writes after the answer, so wait for the record.
+    let mut cache = String::new();
+    eventually(|| {
+        let log = fs::read_to_string(root.join("out")).unwrap_or_default();
+        let found: Option<serde_json::Value> = log
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .find(|event: &serde_json::Value| event["path"] == "/ctype");
+        found.is_some_and(|event| {
+            cache = event["cache"].as_str().unwrap_or("none").to_owned();
+            true
+        })
+    });
+    assert!(cache != "hit" && cache != "stored", "{cache}");
 
     // An answer of another kind than the route names is not stored, also
     // for requests without a cookie.
