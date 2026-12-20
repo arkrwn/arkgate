@@ -1565,6 +1565,13 @@ route "app" {
         "X-Forwarded-Host: evil.example\r\n",
         "X-Original-URL: /other\r\n",
         "X-HTTP-Method-Override: DELETE\r\n",
+        "X-Forwarded-Proto: https\r\n",
+        "X-Rewrite-URL: /other\r\n",
+        "X-Random: value\r\n",
+        "x_forwarded_host: evil.example\r\n",
+        "X-FORWARDED-HOST: evil.example\r\n",
+        "X-Forwarded-Host: one\r\nX-Forwarded-Host: two\r\n",
+        "Range: bytes=0-1\r\n",
         "Origin: https://a.example\r\n",
         "Content-Length: 3\r\n\r\nabc",
     ] {
