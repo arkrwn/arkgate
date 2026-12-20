@@ -496,7 +496,9 @@ never to the name again. The reasons are in
 - An address in a form that carries another address, such as
   `64:ff9b::/96`, is a receiver only inside a `webhook-network`.
 - The page shows one text when the name was not found and when no address
-  is allowed. The log of the admin role says which of the two it was.
+  is allowed. The log of the admin role says which of the two it was, with
+  one line for each attempt, so the line repeats while a delivery is tried
+  again.
 
 ## How the proxies are read
 
