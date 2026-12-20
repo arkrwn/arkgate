@@ -35,6 +35,9 @@ pub struct Policy {
     /// The CRS setting of every route that does not set its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crs_default: Option<Crs>,
+    /// Behavior analysis across requests. See ADR 0051.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<Behavior>,
     /// Tests that must pass before the policy can become active.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<TestCase>,
@@ -117,6 +120,159 @@ pub struct Route {
     pub cache_response: Option<CacheResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregate_response: Option<AggregateResponse>,
+    /// What this route is to the behavior analysis of the policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<RouteBehavior>,
+}
+
+/// Behavior analysis across requests: signals over counters of one client,
+/// scores that decay, and stages. Every test is a fixed comparison of
+/// integers. See ADR 0051.
+///
+/// Planned, not active yet: the proxy does not read this block.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Behavior {
+    /// `shadow` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
+    /// What a replica does while the shared store is away.
+    #[serde(default)]
+    pub on_store_error: BehaviorStoreError,
+    /// What happens to a request when the layer itself fails.
+    #[serde(default)]
+    pub on_error: BehaviorError,
+    /// A signal that is not named is off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<BehaviorSignal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scores: Vec<BehaviorScore>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BehaviorStoreError {
+    /// Local counts, with thresholds divided by the number of replicas.
+    #[default]
+    Local,
+    /// Local counts with the full thresholds on each replica.
+    LocalFull,
+    /// Every stage only records until the store is back.
+    Detect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BehaviorError {
+    /// The request goes on and the failure is counted.
+    #[default]
+    Allow,
+    /// The request follows `on-engine-error` of its route.
+    Route,
+}
+
+/// The signals of the first stage of ADR 0051.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BehaviorSignalId {
+    AuthFailureBurst,
+    CredentialStuffing,
+    Enumeration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct BehaviorSignal {
+    pub id: BehaviorSignalId,
+    /// A duration such as `"5m"`. Defaults to the window of the signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// The fewest events in the window at which the signal can fire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_samples: Option<u32>,
+    /// The fewest distinct accounts or paths, for a signal that counts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct: Option<u32>,
+    /// What one firing adds to each score of the signal, 0 to 100.
+    pub weight: u32,
+}
+
+/// The scores that the signals of the first stage feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BehaviorScoreId {
+    Auth,
+    Bot,
+    Recon,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct BehaviorScore {
+    pub id: BehaviorScoreId,
+    /// A duration such as `"10m"`, which is also the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half_life: Option<String>,
+    /// A score without a stage is computed and recorded only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<BehaviorStage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct BehaviorStage {
+    /// The score at which a client enters the stage, up to 1000.
+    pub enter: u32,
+    /// The score at which it leaves again, at most half of `enter`.
+    pub leave: u32,
+    pub action: BehaviorAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct BehaviorAction {
+    pub kind: BehaviorActionKind,
+    /// A reason code such as `BHV_AUTH_SEEN`.
+    pub reason: String,
+}
+
+/// What a stage does. Nothing but recording exists so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BehaviorActionKind {
+    Detect,
+}
+
+/// The `behavior` node of a route.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RouteBehavior {
+    #[serde(default)]
+    pub role: BehaviorRole,
+    /// Where a `login` route carries the account name. It is only ever
+    /// counted as a keyed hash, and nothing here can turn that off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<BehaviorAccount>,
+    /// The statuses that mean a failed login. Defaults to 401 and 403.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_status: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BehaviorRole {
+    Login,
+    #[default]
+    Api,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct BehaviorAccount {
+    /// A JSON Pointer into the body that the route buffers.
+    pub json: String,
+    #[serde(default)]
+    pub lowercase: bool,
 }
 
 /// Stores answers of the upstream and serves them again. See ADR 0045.
@@ -600,6 +756,7 @@ mod tests {
                 transform_response: None,
                 cache_response: None,
                 aggregate_response: None,
+                behavior: None,
             }],
             ..Policy::default()
         }

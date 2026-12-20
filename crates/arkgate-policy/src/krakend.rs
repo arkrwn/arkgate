@@ -800,6 +800,7 @@ impl Translator<'_> {
                 transform_response: None,
                 cache_response: None,
                 aggregate_response: None,
+                behavior: None,
             },
         })
     }
