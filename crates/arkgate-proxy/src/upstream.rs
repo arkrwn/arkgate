@@ -32,6 +32,7 @@ const MAX_CA_CERTS: usize = 32;
 const BEGIN: &str = "-----BEGIN ";
 
 pub mod model;
+pub mod split;
 pub mod tuning;
 
 /// The authorities of one upstream at one moment.

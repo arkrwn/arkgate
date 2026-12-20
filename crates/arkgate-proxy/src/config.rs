@@ -1,5 +1,9 @@
 //! Startup-only settings. Policy files have a separate reload lifecycle.
-use crate::{ListenerMode, snapshot::Result, upstream::model};
+use crate::{
+    ListenerMode,
+    snapshot::Result,
+    upstream::{model, split},
+};
 use arkgate_config::Format;
 use arkgate_engine::{Action, CompiledPolicy, ir::ClientIpSource};
 use arkgate_state::address;
@@ -85,6 +89,12 @@ pub struct Config {
     /// before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pools: Vec<model::Pool>,
+    /// Names that stand for several upstreams with weights, see ADR 0052.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<split::Split>,
+    /// File with the key that splits assign clients with.
+    #[serde(default, rename = "split-key", skip_serializing_if = "Option::is_none")]
+    pub split_key: Option<PathBuf>,
 }
 
 fn yes() -> bool {
@@ -283,11 +293,17 @@ fn kdl_config(text: &str) -> Result<Config> {
     let mut listeners = Vec::new();
     let mut upstreams = Vec::new();
     let mut pools = Vec::new();
+    let mut splits = Vec::new();
     let mut networks = Vec::new();
     for node in kdl::KdlDocument::parse_v2(text)?.nodes() {
         let name = node.name().value();
-        if node.ty().is_some() || (node.children().is_some() && name != "upstream") {
+        let block = matches!(name, "upstream" | "split");
+        if node.ty().is_some() || (node.children().is_some() && !block) {
             return Err("unexpected node type or children".into());
+        }
+        if name == "split" {
+            splits.push(split::kdl_split(node)?);
+            continue;
         }
         // An upstream with a block and no address of its own is a pool.
         let single = |e: &kdl::KdlEntry| e.name().is_some_and(|n| n.value() == "address");
@@ -347,7 +363,13 @@ fn kdl_config(text: &str) -> Result<Config> {
                     return Err("repeated replicas or threads".into());
                 }
             }
-            "store" | "metrics" | "any_metrics_address" | "log_details" | "state" | "policy"
+            "store"
+            | "metrics"
+            | "any_metrics_address"
+            | "log_details"
+            | "state"
+            | "policy"
+            | "split-key"
                 if fields.len() == 1 =>
             {
                 let value = fields.remove("").ok_or("expected positional argument")?;
@@ -365,6 +387,9 @@ fn kdl_config(text: &str) -> Result<Config> {
     object.insert("upstream_networks".into(), Value::Array(networks));
     if !pools.is_empty() {
         object.insert("pools".into(), Value::Array(pools));
+    }
+    if !splits.is_empty() {
+        object.insert("splits".into(), Value::Array(splits));
     }
     Ok(serde_json::from_value(Value::Object(object))?)
 }
@@ -454,6 +479,10 @@ impl Config {
         let pooled = config.pools.iter_mut().map(|p| &mut p.tls);
         for tls in single.chain(pooled).flatten() {
             tls.ca = tls.ca.take().map(|ca| base.join(ca));
+        }
+        config.split_key = config.split_key.map(|key| base.join(key));
+        if let Some(key) = &config.split_key {
+            split::key_file(key)?;
         }
         Ok(config)
     }
@@ -549,6 +578,7 @@ impl Config {
             }
         }
         model::check(&mut cfg)?;
+        split::check(&cfg)?;
         let pooled = cfg.pools.iter().flat_map(model::Pool::places);
         let places = cfg.upstreams.iter().map(Upstream::place).chain(pooled);
         let Some(mut addresses) = distinct(HashSet::from([one(cfg.metrics)]), places) else {
@@ -637,19 +667,23 @@ impl Config {
     /// see the plan of ADR 0052. A proxy does not start with such a file,
     /// so that nobody runs with a part that is believed to work.
     pub fn unserved(&self) -> Option<String> {
+        let later = "which this release reads and does not act on yet";
+        if let Some(split) = self.splits.first() {
+            return Some(format!("the file has the split {}, {later}", split.name));
+        }
         let (name, part) = self
             .pools
             .iter()
             .find_map(|p| p.unserved().map(|part| (&p.name, part)))?;
-        Some(format!(
-            "the pool {name} has {part}, which this release reads and does not act on yet"
-        ))
+        Some(format!("the pool {name} has {part}, {later}"))
     }
 
     /// Whether a name is an application of this file: a single upstream
-    /// that is no honeypot, or a pool.
+    /// that is no honeypot, a pool or a split.
     fn application(&self, name: &str) -> bool {
-        self.peer(name, false).is_some() || self.pools.iter().any(|p| p.name == name)
+        self.peer(name, false).is_some()
+            || self.pools.iter().any(|p| p.name == name)
+            || self.splits.iter().any(|s| s.name == name)
     }
 
     /// The address of an upstream, with those of the snapshot before those
@@ -729,6 +763,14 @@ impl Config {
                     format!("the upstream {} is a pool of the process file", pool.name).into(),
                 );
             }
+        }
+        if let Some(split) = self
+            .splits
+            .iter()
+            .find(|s| added.iter().any(|a| a.name == s.name))
+        {
+            let text = "is a split of the process file";
+            return Err(format!("the upstream {} {text}", split.name).into());
         }
         // As in the file, no two upstreams share an address, so that a
         // honeypot is never the application. The exception for TLS needs

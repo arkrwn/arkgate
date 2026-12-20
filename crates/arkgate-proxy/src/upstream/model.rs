@@ -92,7 +92,7 @@ impl Pool {
 }
 
 /// The values without a name and the properties of one line.
-fn line(node: &kdl::KdlNode) -> Result<(Vec<Value>, Map<String, Value>)> {
+pub(crate) fn line(node: &kdl::KdlNode) -> Result<(Vec<Value>, Map<String, Value>)> {
     if node.ty().is_some() {
         return Err("unexpected annotation".into());
     }
