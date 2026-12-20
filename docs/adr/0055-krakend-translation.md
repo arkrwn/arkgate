@@ -63,7 +63,7 @@ Everything below is experimental under [release.md](../release.md).
 ### 1. The command
 
 ```text
-arkgate import-krakend <krakend.json> --out <dir> [--allow-unsafe]
+arkgate import-krakend <krakend.json> --out <dir> [--allow-unsafe <kind>,<kind>...]
 ```
 
 It reads one file, never the network, and writes three files with fixed
@@ -158,7 +158,9 @@ Two rules bind the classes to what is written:
   the operator must supply is `unsafe` with the action in its text, not
   `manual-action`.
 - An endpoint with an `unsafe` entry gets **no route**, unless the operator
-  passes `--allow-unsafe`. Then the route is written, the entry stays
+  names every unsafe kind of that endpoint in `--allow-unsafe`. A kind is
+  the `code` of an unsafe entry. The flag without a kind is refused and
+  names the kinds of the file. Then the route is written, the entry stays
   `unsafe`, and the endpoint is listed as `emitted-unsafe`. An `unsafe`
   entry at the root counts for every endpoint.
 
@@ -179,7 +181,7 @@ a new `schema`, never renamed.
   "format": "arkgate-krakend-report",
   "schema": 1,
   "source-sha256": "<hex>",
-  "allow-unsafe": false,
+  "allow-unsafe": [],
   "summary": {
     "supported": 0, "translated": 0, "emulated": 0,
     "unsupported": 0, "manual-action": 0, "unsafe": 0,
@@ -190,7 +192,8 @@ a new `schema`, never renamed.
     "pointer": "/endpoints/0",
     "status": "emitted | emitted-unsafe | withheld-unsafe | not-translatable",
     "route": "kd-e0",
-    "because": ["/endpoints/0/input_headers"]
+    "because": ["/endpoints/0/input_headers"],
+    "allowed": []
   }],
   "entries": [{
     "pointer": "/endpoints/0/input_headers",
@@ -212,7 +215,8 @@ a new `schema`, never renamed.
   pointer of the object that lacks the member: an endpoint without
   `input_headers` forwards nothing, and that is a setting.
 - `because` names the entries that caused the status of an endpoint, at
-  most the first eight.
+  most the first eight and none whose pointer is longer than 256 bytes.
+  `allowed` names the unsafe kinds that a written route used.
 - `code` is a fixed word from the code of the translator. `detail` is a fixed
   sentence. Neither carries text of the source.
 - The report repeats no value of the source, except member names inside a
@@ -243,7 +247,7 @@ has the class in the last column.
 | `url_pattern` of another shape, or with a query | none | no | `unsupported`, blocking |
 | Backend `method` other than that of the endpoint | none | no | `unsupported`, blocking |
 | `input_headers` `["*"]` | All headers are forwarded | `supported` | |
-| `input_headers` as a list, or absent | No allow list. `rewrite` can only remove names | `unsafe`. With the flag, `Authorization` and `Cookie` are removed when not listed | needs an allow list in `rewrite` |
+| `input_headers` as a list, or absent | No allow list. `rewrite` can only remove names | `unsafe`. With `header-allow-list` allowed, `Authorization` and `Cookie` are removed when not listed | needs an allow list in `rewrite` |
 | `input_query_strings` `["*"]` | The query is forwarded | `supported` | |
 | `input_query_strings` as a list, or absent | None | `unsafe` | needs a query allow list |
 | `output_encoding` and `encoding` `no-op` | The answer passes | `supported` | |
@@ -273,7 +277,7 @@ wins, and two endpoints whose matchers would overlap both get no route.
 
 | Case | Result |
 | --- | --- |
-| The file cannot be read, is larger than the bound, is not JSON, repeats a member name, nests too deep, is not version 3, or has more endpoints than the bound | Exit 2, one line on standard error without text of the source, nothing written |
+| The file cannot be read, is larger than the bound, is not JSON, repeats a member name, nests too deep, is not version 3, has more endpoints than the bound, gives more than 65536 entries, or `--allow-unsafe` has no kind or an unknown one | Exit 2, one line on standard error without text of the source, nothing written |
 | `<dir>` cannot be created or one of the three files exists | Exit 2. An existing file is never replaced |
 | A member has the wrong type | The setting is `unsupported` and blocking, the endpoint gets no route |
 | Every endpoint became a route | Exit 0 |
@@ -288,7 +292,7 @@ The emitted routes are `fail-closed`.
 | Size of the source | 1 MiB, read with a limit and not after a size check |
 | Nesting | 32 levels |
 | Endpoints | 1024 |
-| Report entries, routes, upstreams | Follow from the size of the source: at most one entry per member |
+| Report entries | 65536, a source with more is refused. One template-marker entry per root member or endpoint |
 | Network, subprocess, template, plugin | None |
 | Paths written | The three fixed names inside `<dir>`, created new |
 
@@ -327,7 +331,7 @@ the same with the input.
 
 - An operator learns before a migration what would be lost, as data that a
   pipeline can read.
-- The first slice gives few routes without `--allow-unsafe`: only endpoints
+- The first slice gives few routes with no kind allowed: only endpoints
   with `no-op` encoding that forward every header and the whole query are
   expressible exactly. This is the honest state of the gateway, and each
   `unsafe` code names a feature that would lift it: an allow list for
