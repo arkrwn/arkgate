@@ -813,6 +813,37 @@ mod tests {
         assert!(requests[0].ends_with("{\"id\":1}\n{\"id\":2}\n"));
     }
 
+    /// A record of a proxy with a `behavior` block has a field that the
+    /// table has no column for. The batch is sent whole and with the
+    /// setting that makes ClickHouse leave that field out, so the row is
+    /// kept and nothing fails.
+    #[test]
+    fn a_record_with_the_behavior_field_is_inserted_without_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Mock::start(vec![200]);
+        let queue = Queue::new();
+        let field = serde_json::json!({"mode": "shadow", "entity": "ip",
+            "scores": {"auth": 50},
+            "stage": {"score": "auth", "level": 1, "action": "detect",
+                "reason": "BHV_AUTH_SEEN"},
+            "signals": [{"id": "auth-failure-burst", "contribution": 50,
+                "confidence": 50, "window_s": 60, "evidence": {"samples": 10}}]});
+        let record = serde_json::json!({"timestamp": 1, "request_id": 1, "status": 401,
+            "shadow_reasons": ["BHV_AUTH_SEEN"], "behavior": field});
+        queue.push(record.clone()).unwrap();
+        let writer = Writer::new(settings(mock.addr, dir.path()), queue.clone()).unwrap();
+        assert!(writer.flush().unwrap());
+        assert!(queue.is_empty() && queue.dropped() == 0);
+        let requests = mock.requests();
+        let (head, body) = requests[0].split_once("\r\n\r\n").unwrap();
+        let first = head.lines().next().unwrap();
+        assert!(
+            first.contains("&input_format_skip_unknown_fields=1 "),
+            "{first}"
+        );
+        assert_eq!(body, format!("{record}\n"));
+    }
+
     #[test]
     fn retry_keeps_the_original_batch_when_the_queue_grows() {
         let dir = tempfile::tempdir().unwrap();

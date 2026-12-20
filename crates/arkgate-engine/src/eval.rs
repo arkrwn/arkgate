@@ -293,6 +293,19 @@ impl Engine {
     /// Global rules and exceptions never see the body. A request without a
     /// body skips schema validation, and body conditions see no value.
     pub fn evaluate(&self, request: &RequestView<'_>, now: u64) -> Result<Decision, EngineError> {
+        self.evaluate_reading(request, now, &mut |_| {})
+    }
+
+    /// As [`Self::evaluate`]. `read` gets the body that the route parsed
+    /// for its own rules, so that a caller that needs a field of it does
+    /// not parse it again. It is called at most once, and never for a
+    /// request that was stopped before or by its body.
+    pub fn evaluate_reading(
+        &self,
+        request: &RequestView<'_>,
+        now: u64,
+        read: &mut dyn FnMut(&ParsedBody),
+    ) -> Result<Decision, EngineError> {
         let host = normalize_host(request.host);
         let route_index = self.route_index(request.method, &host, request.path);
         let mut decision =
@@ -322,6 +335,9 @@ impl Engine {
                 BodyOutcome::Continue(body) => {
                     parsed = body;
                     ctx.body = parsed.as_ref();
+                    if let Some(body) = &parsed {
+                        read(body);
+                    }
                 }
             }
         }

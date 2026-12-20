@@ -1,16 +1,23 @@
 //! The behavior layer of ADR 0051 in the proxy. Stage 1: it counts and
 //! records, and no verdict changes an answer.
 //!
-//! **Where it runs.** [`Tracker::seen`] and [`Tracker::account`] run during
-//! inspection and only hash. [`Tracker::observe`] runs in `logging`, after
-//! the answer was written, so nothing that it does can change or delay that
-//! answer.
+//! **Where it runs.** [`Tracker::seen`] runs during inspection and hashes
+//! the address and the path. [`Tracker::account`] runs where the engine
+//! evaluates the request, on a worker of the pool when the request went
+//! there, and reads the body that the engine parsed for the rules of the
+//! route. The layer never parses a body itself. [`Tracker::observe`] runs
+//! in `logging`, after the answer was written, so nothing that it does can
+//! change or delay that answer.
 //!
-//! **Cost.** A request on a route with a `behavior` node costs at most three
-//! SHA-256 over short inputs and one lock of one of the 64 shards. Under
-//! the lock is one call of [`Analyzer::observe`]: constant work, no
-//! allocation, no I/O and no other lock. A request on any other route, and
-//! every request of a policy without the block, costs one comparison.
+//! **Cost.** Before the answer, a request on a route with a `behavior`
+//! node costs two SHA-256 over the address and the path, and on a route
+//! with an `account` node one lookup in the parsed body and a third
+//! SHA-256 over at most 256 bytes. A request that was stopped before or by
+//! its body costs no lookup. After the answer it costs one lock of one of
+//! the 64 shards. Under the lock is one call of [`Analyzer::observe`]:
+//! constant work, no allocation, no I/O and no other lock. A request on
+//! any other route, and every request of a policy without the block, costs
+//! one comparison.
 //!
 //! **Failure.** Nothing here can fail a request. A panic is caught, a lock
 //! that a panic poisoned is left alone, and each is counted in
@@ -116,9 +123,13 @@ impl Tracker {
         self.table.load().is_some()
     }
 
-    /// The keys of a request. An IPv6 address counts as its `/64`.
+    /// The keys of a request. An IPv4-mapped address `::ffff:a.b.c.d` is
+    /// its IPv4 address, as a dual-stack socket of an ingress writes it.
+    /// Every other IPv6 address counts as its `/64`: no other form that
+    /// embeds an IPv4 address is read, so the clients of one NAT64 prefix
+    /// share a cell, and so do the IPv4-compatible `::a.b.c.d`.
     pub fn seen(&self, client: IpAddr, path: &str, route: usize) -> Seen {
-        let entity = match client {
+        let entity = match client.to_canonical() {
             IpAddr::V4(ip) => self.key.hash(TAG_IP, &[&ip.octets()]),
             IpAddr::V6(ip) => self.key.hash(TAG_IP, &[&ip.octets()[..8]]),
         };
@@ -129,13 +140,12 @@ impl Tracker {
         }
     }
 
-    /// The keyed hash of the account that a login names. Only a string of
-    /// 1 to [`MAX_ACCOUNT`] bytes counts. Anything else is counted as an
-    /// error and the login is observed without an account.
-    pub fn account(&self, node: &ir::BehaviorAccount, body: Option<&ParsedBody>) -> Option<Hashed> {
-        let text = body
-            .and_then(|body| body.pointer(&node.pointer)?.as_str())
-            .filter(|text| !text.is_empty() && text.len() <= MAX_ACCOUNT);
+    /// The keyed hash of the account that a parsed body names. Only a
+    /// string of 1 to [`MAX_ACCOUNT`] bytes counts. Anything else is
+    /// counted as an error, and the request is then no sign-in attempt.
+    pub fn account(&self, node: &ir::BehaviorAccount, body: &ParsedBody) -> Option<Hashed> {
+        let text = body.pointer(&node.pointer).and_then(|value| value.as_str());
+        let text = text.filter(|text| !text.is_empty() && text.len() <= MAX_ACCOUNT);
         let Some(text) = text else {
             self.metrics.behavior_error("account");
             return None;

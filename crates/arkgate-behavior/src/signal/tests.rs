@@ -79,6 +79,33 @@ fn an_observation_is_classified_as_the_adr_says() {
         assert_eq!(of(Some(&login), status, false), missing);
     }
     assert_eq!(of(None, 410, false), plain);
+    // On a route that names the account, a request without one is no
+    // sign-in attempt: a page view is no success and no failure.
+    let named = ir::RouteBehavior {
+        account: Some(ir::BehaviorAccount {
+            pointer: "/username".into(),
+            lowercase: false,
+        }),
+        ..node(ir::BehaviorRole::Login)
+    };
+    for status in [200, 401] {
+        assert_eq!(
+            Observation::of(7, Some(&named), status, false, None, path),
+            plain
+        );
+    }
+    assert_eq!(
+        Observation::of(7, Some(&named), 401, false, Some(account), path),
+        failed
+    );
+    assert_eq!(
+        Observation::of(7, Some(&named), 200, false, Some(account), path).login,
+        success
+    );
+    assert_eq!(
+        Observation::of(7, Some(&named), 401, true, None, path),
+        refused
+    );
 }
 
 #[test]

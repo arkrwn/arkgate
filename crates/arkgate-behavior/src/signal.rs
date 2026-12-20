@@ -80,6 +80,10 @@ impl Observation {
         path: Hashed,
     ) -> Self {
         let on_login = route.filter(|node| node.role == ir::BehaviorRole::Login);
+        // On a route that names the account, only a request that carried
+        // one is a sign-in attempt. A page view on the same path is neither
+        // a success nor a failure.
+        let on_login = on_login.filter(|node| node.account.is_none() || account.is_some());
         let failed = on_login.is_some_and(|node| node.failure_status.contains(&status));
         let login = match on_login {
             _ if failed || token_refused => Some(Login::Failure),

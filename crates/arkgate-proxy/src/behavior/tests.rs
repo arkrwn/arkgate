@@ -65,7 +65,8 @@ fn node(policy: &CompiledPolicy, route: usize) -> &ir::RouteBehavior {
 /// One failed login of `client` at `now`, and the stages it is in.
 fn fails(tracker: &Tracker, policy: &CompiledPolicy, client: &str, now: Tick) -> Vec<String> {
     let seen = tracker.seen(client.parse().unwrap(), "/login", 0);
-    let said = tracker.observe(&seen, node(policy, 0), None, (401, false), now);
+    let account = tracker.key.hash(TAG_ACCOUNT, &[b"synthetic-account"]);
+    let said = tracker.observe(&seen, node(policy, 0), Some(account), (401, false), now);
     said.unwrap().0
 }
 
@@ -211,7 +212,7 @@ fn an_account_is_a_short_string_and_only_its_hash_is_kept() {
             "application/json",
             text.as_bytes(),
         );
-        tracker.account(node, body.unwrap().ok().as_ref())
+        tracker.account(node, &body.unwrap().unwrap())
     };
     let alice = read(r#"{"username":"Alice"}"#).unwrap();
     assert_eq!(read(r#"{"username":"alice","password":"x"}"#), Some(alice));
@@ -225,7 +226,7 @@ fn an_account_is_a_short_string_and_only_its_hash_is_kept() {
         br#"{"username":"alice"}"#,
     );
     assert_ne!(
-        elsewhere.account(node, body.unwrap().ok().as_ref()),
+        elsewhere.account(node, &body.unwrap().unwrap()),
         Some(alice)
     );
     let long = format!(r#"{{"username":"{}"}}"#, "a".repeat(MAX_ACCOUNT + 1));
@@ -252,7 +253,6 @@ fn an_account_is_a_short_string_and_only_its_hash_is_kept() {
                 .contains(&count)
         );
     }
-    assert_eq!(tracker.account(node, None), None);
 }
 
 #[test]
@@ -363,4 +363,96 @@ fn the_table_counts_what_it_drops() {
         tracker.stats().evicted > 0 && text.contains(&dropped),
         "{text}"
     );
+}
+
+/// What an ingress on a dual-stack socket writes for an IPv4 client is
+/// that client, and not one cell for all of them.
+#[test]
+fn a_mapped_address_is_its_ipv4_address() {
+    let (tracker, policy) = (tracker(1_024), policy("1m"));
+    tracker.retain(&policy);
+    let entity = |client: &str| tracker.seen(client.parse().unwrap(), "/login", 0).entity;
+    assert_eq!(entity("::ffff:192.0.2.1"), entity("192.0.2.1"));
+    assert_ne!(entity("::ffff:192.0.2.1"), entity("::ffff:192.0.2.2"));
+    // Five failures of one client and five of another are no burst.
+    for now in 0..5 {
+        assert!(fails(&tracker, &policy, "::ffff:192.0.2.1", now).is_empty());
+        assert!(fails(&tracker, &policy, "::ffff:192.0.2.2", now).is_empty());
+    }
+    assert_eq!(tracker.stats().cells(), 2);
+    // The two forms of one client are one cell.
+    for now in 5..9 {
+        assert!(fails(&tracker, &policy, "192.0.2.1", now).is_empty());
+    }
+    assert_eq!(
+        fails(&tracker, &policy, "::ffff:192.0.2.1", 9),
+        ["BHV_AUTH_SEEN"]
+    );
+    assert_eq!(tracker.stats().cells(), 2);
+}
+
+/// The limits of the `/64` rule, as the guide states them: no other form
+/// that embeds an IPv4 address is read.
+#[test]
+fn nat64_and_ipv4_compatible_addresses_share_the_cell_of_their_64() {
+    let tracker = tracker(1_024);
+    let entity = |client: &str| tracker.seen(client.parse().unwrap(), "/login", 0).entity;
+    assert_eq!(
+        entity("64:ff9b::192.0.2.1"),
+        entity("64:ff9b::198.51.100.7")
+    );
+    assert_ne!(entity("64:ff9b::192.0.2.1"), entity("192.0.2.1"));
+    assert_eq!(entity("::192.0.2.1"), entity("::198.51.100.7"));
+    assert_ne!(entity("::192.0.2.1"), entity("192.0.2.1"));
+    // The loopback address is in that same /64, and a mapped one is not.
+    assert_eq!(entity("::192.0.2.1"), entity("::1"));
+    assert_ne!(entity("::192.0.2.1"), entity("::ffff:192.0.2.1"));
+}
+
+/// Forty failed sign-ins, each with a view of the page between them. A
+/// request without an account is no sign-in, so it hides nothing and is
+/// no error of the account.
+#[test]
+fn a_page_view_between_failed_logins_hides_nothing() {
+    let (tracker, policy) = (tracker(1_024), policy("1m"));
+    tracker.retain(&policy);
+    let seen = tracker.seen("192.0.2.1".parse().unwrap(), "/login", 0);
+    let mut staged = None;
+    for attempt in 0..40u32 {
+        let said = fails(&tracker, &policy, "192.0.2.1", attempt);
+        staged = staged.or((!said.is_empty()).then_some(attempt));
+        let view = tracker.observe(&seen, node(&policy, 0), None, (200, false), attempt);
+        assert_eq!(view.unwrap().0, said);
+    }
+    assert_eq!(staged, Some(9));
+    let text = String::from_utf8(tracker.metrics.render().unwrap()).unwrap();
+    assert!(!text.contains("cause=\"account\""), "{text}");
+    // Views alone, and failures without an account, are nothing at all.
+    for now in 0..40 {
+        let seen = tracker.seen("192.0.2.2".parse().unwrap(), "/login", 0);
+        for status in [200, 401] {
+            let said = tracker.observe(&seen, node(&policy, 0), None, (status, false), now);
+            assert_eq!(said, Some((vec![], None)));
+        }
+    }
+}
+
+/// The limit that the guide states: a client with fewer than 8 requests
+/// is forgotten when new addresses fill the probation list between two of
+/// them, and is not when they are few.
+#[test]
+fn a_flood_of_new_addresses_makes_the_table_forget_a_new_client() {
+    for (flood, seen) in [(3u32, true), (512, false)] {
+        let (tracker, policy) = (tracker(1_024), policy("1m"));
+        tracker.retain(&policy);
+        let mut staged = false;
+        for attempt in 0..10u32 {
+            staged |= !fails(&tracker, &policy, "192.0.2.1", 0).is_empty();
+            for other in 0..flood {
+                let other = std::net::Ipv4Addr::from(0x0a00_0000 + attempt * flood + other);
+                fails(&tracker, &policy, &other.to_string(), 0);
+            }
+        }
+        assert_eq!(staged, seen, "{flood}");
+    }
 }

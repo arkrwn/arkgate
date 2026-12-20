@@ -81,6 +81,31 @@ fn the_table_has_a_column_for_every_field_of_an_audit_record() {
     fields.extend(["replica", "weight", "ingested_at"]);
     assert_eq!(names, fields);
 
+    // The field of the behavior layer is the one field without a column.
+    // The insert names `input_format_skip_unknown_fields`, so ClickHouse
+    // leaves it out and keeps the row, as the guide says.
+    let mut staged = self::record();
+    staged.behavior = Some(arkgate_proxy::BehaviorRecord {
+        mode: "shadow",
+        entity: "ip",
+        scores: [("auth", 50)].into(),
+        stage: None,
+        signals: Vec::new(),
+    });
+    let staged = serde_json::to_value(staged).unwrap();
+    let without: Vec<&str> = staged
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let without: Vec<&str> = without
+        .into_iter()
+        .filter(|name| !names.contains(name))
+        .collect();
+    assert_eq!(without, ["behavior"]);
+    assert!(guide.contains("The `behavior` field of a proxy"));
+
     // A field that a request may not have needs a column that takes null.
     let later = [
         "transform",

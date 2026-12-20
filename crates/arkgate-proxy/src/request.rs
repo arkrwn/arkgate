@@ -11,6 +11,34 @@ use std::{
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+/// Evaluates a request. On a route with an `account` node the account is
+/// hashed out of the body that the engine parsed for its own rules, in the
+/// same place and within the same time limit, so no body is parsed twice.
+/// The name goes no further than the hash.
+fn evaluate(
+    snapshot: &Snapshot,
+    reader: Option<&(Arc<crate::behavior::Tracker>, usize)>,
+    view: &RequestView<'_>,
+    now: u64,
+) -> (
+    Result<Decision, EngineError>,
+    Option<arkgate_behavior::Hashed>,
+) {
+    let engine = &snapshot.engine;
+    let node = reader.and_then(|(tracker, route)| {
+        let node = engine.policy().routes.get(*route)?.behavior.as_ref()?;
+        Some((tracker, node.account.as_ref()?))
+    });
+    let Some((tracker, node)) = node else {
+        return (engine.evaluate(view, now), None);
+    };
+    let mut account = None;
+    let result = engine.evaluate_reading(view, now, &mut |body| {
+        account = tracker.account(node, body);
+    });
+    (result, account)
+}
+
 // Pingora 0.9.1 retains up to 64 KiB for replay. Never forward a partial copy.
 static BUFFERS: Semaphore = Semaphore::const_new(512);
 
@@ -355,6 +383,10 @@ impl Adapter for Inspection {
         // query and header values. Keep that work off the I/O thread.
         let large = matches!(view.body, BodyView::Bytes { data, .. } if data.len() >= LARGE_BODY);
         let crs = route.is_some_and(|r| r.crs.is_some());
+        let reader = self
+            .behavior
+            .clone()
+            .zip(self.seen.get().map(|seen| seen.route));
         let start = Instant::now();
         let (result, elapsed) = match crate::pool::select(large, crs) {
             Some(pool) => {
@@ -367,9 +399,15 @@ impl Adapter for Inspection {
                 let owned = Owned::from(&view);
                 let snapshot = self.snapshot.clone();
                 let now = audit.timestamp;
-                let work = move || snapshot.engine.evaluate(&owned.view(), now);
+                let reader = reader.clone();
+                let work = move || evaluate(&snapshot, reader.as_ref(), &owned.view(), now);
                 match pool.run(budget, work).await {
-                    crate::pool::Outcome::Done(result, ran) => (Ok(result), ran),
+                    crate::pool::Outcome::Done((result, account), ran) => {
+                        if let Some(account) = account {
+                            let _ = self.account.set(account);
+                        }
+                        (Ok(result), ran)
+                    }
                     crate::pool::Outcome::Failed => (Err("ENGINE_ERROR"), start.elapsed()),
                     crate::pool::Outcome::Timeout => (Err("INSPECT_TIMEOUT"), start.elapsed()),
                     crate::pool::Outcome::Overload => (Err("INSPECT_OVERLOAD"), start.elapsed()),
@@ -377,8 +415,14 @@ impl Adapter for Inspection {
             }
             None => {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.evaluate(&view, audit.timestamp)
+                    evaluate(&self.snapshot, reader.as_ref(), &view, audit.timestamp)
                 }));
+                let result = result.map(|(result, account)| {
+                    if let Some(account) = account {
+                        let _ = self.account.set(account);
+                    }
+                    result
+                });
                 (result.map_err(|_| "ENGINE_ERROR"), start.elapsed())
             }
         };
@@ -392,21 +436,10 @@ impl Adapter for Inspection {
             Ok(Err(_)) => failure(fail, id, "ENGINE_ERROR"),
             Err(reason) => failure(fail, id, reason),
         };
-        let Some(route) = route else {
-            return Ok(decision);
-        };
-        let parsed = crate::limits::parsed(route, &view);
-        if let Some(governor) = &self.governor
-            && let Some(seconds) = governor.enforce_with(route, &view, &mut decision, &parsed)
+        if let (Some(governor), Some(route)) = (&self.governor, route)
+            && let Some(seconds) = governor.enforce(route, &view, &mut decision)
         {
             let _ = self.retry_after.set(seconds);
-        }
-        // The account of a login is hashed here and the name goes no further.
-        if let (Some(tracker), Some(_)) = (&self.behavior, self.seen.get())
-            && let Some(node) = route.behavior.as_ref().and_then(|b| b.account.as_ref())
-            && let Some(account) = tracker.account(node, parsed.as_ref())
-        {
-            let _ = self.account.set(account);
         }
         Ok(decision)
     }

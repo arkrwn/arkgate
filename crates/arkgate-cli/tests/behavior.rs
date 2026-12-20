@@ -60,7 +60,7 @@ fn app() -> SocketAddr {
                     let path = head.split(' ').nth(1).unwrap_or("");
                     let (status, text) = match path {
                         "/login" if body.contains("\"right\"") => ("200 OK", "welcome"),
-                        "/login" | "/plain" => ("401 Unauthorized", "denied"),
+                        "/login" | "/plain" | "/twin" => ("401 Unauthorized", "denied"),
                         path if path.contains("missing") => ("404 Not Found", "none"),
                         _ => ("200 OK", "ok"),
                     };
@@ -105,7 +105,7 @@ route "login" {
     upstream "app"
     on-engine-error "fail-closed"
     body content-type="application/json" {
-        max-bytes 8192
+        max-bytes 65536
         max-inspect-time "500ms"
         on-oversize "block" status=413
         on-unparseable "block" status=400
@@ -113,6 +113,17 @@ route "login" {
     behavior role="login" {
         account json="/username" lowercase=#true
         failure-status 401 403
+    }
+}
+route "twin" {
+    match method="POST" path="/twin"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 65536
+        max-inspect-time "500ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
     }
 }
 route "api" {
@@ -259,6 +270,11 @@ impl Proxy {
 
     fn audit(&self) -> String {
         fs::read_to_string(self.dir.path().join("out")).unwrap()
+    }
+
+    /// What the process wrote to its error output.
+    fn said(&self) -> String {
+        fs::read_to_string(self.dir.path().join("err")).unwrap()
     }
 
     /// The audit records of one client, oldest first.
@@ -408,6 +424,19 @@ fn a_burst_of_failed_logins_is_recorded_and_changes_no_answer() {
             assert_eq!(record["shadow_reasons"], serde_json::json!([]), "{record}");
         }
     }
+    // Two clients that a dual-stack ingress names in the mapped form, with
+    // six failures each: each is its own client, so nothing fires.
+    for n in 0..6 {
+        for mapped in ["::ffff:198.51.100.5", "::ffff:198.51.100.6"] {
+            assert_eq!(proxy.send(mapped, "POST", "/login", &bad(n)), first);
+        }
+    }
+    for mapped in ["::ffff:198.51.100.5", "::ffff:198.51.100.6"] {
+        eventually(|| proxy.records(mapped).len() == 6);
+        for record in proxy.records(mapped) {
+            assert!(record["behavior"].is_null(), "{record}");
+        }
+    }
     let scans = proxy.records(scanner);
     assert!(
         scans[..19]
@@ -448,12 +477,16 @@ fn a_burst_of_failed_logins_is_recorded_and_changes_no_answer() {
         assert_eq!(proxy.metric(series), count, "{series}");
     }
     // Three clients have a cell. The one on the plain route has none.
-    eventually(|| proxy.metric(r#"arkgate_behavior_cells{kind="ip"}"#) == 3);
+    eventually(|| proxy.metric(r#"arkgate_behavior_cells{kind="ip"}"#) == 5);
 
     // Nothing that names a client or an account left the request path.
-    let (audit, metrics) = (proxy.audit(), proxy.scrape());
-    for text in [&audit, &metrics] {
-        assert!(!text.to_ascii_lowercase().contains("synthetic"));
+    let (audit, metrics, said) = (proxy.audit(), proxy.scrape(), proxy.said());
+    for text in [&audit, &metrics, &said] {
+        assert!(!text.to_ascii_lowercase().contains("synthetic"), "{text}");
+    }
+    // The error output has no address of a client either, in any form.
+    for part in ["198.51.100", "c633:64", "missing"] {
+        assert!(!said.contains(part), "{said}");
     }
     assert!(!metrics.contains("198.51.100") && !metrics.contains("missing"));
     for line in metrics
@@ -532,7 +565,67 @@ fn a_flood_of_clients_stays_within_the_table_and_fails_no_request() {
         let series = format!(r#"arkgate_behavior_errors_total{{cause="{cause}"}}"#);
         assert_eq!(proxy.metric(&series), 0);
     }
-    assert!(!proxy.audit().contains("synthetic"));
+    let said = proxy.said();
+    for text in [&proxy.audit(), &said] {
+        assert!(!text.contains("synthetic") && !text.contains(&long[..32]));
+    }
+    assert!(!said.contains("203.0."), "{said}");
+}
+
+/// The time of a request with a body of 62 KiB on the route with the
+/// `account` node against the same request on a route without the node.
+/// Run it in a release build: `cargo test --release -p arkgate-cli --test
+/// behavior -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn the_cost_of_the_account_read() {
+    let proxy = Proxy::start("");
+    // A thousand keys, so that parsing it is work: 62 KiB in all.
+    let pad: String = (0..1_000)
+        .map(|n| format!(r#","k{n:03}":"{}""#, "x".repeat(54)))
+        .collect();
+    let body = format!(r#"{{"username":"synthetic-m","password":"wrong"{pad}}}"#);
+    assert!(
+        (62 * 1024..64 * 1024).contains(&body.len()),
+        "{}",
+        body.len()
+    );
+    for n in 0..220 {
+        let client = format!("198.51.{}.{}", 100 + n / 200, n % 200);
+        assert_eq!(proxy.send(&client, "POST", "/login", &body).0, 401);
+        assert_eq!(proxy.send(&client, "POST", "/twin", &body).0, 401);
+    }
+    let mut times = [Vec::new(), Vec::new()];
+    eventually(|| {
+        let text = proxy.audit();
+        let records = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+        times = [Vec::new(), Vec::new()];
+        for record in records {
+            let routes = ["login", "twin"];
+            let Some(route) = routes.iter().position(|route| record["route"] == *route) else {
+                continue;
+            };
+            let read = |name: &str| record[name].as_u64().unwrap();
+            times[route].push((read("total_us"), read("engine_us")));
+        }
+        times.iter().all(|times| times.len() == 220)
+    });
+    for (name, times) in ["node", "twin"].into_iter().zip(&times) {
+        // The first twenty warm the process up.
+        let median = |pick: fn(&(u64, u64)) -> u64| {
+            let mut values: Vec<u64> = times[20..].iter().map(pick).collect();
+            values.sort_unstable();
+            values[values.len() / 2]
+        };
+        println!(
+            "{name}: median of {} total {} us, engine {} us",
+            times.len() - 20,
+            median(|time| time.0),
+            median(|time| time.1)
+        );
+    }
 }
 
 #[test]
