@@ -3,9 +3,9 @@
 //! Ported from the Python fuzzer that found the earlier holes. The models are
 //! written again here, and the proxy side is the real `normalize::path`.
 //!
-//! Two classes are accepted and recorded in ADR 0047, so they are excluded
-//! with a comment where they are counted: double decoding, and a trailing dot
-//! or space that only a Windows-style upstream drops.
+//! Two classes that ADR 0047 accepts are not modeled here at all: double
+//! decoding, and a trailing dot or space that only a Windows-style upstream
+//! drops. That is why they are not searched.
 
 use arkgate_engine::matcher::{path_is, path_under};
 use arkgate_engine::normalize;
@@ -207,26 +207,9 @@ fn lands(path: &str) -> Option<&'static str> {
     }
 }
 
-fn windows_model(raw: &str) -> Option<String> {
-    let decoded = decode(raw, &[])?;
-    let trimmed: Vec<&str> = decoded
-        .split('/')
-        .map(|segment| {
-            if segment == "." || segment == ".." {
-                segment
-            } else {
-                segment.trim_end_matches(['.', ' '])
-            }
-        })
-        .collect();
-    Some(resolve(&trimmed.join("/"), true))
-}
-
 #[derive(Default)]
 struct Stats {
     accepted: usize,
-    double: usize,
-    windows: usize,
     hits: Vec<(String, String, String, String)>,
 }
 
@@ -249,17 +232,6 @@ fn one(raw: &str, stats: &mut Stats) {
             || (missing_exact && kind == "exact")
             || (missing_slash && kind == "under");
         if !hit {
-            continue;
-        }
-        // ADR 0047 accepts double decoding as a recorded class.
-        if raw.to_ascii_lowercase().contains("%25") {
-            stats.double += 1;
-            continue;
-        }
-        // ADR 0047 accepts a trailing dot or space that only a Windows-style
-        // upstream drops as a recorded class.
-        if windows_model(raw).is_some_and(|model| lands(&model).is_some()) {
-            stats.windows += 1;
             continue;
         }
         stats
@@ -317,9 +289,14 @@ fn run(exhaustive_depth: usize, random_count: usize, first: usize, last: usize) 
     let mut stats = Stats::default();
     exhaustive(exhaustive_depth, &mut stats);
     random(random_count, first, last, &mut stats);
+    let mut by_model = std::collections::BTreeMap::new();
+    for (name, ..) in &stats.hits {
+        let short = name.split(' ').next().unwrap_or(name);
+        *by_model.entry(short.to_owned()).or_insert(0usize) += 1;
+    }
     assert!(
         stats.hits.is_empty(),
-        "{} counterexamples: {:?}",
+        "{} counterexamples, by model {by_model:?}, first: {:?}",
         stats.hits.len(),
         &stats.hits[..stats.hits.len().min(5)]
     );
@@ -330,10 +307,8 @@ fn run(exhaustive_depth: usize, random_count: usize, first: usize, last: usize) 
 fn normalize_agrees_with_upstream_models() {
     let stats = run(3, 100_000, 4, 7);
     println!(
-        "accepted {}, double-decode {}, windows {}, counterexamples {}",
+        "accepted {}, counterexamples {}",
         stats.accepted,
-        stats.double,
-        stats.windows,
         stats.hits.len()
     );
 }
@@ -343,10 +318,8 @@ fn normalize_agrees_with_upstream_models() {
 fn normalize_agrees_with_upstream_models_deep() {
     let stats = run(4, 500_000, 4, 8);
     println!(
-        "accepted {}, double-decode {}, windows {}, counterexamples {}",
+        "accepted {}, counterexamples {}",
         stats.accepted,
-        stats.double,
-        stats.windows,
         stats.hits.len()
     );
 }
