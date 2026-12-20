@@ -70,6 +70,10 @@ pub struct AuditRecord {
     /// The ID that the client and the upstream got for this request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<String>,
+    /// The trace ID of the W3C trace context that the caller sent, when it
+    /// was in the form of the standard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_context: Option<String>,
     pub policy: String,
     pub mode: ListenerMode,
     pub method: String,

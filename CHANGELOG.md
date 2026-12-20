@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - Experimental: an `upstream` of the process file can have a `tls` block with `server-name` and an optional `ca` file. The proxy then speaks TLS 1.2 or 1.3 to it and always verifies the chain and that name, a failure is a 502 with `UPSTREAM_TLS_ERROR`, and a CA file that cannot be read keeps the last good one, see [ADR 0053](docs/adr/0053-tls-to-an-upstream.md) and [TLS to an upstream](docs/config-kdl.md#tls-to-an-upstream)
+- A W3C `traceparent` of the caller is checked, goes on to the upstream as it is, and its trace ID is in the audit record as `trace_context`. One in another form is removed together with `tracestate`, see [the configuration reference](docs/config-kdl.md#w3c-trace-context)
 - The ClickHouse guide documents the `cache` column of the audit table, next to `transform` and `trace`
 - The web UI and the analytics API find a request by its trace ID: the filter field `trace` with the operator `is`, and the details of an event show the ID. A ClickHouse table needs the new column `trace`, see [the admin guide](docs/admin.md#find-a-request-by-its-trace-id)
 - The Events page offers **Search the whole history** when a trace ID is not found in the chosen period, and names the likely causes when no stored request has the ID

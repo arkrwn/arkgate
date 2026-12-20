@@ -593,6 +593,7 @@ impl ProxyHttp for Proxy {
             .audit
             .insert(AuditRecord::start(mode, peer, snapshot.version.clone()));
         a.trace = trace;
+        a.trace_context = crate::trace::context(s);
         a.describe(
             s.req_header(),
             self.config.log_details,
