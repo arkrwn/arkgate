@@ -27,6 +27,31 @@ const CONNECT: Duration = Duration::from_secs(1);
 /// All replicas of one round together. A replica whose turn does not come
 /// is the first of the next round.
 const ROUND: Duration = Duration::from_secs(10);
+
+/// The time limits of the reading. The tests make them shorter.
+#[derive(Clone, Copy)]
+struct Limits {
+    round: Duration,
+    each: Duration,
+    connect: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    round: ROUND,
+    each: REPLICA,
+    connect: CONNECT,
+};
+
+/// What the thread keeps from one round to the next.
+#[derive(Default)]
+struct Rounds {
+    /// The replicas of each `proxy` line, as the last lookup found them.
+    found: Vec<Vec<(String, SocketAddr)>>,
+    /// The line was named in the log for the addresses that are left out.
+    warned: Vec<bool>,
+    /// The replica that has the first turn.
+    first: usize,
+}
 /// The largest `/metrics` page that is read, head included. A page with
 /// 500 series of requests has 50 KiB, so this is room for about 20000.
 const MAX_METRICS: usize = 2 << 20;
@@ -278,58 +303,95 @@ impl Fleet {
         clickhouse: Option<crate::clickhouse::Queue>,
     ) -> Result<()> {
         let fleet = self.clone();
-        let mut found = vec![Vec::new(); proxies.len()];
-        let mut warned = vec![false; proxies.len()];
-        let mut first = 0;
+        let mut rounds = Rounds::default();
         let run = move || {
             loop {
-                for ((proxy, targets), warned) in proxies.iter().zip(&mut found).zip(&mut warned) {
-                    // A failed lookup says nothing about the replicas.
-                    if let Ok((now, refused)) = locate(proxy, system) {
-                        *targets = now;
-                        fleet.refuse(refused);
-                        // Once for a series is enough.
-                        if refused > 0 && !*warned {
-                            eprintln!(
-                                "fleet: {refused} addresses behind the name of proxy {:?} are not allowed for a proxy and are left out",
-                                proxy.name
-                            );
-                        }
-                        *warned = refused > 0;
-                    }
-                }
-                // Two replicas with one name would share their counters.
-                let mut taken = HashSet::new();
-                for (name, addr) in found.iter_mut().flatten() {
-                    if !taken.insert(name.clone()) {
-                        *name = format!("{name} {addr}");
-                        taken.insert(name.clone());
-                    }
-                }
-                let names = proxies.iter().zip(&found).flat_map(|(proxy, targets)| {
-                    let missing = targets.is_empty().then(|| proxy.name.clone());
-                    missing
-                        .into_iter()
-                        .chain(targets.iter().map(|t| t.0.clone()))
-                });
-                fleet.list(names.collect());
-                let targets: Vec<&(String, SocketAddr)> = found.iter().flatten().collect();
-                let asked = round(&targets, first, ROUND, REPLICA, |(name, addr), time| {
-                    let (events, answer) = ask(*addr, time);
-                    let stored = |time, number| history.has(name, time, number);
-                    let fresh = fleet.record(name, answer, events, &stored, now());
-                    history.add(&fresh, now());
-                    push_clickhouse(&clickhouse, &fresh);
-                });
-                first = (first + asked) % targets.len().max(1);
-                // Old requests also go when no proxy answers.
-                history.add(&[], now());
+                fleet.pass(
+                    &proxies,
+                    &mut rounds,
+                    &system,
+                    LIMITS,
+                    &history,
+                    &clickhouse,
+                );
                 std::thread::sleep(EVERY);
             }
         };
         let thread = std::thread::Builder::new().name("fleet".into());
         thread.spawn(run)?;
         Ok(())
+    }
+
+    /// One round: looks the names up, gives the replicas their turns and
+    /// takes in what they answer. A replica whose turn did not come keeps
+    /// what it said last and has the first turn of the next round. Returns
+    /// how many were asked.
+    fn pass(
+        &self,
+        proxies: &[Proxy],
+        rounds: &mut Rounds,
+        lookup: &dyn Fn(&str) -> std::io::Result<Vec<SocketAddr>>,
+        limits: Limits,
+        history: &History,
+        clickhouse: &Option<crate::clickhouse::Queue>,
+    ) -> usize {
+        rounds.found.resize(proxies.len(), Vec::new());
+        rounds.warned.resize(proxies.len(), false);
+        let lines = proxies
+            .iter()
+            .zip(&mut rounds.found)
+            .zip(&mut rounds.warned);
+        for ((proxy, targets), warned) in lines {
+            // A failed lookup says nothing about the replicas.
+            if let Ok((now, refused)) = locate(proxy, lookup) {
+                *targets = now;
+                self.refuse(refused);
+                // Once for a series is enough.
+                if refused > 0 && !*warned {
+                    eprintln!(
+                        "fleet: {refused} addresses behind the name of proxy {:?} are not allowed for a proxy and are left out",
+                        proxy.name
+                    );
+                }
+                *warned = refused > 0;
+            }
+        }
+        // Two replicas with one name would share their counters.
+        let mut taken = HashSet::new();
+        for (name, addr) in rounds.found.iter_mut().flatten() {
+            if !taken.insert(name.clone()) {
+                *name = format!("{name} {addr}");
+                taken.insert(name.clone());
+            }
+        }
+        let names = proxies
+            .iter()
+            .zip(&rounds.found)
+            .flat_map(|(proxy, targets)| {
+                let missing = targets.is_empty().then(|| proxy.name.clone());
+                missing
+                    .into_iter()
+                    .chain(targets.iter().map(|t| t.0.clone()))
+            });
+        self.list(names.collect());
+        let targets: Vec<&(String, SocketAddr)> = rounds.found.iter().flatten().collect();
+        let asked = round(
+            &targets,
+            rounds.first,
+            limits.round,
+            limits.each,
+            |(name, addr)| {
+                let (events, answer) = ask(*addr, limits);
+                let stored = |time, number| history.has(name, time, number);
+                let fresh = self.record(name, answer, events, &stored, now());
+                history.add(&fresh, now());
+                push_clickhouse(clickhouse, &fresh);
+            },
+        );
+        rounds.first = (rounds.first + asked) % targets.len().max(1);
+        // Old requests also go when no proxy answers.
+        history.add(&[], now());
+        asked
     }
 
     fn refuse(&self, count: usize) {
@@ -499,7 +561,8 @@ fn system(service: &str) -> std::io::Result<Vec<SocketAddr>> {
 /// The replicas behind a `proxy` line, by name and metrics address, and how
 /// many addresses of a service name were left out. An address behind a name
 /// meets the rule for a `metrics` address in the file: it is inside the
-/// organisation or in the range of carrier NAT. The answer of a resolver is not trusted more than the file.
+/// organisation or in the range of carrier NAT. The answer of a resolver is
+/// not trusted more than the file.
 fn locate(
     proxy: &Proxy,
     lookup: impl Fn(&str) -> std::io::Result<Vec<SocketAddr>>,
@@ -522,22 +585,24 @@ fn locate(
     ))
 }
 
-/// Gives each target its turn, beginning with `first`, until the time of
-/// the round is used up. No target gets more than `each` or more than what
-/// is left. Returns how many had their turn.
+/// Gives each target its turn, beginning with `first`, while the time of
+/// the round still holds a whole turn of `each`. A turn is not started with
+/// less, because a target that answers within its time would be cut short
+/// and counted as silent. Returns how many had their turn.
 fn round<T>(
     targets: &[T],
     first: usize,
     total: Duration,
     each: Duration,
-    mut turn: impl FnMut(&T, Duration),
+    mut turn: impl FnMut(&T),
 ) -> usize {
     let start = Instant::now();
     let mut asked = 0;
     for at in 0..targets.len() {
-        let left = total.checked_sub(start.elapsed()).filter(|d| !d.is_zero());
-        let Some(left) = left else { break };
-        turn(&targets[(first + at) % targets.len()], left.min(each));
+        if total.saturating_sub(start.elapsed()) < each {
+            break;
+        }
+        turn(&targets[(first + at) % targets.len()]);
         asked += 1;
     }
     asked
@@ -545,17 +610,24 @@ fn round<T>(
 
 /// Reads both pages of one replica under one deadline. The counters come
 /// last and so include every event.
-fn ask(addr: SocketAddr, total: Duration) -> (Option<Vec<Value>>, Option<Counters>) {
-    let deadline = Deadline::new(total);
-    let events = fetch(&deadline, addr, "/events", MAX_PAGE)
+fn ask(addr: SocketAddr, limits: Limits) -> (Option<Vec<Value>>, Option<Counters>) {
+    let deadline = Deadline::new(limits.each);
+    let connect = limits.connect;
+    let events = fetch(&deadline, addr, "/events", MAX_PAGE, connect)
         .ok()
         .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok());
-    let answer = fetch(&deadline, addr, "/metrics", MAX_METRICS);
+    let answer = fetch(&deadline, addr, "/metrics", MAX_METRICS, connect);
     (events, answer.map(|text| parse(&text)).ok())
 }
 
-fn fetch(deadline: &Deadline, addr: SocketAddr, path: &str, most: usize) -> Result<String> {
-    let mut stream = deadline.connect(&addr, CONNECT)?;
+fn fetch(
+    deadline: &Deadline,
+    addr: SocketAddr,
+    path: &str,
+    most: usize,
+    connect: Duration,
+) -> Result<String> {
+    let mut stream = deadline.connect(&addr, connect)?;
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
@@ -994,35 +1066,192 @@ mod tests {
     fn a_round_ends_in_time_and_goes_on_where_it_stopped() {
         let targets: Vec<usize> = (0..200).collect();
         let (total, each) = (Duration::from_millis(300), Duration::from_millis(60));
-        // Every target is dead and uses all the time that it gets.
+        // Every target is dead and uses all the time of its turn.
         let mut seen = Vec::new();
         let start = Instant::now();
-        let asked = round(&targets, 0, total, each, |target, time| {
-            assert!(time <= each);
+        let asked = round(&targets, 0, total, each, |target| {
+            // No turn begins with less than its whole time.
+            assert!(start.elapsed() + each <= total);
             seen.push(*target);
-            std::thread::sleep(time);
+            std::thread::sleep(each);
         });
         let took = start.elapsed();
-        assert!(
-            took >= total && took < total + Duration::from_secs(2),
-            "{took:?}"
-        );
-        assert!((4..=5).contains(&asked), "{asked}");
+        assert!(took < total + Duration::from_secs(2), "{took:?}");
+        assert!((3..=4).contains(&asked), "{asked}");
         assert_eq!(seen, (0..asked).collect::<Vec<_>>());
         // The next round begins with the one whose turn did not come.
         let mut next = Vec::new();
-        round(&targets, asked, total, each, |target, time| {
+        round(&targets, asked, total, each, |target| {
             next.push(*target);
-            std::thread::sleep(time);
+            std::thread::sleep(each);
         });
         assert_eq!(next[0], asked);
         // Targets that answer at once all have their turn, the last ones
         // of the list first when the round begins there.
         let mut order = Vec::new();
-        let asked = round(&targets, 198, total, each, |target, _| order.push(*target));
+        let asked = round(&targets, 198, total, each, |target| order.push(*target));
         assert_eq!(asked, 200);
         assert_eq!(order[..3], [198, 199, 0]);
-        assert_eq!(round(&[] as &[usize], 0, total, each, |_, _| ()), 0);
+        assert_eq!(round(&[] as &[usize], 0, total, each, |_| ()), 0);
+        // A round that is shorter than one turn asks nobody.
+        assert_eq!(round(&targets, 0, each / 2, each, |_| ()), 0);
+    }
+
+    /// A proxy for the tests of a round. It answers both pages, each after
+    /// `wait`, and tells how often it was asked for its counters.
+    fn replica(wait: Duration) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let mut seen = Vec::new();
+                let mut byte = [0; 1];
+                while !seen.ends_with(b"\r\n\r\n") && socket.read(&mut byte).is_ok_and(|n| n == 1) {
+                    seen.push(byte[0]);
+                }
+                std::thread::sleep(wait);
+                let body = if seen.starts_with(b"GET /events") {
+                    "[]".to_owned()
+                } else {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    "arkgate_policy_info{version=\"1-a\"} 1\n".to_owned()
+                };
+                let _ = write!(socket, "HTTP/1.1 200 OK\r\n\r\n{body}");
+            }
+        });
+        (addr, asked)
+    }
+
+    /// The lines of a process file for replicas at these addresses.
+    fn lines(replicas: &[SocketAddr]) -> Vec<Proxy> {
+        let line = |(at, addr): (usize, &SocketAddr)| Proxy {
+            name: format!("p{at}"),
+            metrics: Some(*addr),
+            find: None,
+        };
+        replicas.iter().enumerate().map(line).collect()
+    }
+
+    fn nobody(_: &str) -> std::io::Result<Vec<SocketAddr>> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+
+    #[test]
+    fn a_replica_that_answers_within_its_time_is_never_recorded_as_silent() {
+        // Eight replicas need 300 ms each of the 600 ms that one may take,
+        // and a round has 2 s. After five of them less than a whole turn
+        // is left, so the sixth waits for the next round.
+        let wait = Duration::from_millis(150);
+        let limits = Limits {
+            round: Duration::from_secs(2),
+            each: Duration::from_millis(600),
+            connect: Duration::from_millis(300),
+        };
+        let replicas: Vec<_> = (0..8).map(|_| replica(wait).0).collect();
+        let proxies = lines(&replicas);
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path(), 1).unwrap();
+        let fleet = Fleet::new(&proxies);
+        let mut rounds = Rounds::default();
+        let mut asked = 0;
+        for pass in 1..=3 {
+            let now = fleet.pass(&proxies, &mut rounds, &nobody, limits, &history, &None);
+            assert!((3..=5).contains(&now), "{now}");
+            asked += now;
+            assert_eq!(rounds.first, asked % 8);
+            // Who was asked answers, and who was not asked yet is not
+            // recorded as failed: the state is the one of the start.
+            for (at, replica) in fleet.replicas().iter().enumerate() {
+                assert_eq!(replica.up, at < asked, "pass {pass}, replica {at}");
+                assert_eq!(replica.seen > 0, at < asked, "pass {pass}, replica {at}");
+            }
+        }
+        assert!(asked >= 9, "{asked}");
+    }
+
+    #[test]
+    fn a_replica_whose_turn_did_not_come_keeps_its_state_and_goes_first() {
+        use std::sync::atomic::Ordering;
+        let fast = Duration::ZERO;
+        let limits = Limits {
+            round: Duration::from_millis(1200),
+            each: Duration::from_millis(800),
+            connect: Duration::from_millis(300),
+        };
+        let ((a, asked_a), (c, asked_c)) = (replica(fast), replica(fast));
+        // The second replica uses 500 ms of the round, so the third has no
+        // whole turn left in it.
+        let (b, _) = replica(Duration::from_millis(250));
+        let proxies = lines(&[a, b, c]);
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path(), 1).unwrap();
+        let fleet = Fleet::new(&proxies);
+        let up = |fleet: &Fleet| -> Vec<bool> { fleet.replicas().iter().map(|r| r.up).collect() };
+        // Everybody answers in a round that is long enough.
+        let mut rounds = Rounds::default();
+        let long = Limits {
+            round: Duration::from_secs(5),
+            ..limits
+        };
+        assert_eq!(
+            fleet.pass(&proxies, &mut rounds, &nobody, long, &history, &None),
+            3
+        );
+        assert_eq!(up(&fleet), [true, true, true]);
+        assert_eq!(rounds.first, 0);
+        let seen = fleet.replicas()[2].seen;
+        // In the short round the third is not asked. It stays up.
+        assert_eq!(
+            fleet.pass(&proxies, &mut rounds, &nobody, limits, &history, &None),
+            2
+        );
+        assert_eq!(asked_c.load(Ordering::SeqCst), 1);
+        assert_eq!(up(&fleet), [true, true, true]);
+        assert_eq!(fleet.replicas()[2].seen, seen);
+        // It has the first turn of the next round, in which the two
+        // quick ones come before the slow one and so all three are asked.
+        assert_eq!(rounds.first, 2);
+        let before = asked_a.load(Ordering::SeqCst);
+        let asked = fleet.pass(&proxies, &mut rounds, &nobody, limits, &history, &None);
+        assert_eq!(asked, 3);
+        assert_eq!(asked_c.load(Ordering::SeqCst), 2);
+        assert_eq!(asked_a.load(Ordering::SeqCst), before + 1);
+        assert_eq!(rounds.first, 2);
+        assert_eq!(up(&fleet), [true, true, true]);
+    }
+
+    #[test]
+    fn a_turn_ends_at_its_limit_and_the_next_replica_is_read() {
+        let limits = Limits {
+            round: Duration::from_secs(3),
+            each: Duration::from_millis(500),
+            connect: Duration::from_millis(300),
+        };
+        // The first replica needs four times the time of a turn.
+        let (slow, _) = replica(Duration::from_secs(1));
+        let (quick, _) = replica(Duration::ZERO);
+        let proxies = lines(&[slow, quick]);
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path(), 1).unwrap();
+        let fleet = Fleet::new(&proxies);
+        let start = Instant::now();
+        let asked = fleet.pass(
+            &proxies,
+            &mut Rounds::default(),
+            &nobody,
+            limits,
+            &history,
+            &None,
+        );
+        let took = start.elapsed();
+        assert_eq!(asked, 2);
+        assert!(took >= limits.each, "{took:?}");
+        assert!(took < limits.each + Duration::from_secs(1), "{took:?}");
+        let up: Vec<bool> = fleet.replicas().iter().map(|r| r.up).collect();
+        assert_eq!(up, [false, true]);
     }
 
     /// A replica that turns slow holds the thread until the deadline of
@@ -1032,7 +1261,11 @@ mod tests {
         let peer = slow::peer(None, slow, &head, &slow::large());
         let addr = SocketAddr::from(([127, 0, 0, 1], peer.port));
         let start = Instant::now();
-        let (events, answer) = ask(addr, slow::TOTAL);
+        let limits = Limits {
+            each: slow::TOTAL,
+            ..LIMITS
+        };
+        let (events, answer) = ask(addr, limits);
         peer.held(start.elapsed());
         assert!(events.is_none() && answer.is_none());
     }
@@ -1059,7 +1292,7 @@ mod tests {
         let get = |most: usize| {
             let peer = slow::peer(None, Slow::Never, head, &body);
             let addr = SocketAddr::from(([127, 0, 0, 1], peer.port));
-            fetch(&Deadline::new(slow::TOTAL), addr, "/metrics", most)
+            fetch(&Deadline::new(slow::TOTAL), addr, "/metrics", most, CONNECT)
         };
         assert_eq!(get(head.len() + 1000).unwrap().len(), 1000);
         assert!(get(head.len() + 999).is_err());
