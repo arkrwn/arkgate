@@ -640,6 +640,9 @@ clickhouse url="https://clickhouse.internal:8443/" user="arkgate" password-file=
 - For what the response cache did:
   `ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS cache LowCardinality(Nullable(String))`
   Without it a cache outcome such as `hit` or `stored` is not stored.
+- For what an aggregate route did, and how many of its backends failed:
+  `ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS aggregate LowCardinality(Nullable(String))`
+  `ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS aggregate_failed Nullable(UInt8)`
 - For the trace ID of a request:
   `ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS trace Nullable(String)`
   Without this column ClickHouse stores no trace ID and cannot answer a
