@@ -199,7 +199,7 @@ Paths are relative to the file. JSON and TOML work as well. Start it with
 | `tls cert="..." key="..."` | Your own certificate chain and key in PEM form |
 | `tls cert="..." key="..." hsts=#true` | Also sends `Strict-Transport-Security` for a year. Browsers then use HTTPS only for this host name, on every port. Leave it off when the same name serves plain HTTP elsewhere, such as a metrics listener that people open in a browser |
 | `proxy name="..." metrics="..."` | A proxy whose status the dashboard shows. Only its metrics listener is read |
-| `proxy name="..." find="name:port"` | The same for every address behind a name, such as a headless Kubernetes service. The name is looked up every 5 seconds |
+| `proxy name="..." find="name:port"` | The same for every address behind a name, such as a headless Kubernetes service. The name is looked up every 5 seconds. See [How the proxies are read](#how-the-proxies-are-read) |
 
 Ports below 1024 need a privilege on most systems. On Linux give the
 process `CAP_NET_BIND_SERVICE`. macOS does not let a normal user bind
@@ -497,6 +497,31 @@ never to the name again. The reasons are in
   `64:ff9b::/96`, is a receiver only inside a `webhook-network`.
 - The page shows one text when the name was not found and when no address
   is allowed. The log of the admin role says which of the two it was.
+
+## How the proxies are read
+
+The admin role reads `/events` and `/metrics` from the metrics listener of
+each proxy every 5 seconds, over plain HTTP inside the network. Nothing is
+sent to a proxy.
+
+- A `metrics` address in the file is loopback, private (`10.0.0.0/8`,
+  `172.16.0.0/12`, `192.168.0.0/16`) or unique local (`fc00::/7`). The same
+  holds for every address behind a `find` name. Another address in the
+  answer of the resolver is left out, the log of the admin role says so
+  once, and the proxy behind it does not appear on the Overview. A cluster
+  whose pods have other addresses, such as `100.64.0.0/10` or public ones,
+  cannot use `find` for them.
+- Both pages of one proxy have 3 seconds together, from before the
+  connection to the last byte, and a connection attempt has at most 1 of
+  them. A proxy that answers more slowly counts as not answering.
+- A `/metrics` page of more than 2 MiB and an `/events` page of more than
+  6 MiB is not read. A page with 500 series of requests has about 50 KiB,
+  and 1000 events with every field at its limit have about 4.5 MiB.
+- All proxies of one round have 10 seconds together. A proxy whose turn
+  does not come in a round is the first of the next one, so many proxies
+  that do not answer delay the others and do not stop them. The lookup of a
+  name is outside this limit and takes as long as the resolver of the
+  system allows.
 
 ## Upstreams of the proxies
 

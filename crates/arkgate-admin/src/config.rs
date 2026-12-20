@@ -99,7 +99,7 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         let place = match (&self.metrics, &self.find) {
             (Some(addr), None) => private(addr.ip()) && addr.port() != 0,
             (None, Some(service)) => service.rsplit_once(':').is_some_and(|(host, port)| {
