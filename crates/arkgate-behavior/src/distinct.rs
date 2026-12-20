@@ -62,7 +62,7 @@ impl DistinctSet {
     /// Moves the set to `now`. One generation on, the older map is cleared
     /// and becomes the newest. Two or more on, both are cleared.
     pub fn advance(&mut self, now: Tick, span: NonZeroU32) {
-        let generation = now / span.get();
+        let generation = now / span;
         if generation <= self.newest {
             return;
         }
@@ -86,7 +86,7 @@ impl DistinctSet {
     pub fn bits(&self, now: Tick, span: NonZeroU32) -> u32 {
         let newest = &self.maps[(self.newest % 2) as usize];
         let older = &self.maps[((self.newest ^ 1) % 2) as usize];
-        match (now / span.get()).saturating_sub(self.newest) {
+        match (now / span).saturating_sub(self.newest) {
             0 => (newest.iter().zip(older))
                 .map(|(a, b)| (a | b).count_ones())
                 .sum(),
