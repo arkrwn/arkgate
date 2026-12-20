@@ -1296,7 +1296,15 @@ fn a_bad_aggregate_is_refused() {
         "must start with one `/`"
     );
     refuses!(|a| a.backends[1].path = "/a#b".into(), "`#`");
-    refuses!(|a| a.backends[1].path = "/a b".into(), "space");
+    refuses!(|a| a.backends[1].path = "/a b".into(), "printable ASCII");
+    refuses!(
+        |a| a.backends[1].path = "/a\u{e9}".into(),
+        "printable ASCII"
+    );
+    refuses!(
+        |a| a.backends[1].path = "/a\u{7f}".into(),
+        "printable ASCII"
+    );
     refuses!(
         |a| a.backends[1].path = format!("/{}", "a".repeat(8192)),
         "8192"

@@ -139,6 +139,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkgate-behavior"
+version = "0.1.0-rc.3"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "arkgate-config"
 version = "0.1.0-rc.3"
 dependencies = [
@@ -168,6 +175,7 @@ name = "arkgate-fuzz"
 version = "0.0.0"
 dependencies = [
  "arkgate-admin",
+ "arkgate-behavior",
  "arkgate-config",
  "arkgate-engine",
  "arkgate-proxy",
