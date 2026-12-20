@@ -2515,7 +2515,7 @@ fn an_aggregate_does_not_multiply_the_memory_of_a_body() {
     fs::write(
         root.join("arkgate.kdl"),
         format!(
-            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"waf+gateway\"\nupstream name=\"app\" address=\"{app}\"\n"
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\naggregate-memory 32\nlistener bind=\"{gateway}\" mode=\"waf+gateway\"\nupstream name=\"app\" address=\"{app}\"\n"
         ),
     )
     .unwrap();
@@ -2560,4 +2560,67 @@ fn an_aggregate_does_not_multiply_the_memory_of_a_body() {
         peak.saturating_sub(baseline) < 128 * 1024,
         "peak {peak} KiB, baseline {baseline} KiB"
     );
+
+    // The reservation bounds the fan outs at once: 32 MiB holds three of
+    // the 9 MiB that each of these reserves.
+    let storm: Vec<String> = (0..6)
+        .map(|_| {
+            thread::spawn(move || {
+                send(
+                    gateway,
+                    "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+                )
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect();
+    let refused = storm
+        .iter()
+        .filter(|answer| answer.starts_with("HTTP/1.1 503"))
+        .count();
+    assert!(refused >= 1, "no request was refused");
+    assert!(refused < storm.len(), "every request was refused");
+    for answer in &storm {
+        if answer.starts_with("HTTP/1.1 503") {
+            assert!(
+                answer.to_ascii_lowercase().contains("retry-after: 1"),
+                "{answer}"
+            );
+        }
+    }
+    // The budget comes back when the fan outs end.
+    let after = send(
+        gateway,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert!(!after.starts_with("HTTP/1.1 503"), "{after}");
+
+    // A client that goes away gives its reservation back. Only Linux can
+    // see the state of the connection.
+    if cfg!(target_os = "linux") {
+        let clients: Vec<_> = (0..20)
+            .map(|_| {
+                thread::spawn(move || {
+                    let mut socket = TcpStream::connect(gateway).unwrap();
+                    let _ = socket.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+                    thread::sleep(Duration::from_millis(30));
+                    // The socket closes here.
+                })
+            })
+            .collect();
+        for client in clients {
+            client.join().unwrap();
+        }
+        thread::sleep(Duration::from_millis(200));
+        let after = send(
+            gateway,
+            "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            !after.starts_with("HTTP/1.1 503"),
+            "the reservation was not given back: {after}"
+        );
+    }
 }

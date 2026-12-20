@@ -55,11 +55,11 @@ pub fn answer(
         }
     }
     let partial = !failed.is_empty();
-    let mut marker = Vec::new();
+    if partial && (route.on_failure == AggregateFailure::All || members.is_empty()) {
+        return Ok(Answer::Failed);
+    }
+    let marker;
     if partial {
-        if route.on_failure == AggregateFailure::All || members.is_empty() {
-            return Ok(Answer::Failed);
-        }
         failed.sort();
         marker =
             serde_json::to_vec(&serde_json::json!({ "partial": failed })).map_err(|_| "parse")?;

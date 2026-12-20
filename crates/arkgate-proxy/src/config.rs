@@ -43,6 +43,9 @@ pub struct Config {
     /// Mebibytes for all entries of the response cache together.
     #[serde(default, rename = "cache-memory")]
     pub cache_memory: Option<u32>,
+    /// Mebibytes held for aggregate answers at one time.
+    #[serde(default, rename = "aggregate-memory")]
+    pub aggregate_memory: Option<u32>,
     /// Worker threads of each listener. The default is one per available CPU.
     #[serde(default)]
     pub threads: Option<u32>,
@@ -170,10 +173,12 @@ fn kdl_config(text: &str) -> Result<Config> {
             let value = match entry.value() {
                 kdl::KdlValue::String(s) => Value::String(s.clone()),
                 kdl::KdlValue::Integer(i)
-                    if matches!(name, "replicas" | "threads" | "cache-memory")
-                        || (name == "listener"
-                            && (key.starts_with("http2-")
-                                || matches!(key, "head-timeout" | "max-connections")))
+                    if matches!(
+                        name,
+                        "replicas" | "threads" | "cache-memory" | "aggregate-memory"
+                    ) || (name == "listener"
+                        && (key.starts_with("http2-")
+                            || matches!(key, "head-timeout" | "max-connections")))
                         || (matches!(name, "jwt" | "geo") && key == "max_age") =>
                 {
                     Value::from(u32::try_from(*i)?)
@@ -198,7 +203,7 @@ fn kdl_config(text: &str) -> Result<Config> {
             "upstream_network" if fields.len() == 1 => {
                 networks.push(fields.remove("").ok_or("expected a network")?);
             }
-            "replicas" | "threads" | "cache-memory"
+            "replicas" | "threads" | "cache-memory" | "aggregate-memory"
                 if node.entries().len() == 1 && node.entries()[0].name().is_none() =>
             {
                 if object
@@ -303,6 +308,12 @@ impl Config {
         }
         if cfg.cache_memory.is_some_and(|m| !(1..=4096).contains(&m)) {
             return Err("cache-memory is 1 to 4096 mebibytes".into());
+        }
+        if cfg
+            .aggregate_memory
+            .is_some_and(|m| !(1..=4096).contains(&m))
+        {
+            return Err("aggregate-memory is 1 to 4096 mebibytes".into());
         }
         if cfg.threads == Some(0) {
             return Err("threads must be positive".into());

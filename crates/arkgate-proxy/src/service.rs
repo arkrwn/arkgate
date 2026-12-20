@@ -62,6 +62,9 @@ struct Proxy {
     connector: Arc<pingora::connectors::http::Connector>,
     /// The response cache of this process, shared by its listeners.
     cache: Arc<crate::cache::Store>,
+    /// Bytes that aggregate answers may hold at one time, shared by the
+    /// listeners of this process.
+    budget: Arc<tokio::sync::Semaphore>,
     open: Open,
 }
 
@@ -525,6 +528,19 @@ impl Proxy {
         upstreams: &[arkgate_state::Upstream],
         cors: Option<&arkgate_engine::ir::Cors>,
     ) -> Result<()> {
+        // What this fan out can hold, reserved before a backend is
+        // contacted. A request that cannot get it is told to come back.
+        let reserve =
+            aggregate.backends.len() as u64 * aggregate.max_bytes + aggregate.max_total_bytes;
+        let Ok(permit) = self
+            .budget
+            .clone()
+            .try_acquire_many_owned(reserve.div_ceil(1024) as u32)
+        else {
+            self.metrics.aggregate("refused");
+            return aggregate_error(s, 503, AGGREGATE_BUSY, false, Some("1")).await;
+        };
+        let _permit = permit;
         let client = s.req_header().clone();
         let host = crate::strict::request_host(&client)
             .unwrap_or("")
@@ -542,7 +558,7 @@ impl Proxy {
             // The load check refused an unknown backend already. A policy
             // that reaches this point another way fails closed.
             let Some(addr) = self.config.peer_with(upstreams, &backend.upstream, false) else {
-                return aggregate_error(s, 502, AGGREGATE_FAILED, false).await;
+                return aggregate_error(s, 502, AGGREGATE_FAILED, false, None).await;
             };
             let connector = self.connector.clone();
             let (client, host, trace, backend, max) = (
@@ -565,8 +581,23 @@ impl Proxy {
                 (index, answer)
             }));
         }
-        // The futures finish in any order, but a key belongs to a backend.
-        let mut answers = all(pending).await;
+        // A client that goes away cancels its fan out, and the reservation
+        // with it. Only Linux reads the state of the connection.
+        let mut answers = {
+            let fanout = all(pending);
+            tokio::pin!(fanout);
+            loop {
+                tokio::select! {
+                    answers = &mut fanout => break answers,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                        if client_gone(s) {
+                            s.set_keepalive(None);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        };
         answers.sort_by_key(|(index, _)| *index);
         let timed_out = answers
             .iter()
@@ -580,12 +611,12 @@ impl Proxy {
                 aggregate_answer(s, body, true, cors).await
             }
             Ok(crate::aggregate::Answer::Failed) if timed_out => {
-                aggregate_error(s, 504, AGGREGATE_TIMED_OUT, false).await
+                aggregate_error(s, 504, AGGREGATE_TIMED_OUT, false, None).await
             }
             Ok(crate::aggregate::Answer::Failed) => {
-                aggregate_error(s, 502, AGGREGATE_FAILED, false).await
+                aggregate_error(s, 502, AGGREGATE_FAILED, false, None).await
             }
-            Err(_) => aggregate_error(s, 502, AGGREGATE_FAILED, false).await,
+            Err(_) => aggregate_error(s, 502, AGGREGATE_FAILED, false, None).await,
         }
     }
 }
@@ -628,6 +659,7 @@ const AGGREGATE_FAILED: &str = r#"{"error":"aggregation failed"}"#;
 const AGGREGATE_TIMED_OUT: &str = r#"{"error":"aggregation timed out"}"#;
 const AGGREGATE_ONLY_GET: &str = r#"{"error":"aggregation takes only GET"}"#;
 const AGGREGATE_NO_BODY: &str = r#"{"error":"aggregation takes no request body"}"#;
+const AGGREGATE_BUSY: &str = r#"{"error":"aggregation is busy"}"#;
 
 /// A fixed answer of an aggregate route. It never has anything of a backend.
 async fn aggregate_error(
@@ -635,12 +667,16 @@ async fn aggregate_error(
     status: u16,
     body: &'static str,
     allow: bool,
+    retry: Option<&'static str>,
 ) -> Result<()> {
     let mut header = ResponseHeader::build(status, None)?;
     header.insert_header("content-type", "application/json")?;
     header.insert_header("content-length", body.len().to_string())?;
     if allow {
         header.insert_header("allow", "GET")?;
+    }
+    if let Some(retry) = retry {
+        header.insert_header("retry-after", retry)?;
     }
     crate::trace::stamp(s, &mut header);
     s.write_response_header(Box::new(header), false).await?;
@@ -1012,14 +1048,14 @@ impl ProxyHttp for Proxy {
                 .filter(|_| mode != crate::ListenerMode::Waf)
             {
                 if s.req_header().method != http::Method::GET {
-                    aggregate_error(s, 405, AGGREGATE_ONLY_GET, true).await?;
+                    aggregate_error(s, 405, AGGREGATE_ONLY_GET, true, None).await?;
                     return Ok(true);
                 }
                 // A body is in no sub-request, and some upstreams answer
                 // from it.
                 let read = s.get_retry_buffer().is_some_and(|body| !body.is_empty());
                 if read || !(s.is_body_done() || s.is_body_empty()) {
-                    aggregate_error(s, 400, AGGREGATE_NO_BODY, false).await?;
+                    aggregate_error(s, 400, AGGREGATE_NO_BODY, false, None).await?;
                     return Ok(true);
                 }
                 self.aggregate(s, aggregate, &inspection.snapshot.upstreams, cors)
@@ -1485,6 +1521,10 @@ pub fn serve(config: Config) -> Startup<()> {
     let cache = Arc::new(crate::cache::Store::new(
         cfg.cache_memory.unwrap_or(64) as usize * (1 << 20),
     ));
+    // In KiB, so that the largest setting fits the permits of a semaphore.
+    let budget = Arc::new(tokio::sync::Semaphore::new(
+        cfg.aggregate_memory.unwrap_or(64) as usize * 1024,
+    ));
     for l in &cfg.listeners {
         let proxy = Proxy {
             config: cfg.clone(),
@@ -1496,6 +1536,7 @@ pub fn serve(config: Config) -> Startup<()> {
             governor: governor.clone(),
             connector: connector.clone(),
             cache: cache.clone(),
+            budget: budget.clone(),
             open: open.clone(),
         };
         let bind = l.bind.to_string();

@@ -23,6 +23,7 @@ pub struct Metrics {
     evicted: prometheus::IntGauge,
     decisions: IntCounterVec,
     cache: IntCounterVec,
+    aggregate: IntCounterVec,
     dropped: IntCounterVec,
     reloads: IntCounterVec,
     abandoned: prometheus::IntCounter,
@@ -49,6 +50,13 @@ impl Metrics {
             Opts::new(
                 "arkgate_cache_total",
                 "Requests on routes with a response cache",
+            ),
+            &["result"],
+        )?;
+        let aggregate = IntCounterVec::new(
+            Opts::new(
+                "arkgate_aggregate_total",
+                "Requests on routes with aggregation",
             ),
             &["result"],
         )?;
@@ -105,7 +113,7 @@ impl Metrics {
             "arkgate_request_seconds",
             "End to end request latency",
         ))?;
-        for metric in [&decisions, &dropped, &reloads, &cache] {
+        for metric in [&decisions, &dropped, &reloads, &cache, &aggregate] {
             registry.register(Box::new(metric.clone()))?
         }
         registry.register(Box::new(active.clone()))?;
@@ -132,6 +140,7 @@ impl Metrics {
             dropped,
             reloads,
             cache,
+            aggregate,
             abandoned,
             active,
             connections,
@@ -183,6 +192,11 @@ impl Metrics {
         self.reloads.with_label_values(&[result]).inc();
         self.active.reset();
         self.active.with_label_values(&[version]).set(1);
+    }
+    /// What an aggregate route did: `applied`, `partial`, `failed` or
+    /// `refused` before a backend was contacted.
+    pub fn aggregate(&self, result: &str) {
+        self.aggregate.with_label_values(&[result]).inc();
     }
     pub fn abandoned(&self) {
         self.abandoned.inc();
