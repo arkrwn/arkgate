@@ -1,0 +1,19 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 59K of event 'cpu-clock'
+# Event count (approx.): 29918451750
+#
+# Overhead  Shared Object
+# ........  .................
+#
+    52.31%  arkgate
+    27.24%  [kernel.kallsyms]
+    19.98%  libc.so.6
+     0.38%  [vdso]
+     0.09%  libm.so.6
+#
+# (Tip: Customize output of perf script with: perf script -F event,ip,sym)
+#

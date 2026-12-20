@@ -4,7 +4,11 @@
 //! module protects the connection and the token. It does not decide what a
 //! valid snapshot is. See `docs/adr/0024-snapshots-over-https.md`.
 
-use crate::{ACTIVE, MAX_BYTES, Result, file};
+use crate::{
+    ACTIVE, MAX_BYTES, Result,
+    deadline::{Deadline, Timed},
+    file,
+};
 use http::Uri;
 use openssl::{
     ssl::{SslConnector, SslMethod},
@@ -13,19 +17,24 @@ use openssl::{
 use std::{
     fs,
     io::{Read, Write},
-    net::{TcpStream, ToSocketAddrs},
+    net::ToSocketAddrs,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Where the admin role serves the active snapshot.
 pub const PATH: &str = "/snapshot";
 
+/// Longest wait for one address to accept the connection. Each address
+/// gets a share of the time that is left, see `Deadline::connect_any`.
 const CONNECT: Duration = Duration::from_secs(5);
-/// Longest silence on the connection, and longest fetch in total.
+/// Longest silence on the connection.
 const SILENCE: Duration = Duration::from_secs(10);
+/// Longest fetch: the connection, the TLS handshake, the request and the
+/// whole answer together.
 const TOTAL: Duration = Duration::from_secs(60);
 const MAX_HEAD: usize = 16 << 10;
+const SLOW: &str = "the admin role answers too slowly";
 
 /// Reads the token that both sides share. It is read again for each use, so
 /// that a new one needs no restart.
@@ -98,7 +107,8 @@ impl Remote {
             request += &format!("If-None-Match: {tag}\r\n");
         }
         request += "\r\n";
-        let answer = self.exchange(request.as_bytes())?;
+        let deadline = Deadline::new(TOTAL).silence(SILENCE);
+        let answer = self.exchange(request.as_bytes(), &deadline)?;
         match answer.status {
             200 => {}
             304 if self.tag.is_some() => return Ok(false),
@@ -111,7 +121,16 @@ impl Remote {
         Ok(true)
     }
 
-    fn exchange(&self, request: &[u8]) -> Result<Answer> {
+    /// One request and its answer within the deadline. Its clock started
+    /// before the connection is made, so that no part of the exchange has
+    /// time of its own. Whatever a wait that ran out looked like, also
+    /// inside the TLS handshake, it is reported as what it is.
+    fn exchange(&self, request: &[u8], deadline: &Deadline) -> Result<Answer> {
+        self.within(request, deadline)
+            .map_err(|error| if deadline.late() { SLOW.into() } else { error })
+    }
+
+    fn within(&self, request: &[u8], deadline: &Deadline) -> Result<Answer> {
         let mut tls = SslConnector::builder(SslMethod::tls())?;
         // Only the given authority counts, not those of the system.
         let mut store = X509StoreBuilder::new()?;
@@ -119,9 +138,9 @@ impl Remote {
             store.add_cert(cert)?;
         }
         tls.set_cert_store(store.build());
-        let stream = self.connect()?;
-        stream.set_read_timeout(Some(SILENCE))?;
-        stream.set_write_timeout(Some(SILENCE))?;
+        let stream = self.connect(deadline)?;
+        // The handshake reads and writes on the timed socket. A wait that
+        // runs out there ends it, and it is not taken up again.
         let mut stream = tls
             .build()
             .connect(&self.host, stream)
@@ -130,18 +149,14 @@ impl Remote {
         receive(&mut stream)
     }
 
-    fn connect(&self) -> Result<TcpStream> {
-        let mut last = None;
-        for addr in (self.host.as_str(), self.port).to_socket_addrs()? {
-            match TcpStream::connect_timeout(&addr, CONNECT) {
-                Ok(stream) => return Ok(stream),
-                Err(error) => last = Some(error),
-            }
+    fn connect(&self, deadline: &Deadline) -> Result<Timed> {
+        let found: Vec<_> = (self.host.as_str(), self.port).to_socket_addrs()?.collect();
+        if found.is_empty() {
+            return Err("the name of the admin role has no address".into());
         }
-        Err(match last {
-            Some(error) => format!("cannot reach the admin role: {error}").into(),
-            None => "the name of the admin role has no address".into(),
-        })
+        deadline
+            .connect_any(&found, CONNECT)
+            .map_err(|error| format!("cannot reach the admin role: {error}").into())
     }
 }
 
@@ -153,14 +168,11 @@ struct Answer {
 }
 
 /// Reads one response. A body that is shorter than announced is an error.
+/// The stream ends a read that takes too long.
 fn receive(stream: &mut impl Read) -> Result<Answer> {
-    let start = Instant::now();
     let mut bytes = Vec::new();
     let mut chunk = vec![0; 64 << 10];
     let mut more = |bytes: &mut Vec<u8>| -> Result<()> {
-        if start.elapsed() > TOTAL {
-            return Err("the admin role answers too slowly".into());
-        }
         match stream.read(&mut chunk)? {
             0 => Err("the answer of the admin role is incomplete".into()),
             count => {
@@ -211,6 +223,7 @@ fn receive(stream: &mut impl Read) -> Result<Answer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slow::{self, Slow};
 
     #[test]
     fn only_a_plain_https_address_is_accepted() {
@@ -278,5 +291,86 @@ mod tests {
             assert!(read(text).is_err(), "{text:?}");
         }
         assert!(receive(&mut std::io::repeat(b'a')).is_err());
+    }
+
+    const REQUEST: &[u8] = b"GET /snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    /// A proxy in `dir` and the admin role that it asks, which is slow.
+    fn managed(dir: &Path, slow: Slow) -> (Remote, slow::Peer) {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nETag: \"a\"\r\n{}Content-Length: 800\r\n\r\n",
+            slow::padding()
+        );
+        let peer = slow::peer(Some(slow::acceptor(dir)), slow, &head, &[b'a'; 800]);
+        let token = dir.join("token");
+        fs::write(&token, "a".repeat(32)).unwrap();
+        let url = format!("https://localhost:{}", peer.port);
+        let remote = Remote::open(&url, &dir.join("ca.pem"), &token, &dir.join("store")).unwrap();
+        (remote, peer)
+    }
+
+    #[test]
+    fn a_snapshot_arrives_from_an_admin_role_that_is_not_slow() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut remote, _peer) = managed(dir.path(), Slow::Never);
+        assert!(remote.refresh().unwrap());
+        assert_eq!(remote.tag.as_deref(), Some("\"a\""));
+        assert_eq!(fs::read(&remote.copy).unwrap(), [b'a'; 800]);
+    }
+
+    /// The fetch ends at its deadline wherever the admin role turns slow.
+    fn held(slow: Slow) {
+        let dir = tempfile::tempdir().unwrap();
+        let (remote, peer) = managed(dir.path(), slow);
+        let start = std::time::Instant::now();
+        let deadline = Deadline::new(slow::TOTAL);
+        let error = remote.exchange(REQUEST, &deadline).unwrap_err();
+        peer.held(start.elapsed());
+        assert_eq!(error.to_string(), SLOW);
+    }
+
+    #[test]
+    fn a_silent_admin_role_ends_at_the_deadline() {
+        held(Slow::Silent);
+    }
+
+    #[test]
+    fn a_slow_handshake_ends_at_the_deadline() {
+        held(Slow::Handshake);
+    }
+
+    #[test]
+    fn a_slow_head_ends_at_the_deadline() {
+        held(Slow::Head);
+    }
+
+    #[test]
+    fn a_slow_body_ends_at_the_deadline() {
+        held(Slow::Body);
+    }
+
+    #[test]
+    fn a_silence_inside_the_handshake_is_reported_as_slow() {
+        let dir = tempfile::tempdir().unwrap();
+        let (remote, _peer) = managed(dir.path(), Slow::Silent);
+        // The silence ends the wait, long before the deadline.
+        let deadline = Deadline::new(slow::TOTAL * 20).silence(Duration::from_millis(300));
+        let error = remote.exchange(REQUEST, &deadline).unwrap_err();
+        assert_eq!(error.to_string(), SLOW);
+    }
+
+    #[test]
+    fn a_certificate_of_another_authority_is_not_reported_as_slow() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (mut remote, _peer) = managed(dir.path(), Slow::Never);
+        slow::acceptor(other.path());
+        remote.ca = other.path().join("ca.pem");
+        let deadline = Deadline::new(TOTAL);
+        let error = remote.exchange(REQUEST, &deadline).unwrap_err().to_string();
+        assert!(
+            error.starts_with("no trusted connection to the admin role: "),
+            "{error}"
+        );
     }
 }
