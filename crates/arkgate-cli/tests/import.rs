@@ -423,3 +423,52 @@ fn unreadable_input_is_a_usage_error() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn the_highest_level_to_translate_is_a_flag_that_defaults_to_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = |id: u32, level: u8| {
+        format!(
+            "SecRule TX:DETECTION_PARANOIA_LEVEL \"@lt {level}\" \\\n    \
+             \"id:{id},phase:2,pass,nolog,skipAfter:END-PL{level}\""
+        )
+    };
+    let second = rule(102, "ARGS", "@contains strict", "")
+        .replace("paranoia-level/1", "paranoia-level/2")
+        .replace("score_pl1", "score_pl2");
+    let rules = [
+        gate(11, 1),
+        rule(101, "ARGS", "@contains cookie", ""),
+        gate(12, 2),
+        second,
+        "SecMarker \"END-PL2\"".to_string(),
+        "SecMarker \"END-PL1\"".to_string(),
+    ];
+    let stock = import(dir.path(), &rules, &[]);
+    assert_eq!(
+        stock,
+        import(dir.path(), &rules, &["--paranoia-level", "1"])
+    );
+    assert_eq!(outcome(&stock, 12), "resolved at import: always applies");
+    assert_eq!(outcome(&stock, 102), "outside explicit PL1");
+    assert!(stock.get("paranoia_level").is_none());
+    assert!(stock["program"]["rules"][0].get("level").is_none());
+
+    let higher = import(dir.path(), &rules, &["--paranoia-level", "2"]);
+    assert_eq!(outcome(&higher, 12), "resolved at import: never applies");
+    assert_eq!(outcome(&higher, 102), "translated");
+    assert_eq!(higher["paranoia_level"], 2);
+    assert_eq!(higher["program"]["rules"][1]["level"], 2);
+    assert_eq!(matched(&higher, "/?a=strict", &[], None), [102]);
+    assert_eq!(matched(&stock, "/?a=strict", &[], None), [0u64; 0]);
+
+    for level in ["0", "5", "two", "-1", "256"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_arkgate"))
+            .args(["import-crs", "--paranoia-level", level])
+            .arg(dir.path().join("rules.conf"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "level {level}");
+        assert!(output.stdout.is_empty(), "level {level}");
+    }
+}

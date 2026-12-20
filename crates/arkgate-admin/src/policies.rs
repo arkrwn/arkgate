@@ -8,7 +8,7 @@ use arkgate_state::{Publisher, Settings, content_hash, file};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -131,6 +131,8 @@ pub struct Policies {
     files: PathBuf,
     /// Where an upstream in a proposal may point.
     networks: Vec<ipnet::IpNet>,
+    /// The sockets of this role and of the proxies it watches.
+    used: Vec<SocketAddr>,
     proposals: PathBuf,
     versions: PathBuf,
     /// Number of the last version that reached the store.
@@ -177,6 +179,30 @@ fn hidden(c: char) -> bool {
 
 fn one_line(text: &str, limit: usize) -> bool {
     !text.trim().is_empty() && text.chars().count() <= limit && !text.contains(hidden)
+}
+
+/// The sockets that are never an upstream for this role: where it listens,
+/// and the metrics of the proxies that its file names by address. A
+/// loopback address is another place on each host, so a proxy decides about
+/// its own.
+pub fn used(config: &Config) -> Vec<SocketAddr> {
+    let metrics = config.proxies.iter().filter_map(|proxy| proxy.metrics);
+    let far = |socket: &SocketAddr| {
+        let ip = socket.ip().to_canonical();
+        !ip.is_loopback() && !ip.is_unspecified()
+    };
+    metrics.chain([config.bind]).filter(far).collect()
+}
+
+/// Why an upstream of a proposal is refused, if it is. The rule for the
+/// address is the one that every proxy applies with its own networks.
+pub fn refused(
+    networks: &[ipnet::IpNet],
+    used: &[SocketAddr],
+    upstream: &arkgate_state::Upstream,
+) -> Option<String> {
+    let verdict = arkgate_state::address::upstream(upstream.address, networks, used);
+    verdict.err().map(|refusal| refusal.explain(&upstream.name))
 }
 
 impl Policies {
@@ -239,6 +265,7 @@ impl Policies {
         let policies = Self {
             files: config.files.clone(),
             networks: config.upstream_networks.clone(),
+            used: used(config),
             proposals: dir("proposals"),
             versions: dir("versions"),
             published: dir("published"),
@@ -322,13 +349,7 @@ impl Policies {
             return Err(problem(text.into()));
         }
         for upstream in &settings.upstreams {
-            let ip = upstream.address.ip();
-            if !self.networks.iter().any(|network| network.contains(&ip)) {
-                let name = &upstream.name;
-                return Err(problem(format!(
-                    "the upstream {name} is outside the allowed networks"
-                )));
-            }
+            refused(&self.networks, &self.used, upstream).map_or(Ok(()), |m| Err(problem(m)))?;
         }
         Ok(())
     }

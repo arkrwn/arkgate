@@ -494,9 +494,49 @@ JSON and TOML use a list `upstream_networks`. There are at most 64.
 - An upstream of the snapshot replaces the address of the upstream with the
   same name and kind in the file, or adds a name. The file cannot lose one.
 - Refused inside an allowed network too: an address and port that this proxy
-  listens on, its metrics address included, and an address that another
+  listens on, its metrics address included, the address of its `store`, the
+  admin role when `managed` names it by address, and an address that another
   upstream has. The proxy does not know every address of its host, so keep
   the networks narrow.
+- A loopback or link-local address is allowed only by a network that lies
+  wholly inside that range, such as `127.0.0.0/8` or `169.254.169.254/32`. A
+  wide network such as `0.0.0.0/0` or `::/0` does not allow one.
+- An address where a provider serves the credentials or the settings of a
+  machine needs a network of its own, with `/32` or `/128`:
+  `100.100.100.200`, `168.63.129.16`, `192.0.0.192`, `fd00:ec2::254`,
+  `fd00:ec2::23` and `fd20:ce::254`. `169.254.169.254` is link-local and
+  follows the rule above. This is a list of known addresses of providers and
+  it is not complete. An ordinary host that happens to have one of them, as
+  can be in `100.64.0.0/10`, needs that line too.
+- Multicast, broadcast and the unspecified address are never an upstream.
+- An IPv4 address or network that is written as IPv6, as in
+  `::ffff:10.20.0.7` or `::ffff:10.20.0.0/112`, is read as IPv4. Such an
+  address needs an IPv4 network. An IPv6 network such as `::/0` does not
+  allow it, and two upstreams at `10.20.0.7:80` and `[::ffff:10.20.0.7]:80`
+  share one address.
+- An address that carries an IPv4 address behind a translator, in
+  `64:ff9b::/96`, `2002::/16` and the like, is judged by the address inside
+  it and needs a network in that form. An address in `64:ff9b:1::/48`, the
+  prefix for the translators of one network, is allowed only by a network
+  that lies wholly inside `64:ff9b:1::/48`, because where it leads is not
+  written in it. A translator with another prefix cannot be recognised: its
+  addresses look like any other IPv6 address, so do not allow the network of
+  a translator unless every address behind it may be an upstream.
+- The admin role applies the same rule with its own networks when a change
+  is proposed and approved. It also refuses the address where it listens and
+  the `metrics` address of a `proxy` line of its file, unless that address is
+  loopback. It cannot see the listeners, the `store` or the `managed`
+  address of a proxy. A version that it accepted can therefore still be
+  refused by a proxy.
+- A proxy that refuses a snapshot keeps the one it has, counts
+  `arkgate_reload_total{result="failure"}` and writes one line to its log.
+  The line does not name the reason. The Overview of the admin role shows
+  the proxy on its older version, and a webhook gets `proxy.policy_refused`.
+- A proxy that starts checks its cached snapshot again. One with an upstream
+  that the rules above refuse is not used, and when the admin role has
+  nothing else the proxy does not start. The error names the upstream and
+  the rule. Before an upgrade that makes a rule stricter, publish a version
+  without such upstreams, or allow the network that the rule asks for.
 - A refusal counts for the whole snapshot. The policy in it is not taken
   alone.
 - Whoever can approve a policy in the admin role can then move traffic
@@ -634,6 +674,8 @@ route "app" {
 | `max-inspect-time` | Time limit for reading the body |
 | `on-incomplete` | `"block" status=...` or `"pass"` for a request that could not be inspected in full |
 | `inspect-responses #true` | Also hold each response body back, up to `max-bytes`, and run the response rules. Off by default. Not for streaming endpoints |
+| `detection-level 2` | Experimental. Rules of the report up to this paranoia level run and are logged, from 1 to 4. The default is 1. A rule above the level is not evaluated |
+| `blocking-level 2` | Experimental. Only the scores of the rules up to this paranoia level are compared with the threshold. The default is 1. It may not exceed `detection-level` |
 
 An enforcing route answers 403 with the reason `CRS_ANOMALY_SCORE` when
 the anomaly score reaches the threshold of the program. A shadow route
@@ -642,6 +684,14 @@ inspected gets the reason `CRS_INCOMPLETE`. A response that the
 response rules reject is replaced by an empty 502 with the reason
 `CRS_RESPONSE_SCORE`. See [ADR 0015](adr/0015-refused-responses-get-a-status.md). A route can have both `body` and `crs`. The
 body policy then decides what is buffered.
+
+A policy that names neither level runs at level 1 and compiles to the
+hash it had before the levels existed. A value outside 1 to 4, a blocking
+level above the detection level, and a detection level above the one the
+report was imported at are each refused when the policy is compiled.
+Levels above 1 are experimental, see
+[paranoia levels](crs.md#paranoia-levels). To go back, remove the two
+settings or set them to 1. That is a policy change and needs no restart.
 
 To cover every route at once, give the top level entry the same block.
 It applies to each route without a `crs` setting of its own. A route

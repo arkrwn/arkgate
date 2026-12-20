@@ -507,6 +507,18 @@ approval of a second person. See
 - A proxy that does not allow the network keeps its last good snapshot,
   policy included, and the Overview shows it on its older version. Allow the
   network on that host, or take the upstream out again.
+- The admin role checks an address with the rule of
+  [Upstreams from a snapshot](config-kdl.md#upstreams-from-a-snapshot) and
+  its own networks. It also refuses the address where it listens and the
+  `metrics` address of a `proxy` line, unless that address is loopback. It
+  cannot check what only a proxy knows: the listeners of that proxy, its
+  `store`, its `managed` address and its own networks. A version can
+  therefore be approved and then be refused by one proxy or by all of them.
+- A proxy that refuses a version keeps the one it has. It counts
+  `arkgate_reload_total{result="failure"}`, the Overview shows it on its
+  older version, and a webhook for proxies gets `proxy.policy_refused`.
+  Neither of them names the reason. Compare the upstreams of the version
+  with the process file of that proxy.
 - Whoever can approve a policy can move traffic inside these networks.
 
 ## Groups

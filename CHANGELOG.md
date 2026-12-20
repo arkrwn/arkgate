@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - Experimental: `arkgate import-krakend <file> --out <dir>` reads a KrakenD version 3 configuration in JSON and writes a policy, upstream lines and a compatibility report with the classes supported, translated, emulated, unsupported, unsafe and manual action. An endpoint with a setting that cannot be carried over safely gets no route unless each unsafe kind it has is named in `--allow-unsafe <kinds>`, see [the guide](docs/krakend.md) and [ADR 0055](docs/adr/0055-krakend-translation.md)
+- Experimental: `arkgate import-crs --paranoia-level N` translates the CRS rules up to paranoia level N and each rule carries its level, and `detection-level` and `blocking-level` in a `crs` setting choose the rules that run and the scores that can block, per route. Both default to 1, so a policy that names neither keeps its behaviour and its hash, and level 1 is the way back. See [paranoia levels](docs/crs.md#paranoia-levels) and [ADR 0054](docs/adr/0054-crs-all-paranoia-levels.md)
 - Experimental: an `upstream` of the process file can have a `tls` block with `server-name` and an optional `ca` file. The proxy then speaks TLS 1.2 or 1.3 to it and always verifies the chain and that name, a failure is a 502 with `UPSTREAM_TLS_ERROR`, and a CA file that cannot be read keeps the last good one, see [ADR 0053](docs/adr/0053-tls-to-an-upstream.md) and [TLS to an upstream](docs/config-kdl.md#tls-to-an-upstream)
 - A release also has a CycloneDX list of the packages of the image for each architecture and `release-metadata.json` with the commit, the compiler, the hash of `Cargo.lock` and the digest of the base image. The image is signed with cosign without a stored key, and the release is built with a pinned compiler. Nothing claims that a build can be reproduced bit for bit, see [the release guide](docs/release.md#verify)
 - A W3C `traceparent` of the caller is checked, goes on to the upstream as it is, and its trace ID is in the audit record as `trace_context`. One in another form is removed together with `tracestate`, see [the configuration reference](docs/config-kdl.md#w3c-trace-context)
@@ -56,6 +57,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- The admin role and the proxies check the address of an upstream of a snapshot with one rule, which reads every way of writing an address and treats the special address ranges apart from the allowed networks, see [Upstreams from a snapshot](docs/config-kdl.md#upstreams-from-a-snapshot)
 - A request that Arkgate sends to another host has one time limit for the whole exchange, which starts before the connection is made and also covers the TLS handshake: 60 seconds for a snapshot that a proxy fetches, 5 seconds for a webhook, for a request to the OpenID provider and for a question to ClickHouse, and 30 seconds for a batch that is written to ClickHouse. Before, each wait had its own timeout, so a host that sent one byte at a time, also inside the handshake, kept a thread for as long as it liked, and one slow receiver of a webhook delayed the others. See [the limits](docs/admin.md#time-limits-of-requests-to-other-hosts)
 - A response transformation could write a decimal with another last digit than the upstream sent, as in `626626662666363.3` that went out as `626626662666363.2`. Such a number is now refused like every other number that would change
 - A `request-header` edit of a name that Arkgate writes itself, or of `Content-Length` and the other refused names, is now also refused when the name is written with underscores, as in `x_arkgate_client_ip`
@@ -79,6 +81,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- Upgrade note: the rule for the address of an upstream of a snapshot is stricter, and a proxy checks its cached snapshot again when it starts. A proxy whose snapshot holds an upstream that the rule now refuses does not start, and the error names the upstream and the rule. Before the upgrade, read the list in [Upstreams from a snapshot](docs/config-kdl.md#upstreams-from-a-snapshot) and publish a version without such upstreams or allow the network that the rule asks for. Two upstreams of the process file at one IPv4 address, one of them written as IPv6, are refused at the start
 - New design of the web UI with a navigation at the side, on small screens as a drawer
 - `/events` on the metrics listener also returns the latest 500 allowed requests
 

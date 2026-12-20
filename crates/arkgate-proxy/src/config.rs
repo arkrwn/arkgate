@@ -2,6 +2,7 @@
 use crate::{ListenerMode, snapshot::Result};
 use arkgate_config::Format;
 use arkgate_engine::{Action, CompiledPolicy, ir::ClientIpSource};
+use arkgate_state::address;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -316,13 +317,15 @@ impl Upstream {
 /// Adds the addresses of upstreams to those that are taken. No two share
 /// one, except upstreams with TLS whose server names differ and that are
 /// of one kind: one TLS endpoint can serve several names, but a honeypot
-/// is never at the address of an application.
+/// is never at the address of an application. An IPv4 address that is
+/// written as IPv6 is the same address.
 fn distinct<'a>(
     mut taken: HashSet<SocketAddr>,
     places: impl Iterator<Item = (SocketAddr, Option<&'a str>, bool)>,
 ) -> Option<HashSet<SocketAddr>> {
     let mut names: std::collections::HashMap<SocketAddr, Vec<(&str, bool)>> = Default::default();
     for (address, name, honeypot) in places {
+        let address = one(address);
         let known = names.entry(address).or_default();
         let free = match name {
             Some(name) if !known.is_empty() => {
@@ -336,6 +339,11 @@ fn distinct<'a>(
         known.extend(name.map(|name| (name, honeypot)));
     }
     Some(taken)
+}
+
+/// A socket in the one way that it is compared.
+fn one(address: SocketAddr) -> SocketAddr {
+    SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
 fn private(ip: IpAddr) -> bool {
@@ -477,14 +485,14 @@ impl Config {
             }
         }
         let places = cfg.upstreams.iter().map(Upstream::place);
-        let Some(mut addresses) = distinct(HashSet::from([cfg.metrics]), places) else {
+        let Some(mut addresses) = distinct(HashSet::from([one(cfg.metrics)]), places) else {
             return Err("invalid or repeated upstream".into());
         };
         if cfg.upstream_networks.len() > 64 {
             return Err("at most 64 upstream networks".into());
         }
         for l in &cfg.listeners {
-            if !addresses.insert(l.bind) || l.bind.port() == 0 {
+            if !addresses.insert(one(l.bind)) || l.bind.port() == 0 {
                 return Err("invalid listener address".into());
             }
             let tls = l.cert.is_some();
@@ -557,8 +565,25 @@ impl Config {
         found.map(plain).or_else(|| self.peer(name, honeypot))
     }
 
+    /// The sockets that this proxy listens on or depends on, which are never
+    /// an upstream: its listeners, its metrics, the shared store and the
+    /// admin role when the file names it by address.
+    fn used(&self) -> Vec<SocketAddr> {
+        let binds = self.listeners.iter().map(|l| l.bind);
+        let mut used: Vec<SocketAddr> = binds.chain([self.metrics]).chain(self.store).collect();
+        if let Some(url) = self.managed.as_ref().and_then(|m| m.url.as_deref())
+            && let Ok((host, port)) = arkgate_state::remote::address(url)
+            && let Ok(ip) = host.parse()
+        {
+            used.push(SocketAddr::new(ip, port));
+        }
+        used
+    }
+
     /// Whether this host lets the upstreams of a snapshot be used. The host
-    /// decides where traffic may go, see ADR 0037.
+    /// decides where traffic may go, see ADR 0037. The rule
+    /// for one address is `arkgate_state::address::upstream`, which the admin
+    /// role asks too.
     pub fn check_upstreams(&self, added: &[Added]) -> Result<()> {
         if added.is_empty() {
             return Ok(());
@@ -566,32 +591,13 @@ impl Config {
         if self.upstream_networks.is_empty() {
             return Err("the snapshot carries upstreams and this proxy allows no network".into());
         }
-        // The addresses that the proxy itself listens on. A listener on
-        // every address is also reached over loopback.
-        let own = self.listeners.iter().map(|l| l.bind).chain([self.metrics]);
-        let own: Vec<SocketAddr> = own.collect();
-        let mine = |address: &SocketAddr| {
-            own.iter().any(|bind| {
-                let everywhere = bind.ip().is_unspecified() && address.ip().is_loopback();
-                bind.port() == address.port() && (bind.ip() == address.ip() || everywhere)
-            })
-        };
+        let used = self.used();
         for upstream in added {
-            let address = &upstream.address;
-            if !self
-                .upstream_networks
-                .iter()
-                .any(|n| n.contains(&address.ip()))
-            {
-                return Err(format!(
-                    "the upstream {} is outside the allowed networks",
-                    upstream.name
-                )
-                .into());
+            if upstream.address.port() == 0 {
+                return Err(format!("the upstream {} needs a port", upstream.name).into());
             }
-            if mine(address) || address.port() == 0 || address.ip().is_unspecified() {
-                return Err(format!("the upstream {} points at this proxy", upstream.name).into());
-            }
+            address::upstream(upstream.address, &self.upstream_networks, &used)
+                .map_err(|refusal| refusal.explain(&upstream.name))?;
         }
         // A snapshot has no TLS settings, so its upstreams are plain. One
         // that took the name of an upstream with `tls`, or a name that reads
@@ -938,6 +944,168 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
         let many: String = many.collect();
         assert!(Config::parse(Format::Kdl, &format!("{KDL}{many}")).is_err());
         assert!(Config::parse(Format::Kdl, &format!("{KDL}upstream_network \"ten\"\n")).is_err());
+    }
+
+    #[test]
+    fn a_wide_network_does_not_allow_loopback_or_link_local_upstreams() {
+        let added = |address: &str| Added {
+            name: "new".into(),
+            address: address.parse().unwrap(),
+            honeypot: false,
+        };
+        let with = |networks: &[&str]| {
+            let lines = networks
+                .iter()
+                .map(|n| format!("upstream_network \"{n}\"\n"));
+            Config::parse(Format::Kdl, &format!("{KDL}{}", lines.collect::<String>())).unwrap()
+        };
+        let wide = with(&["0.0.0.0/0", "10.0.0.0/8", "::/0"]);
+        for refused in [
+            "127.0.0.1:80",
+            "127.255.255.254:80",
+            "[::1]:80",
+            "[::ffff:127.0.0.1]:80",
+            "[::127.0.0.1]:80",
+            "[64:ff9b::7f00:1]:80",
+            "[2002:7f00:1::]:80",
+            "169.254.169.254:80",
+            "169.254.0.1:80",
+            "[::ffff:169.254.169.254]:80",
+            "[64:ff9b::a9fe:a9fe]:80",
+            "[fe80::1]:80",
+            "[fd00:ec2::254]:80",
+            "100.100.100.200:80",
+            "224.0.0.1:80",
+            "[ff02::1]:80",
+            "255.255.255.255:80",
+            "0.0.0.0:80",
+            "[::]:80",
+            "10.0.0.1:0",
+        ] {
+            assert!(
+                wide.check_upstreams(&[added(refused)]).is_err(),
+                "{refused}"
+            );
+        }
+        for fine in [
+            "10.0.0.1:80",
+            "[::ffff:10.0.0.1]:80",
+            "172.16.0.1:80",
+            "192.168.0.1:80",
+            "8.8.8.8:80",
+            "[fd00::1]:80",
+            "[2606:4700::1111]:80",
+        ] {
+            assert!(wide.check_upstreams(&[added(fine)]).is_ok(), "{fine}");
+        }
+        // A network inside the range is the word of the operator for it.
+        let narrow = with(&["127.0.0.0/8", "169.254.0.0/16", "::1/128", "fe80::/10"]);
+        for fine in [
+            "127.0.0.1:80",
+            "127.0.0.2:8080",
+            "[::ffff:127.0.0.1]:80",
+            "[::1]:80",
+            "169.254.169.254:80",
+            "[fe80::1]:80",
+        ] {
+            assert!(narrow.check_upstreams(&[added(fine)]).is_ok(), "{fine}");
+        }
+        // Both ways of writing an IPv4 network allow both ways of writing
+        // an address in it.
+        for network in ["10.0.0.0/8", "::ffff:10.0.0.0/104"] {
+            for fine in ["10.0.0.3:80", "[::ffff:10.0.0.3]:80"] {
+                let cfg = with(&[network]);
+                assert!(
+                    cfg.check_upstreams(&[added(fine)]).is_ok(),
+                    "{fine} in {network}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_ways_of_writing_one_address_are_one_address() {
+        let added = |name: &str, address: &str, honeypot| Added {
+            name: name.into(),
+            address: address.parse().unwrap(),
+            honeypot,
+        };
+        let networks = "upstream_network \"10.0.0.0/8\"\nupstream_network \"192.0.2.0/24\"\nupstream name=\"trap\" address=\"192.0.2.9:80\" honeypot=#true\n";
+        let cfg = Config::parse(Format::Kdl, &format!("{KDL}{networks}")).unwrap();
+        for list in [
+            // An application at the honeypot of the file.
+            vec![added("new", "[::ffff:192.0.2.9]:80", false)],
+            // A honeypot at the application of the file.
+            vec![added("decoy", "[::ffff:192.0.2.1]:80", true)],
+            // Both in one snapshot.
+            vec![
+                added("new", "10.1.2.3:80", false),
+                added("decoy", "[::ffff:10.1.2.3]:80", true),
+            ],
+            vec![
+                added("new", "[::ffff:10.1.2.3]:80", false),
+                added("other", "10.1.2.3:80", false),
+            ],
+        ] {
+            let error = cfg.check_upstreams(&list).unwrap_err().to_string();
+            assert_eq!(error, "two upstreams share an address", "{list:?}");
+        }
+        let apart = [
+            added("new", "[::ffff:10.1.2.3]:80", false),
+            added("decoy", "10.1.2.3:81", true),
+        ];
+        assert!(cfg.check_upstreams(&apart).is_ok());
+        // The same in the file, and for the sockets of the proxy.
+        for more in [
+            "upstream name=\"b\" address=\"[::ffff:192.0.2.1]:80\"\n",
+            "upstream name=\"b\" address=\"[::ffff:127.0.0.1]:9000\"\n",
+            "upstream name=\"b\" address=\"[::ffff:127.0.0.1]:8080\"\n",
+        ] {
+            assert!(
+                Config::parse(Format::Kdl, &format!("{KDL}{more}")).is_err(),
+                "{more}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_socket_that_the_proxy_uses_is_not_an_upstream() {
+        let added = |address: &str| Added {
+            name: "new".into(),
+            address: address.parse().unwrap(),
+            honeypot: false,
+        };
+        let networks = "upstream_network \"10.0.0.0/8\"\nupstream_network \"127.0.0.0/8\"\nupstream_network \"::1/128\"\n";
+        let line = "managed key=\"k\" url=\"https://10.0.0.7:8443\" ca=\"c\" token=\"t\"";
+        let text = KDL.replace("policy \"policy.kdl\"", line);
+        let text = format!("{text}{networks}store \"10.0.0.9:6379\"\n");
+        let cfg = Config::parse(Format::Kdl, &text).unwrap();
+        for refused in [
+            // The listener and the metrics, also written as IPv6.
+            "127.0.0.1:8080",
+            "[::ffff:127.0.0.1]:8080",
+            "127.0.0.1:9000",
+            "[::ffff:127.0.0.1]:9000",
+            // The shared store and the admin role.
+            "10.0.0.9:6379",
+            "[::ffff:10.0.0.9]:6379",
+            "10.0.0.7:8443",
+            "[::ffff:10.0.0.7]:8443",
+        ] {
+            let error = cfg.check_upstreams(&[added(refused)]).unwrap_err();
+            assert!(
+                error.to_string().contains("Arkgate uses"),
+                "{refused}: {error}"
+            );
+        }
+        for fine in [
+            "127.0.0.1:8081",
+            "10.0.0.9:6380",
+            "10.0.0.7:8080",
+            "10.0.0.8:8443",
+        ] {
+            assert!(cfg.check_upstreams(&[added(fine)]).is_ok(), "{fine}");
+        }
     }
 
     #[test]

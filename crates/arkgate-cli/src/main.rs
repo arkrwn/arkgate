@@ -33,6 +33,9 @@ enum Command {
         /// Inspect XML attribute values in attack rules. Stock CRS 4.25 leaves this off.
         #[arg(long)]
         xml_attributes: bool,
+        /// The highest paranoia level to translate. Levels above 1 are experimental.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=4))]
+        paranoia_level: u8,
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
@@ -99,8 +102,9 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         Command::ImportCrs {
             xml_attributes,
+            paranoia_level,
             files,
-        } => import_crs(files, *xml_attributes),
+        } => import_crs(files, *xml_attributes, *paranoia_level),
         Command::ImportKrakend {
             file,
             out,
@@ -118,7 +122,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn import_crs(paths: &[PathBuf], xml_attributes: bool) -> Result<(), Failed> {
+fn import_crs(paths: &[PathBuf], xml_attributes: bool, paranoia_level: u8) -> Result<(), Failed> {
     let mut files = Vec::new();
     for path in paths {
         let text = std::fs::read_to_string(path).map_err(|_| {
@@ -137,7 +141,10 @@ fn import_crs(paths: &[PathBuf], xml_attributes: bool) -> Result<(), Failed> {
     let report = arkgate_policy::crs::import::compile(
         &files,
         &data,
-        arkgate_policy::crs::import::Options { xml_attributes },
+        arkgate_policy::crs::import::Options {
+            xml_attributes,
+            paranoia_level,
+        },
     );
     serde_json::to_writer(std::io::stdout().lock(), &report).map_err(|_| Failed(EXIT_USAGE))
 }

@@ -251,6 +251,21 @@ pub struct Crs {
     /// Also hold back each response body and run the response rules on it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inspect_responses: bool,
+    /// Rules up to this paranoia level run and are logged, 1 to 4.
+    #[serde(default = "first_level", skip_serializing_if = "is_first_level")]
+    pub detection_level: u8,
+    /// Only the scores up to this paranoia level can block. It may not
+    /// exceed the detection level.
+    #[serde(default = "first_level", skip_serializing_if = "is_first_level")]
+    pub blocking_level: u8,
+}
+
+fn first_level() -> u8 {
+    1
+}
+
+fn is_first_level(level: &u8) -> bool {
+    *level == 1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
