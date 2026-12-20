@@ -40,6 +40,10 @@ inputs = [json.dumps(imported["program"])]
 
 
 FORM = "application/x-www-form-urlencoded"
+# Fixtures of this file test the target exclusions. Their rule ID names no
+# rule. Each case says which rules must stay silent on a harmless request.
+EXCLUSIONS = "REQUEST-999-COMMON-EXCEPTIONS-AFTER"
+NO_RULE = r'\[id "\d+"\]'
 
 
 def form_data(data):
@@ -136,6 +140,50 @@ def evaluate(case, test):
     return None
 
 
+def exempt(case, test):
+    """Queue a case of the exclusion file. Sets what to watch for it."""
+    stages = test.get("stages", [])
+    if len(stages) != 1:
+        return "requires stateful sequence"
+    output = stages[0].get("output", {})
+    log = output.get("log")
+    if set(output) != {"log"} or not isinstance(log, dict) or len(log) != 1:
+        return "unsupported log assertion"
+    (kind, value), = log.items()
+    if kind == "no_match_regex" and value == NO_RULE:
+        # No rule at all. Only translated rules can be checked.
+        case["watch"], expected = "any", False
+    elif kind in ("expect_ids", "no_expect_ids") and isinstance(value, list) and value:
+        case["watch"], expected = [int(v) for v in value], kind == "expect_ids"
+        for rid in case["watch"]:
+            if rid not in rules:
+                outcome = entries.get(rid, {}).get("outcome", {})
+                return outcome.get("reason") or outcome.get("effect") or "no translation"
+    else:
+        return "unsupported log assertion"
+    request = stages[0].get("input", {})
+    if set(request) - {"method", "uri", "version", "headers", "port", "dest_addr",
+                       "data", "autocomplete_headers"}:
+        return "requires transport or encoded input"
+    built, reason = build(request)
+    if reason:
+        return reason
+    wire.append(built)
+    inputs.append(json.dumps(built))
+    pending.append((case, expected))
+    return None
+
+
+def hit(case, ids, expected):
+    """True when the rules a case is about matched, given the matched IDs."""
+    watch = case.get("watch")
+    if watch is None:
+        return case["rule"] in ids
+    if watch == "any":
+        return bool(translated & set(ids))
+    return all(r in ids for r in watch) if expected else any(r in ids for r in watch)
+
+
 root = pathlib.Path("corpus/tests/regression/tests")
 for path in sorted(root.rglob("*.y*ml")):
     doc = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
@@ -148,8 +196,13 @@ for path in sorted(root.rglob("*.y*ml")):
         case = dict(file=str(path.relative_to(root)), index=index, rule=rid,
                     test=test.get("test_id"), family=family, pl=levels.get(rid),
                     phase=entries.get(rid, {}).get("phase"),
-                    direction=family.split("-")[0].lower(), status="skipped")
-        case["reason"] = evaluate(case, test)
+                    direction=family.split("-")[0].lower(), status="skipped",
+                    kind="rule")
+        if family == EXCLUSIONS and rid not in levels:
+            case["kind"] = "exclusion"
+            case["reason"] = exempt(case, test)
+        else:
+            case["reason"] = evaluate(case, test)
         cases.append(case)
 
 result = subprocess.run(["target/debug/examples/crs-eval"],
@@ -170,7 +223,7 @@ for (case, expected), line, theirs in zip(pending, result.stdout.splitlines(), r
     if theirs is not None:
         ours = translated & set(outcome["matched"])
         found = translated & set(theirs["matched"])
-        case["reference"] = case["rule"] in found
+        case["reference"] = hit(case, found, expected)
         if theirs["error"] or outcome["incomplete"]:
             agreement["not compared"] += 1
         elif ours == found:
@@ -184,7 +237,7 @@ for (case, expected), line, theirs in zip(pending, result.stdout.splitlines(), r
             differences.append(dict(file=case["file"], index=case["index"],
                                     rule=case["rule"], only_arkgate=sorted(ours - found),
                                     only_reference=sorted(found - ours)))
-    matched = case["rule"] in outcome["matched"]
+    matched = hit(case, outcome["matched"], expected)
     if outcome["incomplete"] and not (matched and expected):
         # A request that was not fully inspected cannot prove a clean result.
         case.update(status="skipped", reason=outcome["incomplete"])
@@ -207,7 +260,8 @@ failed = sum(c["status"] == "failed" for c in request)
 response = [c for c in cases if c["direction"] == "response" and c["pl"] == 1]
 answered = sum(c["status"] == "passed" for c in response)
 reasons = collections.Counter(c["reason"] for c in request if c["status"] != "passed")
-unknown = sum(c["pl"] is None for c in cases)
+exclusion = [c for c in cases if c["kind"] == "exclusion"]
+unknown = sum(c["pl"] is None for c in cases) - len(exclusion)
 if not request or sum(t.total() for t in totals.values()) != len(cases):
     raise ValueError("invalid inventory")
 summary = [
@@ -218,6 +272,8 @@ summary = [
     f"PL1 response cases passed: {answered}/{len(response)}. "
     f"Failed: {sum(c['status'] == 'failed' for c in response)}.",
     f"Unclassified cases: {unknown}. Total cases: {len(cases)}.",
+    f"Exclusion cases passed: {sum(c['status'] == 'passed' for c in exclusion)}/{len(exclusion)}. "
+    f"Failed: {sum(c['status'] == 'failed' for c in exclusion)}.",
     f"Files without YAML documents: {len(empty_files)}. See empty-files.json.",
     "The import uses the fixture setup, which inspects XML attribute values.",
     "Rule matches are evaluated offline. No request is sent to any address.",
@@ -251,11 +307,18 @@ summary += [f"| {reason} | {count} |" for reason, count in skipped.most_common()
 summary += ["", "## PL1 cases that did not pass", "", "| Reason | Cases |", "| --- | --- |"]
 reasons.update(c["reason"] for c in response if c["status"] != "passed")
 summary += [f"| {reason} | {count} |" for reason, count in reasons.most_common()]
+reasons = collections.Counter(c["reason"] for c in exclusion if c["status"] != "passed")
+summary += ["", "## Exclusion cases that did not pass", "",
+            "A case of the exclusion file passes when no translated rule that it names",
+            "matches. A rule that was not translated cannot be checked.", "",
+            "| Reason | Cases |", "| --- | --- |"]
+summary += [f"| {reason} | {count} |" for reason, count in reasons.most_common()]
 # The listener replay sends the requests as the fixtures state them.
 (reports / "replay-requests.json").write_text(json.dumps(wire))
 (reports / "pending.json").write_text(json.dumps(
     [dict(file=c["file"], index=c["index"], rule=c["rule"], expected=want,
-          direction=c["direction"], offline=c["status"]) for c, want in pending]))
+          direction=c["direction"], offline=c["status"], watch=c.get("watch"))
+     for c, want in pending]))
 (reports / "differential.json").write_text(json.dumps(differences, indent=2))
 if agreement:
     by_rule = collections.Counter()
@@ -285,7 +348,7 @@ if agreement:
 else:
     summary += ["", "## Differential against Coraza", "", "Not run. The reference adapter was not built."]
 (reports / "summary.md").write_text("\n".join(summary) + "\n")
-print(*summary[:7], sep="\n")
+print(*summary[:8], sep="\n")
 broken = sum(c["status"] == "failed" for c in cases)
 if os.environ.get("CRS_STRICT") and (broken or agreement["different"] or not agreement):
     raise SystemExit(f"{broken} failed cases, {agreement['different']} differences, "
