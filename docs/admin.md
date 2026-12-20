@@ -230,7 +230,9 @@ holder read the policy, so treat it as a secret. A new token needs no
 restart.
 
 The proxy asks every 2 seconds and keeps its policy when there is no
-answer. The reasons are in [ADR 0024](adr/0024-snapshots-over-https.md).
+answer. One fetch ends after 60 seconds at the latest, see
+[Time limits of requests to other hosts](#time-limits-of-requests-to-other-hosts).
+The reasons are in [ADR 0024](adr/0024-snapshots-over-https.md).
 
 The metrics listener of a proxy on another host or in another container
 needs a private address. It has no authentication and its events hold
@@ -458,7 +460,8 @@ each message with it:
 printf '%s.%s.%s' "$ID" "$T" "$BODY" | openssl dgst -sha256 -hmac "$SECRET"
 ```
 
-Answer with a status from 200 to 299 within 5 seconds. Anything else is
+Answer with a status from 200 to 299 within 5 seconds. They count from
+before the connection is made and include the TLS handshake. Anything else is
 sent again with growing pauses for a day, so a message can arrive twice. A
 redirect is not followed. The page shows the last attempts with their
 answers, and **Test** sends a message of the event `webhook.test`.
@@ -647,6 +650,31 @@ clickhouse url="https://clickhouse.internal:8443/" user="arkgate" password-file=
   hours. The values of headers are listed for the 32 most frequent headers,
   in the files for the first 32 that were found. And a single request shows
   the columns of the table, so a field without a column is missing
+
+## Time limits of requests to other hosts
+
+Each request that Arkgate itself sends to another host has one limit for
+the whole exchange. The clock starts before the connection is made and
+covers the connection, the TLS handshake, the request and the whole answer.
+A host that sends one byte at a time gets no more time than a silent one.
+
+| Request | Limit | Within it |
+| --- | --- | --- |
+| A proxy fetches a snapshot | 60 seconds | 5 seconds for each address to accept the connection, 10 seconds of silence |
+| A webhook is delivered | 5 seconds | 2.5 seconds for each address to accept the connection |
+| The token or the keys of the OpenID provider are fetched | 5 seconds | 2.5 seconds for each address to accept the connection |
+| A question to ClickHouse | 5 seconds | |
+| A batch is written to ClickHouse | 30 seconds | 5 seconds of silence |
+
+Known limit: the lookup of a name is not covered. It happens before the
+connection and the operating system gives no way to end it early without a
+thread of its own. It uses up time of the limit, so a slow lookup leaves
+less for the rest, but a lookup that hangs is ended by the resolver of the
+system and not by Arkgate. Give an IP address or use a resolver on the same
+host where that matters.
+
+The admin role reads the metrics of the proxies with a timeout for each
+wait, not with one limit like these.
 
 ## Not there yet
 

@@ -1,4 +1,5 @@
 use crate::Result;
+use arkgate_state::deadline::{Deadline, Timed};
 use openssl::{
     base64::encode_block,
     sha::sha256,
@@ -11,7 +12,7 @@ use std::{
     collections::VecDeque,
     fs,
     io::{BufRead, Read, Write},
-    net::{IpAddr, TcpStream, ToSocketAddrs},
+    net::{IpAddr, ToSocketAddrs},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
@@ -277,7 +278,12 @@ impl Writer {
     }
 
     fn insert(&self, body: &[u8], token: &str) -> Result<()> {
-        let (mut stream, authority, credentials) = open(&self.settings)?;
+        self.insert_within(body, token, INSERT)
+    }
+
+    fn insert_within(&self, body: &[u8], token: &str, total: Duration) -> Result<()> {
+        let deadline = Deadline::new(total).silence(SILENCE);
+        let (mut stream, authority, credentials) = open(&self.settings, &deadline)?;
         // A proxy that is newer than the table may send a field that the
         // table has no column for. That field is left out, the row is kept.
         let query = format!(
@@ -298,6 +304,14 @@ impl Writer {
         }
     }
 }
+
+/// One question: the connection, the TLS handshake, the request and the
+/// whole answer together.
+const QUESTION: Duration = Duration::from_secs(5);
+/// One batch of at most 1 MiB, measured in the same way.
+const INSERT: Duration = Duration::from_secs(30);
+/// Longest silence of the server while it takes a batch.
+const SILENCE: Duration = Duration::from_secs(5);
 
 /// The most that one answer to a question of Analytics may hold.
 const MAX_ANSWER: usize = 8 << 20;
@@ -321,6 +335,15 @@ pub fn select(
     settings: &Settings,
     statement: &str,
     values: &[(String, String)],
+) -> Result<Vec<u8>> {
+    select_within(settings, statement, values, QUESTION)
+}
+
+fn select_within(
+    settings: &Settings,
+    statement: &str,
+    values: &[(String, String)],
+    total: Duration,
 ) -> Result<Vec<u8>> {
     // The server waits with its status until the answer is whole, and gives
     // up a question that takes too long.
@@ -348,7 +371,7 @@ pub fn select(
     if path.len() > MAX_QUESTION {
         return Err("the question is too long for ClickHouse".into());
     }
-    let (mut stream, authority, credentials) = open(settings)?;
+    let (mut stream, authority, credentials) = open(settings, &Deadline::new(total))?;
     // Version 1.0, so that the answer ends with the connection and needs no
     // decoding of chunks.
     let request = format!(
@@ -383,7 +406,8 @@ pub fn select(
 }
 
 /// A connection to the server of the settings, with what a request needs.
-fn open(settings: &Settings) -> Result<(Stream, String, String)> {
+/// The deadline began before it and also ends every later read and write.
+fn open(settings: &Settings, deadline: &Deadline) -> Result<(Stream, String, String)> {
     {
         let uri: http::Uri = settings.url.parse()?;
         let authority = uri.authority().ok_or("clickhouse URL needs an authority")?;
@@ -401,10 +425,7 @@ fn open(settings: &Settings) -> Result<(Stream, String, String)> {
             // A name can point somewhere else than its text says.
             .find(|address| secure || address.ip().is_loopback())
             .ok_or("ClickHouse address did not resolve to a usable address")?;
-        let timeout = Duration::from_secs(5);
-        let socket = TcpStream::connect_timeout(&address, timeout)?;
-        socket.set_read_timeout(Some(timeout))?;
-        socket.set_write_timeout(Some(timeout))?;
+        let socket = deadline.connect(&address, Duration::MAX)?;
         let stream = if secure {
             let mut connector = SslConnector::builder(SslMethod::tls())?;
             let mut store = X509StoreBuilder::new()?;
@@ -425,8 +446,8 @@ fn open(settings: &Settings) -> Result<(Stream, String, String)> {
 }
 
 enum Stream {
-    Plain(TcpStream),
-    Tls(openssl::ssl::SslStream<TcpStream>),
+    Plain(Timed),
+    Tls(openssl::ssl::SslStream<Timed>),
 }
 
 impl Read for Stream {
@@ -550,6 +571,7 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slow::{self, Slow};
     use arkgate_config::Format;
     use std::{
         fs,
@@ -790,6 +812,7 @@ mod tests {
             socket.write_all(response.as_bytes()).unwrap();
         });
         let socket = TcpStream::connect(addr).unwrap();
+        let socket = Deadline::new(QUESTION).over(socket);
         assert!(receive(&mut Stream::Plain(socket)).is_err());
         task.join().unwrap();
     }
@@ -845,5 +868,69 @@ mod tests {
         let plain = api_config(plain_dir.path(), None);
         let api = crate::api::Api::open(&plain, crate::fleet::Fleet::new(&[])).unwrap();
         assert!(api.clickhouse_queue().is_none());
+    }
+
+    /// ClickHouse on loopback, with TLS or without, and the settings for it.
+    fn server(dir: &Path, tls: bool, slow: Slow) -> (Settings, slow::Peer) {
+        let head = format!("HTTP/1.1 200 OK\r\n{}\r\n", slow::padding());
+        let acceptor = tls.then(|| slow::acceptor(dir));
+        let peer = slow::peer(acceptor, slow, &head, &[b'a'; 800]);
+        let mut settings = settings(([127, 0, 0, 1], peer.port).into(), dir);
+        if tls {
+            settings.url = settings.url.replace("http://", "https://");
+            settings.ca = Some(dir.join("ca.pem"));
+        }
+        (settings, peer)
+    }
+
+    #[test]
+    fn a_question_is_answered_with_tls_and_without() {
+        for tls in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (settings, _peer) = server(dir.path(), tls, Slow::Never);
+            assert_eq!(select(&settings, "SELECT 1", &[]).unwrap(), [b'a'; 800]);
+        }
+    }
+
+    /// A question ends at its deadline wherever ClickHouse turns slow.
+    fn held(tls: bool, slow: Slow) {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, peer) = server(dir.path(), tls, slow);
+        let start = Instant::now();
+        let result = select_within(&settings, "SELECT 1", &[], slow::TOTAL);
+        peer.held(start.elapsed());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_silent_clickhouse_ends_a_question_at_the_deadline() {
+        held(false, Slow::Silent);
+    }
+
+    #[test]
+    fn a_slow_handshake_ends_a_question_at_the_deadline() {
+        held(true, Slow::Handshake);
+    }
+
+    #[test]
+    fn a_slow_head_ends_a_question_at_the_deadline() {
+        held(false, Slow::Head);
+        held(true, Slow::Head);
+    }
+
+    #[test]
+    fn a_slow_body_ends_a_question_at_the_deadline() {
+        held(false, Slow::Body);
+    }
+
+    #[test]
+    fn a_slow_answer_ends_an_insert_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, peer) = server(dir.path(), false, Slow::Head);
+        let writer = Writer::new(settings, Queue::new()).unwrap();
+        let start = Instant::now();
+        let result = writer.insert_within(b"{}\n", "token", slow::TOTAL);
+        peer.held(start.elapsed());
+        assert!(result.is_err());
     }
 }
