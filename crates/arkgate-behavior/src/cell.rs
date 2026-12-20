@@ -102,6 +102,10 @@ impl Cell {
         self.touched
     }
 
+    pub(crate) const fn touch(&mut self, now: Tick) {
+        self.touched = now;
+    }
+
     /// The tick up to which the table must keep the cell: the latest end of
     /// a stage above zero that has not ended at `now`.
     pub fn pin_until(&self, now: Tick) -> Option<Tick> {

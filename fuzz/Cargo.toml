@@ -190,3 +190,10 @@ path = "fuzz_targets/behavior_sketch.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "behavior_table"
+path = "fuzz_targets/behavior_table.rs"
+test = false
+doc = false
+bench = false
