@@ -37,6 +37,7 @@ fn record() -> AuditRecord {
         engine_us: 0,
         total_us: 0,
         status: 200,
+        behavior: None,
     }
 }
 

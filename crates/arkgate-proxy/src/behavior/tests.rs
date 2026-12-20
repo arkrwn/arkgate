@@ -66,7 +66,12 @@ fn node(policy: &CompiledPolicy, route: usize) -> &ir::RouteBehavior {
 fn fails(tracker: &Tracker, policy: &CompiledPolicy, client: &str, now: Tick) -> Vec<String> {
     let seen = tracker.seen(client.parse().unwrap(), "/login", 0);
     let said = tracker.observe(&seen, node(policy, 0), None, (401, false), now);
-    said.unwrap()
+    said.unwrap().0
+}
+
+fn metric(tracker: &Tracker, series: &str) -> bool {
+    let text = String::from_utf8(tracker.metrics.render().unwrap()).unwrap();
+    text.lines().any(|line| line == series)
 }
 
 #[test]
@@ -107,7 +112,7 @@ fn a_burst_enters_a_stage_and_another_client_is_not_touched() {
     // The stage shows on a later request of that client, whatever it is.
     let seen = tracker.seen("192.0.2.1".parse().unwrap(), "/api", 1);
     let said = tracker.observe(&seen, node(&policy, 1), None, (200, false), 10);
-    assert_eq!(said.unwrap(), ["BHV_AUTH_SEEN"]);
+    assert_eq!(said.unwrap().0, ["BHV_AUTH_SEEN"]);
     assert!(fails(&tracker, &policy, "192.0.2.2", 10).is_empty());
     // An IPv6 client is its /64.
     for now in 0..9 {
@@ -178,7 +183,7 @@ fn a_panic_and_a_poisoned_lock_are_counted_and_nothing_else_happens() {
     tracker
         .fail
         .store(false, std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(observe(&seen), Some(vec![]));
+    assert_eq!(observe(&seen), Some((vec![], None)));
     // A panic under the lock of one shard: that shard is left alone.
     let cells = tracker.table.load_full().unwrap();
     let shard = &cells.shards[Table::shard_of(&seen.entity)];
@@ -192,7 +197,7 @@ fn a_panic_and_a_poisoned_lock_are_counted_and_nothing_else_happens() {
     let other = (2..255u8)
         .map(|last| tracker.seen(format!("192.0.2.{last}").parse().unwrap(), "/login", 0))
         .find(|other| Table::shard_of(&other.entity) != Table::shard_of(&seen.entity));
-    assert_eq!(observe(&other.unwrap()), Some(vec![]));
+    assert_eq!(observe(&other.unwrap()), Some((vec![], None)));
 }
 
 #[test]
@@ -248,4 +253,114 @@ fn an_account_is_a_short_string_and_only_its_hash_is_kept() {
         );
     }
     assert_eq!(tracker.account(node, None), None);
+}
+
+#[test]
+fn the_record_names_the_signal_and_the_stage_and_nothing_of_the_client() {
+    let (tracker, policy) = (tracker(1_024), policy("1m"));
+    tracker.retain(&policy);
+    let seen = tracker.seen("192.0.2.77".parse().unwrap(), "/login", 0);
+    let account = tracker.key.hash(TAG_ACCOUNT, &[b"synthetic-account"]);
+    let observe = |now| tracker.observe(&seen, node(&policy, 0), Some(account), (401, false), now);
+    for now in 0..9 {
+        assert_eq!(observe(now), Some((vec![], None)));
+    }
+    let (reasons, record) = observe(9).unwrap();
+    let text = serde_json::to_string(&record.unwrap()).unwrap();
+    assert_eq!(
+        text,
+        r#"{"mode":"shadow","entity":"ip","scores":{"auth":50},"stage":{"score":"auth","level":1,"action":"detect","reason":"BHV_AUTH_SEEN"},"signals":[{"id":"auth-failure-burst","contribution":50,"confidence":50,"window_s":60,"evidence":{"samples":10}}]}"#
+    );
+    assert_eq!(reasons, ["BHV_AUTH_SEEN"]);
+    // Afterwards the stage alone, as long as it holds.
+    let (_, record) = observe(9).unwrap();
+    let record = record.unwrap();
+    assert!(record.signals.is_empty() && record.stage.is_some());
+    for series in [
+        r#"arkgate_behavior_signals_total{mode="shadow",signal="auth-failure-burst"} 1"#,
+        r#"arkgate_behavior_stages_total{action="detect",mode="shadow",score="auth"} 1"#,
+        "arkgate_behavior_seconds_count 11",
+    ] {
+        assert!(metric(&tracker, series), "{series}");
+    }
+    // No label and no field has the address, the account or a hash.
+    let metrics = String::from_utf8(tracker.metrics.render().unwrap()).unwrap();
+    let hex = |hash: &Hashed| -> String {
+        let bytes = hash.as_bytes().iter();
+        bytes.map(|byte| format!("{byte:02x}")).collect()
+    };
+    for secret in [
+        "192.0.2.77",
+        "synthetic",
+        &hex(&seen.entity)[..16],
+        &hex(&account)[..16],
+    ] {
+        assert!(
+            !metrics.contains(secret) && !text.contains(secret),
+            "{secret}"
+        );
+    }
+}
+
+#[test]
+fn the_largest_record_is_within_1024_bytes() {
+    let reason = "B".repeat(64);
+    let signal = |id| BehaviorSignalRecord {
+        id,
+        contribution: 100,
+        confidence: 100,
+        window_s: 86_400,
+        evidence: BehaviorEvidence { samples: u32::MAX },
+    };
+    let record = BehaviorRecord {
+        mode: "shadow",
+        entity: "ip",
+        scores: SCORES.into_iter().map(|score| (score, 1000)).collect(),
+        stage: Some(BehaviorStageRecord {
+            score: "recon",
+            level: 4,
+            action: "detect",
+            reason,
+        }),
+        signals: SIGNALS.into_iter().map(signal).collect(),
+    };
+    let size = serde_json::to_string(&record).unwrap().len();
+    assert!(size <= 1_024, "{size}");
+}
+
+#[test]
+fn a_record_without_the_field_is_as_before() {
+    let mode = crate::ListenerMode::Waf;
+    let mut record = crate::AuditRecord::start(mode, "192.0.2.1".parse().unwrap(), "1-a".into());
+    let plain = serde_json::to_string(&record).unwrap();
+    assert!(plain.ends_with(r#""status":0}"#) && !plain.contains("behavior"));
+    record.behavior = Some(BehaviorRecord {
+        mode: "shadow",
+        entity: "ip",
+        scores: Default::default(),
+        stage: None,
+        signals: vec![],
+    });
+    let with = serde_json::to_string(&record).unwrap();
+    let field = r#","behavior":{"mode":"shadow","entity":"ip"}}"#;
+    assert_eq!(with, format!("{}{field}", plain.strip_suffix('}').unwrap()));
+}
+
+#[test]
+fn the_table_counts_what_it_drops() {
+    let (tracker, policy) = (tracker(1_024), policy("1m"));
+    tracker.retain(&policy);
+    for client in 0..5_000u32 {
+        let address = std::net::Ipv4Addr::from(client).to_string();
+        fails(&tracker, &policy, &address, 0);
+    }
+    let text = String::from_utf8(tracker.metrics.render().unwrap()).unwrap();
+    let dropped = format!(
+        "arkgate_behavior_evictions_total{{cause=\"capacity\",kind=\"ip\"}} {}\n",
+        tracker.stats().evicted
+    );
+    assert!(
+        tracker.stats().evicted > 0 && text.contains(&dropped),
+        "{text}"
+    );
 }

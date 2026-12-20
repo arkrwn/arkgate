@@ -459,7 +459,6 @@ impl Config {
                 return Err(format!("duplicate log_header {name}").into());
             }
         }
-        crate::behavior::cells(cfg.behavior_cells)?;
         if cfg.cache_memory.is_some_and(|m| !(1..=4096).contains(&m)) {
             return Err("cache-memory is 1 to 4096 mebibytes".into());
         }

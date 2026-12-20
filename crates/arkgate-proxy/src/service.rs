@@ -1625,11 +1625,12 @@ impl Proxy {
         let now = (self.governor.micros() / 100_000) as u32;
         let account = inspection.account.get().copied();
         let outcome = (event.status, refused);
-        for reason in self
-            .behavior
-            .observe(seen, node, account, outcome, now)
-            .unwrap_or_default()
-        {
+        let counted = self.behavior.observe(seen, node, account, outcome, now);
+        let Some((reasons, record)) = counted else {
+            return;
+        };
+        event.behavior = record;
+        for reason in reasons {
             if !event.shadow_reasons.contains(&reason) {
                 event.shadow_reasons.push(reason);
             }
@@ -1787,7 +1788,10 @@ pub fn serve(config: Config) -> Startup<()> {
     let metrics = Metrics::new()?;
     // The table is built here, before a listener is open, and again only
     // by a reload that changes the block.
-    let behavior = crate::behavior::cells(cfg.behavior_cells)?;
+    // The reason has nothing of the file but the name of the setting, so
+    // it is shown, with or without a block in the policy.
+    let behavior = crate::behavior::cells(cfg.behavior_cells)
+        .inspect_err(|reason| eprintln!("error: {reason}"))?;
     let behavior = Arc::new(crate::behavior::Tracker::new(behavior, metrics.clone())?);
     behavior.retain(live.get().engine.policy());
     if let Some(addr) = cfg.store {
@@ -1892,6 +1896,7 @@ pub fn serve(config: Config) -> Startup<()> {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 metrics.geo_age(live.get().geo.age());
+                metrics.behavior_cells(behavior.stats().cells());
                 keys.refresh();
                 trust.refresh(|upstream, refused, news| {
                     metrics.upstream_ca(upstream, refused);

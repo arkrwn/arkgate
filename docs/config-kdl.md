@@ -888,9 +888,34 @@ What the proxy does with the block:
 - **The client** is the address that [trust](#trust) resolves: the peer, or what a trusted ingress says. A header of an untrusted peer is never used. An IPv6 address counts as its `/64`.
 - **A failed login** is an answer with a `failure-status` on a `login` route, or a token that the proxy refused. A login below 400 is a success. An application that answers a wrong password with 200 is not seen.
 - **The account** is read from the body that the `body` section of the route has already bounded and buffered. The name is hashed at once and is not kept, logged or put into the audit record. A body that is no JSON, a missing field, another type than a string and a name above 256 bytes give a login without an account, counted in `arkgate_behavior_errors_total{cause="account"}`.
-- **The record.** While a client is in a stage, the reason code of that stage is in `shadow_reasons` of the audit record of each of its requests on such a route, the request that entered the stage included.
+- **The record.** While a client is in a stage, the reason code of that stage is in `shadow_reasons` of the audit record of each of its requests on such a route, the request that entered the stage included. Such a record, and one of a request at which a signal fired, also has the field `behavior`, as below. Every other record is byte for byte what it was.
 - **A new policy.** A version with the same `behavior` block keeps every counter. A version with another block starts with an empty table, because a counter is only right for the windows it was filled under. A version without the block drops the table and every stage ends at once.
 - **A failure** of the layer never fails a request. A panic is caught and counted in `arkgate_behavior_errors_total` with the cause `panic`. One sixty-fourth of the clients is then not counted until the process restarts, with the cause `lock` for each of their requests.
+
+The field of the audit record, at most 1024 bytes:
+
+```json
+{"behavior": {"mode": "shadow", "entity": "ip", "scores": {"auth": 50},
+  "stage": {"score": "auth", "level": 1, "action": "detect", "reason": "BHV_AUTH_SEEN"},
+  "signals": [{"id": "auth-failure-burst", "contribution": 50, "confidence": 50,
+    "window_s": 60, "evidence": {"samples": 10}}]}}
+```
+
+`scores` has the scores above zero, `stage` the highest stage that the
+client is in, and `signals` what fired at this request. Every text is a
+fixed name or a reason code of the policy. The address of the client is in
+`client` as in every record, and no account, path or hash is written.
+
+The metrics. No label is an address, an account or a path:
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `arkgate_behavior_signals_total` | `signal`, `mode` | Firings of a signal |
+| `arkgate_behavior_stages_total` | `score`, `action`, `mode` | Clients that entered a stage |
+| `arkgate_behavior_cells` | `kind` (`ip`) | Cells of the table in use, read once a second |
+| `arkgate_behavior_evictions_total` | `kind`, `cause` | Cells that left: `capacity` for a full table, `idle` for a client that was not seen, and `pinned` for a client in a stage that a full table could not hold in place |
+| `arkgate_behavior_errors_total` | `cause` | `panic`, `lock`, `account`, and `refused` for a table that had no place for a client |
+| `arkgate_behavior_seconds` | none | Time to count one request, after its answer |
 
 What is fixed and cannot be set in the policy:
 

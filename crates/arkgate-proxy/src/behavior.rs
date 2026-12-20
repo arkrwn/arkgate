@@ -17,7 +17,9 @@
 //! `arkgate_behavior_errors_total`. A shard behind a poisoned lock takes no
 //! observation until the process restarts.
 
-use crate::metrics::Metrics;
+use crate::{
+    BehaviorEvidence, BehaviorRecord, BehaviorSignalRecord, BehaviorStageRecord, metrics::Metrics,
+};
 use arc_swap::ArcSwapOption;
 use arkgate_behavior::{
     Analyzer, HashKey, Hashed, Observation, Tick, Verdict,
@@ -146,8 +148,9 @@ impl Tracker {
         })
     }
 
-    /// Counts one finished request and gives the reason codes of the stages
-    /// that its client is in. `None` when nothing was counted.
+    /// Counts one finished request and says what to record: the reason
+    /// codes of the stages that its client is in, and the field of the
+    /// audit record. `None` when nothing was counted.
     pub fn observe(
         &self,
         seen: &Seen,
@@ -155,23 +158,56 @@ impl Tracker {
         account: Option<Hashed>,
         (status, token_refused): (u16, bool),
         now: Tick,
-    ) -> Option<Vec<String>> {
+    ) -> Option<(Vec<String>, Option<BehaviorRecord>)> {
         let cells = self.table.load_full()?;
+        let began = std::time::Instant::now();
         let seen_now = Observation::of(now, Some(node), status, token_refused, account, seen.path);
         let run = || {
             #[cfg(test)]
             assert!(!self.fail.load(std::sync::atomic::Ordering::Relaxed));
             let analyzer = Analyzer::new(&cells.block);
             let shard = cells.shards.get(Table::shard_of(&seen.entity))?;
-            let verdict = analyzer.observe(&mut *shard.lock().ok()?, seen.entity, &seen_now);
-            Some((reasons(&analyzer, &verdict), verdict.refused))
+            let mut shard = shard.lock().ok()?;
+            // The stages before, to see which one is new, and what the
+            // shard has dropped so far.
+            let old = shard.get(&seen.entity, now).map(|cell| cell.levels);
+            let old = old.map_or([0; 3], |levels| levels.map(|level| level.level));
+            let before = shard.stats();
+            let verdict = analyzer.observe(&mut shard, seen.entity, &seen_now);
+            let after = shard.stats();
+            drop(shard);
+            // Everything below is outside the lock.
+            self.metrics
+                .behavior_evictions("capacity", after.evicted - before.evicted);
+            self.metrics
+                .behavior_evictions("idle", after.expired - before.expired);
+            self.metrics
+                .behavior_evictions("pinned", after.pin_full - before.pin_full);
+            for (index, name) in SCORES.into_iter().enumerate() {
+                if verdict.levels[index] > old[index] {
+                    self.metrics.behavior_stage(name);
+                }
+            }
+            for (fired, name) in verdict.fired.iter().zip(SIGNALS) {
+                if fired.is_some() {
+                    self.metrics.behavior_signal(name);
+                }
+            }
+            let reasons = reasons(&analyzer, &verdict);
+            Some((
+                reasons,
+                record(&cells.block, &analyzer, &verdict),
+                verdict.refused,
+            ))
         };
-        match catch_unwind(AssertUnwindSafe(run)) {
-            Ok(Some((reasons, refused))) => {
+        let outcome = catch_unwind(AssertUnwindSafe(run));
+        self.metrics.behavior_seconds(began.elapsed().as_secs_f64());
+        match outcome {
+            Ok(Some((reasons, record, refused))) => {
                 if refused {
                     self.metrics.behavior_error("refused");
                 }
-                Some(reasons)
+                Some((reasons, record))
             }
             Ok(None) => {
                 self.metrics.behavior_error("lock");
@@ -205,6 +241,60 @@ impl Tracker {
         }
         sum
     }
+}
+
+/// The names of the signals and the scores, in the order of the verdict.
+const SIGNALS: [&str; 3] = ["auth-failure-burst", "credential-stuffing", "enumeration"];
+const SCORES: [&str; 3] = ["auth", "bot", "recon"];
+const _: () = assert!(ir::BehaviorSignalId::Enumeration as usize == 2);
+const _: () = assert!(ir::BehaviorScoreId::Recon as usize == 2);
+
+/// The field of the audit record, when a signal fired or a stage holds.
+fn record(
+    block: &ir::Behavior,
+    analyzer: &Analyzer<'_>,
+    verdict: &Verdict,
+) -> Option<BehaviorRecord> {
+    let fired = |(index, fired): (usize, &Option<arkgate_behavior::Fired>)| {
+        let fired = fired.as_ref()?;
+        let signal = block
+            .signals
+            .iter()
+            .find(|signal| signal.id as usize == index)?;
+        Some(BehaviorSignalRecord {
+            id: SIGNALS[index],
+            contribution: fired.contribution,
+            confidence: fired.confidence,
+            window_s: signal.window_ticks / (1000 / arkgate_behavior::TICK_MS),
+            evidence: BehaviorEvidence {
+                samples: fired.samples,
+            },
+        })
+    };
+    let signals: Vec<_> = verdict.fired.iter().enumerate().filter_map(fired).collect();
+    // The highest stage, and of two that are as high the first score.
+    let highest = (0..SCORES.len())
+        .rev()
+        .max_by_key(|index| verdict.levels[*index])?;
+    let stage = analyzer
+        .reason(highest, verdict.levels[highest])
+        .map(|reason| BehaviorStageRecord {
+            score: SCORES[highest],
+            level: verdict.levels[highest],
+            action: "detect",
+            reason: reason.as_str().to_owned(),
+        });
+    if signals.is_empty() && stage.is_none() {
+        return None;
+    }
+    let scores = SCORES.into_iter().zip(verdict.scores);
+    Some(BehaviorRecord {
+        mode: "shadow",
+        entity: "ip",
+        scores: scores.filter(|(_, score)| *score > 0).collect(),
+        stage,
+        signals,
+    })
 }
 
 /// The reason code of each stage that the verdict holds, lowest score first.

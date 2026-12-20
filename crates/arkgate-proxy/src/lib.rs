@@ -120,6 +120,55 @@ pub struct AuditRecord {
     pub engine_us: u64,
     pub total_us: u64,
     pub status: u16,
+    /// What the behavior layer saw at this request. Absent when no signal
+    /// fired and the client is in no stage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<BehaviorRecord>,
+}
+
+/// The `behavior` field of an audit record, see section 12 of ADR 0051.
+/// Every text in it is a fixed name of the code or a reason code of the
+/// policy. No address, account, path or hash is in it, and it serializes
+/// to at most 1,024 bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BehaviorRecord {
+    /// `shadow`: the layer records and does nothing.
+    pub mode: &'static str,
+    /// The kind of client that was counted: `ip`. Its address is `client`.
+    pub entity: &'static str,
+    /// The scores above zero, each up to 1000.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub scores: std::collections::BTreeMap<&'static str, u16>,
+    /// The highest stage that the client is in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<BehaviorStageRecord>,
+    /// The signals that fired at this request.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<BehaviorSignalRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BehaviorStageRecord {
+    pub score: &'static str,
+    pub level: u8,
+    pub action: &'static str,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BehaviorSignalRecord {
+    pub id: &'static str,
+    pub contribution: u8,
+    pub confidence: u8,
+    pub window_s: u32,
+    pub evidence: BehaviorEvidence,
+}
+
+/// The numbers that a signal fired on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BehaviorEvidence {
+    /// The events in the window of the signal.
+    pub samples: u32,
 }
 
 #[test]

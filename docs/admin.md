@@ -650,6 +650,12 @@ clickhouse url="https://clickhouse.internal:8443/" user="arkgate" password-file=
   `true`. Rows that were written before the column was added have no ID
 - For the trace ID of a W3C trace context that the caller sent:
   `ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS trace_context Nullable(String)`
+- The `behavior` field of a proxy with a
+  [behavior block](config-kdl.md#behavior-analysis) has no column and is
+  not stored in ClickHouse. The reason code of a stage is in
+  `shadow_reasons`, which the table has, so Analytics counts and filters
+  such requests as any other reason. The whole field is in the audit log
+  of the proxy
 - `history-days` changed on the Settings page does not change the TTL of
   the table. Alter the table yourself
 - An answer of Analytics says where it comes from: `storage` is
