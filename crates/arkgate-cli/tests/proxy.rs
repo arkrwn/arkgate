@@ -1471,6 +1471,43 @@ fn a_request_has_one_trace_id_for_client_upstream_and_audit() {
             .iter()
             .all(|id| audit.matches(&format!("\"trace\":\"{id}\"")).count() == 1)
     });
+
+    // A trace context of the caller in the form of the standard goes on
+    // as it is, and the record keeps its trace ID.
+    let context = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let parent = format!("00-{context}-00f067aa0ba902b7-01");
+    let passed = get(
+        "/app",
+        &format!("traceparent: {parent}\r\ntracestate: vendor=1\r\n"),
+    );
+    assert!(passed.starts_with("HTTP/1.1 200"), "{passed}");
+    let head = seen.lock().unwrap()[2].to_ascii_lowercase();
+    assert!(
+        head.contains(&format!("traceparent: {parent}\r\n")),
+        "{head}"
+    );
+    assert!(head.contains("tracestate: vendor=1\r\n"), "{head}");
+    // One in another form, or two of them, reach neither the upstream nor
+    // the record, and the state that belongs to them goes too.
+    for (at, bad) in [
+        format!("traceparent: 00-{context}-00f067aa0ba902b7-01\"}},{{\"x\":\"\r\n"),
+        format!("traceparent: {parent}\r\ntraceparent: {parent}\r\n"),
+        "traceparent: 00-00000000000000000000000000000000-00f067aa0ba902b7-01\r\n".to_owned(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let answer = get("/app", &format!("{bad}tracestate: vendor=2\r\n"));
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let head = seen.lock().unwrap()[3 + at].to_ascii_lowercase();
+        assert!(!head.contains("traceparent"), "{head}");
+        assert!(!head.contains("tracestate"), "{head}");
+    }
+    eventually(|| {
+        let audit = fs::read_to_string(root.join("out")).unwrap();
+        audit.matches("\"trace_context\":").count() == 1
+            && audit.contains(&format!("\"trace_context\":\"{context}\""))
+    });
 }
 
 /// The response cache end to end, with the requests of somebody who wants
