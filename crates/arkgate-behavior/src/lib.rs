@@ -2,17 +2,22 @@
 //!
 //! This crate is pure. It has no I/O, no thread and no clock of its own: the
 //! caller passes the time as a [`Tick`]. Every structure has a fixed size and
-//! every counter saturates, so no input can make one grow or wrap. See
+//! every counter saturates, so no input can make one grow or wrap. The
+//! [`Table`] holds a fixed number of cells that it allocates once. See
 //! `docs/adr/0051-behavior-analysis.md`.
 
+pub mod cell;
 pub mod distinct;
 pub mod hash;
 pub mod score;
+pub mod table;
 pub mod window;
 
+pub use cell::{Cell, Level};
 pub use distinct::{DistinctSet, Estimate};
 pub use hash::{HashKey, Hashed};
 pub use score::Score;
+pub use table::{Shard, Stats, Table};
 pub use window::Window;
 
 /// A point on the monotonic clock of the process, in units of [`TICK_MS`].
