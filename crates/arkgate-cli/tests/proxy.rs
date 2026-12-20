@@ -2296,6 +2296,7 @@ fn an_aggregate_route_asks_every_backend_once() {
     let root = base.path();
     let (one, seen_one) = counting_upstream();
     let (two, seen_two) = counting_upstream();
+    let dead = bind().local_addr().unwrap();
     let sockets = [bind(), bind()];
     let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
     fs::write(
@@ -2304,6 +2305,18 @@ fn an_aggregate_route_asks_every_backend_once() {
 rule "deny" {
     when { path exact="/deny" }
     action "block" status=403 reason="DENY"
+}
+route "half" {
+    match path="/half"
+    upstream "one"
+    on-engine-error "fail-closed"
+    aggregate-response {
+        timeout "2s"
+        backend-timeout "1s"
+        on-failure "partial"
+        backend "one" path="/pub" key="one"
+        backend "dead" path="/x" key="dead"
+    }
 }
 route "app" {
     match path-prefix="/"
@@ -2325,7 +2338,7 @@ route "app" {
     fs::write(
         root.join("arkgate.kdl"),
         format!(
-            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"waf+gateway\"\nupstream name=\"one\" address=\"{one}\"\nupstream name=\"two\" address=\"{two}\"\n"
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"waf+gateway\"\nupstream name=\"one\" address=\"{one}\"\nupstream name=\"two\" address=\"{two}\"\nupstream name=\"dead\" address=\"{dead}\"\n"
         ),
     )
     .unwrap();
@@ -2377,13 +2390,30 @@ route "app" {
         "{answer}"
     );
 
+    // A partial answer is marked in the answer and in the audit.
+    let half = send(
+        gateway,
+        "GET /half HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert!(half.starts_with("HTTP/1.1 200"), "{half}");
+    assert!(
+        half.to_ascii_lowercase()
+            .contains("x-arkgate-aggregate: partial"),
+        "{half}"
+    );
+    eventually(|| {
+        let log = fs::read_to_string(root.join("out")).unwrap();
+        log.contains("\"aggregate\":\"partial\"") && log.contains("\"aggregate_failed\":1")
+    });
+
     // A blocked request reaches no backend.
+    let before = (heads(&seen_one).len(), heads(&seen_two).len());
     let blocked = send(
         gateway,
         "GET /deny HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
     );
     assert!(blocked.starts_with("HTTP/1.1 403"), "{blocked}");
-    assert_eq!((heads(&seen_one).len(), heads(&seen_two).len()), (1, 1));
+    assert_eq!((heads(&seen_one).len(), heads(&seen_two).len()), before);
 
     // Only GET without a body.
     let post = send(

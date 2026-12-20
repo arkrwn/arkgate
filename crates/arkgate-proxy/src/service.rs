@@ -524,6 +524,7 @@ impl Proxy {
     async fn aggregate(
         &self,
         s: &mut Session,
+        audit: &mut AuditRecord,
         aggregate: &arkgate_engine::ir::AggregateRoute,
         upstreams: &[arkgate_state::Upstream],
         cors: Option<&arkgate_engine::ir::Cors>,
@@ -537,6 +538,8 @@ impl Proxy {
             .clone()
             .try_acquire_many_owned(reserve.div_ceil(1024) as u32)
         else {
+            audit.aggregate = Some("failed:memory".into());
+            audit.aggregate_failed = Some(0);
             self.metrics.aggregate("refused");
             return aggregate_error(s, 503, AGGREGATE_BUSY, false, Some("1")).await;
         };
@@ -558,6 +561,9 @@ impl Proxy {
             // The load check refused an unknown backend already. A policy
             // that reaches this point another way fails closed.
             let Some(addr) = self.config.peer_with(upstreams, &backend.upstream, false) else {
+                audit.aggregate = Some("failed:backend".into());
+                audit.aggregate_failed = Some(0);
+                self.metrics.aggregate("failed");
                 return aggregate_error(s, 502, AGGREGATE_FAILED, false, None).await;
             };
             let connector = self.connector.clone();
@@ -599,24 +605,45 @@ impl Proxy {
             }
         };
         answers.sort_by_key(|(index, _)| *index);
+        let failed = answers.iter().filter(|(_, answer)| answer.is_err()).count() as u8;
         let timed_out = answers
             .iter()
             .any(|(_, answer)| matches!(answer, Err("timeout")));
+        for (_, answer) in &answers {
+            self.metrics.aggregate_backend(match answer {
+                Ok(_) => "ok",
+                Err("timeout") => "timeout",
+                Err(_) => "error",
+            });
+        }
+        audit.aggregate_failed = Some(failed);
         let answers = answers.into_iter().map(|(_, answer)| answer.ok()).collect();
         match crate::aggregate::answer(aggregate, answers) {
             Ok(crate::aggregate::Answer::Complete(body)) => {
+                audit.aggregate = Some("complete".into());
+                self.metrics.aggregate("applied");
                 aggregate_answer(s, body, false, cors).await
             }
             Ok(crate::aggregate::Answer::Partial(body)) => {
+                audit.aggregate = Some("partial".into());
+                self.metrics.aggregate("partial");
                 aggregate_answer(s, body, true, cors).await
             }
             Ok(crate::aggregate::Answer::Failed) if timed_out => {
+                audit.aggregate = Some("failed:timeout".into());
+                self.metrics.aggregate("failed");
                 aggregate_error(s, 504, AGGREGATE_TIMED_OUT, false, None).await
             }
             Ok(crate::aggregate::Answer::Failed) => {
+                audit.aggregate = Some("failed:backend".into());
+                self.metrics.aggregate("failed");
                 aggregate_error(s, 502, AGGREGATE_FAILED, false, None).await
             }
-            Err(_) => aggregate_error(s, 502, AGGREGATE_FAILED, false, None).await,
+            Err(reason) => {
+                audit.aggregate = Some(format!("failed:{reason}"));
+                self.metrics.aggregate("failed");
+                aggregate_error(s, 502, AGGREGATE_FAILED, false, None).await
+            }
         }
     }
 }
@@ -1048,6 +1075,9 @@ impl ProxyHttp for Proxy {
                 .filter(|_| mode != crate::ListenerMode::Waf)
             {
                 if s.req_header().method != http::Method::GET {
+                    a.aggregate = Some("failed:method".into());
+                    a.aggregate_failed = Some(0);
+                    self.metrics.aggregate("failed");
                     aggregate_error(s, 405, AGGREGATE_ONLY_GET, true, None).await?;
                     return Ok(true);
                 }
@@ -1055,10 +1085,13 @@ impl ProxyHttp for Proxy {
                 // from it.
                 let read = s.get_retry_buffer().is_some_and(|body| !body.is_empty());
                 if read || !(s.is_body_done() || s.is_body_empty()) {
+                    a.aggregate = Some("failed:body".into());
+                    a.aggregate_failed = Some(0);
+                    self.metrics.aggregate("failed");
                     aggregate_error(s, 400, AGGREGATE_NO_BODY, false, None).await?;
                     return Ok(true);
                 }
-                self.aggregate(s, aggregate, &inspection.snapshot.upstreams, cors)
+                self.aggregate(s, a, aggregate, &inspection.snapshot.upstreams, cors)
                     .await?;
                 return Ok(true);
             }

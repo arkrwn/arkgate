@@ -92,6 +92,13 @@ pub struct AuditRecord {
     /// `bypass:<cause>`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<String>,
+    /// What an aggregate route did: `complete`, `partial` or
+    /// `failed:<cause>`. Never a backend name, a path or a body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aggregate: Option<String>,
+    /// How many backends of an aggregate route failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aggregate_failed: Option<u8>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub headers: std::collections::BTreeMap<String, String>,
     /// From the operator's databases, when the process file names them.
