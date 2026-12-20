@@ -184,3 +184,122 @@ fn invalid_corpus_is_rejected_with_the_expected_message() {
         }
     }
 }
+
+/// The hash of every example and of every valid corpus file, as computed
+/// before the `behavior` block existed. A policy without the block must
+/// compile to the same bytes for ever: its hash is what a snapshot signs.
+const PINNED: [(&str, &str); 22] = [
+    (
+        "admin-geo-ua.json",
+        "2f7903340117d6b6cea060c426e2fdbfee093b2d47aff309af095aaa1f7202a6",
+    ),
+    (
+        "admin-geo-ua.kdl",
+        "2f7903340117d6b6cea060c426e2fdbfee093b2d47aff309af095aaa1f7202a6",
+    ),
+    (
+        "admin-geo-ua.toml",
+        "2f7903340117d6b6cea060c426e2fdbfee093b2d47aff309af095aaa1f7202a6",
+    ),
+    (
+        "auth-login.json",
+        "0069c891fc07707defc68b8eb9c8c2256814be01c7ae8e625e86d79c0c02e1a2",
+    ),
+    (
+        "auth-login.kdl",
+        "0069c891fc07707defc68b8eb9c8c2256814be01c7ae8e625e86d79c0c02e1a2",
+    ),
+    (
+        "auth-login.toml",
+        "0069c891fc07707defc68b8eb9c8c2256814be01c7ae8e625e86d79c0c02e1a2",
+    ),
+    (
+        "search.json",
+        "b239bf22830ebc9549c50f76b4d3e095559f44d6232adf19b6b958254a3c919b",
+    ),
+    (
+        "search.kdl",
+        "b239bf22830ebc9549c50f76b4d3e095559f44d6232adf19b6b958254a3c919b",
+    ),
+    (
+        "search.toml",
+        "b239bf22830ebc9549c50f76b4d3e095559f44d6232adf19b6b958254a3c919b",
+    ),
+    (
+        "all-conditions.kdl",
+        "02e136f95bc660c51761cf6bd83e4cec08c5815e6195dbeaf06a7721a06228a9",
+    ),
+    (
+        "body-pass-policies.kdl",
+        "a8e12d1b9718db63077cbd122ad6116996dcc0590849bda55cfaedef0f760786",
+    ),
+    (
+        "comments-and-spacing.kdl",
+        "fe06262da7231f2051091e0e812c635141ee565e2f912e1024c9428c37ba0d26",
+    ),
+    (
+        "divert-default-strip.json",
+        "f9c3c76d08d0dd5178f19b8f124ab9387b01ea40d8afa982d2ffc64c7518ad30",
+    ),
+    (
+        "exception.toml",
+        "16506bd7e66774b9a41b49e97127af9aaa5a36a7c620c3bb42a8295b21563beb",
+    ),
+    (
+        "minimal.json",
+        "ff18089269326d8c8c9a55bc36eb53afe0819f0a68bf51e9996be755c5eb6dc7",
+    ),
+    (
+        "minimal.kdl",
+        "ff18089269326d8c8c9a55bc36eb53afe0819f0a68bf51e9996be755c5eb6dc7",
+    ),
+    (
+        "minimal.toml",
+        "ff18089269326d8c8c9a55bc36eb53afe0819f0a68bf51e9996be755c5eb6dc7",
+    ),
+    (
+        "rate-limit-all-keys.kdl",
+        "f64d894b31d43aaf98c7940c3c4c172b60c5483f0875ab220d4003f438b856de",
+    ),
+    (
+        "route-any-path-and-methods.kdl",
+        "eec60f0dd6b1de01ac550e51c9e57c529d5a6abee6976463cacf5f494f08d06b",
+    ),
+    (
+        "route-without-body.kdl",
+        "f73e268d7f42f9f95566e724d0733d8e090e2ef3e0e14b4b9bd03b34f586c4b9",
+    ),
+    (
+        "slashdash-disables-a-node.kdl",
+        "ff18089269326d8c8c9a55bc36eb53afe0819f0a68bf51e9996be755c5eb6dc7",
+    ),
+    (
+        "trust-forwarded-for.kdl",
+        "bcc6aeae3c0c604bd69e18978d43a6b8333f82324fd87871b1b56c2f579eddd0",
+    ),
+];
+
+#[test]
+fn a_policy_without_a_behavior_block_keeps_its_hash() {
+    let mut files = files_in(&repository().join("examples"));
+    files.extend(files_in(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/valid"),
+    ));
+    let mut pinned = 0;
+    for path in files {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap();
+        let Some((_, hash)) = PINNED.iter().find(|(file, _)| *file == name) else {
+            continue;
+        };
+        let (policy, compiled) = load(&path).unwrap();
+        assert!(policy.behavior.is_none() && compiled.behavior.is_none());
+        assert_eq!(&policy_hash(&compiled).unwrap(), hash, "{name}");
+        assert!(
+            !serde_json::to_string(&compiled)
+                .unwrap()
+                .contains("behavior")
+        );
+        pinned += 1;
+    }
+    assert_eq!(pinned, PINNED.len(), "a pinned file is gone");
+}

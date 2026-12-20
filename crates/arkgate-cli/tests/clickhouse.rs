@@ -19,6 +19,8 @@ fn record() -> AuditRecord {
         trace: Some("a3f09c1b7e24d5c8".into()),
         trace_context: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
         cache: Some("hit".into()),
+        aggregate: Some("partial".into()),
+        aggregate_failed: Some(1),
         headers: [("accept".to_string(), "*/*".to_string())].into(),
         country: None,
         asn: None,
@@ -79,7 +81,14 @@ fn the_table_has_a_column_for_every_field_of_an_audit_record() {
     assert_eq!(names, fields);
 
     // A field that a request may not have needs a column that takes null.
-    let later = ["transform", "trace", "cache", "trace_context"];
+    let later = [
+        "transform",
+        "trace",
+        "cache",
+        "trace_context",
+        "aggregate",
+        "aggregate_failed",
+    ];
     for (name, value) in record.as_object().unwrap() {
         let kind = columns.iter().find(|(column, _)| column == name).unwrap().1;
         let null = value.is_null() || later.contains(&name.as_str());

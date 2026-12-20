@@ -249,7 +249,55 @@ pub(crate) mod tests {
                     vary: vec!["accept-language".into()],
                 }),
                 aggregate_response: None,
+                behavior: Some(RouteBehavior {
+                    role: BehaviorRole::Login,
+                    account: Some(BehaviorAccount {
+                        json: "/username".into(),
+                        lowercase: true,
+                    }),
+                    failure_status: vec![401, 403],
+                }),
             }],
+            behavior: Some(Behavior {
+                mode: Some(Mode::Shadow),
+                on_store_error: BehaviorStoreError::LocalFull,
+                on_error: BehaviorError::Route,
+                signals: vec![
+                    BehaviorSignal {
+                        id: BehaviorSignalId::CredentialStuffing,
+                        window: Some("10m".into()),
+                        min_samples: Some(10),
+                        distinct: Some(5),
+                        weight: 80,
+                    },
+                    BehaviorSignal {
+                        id: BehaviorSignalId::Enumeration,
+                        window: None,
+                        min_samples: None,
+                        distinct: None,
+                        weight: 50,
+                    },
+                ],
+                scores: vec![
+                    BehaviorScore {
+                        id: BehaviorScoreId::Auth,
+                        half_life: Some("10m".into()),
+                        stages: vec![BehaviorStage {
+                            enter: 150,
+                            leave: 50,
+                            action: BehaviorAction {
+                                kind: BehaviorActionKind::Detect,
+                                reason: "BHV_AUTH_SEEN".into(),
+                            },
+                        }],
+                    },
+                    BehaviorScore {
+                        id: BehaviorScoreId::Bot,
+                        half_life: None,
+                        stages: vec![],
+                    },
+                ],
+            }),
             rules: vec![Rule {
                 id: "admin-geo-ua".into(),
                 mode: Mode::Enforce,

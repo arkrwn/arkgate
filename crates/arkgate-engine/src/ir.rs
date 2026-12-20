@@ -25,6 +25,10 @@ pub struct CompiledPolicy {
     /// An imported CRS program that routes can turn on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crs: Option<crate::crs::Program>,
+    /// Behavior analysis across requests. Left out when the policy has no
+    /// such block, so that policy serializes and hashes as it always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<Behavior>,
 }
 
 /// A peer that is allowed to state the client address.
@@ -82,6 +86,9 @@ pub struct Route {
     pub cache: Option<CacheRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregate: Option<AggregateRoute>,
+    /// What this route is to the behavior analysis. Left out when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<RouteBehavior>,
 }
 
 /// Stores answers of the upstream and serves them again. See ADR 0045.
@@ -445,6 +452,197 @@ pub enum StoreErrorPolicy {
     LocalFull,
 }
 
+/// Behavior analysis across requests, see ADR 0051. Every value is checked
+/// against the limits below, every time is in ticks, and every test that
+/// will run on it is a comparison of integers.
+///
+/// Nothing here can ask for a raw identifier to be kept: a client address,
+/// a subject and an account name are only ever counted as a keyed hash of
+/// 16 bytes, and no field turns that off. State lives in the memory of a
+/// proxy for at most `idle_ticks` after the last request of a client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Behavior {
+    /// `Shadow` records what a stage would have done and changes no request.
+    pub mode: Mode,
+    pub on_store_error: BehaviorStoreError,
+    pub on_error: BehaviorError,
+    /// The signals that are on, at most one of each, in the order of
+    /// [`BehaviorSignalId`].
+    pub signals: Vec<BehaviorSignal>,
+    /// Every score that a signal feeds, in the order of [`BehaviorScoreId`].
+    pub scores: Vec<BehaviorScore>,
+    /// Twice the longest window. A cell that was not touched for this long
+    /// is dropped, so this is also the longest that anything is retained.
+    pub idle_ticks: u32,
+}
+
+impl Behavior {
+    /// One tick of the behavior clock in milliseconds. A proxy counts ticks
+    /// in a `u32`, which wraps after 2^32 ticks: about 13.6 years of one
+    /// process. The clock of a table then stands still and nothing panics.
+    /// No time in a compiled policy is above `2 * MAX_WINDOW_TICKS`.
+    pub const TICK_MS: u64 = 100;
+    /// One second. A window has six buckets of `window_ticks / 6` ticks,
+    /// rounded down, so the smallest window still has buckets of one tick.
+    pub const MIN_WINDOW_TICKS: u32 = 10;
+    /// 24 hours.
+    pub const MAX_WINDOW_TICKS: u32 = 864_000;
+    /// One minute. A shorter half-life would decay in steps of under 3 ticks.
+    pub const MIN_HALF_LIFE_TICKS: u32 = 600;
+    /// 24 hours.
+    pub const MAX_HALF_LIFE_TICKS: u32 = 864_000;
+    /// The half-life of a score that the policy does not set: 10 minutes.
+    pub const DEFAULT_HALF_LIFE_TICKS: u32 = 6_000;
+    /// One bucket of a window saturates here, so a higher count of samples
+    /// could be out of reach.
+    pub const MAX_SAMPLES: u32 = 65_535;
+    /// The highest threshold on a count of distinct values. A set of 128
+    /// bits reports "saturated" in place of a number once it is too full,
+    /// and up to this many values it never does.
+    pub const MAX_DISTINCT: u32 = 150;
+    /// One firing adds `weight * confidence / 100`, at most this much.
+    pub const MAX_WEIGHT: u32 = 100;
+    /// The highest score. Sums saturate here.
+    pub const MAX_SCORE: u32 = 1_000;
+    /// The bounds of section 10 of the ADR.
+    pub const MAX_SIGNALS: usize = 13;
+    pub const MAX_SCORES: usize = 5;
+    pub const MAX_STAGES: usize = 4;
+    pub const MAX_ROUTES: usize = 64;
+    pub const MAX_FAILURE_STATUSES: usize = 8;
+    /// The most bytes of the JSON Pointer of an account.
+    pub const MAX_POINTER_BYTES: usize = 256;
+}
+
+/// What a replica does while the shared store is away. No value blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BehaviorStoreError {
+    /// Local counts, with thresholds divided by the last known number of
+    /// replicas: more sensitive.
+    Local,
+    /// Local counts with the full thresholds on each replica.
+    LocalFull,
+    /// Every stage only records until the store is back.
+    Detect,
+}
+
+/// What happens to a request when the layer itself fails. A full table is
+/// not a failure: the least recent cell leaves and the request goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BehaviorError {
+    /// The request goes on and the failure is counted.
+    Allow,
+    /// The request follows `on_engine_error` of its route.
+    Route,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BehaviorSignalId {
+    AuthFailureBurst,
+    CredentialStuffing,
+    Enumeration,
+}
+
+impl BehaviorSignalId {
+    pub const ALL: [Self; 3] = [
+        Self::AuthFailureBurst,
+        Self::CredentialStuffing,
+        Self::Enumeration,
+    ];
+
+    /// The scores that a firing adds to. The policy cannot change this.
+    pub const fn scores(self) -> &'static [BehaviorScoreId] {
+        match self {
+            Self::AuthFailureBurst => &[BehaviorScoreId::Auth],
+            Self::CredentialStuffing => &[BehaviorScoreId::Auth, BehaviorScoreId::Bot],
+            Self::Enumeration => &[BehaviorScoreId::Bot, BehaviorScoreId::Recon],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BehaviorSignal {
+    pub id: BehaviorSignalId,
+    pub window_ticks: u32,
+    /// The fewest events in the window at which the signal can fire.
+    pub min_samples: u16,
+    /// The fewest distinct accounts or paths. `None` for a signal that
+    /// counts none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct: Option<u16>,
+    /// 0 to [`Behavior::MAX_WEIGHT`].
+    pub weight: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BehaviorScoreId {
+    Auth,
+    Bot,
+    Recon,
+}
+
+impl BehaviorScoreId {
+    pub const ALL: [Self; 3] = [Self::Auth, Self::Bot, Self::Recon];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BehaviorScore {
+    pub id: BehaviorScoreId,
+    pub half_life_ticks: u32,
+    /// At most [`Behavior::MAX_STAGES`], each entering and leaving above
+    /// the one before.
+    pub stages: Vec<BehaviorStage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BehaviorStage {
+    /// 1 to [`Behavior::MAX_SCORE`].
+    pub enter: u16,
+    /// At most half of `enter`.
+    pub leave: u16,
+    pub action: BehaviorAction,
+    pub reason: ReasonCode,
+}
+
+/// What a stage does. Nothing but recording exists so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BehaviorAction {
+    Detect,
+}
+
+/// The `behavior` node of a route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteBehavior {
+    pub role: BehaviorRole,
+    /// Where a `login` route carries the account name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<BehaviorAccount>,
+    /// The statuses that mean a failed login, sorted. Empty unless the role
+    /// is `login`.
+    pub failure_status: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BehaviorRole {
+    Login,
+    Api,
+}
+
+/// The account name of a login. It is counted as a keyed hash and never
+/// kept or written anywhere as text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BehaviorAccount {
+    /// A JSON Pointer into the body that the route buffers.
+    pub pointer: String,
+    pub lowercase: bool,
+}
+
 /// A narrow, expiring exemption from one rule.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Exception {
@@ -516,10 +714,12 @@ mod tests {
                 transform: None,
                 cache: None,
                 aggregate: None,
+                behavior: None,
             }],
             rules: Vec::new(),
             exceptions: Vec::new(),
             crs: None,
+            behavior: None,
         };
 
         let json = serde_json::to_string(&policy).unwrap();

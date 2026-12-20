@@ -1,0 +1,4 @@
+# Credential stuffing: one address, 30 accounts, two tries each, a try every
+# 2 seconds. Both login signals fire, auth and bot reach their first stage.
+t=0 ip=stuffer role=login status=401 account=user* times=30 step=20
+t=600 ip=stuffer role=login status=401 account=user* times=30 step=20

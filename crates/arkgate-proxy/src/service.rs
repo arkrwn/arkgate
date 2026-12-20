@@ -21,6 +21,8 @@ use pingora::{
     services::listening::Service,
 };
 use std::{
+    future::Future,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -52,6 +54,9 @@ struct Proxy {
     trust: Arc<crate::upstream::Trust>,
     /// The response cache of this process, shared by its listeners.
     cache: Arc<crate::cache::Store>,
+    /// Bytes that aggregate answers may hold at one time, shared by the
+    /// listeners of this process.
+    budget: Arc<tokio::sync::Semaphore>,
     open: Open,
 }
 
@@ -509,6 +514,207 @@ impl Proxy {
         s.write_response_header(Box::new(header), false).await?;
         s.write_response_body(Some(found.body.clone()), true).await
     }
+
+    /// Runs every backend of an aggregate route and gives the client one
+    /// answer. See ADR 0049.
+    async fn aggregate(
+        &self,
+        s: &mut Session,
+        audit: &mut AuditRecord,
+        aggregate: &arkgate_engine::ir::AggregateRoute,
+        upstreams: &[arkgate_state::Upstream],
+        cors: Option<&arkgate_engine::ir::Cors>,
+    ) -> Result<()> {
+        // A header that a backend would get is bounded before anything is
+        // reserved or asked. The whole request is refused, not only that
+        // backend: an answer made without what the client sent would look
+        // like an answer to its request.
+        let long = aggregate.backends.iter().any(|backend| {
+            backend
+                .forward_headers
+                .iter()
+                .any(|name| forwarded_bytes(&s.req_header().headers, name) > MAX_FORWARDED_VALUE)
+        });
+        if long {
+            audit.aggregate = Some("failed:header".into());
+            audit.aggregate_failed = Some(0);
+            self.metrics.aggregate("refused");
+            return aggregate_error(s, 400, AGGREGATE_LONG_HEADER, cors, None).await;
+        }
+        // What this fan out can hold, reserved before a backend is
+        // contacted. A request that cannot get it is told to come back.
+        let kibibytes = crate::aggregate::reserve(aggregate);
+        let Ok(permit) = self.budget.clone().try_acquire_many_owned(kibibytes) else {
+            // Nothing is held here, so this answer needs no limit of its
+            // own: it is one of the fixed answers of the proxy.
+            audit.aggregate = Some("failed:memory".into());
+            audit.aggregate_failed = Some(0);
+            self.metrics.aggregate("refused");
+            return aggregate_error(s, 503, AGGREGATE_BUSY, cors, Some("1")).await;
+        };
+        // Given back before the answer is written, or when the fan out is
+        // cancelled, or when this function ends another way.
+        let reserved = Reserved::new(permit, self.metrics.aggregate_reserved(), kibibytes);
+        let client = Arc::new(s.req_header().clone());
+        let host: Arc<str> = crate::strict::request_host(&client).unwrap_or("").into();
+        let trace: Arc<str> = client
+            .headers
+            .get(crate::trace::HEADER)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .into();
+        let wait = Duration::from_millis(aggregate.backend_timeout_ms);
+        let total = Duration::from_millis(aggregate.timeout_ms);
+        let until = tokio::time::Instant::now() + total;
+        let mut pending: Vec<BackendFuture> = Vec::with_capacity(aggregate.backends.len());
+        for (index, backend) in aggregate.backends.iter().enumerate() {
+            // The load check refused an unknown backend already. A policy
+            // that reaches this point another way fails closed.
+            // A backend with `tls` gets a verified connection or none.
+            let peer = self
+                .config
+                .peer_with(upstreams, &backend.upstream, false)
+                .and_then(|target| self.trust.peer(target).ok());
+            let Some(peer) = peer else {
+                // No future was polled yet, so no backend was contacted.
+                audit.aggregate = Some("failed:backend".into());
+                audit.aggregate_failed = Some(0);
+                self.metrics.aggregate("refused");
+                drop(pending);
+                drop(reserved);
+                return aggregate_error(s, 502, AGGREGATE_FAILED, cors, None).await;
+            };
+            let ask = Ask {
+                connector: self.connector.clone(),
+                trust: self.trust.clone(),
+                client: client.clone(),
+                backend: backend.clone(),
+                peer,
+                host: host.clone(),
+                trace: trace.clone(),
+                max_bytes: aggregate.max_bytes,
+            };
+            pending.push(Box::pin(async move {
+                // All backends start together, and the load check keeps
+                // `backend-timeout` at or below `timeout`. So `until` is
+                // never the earlier of the two today. It is kept for the
+                // day that a backend can start late, and no test can tell
+                // the two apart.
+                let limit = until.min(tokio::time::Instant::now() + wait);
+                let answer = tokio::time::timeout_at(limit, one(ask))
+                    .await
+                    .unwrap_or(Err("timeout"));
+                (index, answer)
+            }));
+        }
+        // A client that goes away cancels its fan out, and the reservation
+        // with it. Pingora tells it on every platform while nothing is read
+        // or written: the end of an HTTP/1.1 connection, also of its sending
+        // half alone, a byte after the request, or the reset or the end of
+        // an HTTP/2 stream. Whatever it reports, nobody waits for the
+        // answer.
+        let answers = {
+            let fanout = all(pending);
+            tokio::pin!(fanout);
+            tokio::select! {
+                biased;
+                answers = &mut fanout => Some(answers),
+                _ = s.read_body_or_idle(true) => None,
+            }
+        };
+        let Some(mut answers) = answers else {
+            drop(reserved);
+            audit.aggregate = Some("abandoned".into());
+            self.metrics.aggregate("abandoned");
+            s.set_keepalive(None);
+            return Ok(());
+        };
+        answers.sort_by_key(|(index, _)| *index);
+        // Each body is checked here and not while it is read, one after
+        // another, and the runtime gets its turn in between: the check of
+        // a body is work without a pause, and this worker has other
+        // requests.
+        let mut bodies = Vec::with_capacity(answers.len());
+        let (mut failed, mut timed_out) = (0u8, false);
+        for (_, answer) in answers {
+            let answer = match answer {
+                Ok(fetched) => {
+                    // Checked, not parsed: the text goes into the combined
+                    // answer as it came.
+                    let checked =
+                        crate::aggregate::value(&fetched.body, aggregate.max_bytes).map(|_| ());
+                    // A connection that gave a body that was refused is
+                    // not used again.
+                    fetched.back.settle(checked.is_ok(), wait).await;
+                    tokio::task::yield_now().await;
+                    checked.map(|()| fetched.body)
+                }
+                Err(reason) => Err(reason),
+            };
+            self.metrics.aggregate_backend(match answer {
+                Ok(_) => "ok",
+                Err("timeout") => "timeout",
+                Err(_) => "error",
+            });
+            failed += u8::from(answer.is_err());
+            timed_out |= matches!(answer, Err("timeout"));
+            bodies.push(answer.ok());
+        }
+        audit.aggregate_failed = Some(failed);
+        let combined = crate::aggregate::answer(aggregate, bodies);
+        // What is left is one body within `max-total-bytes`, or none. The
+        // reservation does not wait for a client that reads slowly or not
+        // at all, and the write has its own limit.
+        drop(reserved);
+        let written = match combined {
+            Ok(crate::aggregate::Answer::Complete(body)) => {
+                audit.aggregate = Some("complete".into());
+                self.metrics.aggregate("applied");
+                within(total, aggregate_answer(s, body, false, cors)).await
+            }
+            Ok(crate::aggregate::Answer::Partial(body)) => {
+                audit.aggregate = Some("partial".into());
+                self.metrics.aggregate("partial");
+                within(total, aggregate_answer(s, body, true, cors)).await
+            }
+            Ok(crate::aggregate::Answer::Failed) if timed_out => {
+                audit.aggregate = Some("failed:timeout".into());
+                self.metrics.aggregate("failed");
+                within(
+                    total,
+                    aggregate_error(s, 504, AGGREGATE_TIMED_OUT, cors, None),
+                )
+                .await
+            }
+            Ok(crate::aggregate::Answer::Failed) => {
+                audit.aggregate = Some("failed:backend".into());
+                self.metrics.aggregate("failed");
+                within(total, aggregate_error(s, 502, AGGREGATE_FAILED, cors, None)).await
+            }
+            Err(reason) => {
+                audit.aggregate = Some(format!("failed:{reason}"));
+                self.metrics.aggregate("failed");
+                within(total, aggregate_error(s, 502, AGGREGATE_FAILED, cors, None)).await
+            }
+        };
+        if written.is_err() {
+            s.set_keepalive(None);
+        }
+        written
+    }
+}
+
+/// The write of an answer that is ready, within `limit`. Pingora 0.9.1 has
+/// a write timeout for the session, and it covers the body but not the head
+/// of an HTTP/1.1 answer. This covers both, for both protocols.
+async fn within(limit: Duration, write: impl Future<Output = Result<()>>) -> Result<()> {
+    match tokio::time::timeout(limit, write).await {
+        Ok(written) => written,
+        Err(_) => Error::e_explain(
+            ErrorType::WriteTimedout,
+            "the client did not take the aggregate answer in time",
+        ),
+    }
 }
 
 /// Sends a held part of an answer and then the rest as it comes.
@@ -543,6 +749,376 @@ async fn refuse(s: &mut Session) -> Result<()> {
     crate::trace::stamp(s, &mut header);
     s.write_response_header(Box::new(header), false).await?;
     s.write_response_body(Some(REFUSED_BODY.into()), true).await
+}
+
+const AGGREGATE_FAILED: &str = r#"{"error":"aggregation failed"}"#;
+const AGGREGATE_TIMED_OUT: &str = r#"{"error":"aggregation timed out"}"#;
+const AGGREGATE_ONLY_GET: &str = r#"{"error":"aggregation takes only GET"}"#;
+const AGGREGATE_NO_BODY: &str = r#"{"error":"aggregation takes no request body"}"#;
+const AGGREGATE_BUSY: &str = r#"{"error":"aggregation is busy"}"#;
+const AGGREGATE_LONG_HEADER: &str = r#"{"error":"aggregation header too long"}"#;
+
+/// The most bytes of one client header that a backend gets, all lines of
+/// the header together. See ADR 0049.
+const MAX_FORWARDED_VALUE: usize = 8192;
+
+/// The bytes that the client sent under one header name.
+fn forwarded_bytes(headers: &http::HeaderMap, name: &str) -> usize {
+    headers
+        .get_all(name)
+        .iter()
+        .fold(0usize, |sum, value| sum.saturating_add(value.len()))
+}
+
+/// The reservation of one fan out, and its part of the gauge. Both are
+/// given back when it is dropped: before the answer is written, at an
+/// error, or when the client left and the fan out was cancelled.
+struct Reserved {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    gauge: prometheus::IntGauge,
+    bytes: i64,
+}
+
+impl Reserved {
+    fn new(
+        permit: tokio::sync::OwnedSemaphorePermit,
+        gauge: prometheus::IntGauge,
+        kibibytes: u32,
+    ) -> Self {
+        let bytes = i64::from(kibibytes) * 1024;
+        gauge.add(bytes);
+        Self {
+            _permit: permit,
+            gauge,
+            bytes,
+        }
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        self.gauge.sub(self.bytes);
+    }
+}
+
+/// A fixed answer of an aggregate route. It never has anything of a backend.
+/// No cache keeps it: it is about one moment, and on a route with
+/// credentials about one client. It is decorated as every answer of a route
+/// with `cors` is, so that a page of an allowed origin can read the status.
+async fn aggregate_error(
+    s: &mut Session,
+    status: u16,
+    body: &'static str,
+    cors: Option<&arkgate_engine::ir::Cors>,
+    retry: Option<&'static str>,
+) -> Result<()> {
+    let mut header = ResponseHeader::build(status, None)?;
+    header.insert_header("content-type", "application/json")?;
+    header.insert_header("content-length", body.len().to_string())?;
+    header.insert_header("cache-control", "no-store")?;
+    if status == 405 {
+        header.insert_header("allow", "GET")?;
+    }
+    if let Some(retry) = retry {
+        header.insert_header("retry-after", retry)?;
+    }
+    if let Some(c) = cors {
+        crate::cors::decorate(c, &s.req_header().headers, &mut header)?;
+    }
+    crate::trace::stamp(s, &mut header);
+    s.write_response_header(Box::new(header), false).await?;
+    s.write_response_body(Some(body.into()), true).await
+}
+
+/// The answer of an aggregate route. No header of a backend is copied: they
+/// describe one answer, not this one, and a `Set-Cookie` of one backend
+/// under the address of the aggregate would be sent to all of them.
+async fn aggregate_answer(
+    s: &mut Session,
+    body: Vec<u8>,
+    partial: bool,
+    cors: Option<&arkgate_engine::ir::Cors>,
+) -> Result<()> {
+    let mut header = ResponseHeader::build(200, None)?;
+    header.insert_header("content-type", "application/json")?;
+    header.insert_header("content-length", body.len().to_string())?;
+    // One answer for several origins may be for one client.
+    header.insert_header("cache-control", "no-store")?;
+    header.insert_header(
+        "x-arkgate-aggregate",
+        if partial { "partial" } else { "complete" },
+    )?;
+    if let Some(c) = cors {
+        crate::cors::decorate(c, &s.req_header().headers, &mut header)?;
+    }
+    crate::trace::stamp(s, &mut header);
+    s.write_response_header(Box::new(header), false).await?;
+    s.write_response_body(Some(bytes::Bytes::from(body)), true)
+        .await
+}
+
+/// The body of one backend as it came, not checked yet, and the connection
+/// that it came over.
+struct Fetched {
+    body: Vec<u8>,
+    back: Back,
+}
+
+/// A connection to a backend whose answer was read to its end.
+struct Back {
+    connector: Arc<pingora::connectors::http::Connector>,
+    upstream: pingora::protocols::http::client::HttpSession,
+    peer: HttpPeer,
+}
+
+impl Back {
+    /// Goes back into the pool when the body was taken, and is closed when
+    /// it was refused.
+    async fn settle(mut self, taken: bool, limit: Duration) {
+        if taken {
+            self.connector
+                .release_http_session(self.upstream, &self.peer, Some(UPSTREAM_IDLE))
+                .await;
+        } else {
+            // The end of a TLS connection is a write. One that does not
+            // get through in time is dropped, which closes it too.
+            let _ = tokio::time::timeout(limit, self.upstream.shutdown()).await;
+        }
+    }
+}
+
+/// What one backend request is made from.
+struct Ask {
+    connector: Arc<pingora::connectors::http::Connector>,
+    trust: Arc<crate::upstream::Trust>,
+    client: Arc<pingora::http::RequestHeader>,
+    backend: arkgate_engine::ir::AggregateBackend,
+    peer: HttpPeer,
+    host: Arc<str>,
+    trace: Arc<str>,
+    max_bytes: u64,
+}
+
+/// One backend answer, before it is checked and combined.
+type BackendAnswer = std::result::Result<Fetched, &'static str>;
+type BackendFuture = Pin<Box<dyn Future<Output = (usize, BackendAnswer)> + Send>>;
+
+/// Waits for every future at once in this task. There is no `futures`
+/// dependency, and work of the same runtime needs no spawn.
+async fn all(mut pending: Vec<BackendFuture>) -> Vec<(usize, BackendAnswer)> {
+    let mut done = Vec::new();
+    while !pending.is_empty() {
+        std::future::poll_fn(|cx| {
+            let mut waiting = Vec::with_capacity(pending.len());
+            for mut future in std::mem::take(&mut pending) {
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Ready(value) => done.push(value),
+                    std::task::Poll::Pending => waiting.push(future),
+                }
+            }
+            pending = waiting;
+            if pending.is_empty() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+    done
+}
+
+/// One backend request of an aggregate route: a GET of the target, made from
+/// the policy and the listed headers alone, read within the limits.
+async fn one(ask: Ask) -> BackendAnswer {
+    let Ask {
+        connector,
+        trust,
+        client,
+        backend,
+        peer,
+        host,
+        trace,
+        max_bytes,
+    } = ask;
+    let (mut upstream, _) = connector
+        .get_http_session(&peer)
+        .await
+        .map_err(|_| "backend")?;
+    // No byte goes to a TLS upstream over less than TLS 1.2.
+    trust
+        .admit(&peer, upstream.digest())
+        .map_err(|_| "backend")?;
+    let mut request = pingora::http::RequestHeader::build("GET", backend.path.as_bytes(), None)
+        .map_err(|_| "backend")?;
+    request.set_version(http::Version::HTTP_11);
+    if !host.is_empty() {
+        request
+            .insert_header("host", &*host)
+            .map_err(|_| "backend")?;
+    }
+    // Only what a public fetch carries, and nothing about who the client is
+    // beyond the address that the proxy already trusts.
+    for name in ["accept", "accept-language", "user-agent"] {
+        for value in client.headers.get_all(name) {
+            request
+                .append_header(name, value.clone())
+                .map_err(|_| "backend")?;
+        }
+    }
+    if let Some(value) = client.headers.get("x-arkgate-client-ip") {
+        request
+            .insert_header("x-arkgate-client-ip", value.clone())
+            .map_err(|_| "backend")?;
+    }
+    request
+        .insert_header("accept-encoding", "identity")
+        .map_err(|_| "backend")?;
+    // One ID for every backend and for the client answer.
+    if !trace.is_empty() {
+        request
+            .insert_header(crate::trace::HEADER, &*trace)
+            .map_err(|_| "backend")?;
+    }
+    for name in &backend.forward_headers {
+        let header = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| "backend")?;
+        for value in client.headers.get_all(&header) {
+            request
+                .append_header(header.clone(), value.clone())
+                .map_err(|_| "backend")?;
+        }
+    }
+    upstream
+        .write_request_header(Box::new(request))
+        .await
+        .map_err(|_| "backend")?;
+    upstream
+        .finish_request_body()
+        .await
+        .map_err(|_| "backend")?;
+    match read_answer(&mut upstream, max_bytes).await {
+        // `response_done` cannot be false here with Pingora 0.9.1: the
+        // body was read until `read_response_body` gave `None`, which is
+        // when its reader is done, and `HttpSession::reuse` of the HTTP/1
+        // client refuses on its own a connection whose body is not whole
+        // or that has bytes after it. So no test tells this check from its
+        // absence. It stays, because the pool must not depend on that.
+        Ok(body) if upstream.response_done() => Ok(Fetched {
+            body,
+            back: Back {
+                connector,
+                upstream,
+                peer,
+            },
+        }),
+        answer => {
+            // A half read answer must not go back into the pool.
+            upstream.shutdown().await;
+            Err(answer.err().unwrap_or("backend"))
+        }
+    }
+}
+
+/// Reads one answer of a backend: the head, then the body within the limit.
+async fn read_answer(
+    upstream: &mut pingora::protocols::http::client::HttpSession,
+    max_bytes: u64,
+) -> std::result::Result<Vec<u8>, &'static str> {
+    // An interim answer such as 103 is not the answer. 101 is final.
+    let mut interim = 0;
+    loop {
+        upstream
+            .read_response_header()
+            .await
+            .map_err(|_| "backend")?;
+        let status = upstream
+            .response_header()
+            .map(|header| header.status.as_u16())
+            .unwrap_or(0);
+        if !(100..200).contains(&status) || status == 101 {
+            break;
+        }
+        // ADR 0049 allows 16 interim answers. The answer itself is not
+        // one of them.
+        interim += 1;
+        if interim > MAX_INTERIM {
+            return Err("backend");
+        }
+    }
+    let header = upstream.response_header().cloned().ok_or("backend")?;
+    if header.status.as_u16() != 200 {
+        return Err("status");
+    }
+    let mut kinds = header.headers.get_all("content-type").iter();
+    let kind = match (kinds.next(), kinds.next()) {
+        (Some(kind), None) => kind.to_str().ok(),
+        _ => None,
+    }
+    .ok_or("type")?;
+    let kind = kind.split(';').next().unwrap_or("").trim();
+    if !(kind.eq_ignore_ascii_case("application/json")
+        || kind.to_ascii_lowercase().ends_with("+json"))
+    {
+        return Err("type");
+    }
+    if header
+        .headers
+        .get("content-encoding")
+        .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err("encoding");
+    }
+    let declared = framing(&header.headers)?;
+    // A body that cannot fit is refused before a byte of it is read: an
+    // upstream that never sends it must not hold the request.
+    if declared.is_some_and(|length| length > max_bytes) {
+        return Err("size");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = upstream.read_response_body().await.map_err(|_| "backend")? {
+        body.extend_from_slice(&chunk);
+        if body.len() as u64 > max_bytes {
+            return Err("size");
+        }
+    }
+    // With Pingora 0.9.1 this cannot differ. `framing` takes a length of
+    // ASCII digits only, and Pingora reads the same header as the same
+    // number, gives exactly that many bytes, and reports an error when the
+    // connection ends before them (`v1/body.rs`, "prematurely closed"). So
+    // no answer of a backend reaches this line with another length, and no
+    // test tells the check from its absence. It stays for a reader that
+    // would ever count another way.
+    if declared.is_some_and(|length| length != body.len() as u64) {
+        return Err("framing");
+    }
+    Ok(body)
+}
+
+/// The length that an answer declares, or `None` for chunks. An end that is
+/// not sure is refused: the end of a connection is not the end of a body.
+fn framing(headers: &http::HeaderMap) -> std::result::Result<Option<u64>, &'static str> {
+    let encodings = headers.get_all("transfer-encoding").iter().next_back();
+    let last = match encodings.map(|line| line.to_str()) {
+        Some(line) => Some(
+            line.map_err(|_| "framing")?
+                .rsplit(',')
+                .next()
+                .unwrap_or(""),
+        ),
+        None => None,
+    };
+    let mut lengths = headers.get_all("content-length").iter();
+    match (last, lengths.next(), lengths.next()) {
+        (Some(last), None, _) if last.trim().eq_ignore_ascii_case("chunked") => Ok(None),
+        (None, Some(length), None) => {
+            let length = length.to_str().map_err(|_| "framing")?;
+            if length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("framing");
+            }
+            length.parse().map(Some).map_err(|_| "framing")
+        }
+        _ => Err("framing"),
+    }
 }
 
 /// Status sent to the client in place of a response that the response rules
@@ -678,6 +1254,33 @@ impl ProxyHttp for Proxy {
                         store = Some((cache, key));
                     }
                 }
+            }
+            // The aggregate, after everything that can refuse the request.
+            if let Some(aggregate) = route
+                .aggregate
+                .as_ref()
+                .filter(|_| mode != crate::ListenerMode::Waf)
+            {
+                if s.req_header().method != http::Method::GET {
+                    a.aggregate = Some("failed:method".into());
+                    a.aggregate_failed = Some(0);
+                    self.metrics.aggregate("refused");
+                    aggregate_error(s, 405, AGGREGATE_ONLY_GET, cors, None).await?;
+                    return Ok(true);
+                }
+                // A body is in no sub-request, and some upstreams answer
+                // from it.
+                let read = s.get_retry_buffer().is_some_and(|body| !body.is_empty());
+                if read || !(s.is_body_done() || s.is_body_empty()) {
+                    a.aggregate = Some("failed:body".into());
+                    a.aggregate_failed = Some(0);
+                    self.metrics.aggregate("refused");
+                    aggregate_error(s, 400, AGGREGATE_NO_BODY, cors, None).await?;
+                    return Ok(true);
+                }
+                self.aggregate(s, a, aggregate, &inspection.snapshot.upstreams, cors)
+                    .await?;
+                return Ok(true);
             }
             let tunnel = settings.is_none() && s.is_upgrade_req();
             if (settings.is_some() || transform.is_some() || store.is_some())
@@ -1066,6 +1669,14 @@ fn client_gone(_: &Session) -> bool {
     false
 }
 
+/// The reason of a policy that was refused, when it is a route that
+/// reserves more than `aggregate-memory`.
+fn over_budget<'a>(
+    error: &'a (dyn std::error::Error + Send + Sync + 'static),
+) -> Option<&'a crate::config::OverBudget> {
+    error.downcast_ref()
+}
+
 pub fn serve(config: Config) -> Startup<()> {
     let cfg = Arc::new(config);
     let check = cfg.clone();
@@ -1092,7 +1703,7 @@ pub fn serve(config: Config) -> Startup<()> {
     };
     // Without an answer the proxy starts with the last policy it had.
     let reached = remote.as_mut().is_none_or(|remote| fetch(remote, true));
-    let live = Arc::new(Live::boot(
+    let booted = Live::boot(
         source,
         &cfg.state,
         Arc::new(move |p, added| {
@@ -1101,7 +1712,17 @@ pub fn serve(config: Config) -> Startup<()> {
                 .map_err(|_| "database loader failed")?
                 .load(check.geo.as_ref(), p)
         }),
-    )?);
+    );
+    // The one reason that is shown: it has no part of the policy but the
+    // name of a route.
+    if let Some(reason) = booted
+        .as_ref()
+        .err()
+        .and_then(|error| over_budget(error.as_ref()))
+    {
+        eprintln!("policy: {reason}");
+    }
+    let live = Arc::new(booted?);
     let keys = Arc::new(crate::auth::Keys::load(&cfg.jwt)?);
     let governor = Arc::new(crate::limits::Governor::new(cfg.replicas.unwrap_or(1)));
     let connector = Arc::new(pingora::connectors::http::Connector::new(None));
@@ -1168,6 +1789,8 @@ pub fn serve(config: Config) -> Startup<()> {
     let cache = Arc::new(crate::cache::Store::new(
         cfg.cache_memory.unwrap_or(64) as usize * (1 << 20),
     ));
+    // In KiB, so that the largest setting fits the permits of a semaphore.
+    let budget = Arc::new(tokio::sync::Semaphore::new(cfg.aggregate_budget() as usize));
     for l in &cfg.listeners {
         let proxy = Proxy {
             config: cfg.clone(),
@@ -1180,6 +1803,7 @@ pub fn serve(config: Config) -> Startup<()> {
             connector: connector.clone(),
             trust: trust.clone(),
             cache: cache.clone(),
+            budget: budget.clone(),
             open: open.clone(),
         };
         let bind = l.bind.to_string();
@@ -1254,10 +1878,16 @@ pub fn serve(config: Config) -> Startup<()> {
                         eprintln!("policy: {} is active", live.get().version);
                         "success"
                     }
-                    Err(_) => {
+                    Err(error) => {
                         // The reason can contain parts of the policy, so it
-                        // stays out of the log. Once for a series is enough.
-                        if !refused {
+                        // stays out of the log, but for the one that names
+                        // only a route. Once for a series is enough.
+                        if let Some(reason) = over_budget(error.as_ref()).filter(|_| !refused) {
+                            eprintln!(
+                                "policy: the new version is refused and the old one stays \
+                                 active: {reason}"
+                            );
+                        } else if !refused {
                             eprintln!(
                                 "policy: the new version is refused and the old one stays active, \
                                  `arkgate test` on the policy file shows the reason"
@@ -1303,6 +1933,7 @@ mod tests {
             governor: Arc::new(crate::limits::Governor::new(1)),
             connector: Arc::new(pingora::connectors::http::Connector::new(None)),
             cache: Arc::new(crate::cache::Store::new(1 << 20)),
+            budget: Arc::new(tokio::sync::Semaphore::new(1024)),
             open: Open::default(),
         }
     }

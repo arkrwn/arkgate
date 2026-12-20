@@ -116,6 +116,10 @@ pub struct Stats {
     pub expired: u64,
     /// The times a cell was not pinned because the pinned list was full.
     pub pin_full: u64,
+    /// The observations that got no cell because no slot was free. The
+    /// lists are bounded so that this stays zero. Anything else is a fault
+    /// in the table.
+    pub refused: u64,
 }
 
 impl Stats {
@@ -139,6 +143,7 @@ pub struct Shard {
     evicted: u64,
     expired: u64,
     pin_full: u64,
+    refused: u64,
 }
 
 impl Shard {
@@ -177,6 +182,7 @@ impl Shard {
             evicted: 0,
             expired: 0,
             pin_full: 0,
+            refused: 0,
         }
     }
 
@@ -204,6 +210,7 @@ impl Shard {
             evicted: self.evicted,
             expired: self.expired,
             pin_full: self.pin_full,
+            refused: self.refused,
         }
     }
 
@@ -216,7 +223,9 @@ impl Shard {
 
     /// Counts one observation of `key` at `now` and lets `f` change its
     /// cell, which is new when the key was not there. It never fails: when
-    /// there is no room, another cell leaves by the rules of the lists.
+    /// there is no room, another cell leaves by the rules of the lists. If
+    /// a fault in the lists leaves no slot even then, `f` runs on a cell
+    /// that is not kept, and [`Stats::refused`] counts it.
     pub fn observe<R>(&mut self, key: Hashed, now: Tick, f: impl FnOnce(&mut Cell) -> R) -> R {
         let now = self.advance(now);
         let mut found = self.find(&key);
@@ -232,7 +241,13 @@ impl Shard {
                 self.touch(i);
                 i
             }
-            None => self.insert(key, now),
+            None => match self.insert(key, now) {
+                Some(i) => i,
+                None => {
+                    self.refused = self.refused.saturating_add(1);
+                    return f(&mut Cell::new(key, now));
+                }
+            },
         };
         let cell = &mut self.slots[i].cell;
         cell.touch(now);
@@ -307,25 +322,26 @@ impl Shard {
     }
 
     /// Takes a free slot for a new key and puts it on the probation list.
-    fn insert(&mut self, key: Hashed, now: Tick) -> usize {
+    /// `None` when no slot is free and none could be freed.
+    fn insert(&mut self, key: Hashed, now: Tick) -> Option<usize> {
         if usize::from(self.lru[PROBATION as usize].len) >= self.quarter() {
             self.evict(PROBATION);
         }
-        // The lists are bounded so that a slot is free here. This line only
+        // The lists are bounded so that a slot is free here. The rest only
         // keeps a mistake in them from becoming a panic.
         if self.free == NIL {
             self.evict(PROTECTED);
         }
         let i = self.free;
         let bucket = self.bucket(&key);
-        let slot = &mut self.slots[i];
+        let slot = self.slots.get_mut(i)?;
         self.free = usize::from(slot.next);
         slot.cell = Cell::new(key, now);
         slot.seen = 1;
         slot.chain = self.buckets[bucket];
         self.buckets[bucket] = i as u16;
         self.link(PROBATION, i);
-        i
+        Some(i)
     }
 
     /// Brings the pinned list in line with the cell after a change.
@@ -546,6 +562,13 @@ impl Table {
 
 #[cfg(any(test, fuzzing))]
 impl Shard {
+    /// Breaks the shard as no sequence of calls can: the free list is
+    /// lost, so a new key finds no slot.
+    #[doc(hidden)]
+    pub fn lose_free_list(&mut self) {
+        self.free = NIL;
+    }
+
     /// The capacities of the three allocations.
     #[doc(hidden)]
     pub fn allocated(&self) -> [usize; 3] {

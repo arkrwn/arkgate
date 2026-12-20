@@ -359,12 +359,14 @@ impl Live {
             Some(_) => None,
             None => store.refused(&check),
         };
-        let explain = |error: String| -> Box<dyn Error + Send + Sync> {
+        // An error with nothing to add keeps its type, so the caller can
+        // still tell which one it is.
+        let explain = |error: Box<dyn Error + Send + Sync>| -> Box<dyn Error + Send + Sync> {
             match &cached {
-                Some(reason) if !error.contains(reason.as_str()) => {
+                Some(reason) if !error.to_string().contains(reason.as_str()) => {
                     format!("{error}. The cached snapshot was not used: {reason}").into()
                 }
-                _ => error.into(),
+                _ => error,
             }
         };
         let mut verified = Fingerprint::default();
@@ -378,7 +380,7 @@ impl Live {
                 old.ok_or_else(|| explain("missing active policy".into()))?,
                 false,
             ),
-            Err(e) => (old.ok_or_else(|| explain(e.to_string()))?, true),
+            Err(e) => (old.ok_or_else(|| explain(e))?, true),
         };
         Ok(Self {
             active: ArcSwap::from_pointee(active),

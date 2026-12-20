@@ -13,6 +13,8 @@ use serde_json::Value;
 
 use crate::error::{Diagnostic, PolicyError};
 
+mod behavior;
+
 /// Only canonical serialized web origins. No URL parser or normalization
 /// runs on the request path.
 fn web_origin(origin: &str) -> bool {
@@ -99,6 +101,7 @@ pub fn compile(policy: &m::Policy, base_dir: &Path) -> Result<CompiledPolicy, Po
         diagnostics: Vec::new(),
         crs_default: None,
         crs_levels: Vec::new(),
+        has_behavior: policy.behavior.is_some(),
         reserved: [
             "x-forwarded-for",
             "forwarded",
@@ -205,6 +208,8 @@ struct Compiler<'a> {
     crs_default: Option<ir::CrsRoute>,
     /// Where each CRS setting names its detection level, and the level.
     crs_levels: Vec<(String, u8)>,
+    /// Whether the policy has a `behavior` block for a route to refer to.
+    has_behavior: bool,
     /// Headers that Arkgate writes itself, so a rewrite must not set them.
     reserved: HashSet<String>,
 }
@@ -364,6 +369,7 @@ impl Compiler<'_> {
             rules,
             exceptions,
             crs,
+            behavior: self.behavior(policy),
         }
     }
 
@@ -572,7 +578,7 @@ impl Compiler<'_> {
             })
             .collect();
 
-        ir::Route {
+        let compiled = ir::Route {
             id: route.id.clone(),
             matcher: ir::RouteMatch {
                 // A request host loses the dot at its end before it is
@@ -789,6 +795,7 @@ impl Compiler<'_> {
                 }
             }),
             aggregate: self.aggregate(route, &format!("{location}.aggregate-response")),
+            behavior: self.route_behavior(route, &format!("{location}.behavior")),
             cache: route.cache_response.as_ref().map(|c| {
                 let field = format!("{location}.cache-response");
                 if c.ttl == 0 || c.ttl > 3600 {
@@ -852,7 +859,23 @@ impl Compiler<'_> {
                     vary: lower(&c.vary),
                 }
             }),
+        };
+        if compiled.aggregate.is_some() {
+            // The answer of an aggregate is built here, so a step that would
+            // change it after the fact is refused rather than skipped.
+            let field = format!("{location}.aggregate-response");
+            if compiled.transform.is_some() {
+                self.error(&field, "cannot be used with `transform-response`");
+            }
+            if compiled
+                .crs
+                .as_ref()
+                .is_some_and(|crs| crs.inspect_responses)
+            {
+                self.error(&field, "cannot be used with the inspection of responses");
+            }
         }
+        compiled
     }
 
     /// Validates the `aggregate-response` block of a route. See ADR 0049.
@@ -939,13 +962,21 @@ impl Compiler<'_> {
                 let name = self.header_name(header, &format!("{at}.forward-headers"));
                 // Some upstreams read an underscore as a dash.
                 let plain = name.replace('_', "-");
-                if forbidden_header(&plain) {
+                // A sub-request has no body and one end, and the proxy
+                // chose both. A client header must not say otherwise.
+                if forbidden_header(&plain) || plain == "expect" || plain.starts_with("proxy-") {
                     self.error(
                         &format!("{at}.forward-headers"),
                         format!("header `{name}` cannot be forwarded"),
                     );
                 }
-                if self.reserved.iter().any(|r| r.replace('_', "-") == plain) {
+                // Every sub-request has these already. A second copy from
+                // the client would stand beside the one of the proxy.
+                if matches!(
+                    plain.as_str(),
+                    "accept" | "accept-encoding" | "accept-language" | "user-agent"
+                ) || self.reserved.iter().any(|r| r.replace('_', "-") == plain)
+                {
                     self.error(
                         &format!("{at}.forward-headers"),
                         format!("header `{name}` is written by the proxy"),
@@ -1604,17 +1635,21 @@ impl Compiler<'_> {
         }
     }
 
-    fn action(&mut self, action: &m::Action, location: &str) -> (Action, ReasonCode) {
-        let reason = ReasonCode::new(action.reason.clone()).unwrap_or_else(|_| {
+    /// The reason code of the action at `location`.
+    fn reason(&mut self, reason: &str, location: &str) -> ReasonCode {
+        ReasonCode::new(reason).unwrap_or_else(|_| {
             self.error(
                 &format!("{location}.reason"),
                 format!(
-                    "invalid reason code `{}`, use 1 to 64 characters of A-Z, 0-9, and _, starting with a letter",
-                    action.reason
+                    "invalid reason code `{reason}`, use 1 to 64 characters of A-Z, 0-9, and _, starting with a letter"
                 ),
             );
             ReasonCode::new("INVALID").expect("constant is a valid reason code")
-        });
+        })
+    }
+
+    fn action(&mut self, action: &m::Action, location: &str) -> (Action, ReasonCode) {
+        let reason = self.reason(&action.reason, location);
         let unused = |c: &mut Self, set: bool, name: &str, kind: &str| {
             if set {
                 c.error(location, format!("`{name}` does not apply to \"{kind}\""));

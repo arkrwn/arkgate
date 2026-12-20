@@ -1,0 +1,8 @@
+# One loud event: 40 failed logins of one account in 4 seconds.
+# auth-failure-burst fires once, at the tenth failure, and no stage follows.
+# This is also the twin of `stuffing`: one account, so credential-stuffing
+# must stay silent.
+t=1000 ip=typist role=login status=401 account=alice times=40 step=1
+# The right password at last, then ordinary requests.
+t=1100 ip=typist role=login status=200 account=alice
+t=1200 ip=typist role=api status=200 path=/home times=5 step=100

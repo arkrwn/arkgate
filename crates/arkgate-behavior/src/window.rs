@@ -60,6 +60,11 @@ impl Window {
         self.newest = bucket;
     }
 
+    /// The number of the newest bucket that the window has moved to.
+    pub const fn newest(&self) -> u32 {
+        self.newest
+    }
+
     /// Moves the window to `now` and adds `count` to the newest bucket.
     ///
     /// A count that arrives with an older tick lands in the newest bucket.

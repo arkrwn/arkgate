@@ -165,6 +165,9 @@ pub fn to_string(policy: &Policy) -> Result<String, ConfigError> {
         }
         nodes.push(node);
     }
+    if let Some(behavior) = &policy.behavior {
+        nodes.push(write_behavior(behavior));
+    }
     nodes.extend(policy.routes.iter().map(write_route));
     nodes.extend(policy.rules.iter().map(write_rule));
     nodes.extend(policy.exceptions.iter().map(write_exception));
@@ -331,11 +334,87 @@ fn write_route(route: &Route) -> KdlNode {
     } else if route.crs_off {
         push_child(&mut node, leaf("crs", text("off")));
     }
+    if let Some(behavior) = &route.behavior {
+        let mut child = KdlNode::new("behavior");
+        prop_text(&mut child, "role", &variant_name(&behavior.role));
+        if let Some(account) = &behavior.account {
+            let mut leaf = KdlNode::new("account");
+            prop_text(&mut leaf, "json", &account.json);
+            prop(&mut leaf, "lowercase", KdlValue::Bool(account.lowercase));
+            push_child(&mut child, leaf);
+        }
+        if !behavior.failure_status.is_empty() {
+            let mut leaf = KdlNode::new("failure-status");
+            for status in &behavior.failure_status {
+                leaf.push(int(*status));
+            }
+            push_child(&mut child, leaf);
+        }
+        push_child(&mut node, child);
+    }
     for rule in &route.rules {
         push_child(&mut node, write_rule(rule));
     }
     for limit in &route.rate_limits {
         push_child(&mut node, write_rate_limit(limit));
+    }
+    node
+}
+
+/// The name of a variant without data, as JSON and TOML spell it.
+fn variant_name<T: serde::Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => String::new(),
+    }
+}
+
+fn write_behavior(behavior: &Behavior) -> KdlNode {
+    let mut node = KdlNode::new("behavior");
+    // An empty block is still a block, so that it reads back.
+    node.ensure_children();
+    if let Some(mode) = &behavior.mode {
+        push_child(&mut node, leaf("mode", text(&variant_name(mode))));
+    }
+    if behavior.on_store_error != BehaviorStoreError::default() {
+        let name = variant_name(&behavior.on_store_error);
+        push_child(&mut node, leaf("on-store-error", text(&name)));
+    }
+    if behavior.on_error != BehaviorError::default() {
+        let name = variant_name(&behavior.on_error);
+        push_child(&mut node, leaf("on-error", text(&name)));
+    }
+    for signal in &behavior.signals {
+        let mut child = leaf("signal", text(&variant_name(&signal.id)));
+        if let Some(window) = &signal.window {
+            prop_text(&mut child, "window", window);
+        }
+        for (key, value) in [
+            ("min-samples", signal.min_samples),
+            ("distinct", signal.distinct),
+            ("weight", Some(signal.weight)),
+        ] {
+            if let Some(value) = value {
+                prop(&mut child, key, KdlValue::Integer(value.into()));
+            }
+        }
+        push_child(&mut node, child);
+    }
+    for score in &behavior.scores {
+        let mut child = leaf("score", text(&variant_name(&score.id)));
+        if let Some(half_life) = &score.half_life {
+            prop_text(&mut child, "half-life", half_life);
+        }
+        for stage in &score.stages {
+            let mut block = KdlNode::new("stage");
+            prop(&mut block, "enter", KdlValue::Integer(stage.enter.into()));
+            prop(&mut block, "leave", KdlValue::Integer(stage.leave.into()));
+            let mut action = leaf("action", text(&variant_name(&stage.action.kind)));
+            prop_text(&mut action, "reason", &stage.action.reason);
+            push_child(&mut block, action);
+            push_child(&mut child, block);
+        }
+        push_child(&mut node, child);
     }
     node
 }
@@ -794,7 +873,145 @@ struct Entries<'n> {
     props: Vec<(&'n str, &'n KdlEntry)>,
 }
 
+impl<'n> Entries<'n> {
+    fn prop(&self, name: &str) -> Option<&'n KdlEntry> {
+        (self.props.iter().find(|(key, _)| *key == name)).map(|(_, entry)| *entry)
+    }
+}
+
 impl Reader<'_> {
+    /// The property `name`, which the node must have.
+    fn need<'n>(&self, node: &KdlNode, entries: &Entries<'n>, name: &str) -> Res<&'n KdlEntry> {
+        self.require(entries.prop(name), node, name)
+    }
+
+    /// The name of a variant without data, as JSON and TOML spell it.
+    fn variant<T: serde::de::DeserializeOwned>(&self, entry: &KdlEntry, what: &str) -> Res<T> {
+        let name = self.string(entry)?;
+        serde_json::from_value(serde_json::Value::String(name.clone()))
+            .or_else(|_| self.at_entry(entry, format!("unknown {what} \"{name}\"")))
+    }
+
+    /// A node with exactly one variant name and nothing else.
+    fn single_variant<T: serde::de::DeserializeOwned>(&self, node: &KdlNode) -> Res<T> {
+        let entries = self.entries(node, 1, 1, &[])?;
+        self.no_children(node)?;
+        self.variant(entries.args[0], node.name().value())
+    }
+
+    fn behavior(&self, node: &KdlNode) -> Res<Behavior> {
+        self.entries(node, 0, 0, &[])?;
+        let (mut mode, mut on_store_error, mut on_error) = (None, None, None);
+        let (mut signals, mut scores) = (Vec::new(), Vec::new());
+        for child in self.children(node)? {
+            match child.name().value() {
+                "mode" => {
+                    let value = self.single_variant(child)?;
+                    self.set_once(&mut mode, child, value)?;
+                }
+                "on-store-error" => {
+                    let value = self.single_variant(child)?;
+                    self.set_once(&mut on_store_error, child, value)?;
+                }
+                "on-error" => {
+                    let value = self.single_variant(child)?;
+                    self.set_once(&mut on_error, child, value)?;
+                }
+                "signal" => signals.push(self.behavior_signal(child)?),
+                "score" => scores.push(self.behavior_score(child)?),
+                _ => return self.unknown(child, "behavior"),
+            }
+        }
+        Ok(Behavior {
+            mode,
+            on_store_error: on_store_error.unwrap_or_default(),
+            on_error: on_error.unwrap_or_default(),
+            signals,
+            scores,
+        })
+    }
+
+    fn behavior_signal(&self, node: &KdlNode) -> Res<BehaviorSignal> {
+        let props = ["window", "min-samples", "distinct", "weight"];
+        let entries = self.entries(node, 1, 1, &props)?;
+        self.no_children(node)?;
+        let number = |name: &str| entries.prop(name).map(|e| self.integer(e)).transpose();
+        Ok(BehaviorSignal {
+            id: self.variant(entries.args[0], "signal")?,
+            window: (entries.prop("window").map(|e| self.string(e))).transpose()?,
+            min_samples: number("min-samples")?,
+            distinct: number("distinct")?,
+            weight: self.integer(self.need(node, &entries, "weight")?)?,
+        })
+    }
+
+    fn behavior_score(&self, node: &KdlNode) -> Res<BehaviorScore> {
+        let entries = self.entries(node, 1, 1, &["half-life"])?;
+        let mut stages = Vec::new();
+        for child in node.children().map_or(&[][..], KdlDocument::nodes) {
+            if child.name().value() != "stage" {
+                return self.unknown(child, "score");
+            }
+            let props = self.entries(child, 0, 0, &["enter", "leave"])?;
+            let mut action = None;
+            for leaf in self.children(child)? {
+                if leaf.name().value() != "action" {
+                    return self.unknown(leaf, "stage");
+                }
+                let entries = self.entries(leaf, 1, 1, &["reason"])?;
+                self.no_children(leaf)?;
+                let value = BehaviorAction {
+                    kind: self.variant(entries.args[0], "behavior action")?,
+                    reason: self.string(self.need(leaf, &entries, "reason")?)?,
+                };
+                self.set_once(&mut action, leaf, value)?;
+            }
+            stages.push(BehaviorStage {
+                enter: self.integer(self.need(child, &props, "enter")?)?,
+                leave: self.integer(self.need(child, &props, "leave")?)?,
+                action: self.require(action, child, "action")?,
+            });
+        }
+        Ok(BehaviorScore {
+            id: self.variant(entries.args[0], "score")?,
+            half_life: (entries.prop("half-life").map(|e| self.string(e))).transpose()?,
+            stages,
+        })
+    }
+
+    fn route_behavior(&self, node: &KdlNode) -> Res<RouteBehavior> {
+        let entries = self.entries(node, 0, 0, &["role"])?;
+        let role = entries.prop("role").map(|e| self.variant(e, "role"));
+        let (mut account, mut failure_status) = (None, None);
+        for child in node.children().map_or(&[][..], KdlDocument::nodes) {
+            match child.name().value() {
+                "account" => {
+                    let entries = self.entries(child, 0, 0, &["json", "lowercase"])?;
+                    self.no_children(child)?;
+                    let lowercase = entries.prop("lowercase").map(|e| self.boolean(e));
+                    let value = BehaviorAccount {
+                        json: self.string(self.need(child, &entries, "json")?)?,
+                        lowercase: lowercase.transpose()?.unwrap_or(false),
+                    };
+                    self.set_once(&mut account, child, value)?;
+                }
+                "failure-status" => {
+                    let entries = self.entries(child, 1, usize::MAX, &[])?;
+                    self.no_children(child)?;
+                    let value: Res<Vec<u16>> =
+                        entries.args.iter().map(|e| self.integer(e)).collect();
+                    self.set_once(&mut failure_status, child, value?)?;
+                }
+                _ => return self.unknown(child, "behavior"),
+            }
+        }
+        Ok(RouteBehavior {
+            role: role.transpose()?.unwrap_or_default(),
+            account,
+            failure_status: failure_status.unwrap_or_default(),
+        })
+    }
+
     fn at_node<T>(&self, node: &KdlNode, message: impl Into<String>) -> Res<T> {
         Err(make_error(
             self.input,
@@ -1004,6 +1221,10 @@ impl Reader<'_> {
                         return self.at_node(node, "`mode` needs a block with the CRS settings");
                     }
                 }
+                "behavior" => {
+                    let value = self.behavior(node)?;
+                    self.set_once(&mut policy.behavior, node, value)?;
+                }
                 "route" => policy.routes.push(self.route(node)?),
                 "rule" => policy.rules.push(self.rule(node)?),
                 "exception" => policy.exceptions.push(self.exception(node)?),
@@ -1094,8 +1315,13 @@ impl Reader<'_> {
         let mut transform = None;
         let mut cache = None;
         let mut aggregate = None;
+        let mut behavior = None;
         for child in self.children(node)? {
             match child.name().value() {
+                "behavior" => {
+                    let value = self.route_behavior(child)?;
+                    self.set_once(&mut behavior, child, value)?;
+                }
                 "cors" => {
                     let value = self.cors(child)?;
                     self.set_once(&mut cors, child, Box::new(value))?;
@@ -1180,6 +1406,7 @@ impl Reader<'_> {
             transform_response: transform,
             cache_response: cache,
             aggregate_response: aggregate,
+            behavior,
         })
     }
 
@@ -2388,6 +2615,267 @@ route "strict" {
             let (message, _, _) = error_of(&broken);
             assert!(message.contains(fragment), "{message}");
         }
+    }
+
+    const BEHAVIOR: &str = r#"schema-version 1
+behavior {
+    mode "shadow"
+    on-store-error "detect"
+    on-error "route"
+    signal "auth-failure-burst" window="5m" min-samples=10 weight=60
+    signal "credential-stuffing" window="10m" min-samples=10 distinct=5 weight=80
+    signal "enumeration" weight=50
+    score "auth" half-life="10m" {
+        stage enter=150 leave=50 {
+            action "detect" reason="BHV_AUTH_SEEN"
+        }
+    }
+    score "recon"
+}
+route "auth-login" {
+    match path="/v1/auth/login"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="login" {
+        account json="/username" lowercase=#true
+        failure-status 401 403
+    }
+}
+route "other" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior
+}
+"#;
+
+    #[test]
+    fn a_behavior_block_round_trips_in_every_format() {
+        let policy = from_str(BEHAVIOR).unwrap();
+        let block = policy.behavior.as_ref().unwrap();
+        assert_eq!(block.mode, Some(Mode::Shadow));
+        assert_eq!(block.on_store_error, BehaviorStoreError::Detect);
+        assert_eq!(block.on_error, BehaviorError::Route);
+        assert_eq!(block.signals.len(), 3);
+        assert_eq!(block.signals[1].id, BehaviorSignalId::CredentialStuffing);
+        assert_eq!(block.signals[1].window.as_deref(), Some("10m"));
+        assert_eq!(block.signals[1].distinct, Some(5));
+        let bare = &block.signals[2];
+        assert_eq!((bare.window.as_ref(), bare.min_samples), (None, None));
+        assert_eq!((bare.distinct, bare.weight), (None, 50));
+        assert_eq!(block.scores[0].stages[0].enter, 150);
+        assert_eq!(block.scores[0].stages[0].action.reason, "BHV_AUTH_SEEN");
+        assert!(block.scores[1].half_life.is_none() && block.scores[1].stages.is_empty());
+        let login = policy.routes[0].behavior.as_ref().unwrap();
+        assert_eq!(login.role, BehaviorRole::Login);
+        assert_eq!(login.account.as_ref().unwrap().json, "/username");
+        assert!(login.account.as_ref().unwrap().lowercase);
+        assert_eq!(login.failure_status, [401, 403]);
+        assert_eq!(policy.routes[1].behavior, Some(RouteBehavior::default()));
+
+        assert_eq!(from_str(&to_string(&policy).unwrap()), Ok(policy.clone()));
+        let json = serde_json::to_string(&policy).unwrap();
+        assert_eq!(serde_json::from_str::<Policy>(&json).unwrap(), policy);
+        let toml = toml::to_string(&policy).unwrap();
+        assert_eq!(toml::from_str::<Policy>(&toml).unwrap(), policy);
+    }
+
+    #[test]
+    fn a_behavior_block_has_its_defaults_and_can_be_empty() {
+        let policy = from_str("schema-version 1\nbehavior {\n}\n").unwrap();
+        assert_eq!(policy.behavior, Some(Behavior::default()));
+        let block = policy.behavior.as_ref().unwrap();
+        assert_eq!(block.mode, None);
+        assert_eq!(block.on_store_error, BehaviorStoreError::Local);
+        assert_eq!(block.on_error, BehaviorError::Allow);
+        assert_eq!(RouteBehavior::default().role, BehaviorRole::Api);
+        assert_eq!(from_str(&to_string(&policy).unwrap()), Ok(policy.clone()));
+        let json = r#"{"schema-version":1,"behavior":{}}"#;
+        assert_eq!(serde_json::from_str::<Policy>(json).unwrap(), policy);
+        // Without the block the written forms do not mention it.
+        let plain = from_str("schema-version 1\n").unwrap();
+        assert!(!to_string(&plain).unwrap().contains("behavior"));
+        assert!(!serde_json::to_string(&plain).unwrap().contains("behavior"));
+    }
+
+    #[test]
+    fn a_behavior_block_refuses_what_it_does_not_know() {
+        for (from, to, fragment) in [
+            ("mode \"shadow\"", "mode \"monitor\"", "unknown mode"),
+            (
+                "mode \"shadow\"",
+                "mode \"shadow\"\n mode \"shadow\"",
+                "more than once",
+            ),
+            ("mode \"shadow\"", "mode \"shadow\" 1", "argument"),
+            ("mode \"shadow\"", "cells 4096", "unknown node `cells`"),
+            ("mode \"shadow\"", "idle \"1h\"", "unknown node `idle`"),
+            (
+                "on-store-error \"detect\"",
+                "on-store-error \"block\"",
+                "unknown on-store-error",
+            ),
+            (
+                "on-error \"route\"",
+                "on-error \"block\"",
+                "unknown on-error",
+            ),
+            (
+                "behavior {",
+                "behavior mode=\"shadow\" {",
+                "unknown property `mode`",
+            ),
+            ("\"enumeration\"", "\"low-and-slow\"", "unknown signal"),
+            (
+                "\"enumeration\"",
+                "\"enumeration\" key=\"header\"",
+                "unknown property `key`",
+            ),
+            (
+                "\"enumeration\" weight=50",
+                "\"enumeration\"",
+                "missing `weight`",
+            ),
+            ("weight=50", "weight=50.5", "expected an integer"),
+            ("weight=50", "weight=-1", "out of range"),
+            ("weight=50", "weight=50 {\n}", "must not have a block"),
+            ("window=\"5m\"", "window=300", "expected a string"),
+            ("score \"recon\"", "score \"abuse\"", "unknown score"),
+            (
+                "score \"recon\"",
+                "score \"recon\" {\n hold \"5m\"\n}",
+                "unknown node `hold`",
+            ),
+            ("enter=150 ", "", "missing `enter`"),
+            (
+                "leave=50",
+                "leave=50 hold=\"5m\"",
+                "unknown property `hold`",
+            ),
+            (
+                "action \"detect\"",
+                "action \"block\"",
+                "unknown behavior action",
+            ),
+            (
+                "action \"detect\"",
+                "action \"challenge\"",
+                "unknown behavior action",
+            ),
+            (" reason=\"BHV_AUTH_SEEN\"", "", "missing `reason`"),
+            (
+                "action \"detect\" reason=\"BHV_AUTH_SEEN\"",
+                "",
+                "missing `action`",
+            ),
+            ("role=\"login\"", "role=\"device\"", "unknown role"),
+            ("role=\"login\"", "\"login\"", "argument"),
+            ("lowercase=#true", "hash=#false", "unknown property `hash`"),
+            ("json=\"/username\" ", "", "missing `json`"),
+            ("failure-status 401 403", "failure-status", "argument"),
+            (
+                "failure-status 401 403",
+                "failure-status 70000",
+                "out of range",
+            ),
+            (
+                "failure-status 401 403",
+                "key \"client-ip\"",
+                "unknown node `key`",
+            ),
+            (
+                "    behavior\n",
+                "    behavior\n    behavior\n",
+                "more than once",
+            ),
+        ] {
+            assert!(BEHAVIOR.contains(from), "{from}");
+            let (message, line, _) = error_of(&BEHAVIOR.replacen(from, to, 1));
+            assert!(message.contains(fragment), "{to}: {message}");
+            assert!(line.is_some(), "{to}");
+        }
+        let (message, _, _) = error_of(&format!("{BEHAVIOR}behavior {{\n}}\n"));
+        assert!(message.contains("more than once"), "{message}");
+        for json in [
+            r#"{"schema-version":1,"behavior":{"cells":4096}}"#,
+            r#"{"schema-version":1,"behavior":{"mode":"monitor"}}"#,
+            r#"{"schema-version":1,"behavior":{"signals":[{"id":"enumeration"}]}}"#,
+            r#"{"schema-version":1,"behavior":{"signals":[{"id":"mutation","weight":1}]}}"#,
+            r#"{"schema-version":1,"behavior":{"signals":[{"id":"enumeration","weight":-1}]}}"#,
+            r#"{"schema-version":1,"behavior":{"scores":[{"id":"auth","raw":true}]}}"#,
+        ] {
+            assert!(serde_json::from_str::<Policy>(json).is_err(), "{json}");
+        }
+        let toml = "schema-version = 1\n[behavior]\nretention = \"30d\"\n";
+        assert!(toml::from_str::<Policy>(toml).is_err());
+    }
+
+    /// Arbitrary text in and around the block gives a policy or an error,
+    /// never a panic, and a policy that parses is written back the same.
+    #[test]
+    fn no_edit_of_a_behavior_block_panics_the_parser() {
+        const PIECES: [&str; 24] = [
+            "{",
+            "}",
+            "\"",
+            "=",
+            " ",
+            "\n",
+            "#true",
+            "-1",
+            "0",
+            "70000",
+            "99999999999999999999",
+            "behavior",
+            "signal",
+            "score",
+            "stage",
+            "action",
+            "mode",
+            "weight=",
+            "window=",
+            "\"enumeration\"",
+            "\"detect\"",
+            "/-",
+            "(u8)",
+            "\u{e9}",
+        ];
+        let mut state = 51u64;
+        let mut next = move |bound: usize| {
+            // SplitMix64.
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) % bound as u64) as usize
+        };
+        let (mut parsed, rounds) = (0, 500);
+        for _ in 0..rounds {
+            let mut text = BEHAVIOR.to_string();
+            for _ in 0..=next(3) {
+                let mut at = next(text.len().max(1)).min(text.len());
+                while !text.is_char_boundary(at) {
+                    at -= 1;
+                }
+                match next(3) {
+                    0 => text.insert_str(at, PIECES[next(PIECES.len())]),
+                    1 => {
+                        let mut end = (at + 1 + next(12)).min(text.len());
+                        while !text.is_char_boundary(end) {
+                            end += 1;
+                        }
+                        text.replace_range(at..end, "");
+                    }
+                    _ => text.truncate(at),
+                }
+            }
+            if let Ok(policy) = from_str(&text) {
+                parsed += 1;
+                assert_eq!(from_str(&to_string(&policy).unwrap()), Ok(policy), "{text}");
+            }
+        }
+        // Both outcomes are exercised.
+        assert!(parsed > rounds / 100 && parsed < rounds, "{parsed}");
     }
 
     #[test]

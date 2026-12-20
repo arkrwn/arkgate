@@ -74,6 +74,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "aggregate_value"
+path = "fuzz_targets/aggregate_value.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "body_parse"
 path = "fuzz_targets/body_parse.rs"
 test = false
@@ -202,6 +209,13 @@ bench = false
 [[bin]]
 name = "behavior_table"
 path = "fuzz_targets/behavior_table.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "behavior_signals"
+path = "fuzz_targets/behavior_signals.rs"
 test = false
 doc = false
 bench = false
