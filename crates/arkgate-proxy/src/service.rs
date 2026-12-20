@@ -821,6 +821,11 @@ async fn read_answer(
         return Err("encoding");
     }
     let declared = framing(&header.headers)?;
+    // A body that cannot fit is refused before a byte of it is read: an
+    // upstream that never sends it must not hold the request.
+    if declared.is_some_and(|length| length > max_bytes) {
+        return Err("size");
+    }
     let mut body = Vec::new();
     while let Some(chunk) = upstream.read_response_body().await.map_err(|_| "backend")? {
         body.extend_from_slice(&chunk);
