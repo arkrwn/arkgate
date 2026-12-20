@@ -1,0 +1,151 @@
+//! Runs `arkgate import-krakend` and feeds its files to the parts that
+//! read them: the policy compiler and the reader of the process file.
+use arkgate_config::Format;
+use serde_json::Value;
+use std::path::Path;
+use std::process::{Command, Output};
+
+const HEAD: &str = "policy \"policy.json\"\nstate \"state\"\nmetrics \"127.0.0.1:9090\"\nlistener bind=\"127.0.0.1:8080\" mode=\"waf+gateway\"\n";
+
+/// Two endpoints that Arkgate expresses exactly and one with an allow list.
+const SOURCE: &str = r#"{
+  "version": 3,
+  "output_encoding": "no-op",
+  "host": ["http://10.20.0.5:8080"],
+  "endpoints": [
+    { "endpoint": "/v1/items", "input_headers": ["*"], "input_query_strings": ["*"],
+      "backend": [{ "url_pattern": "/items", "encoding": "no-op" }] },
+    { "endpoint": "/v1/items/{id}", "method": "DELETE", "input_headers": ["*"], "input_query_strings": ["*"],
+      "backend": [{ "host": ["http://10.20.0.6:8080"], "url_pattern": "/items/{id}", "encoding": "no-op" }] },
+    { "endpoint": "/me", "input_headers": ["Authorization"], "input_query_strings": ["*"],
+      "backend": [{ "url_pattern": "/me", "encoding": "no-op" }] }
+  ]
+}"#;
+
+fn arkgate(args: &[&str], paths: &[&Path]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_arkgate"));
+    command.args(args).args(paths).output().unwrap()
+}
+
+fn import(dir: &Path, source: &[u8], flags: &[&str]) -> Output {
+    let file = dir.join("krakend.json");
+    std::fs::write(&file, source).unwrap();
+    let mut args = vec!["import-krakend"];
+    args.extend(flags);
+    args.push("--out");
+    arkgate(&args, &[&dir.join("out"), &file])
+}
+
+fn report(dir: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(dir.join("out/report.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn the_files_are_read_by_the_compiler_and_the_process_file_reader() {
+    for (flags, code, routes) in [(&[][..], 1, 1), (&["--allow-unsafe"][..], 0, 3)] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = import(dir.path(), SOURCE.as_bytes(), flags);
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let report = report(dir.path());
+        assert_eq!(report["format"], "arkgate-krakend-report");
+        assert_eq!(report["summary"]["routes"], routes);
+        assert_eq!(report["allow-unsafe"], !flags.is_empty());
+
+        let policy = dir.path().join("out/policy.json");
+        let check = arkgate(&["check"], &[&policy]);
+        assert_eq!(check.status.code(), Some(0), "{check:?}");
+
+        // The lines for the upstreams complete a process file, and that
+        // file knows every upstream that a route of the policy names.
+        let lines = std::fs::read_to_string(dir.path().join("out/upstreams.kdl")).unwrap();
+        assert_eq!(lines.lines().count(), 2);
+        let config = arkgate_proxy::config::Config::parse(Format::Kdl, &format!("{HEAD}{lines}"))
+            .expect("the upstream lines are read");
+        let text = std::fs::read_to_string(&policy).unwrap();
+        let parsed = arkgate_config::formats::parse(Format::Json, &text).unwrap();
+        assert_eq!(parsed.routes.len(), routes);
+        let compiled = arkgate_policy::compile::compile(&parsed, dir.path()).unwrap();
+        config
+            .check_policy(&compiled, &[])
+            .expect("every upstream of a route is declared");
+    }
+}
+
+#[test]
+fn the_output_is_the_same_bytes_every_time() {
+    let read = |flags: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        import(dir.path(), SOURCE.as_bytes(), flags);
+        ["policy.json", "upstreams.kdl", "report.json"]
+            .map(|name| std::fs::read(dir.path().join("out").join(name)).unwrap())
+    };
+    assert_eq!(read(&[]), read(&[]));
+    assert_eq!(read(&["--allow-unsafe"]), read(&["--allow-unsafe"]));
+    assert_ne!(read(&[]), read(&["--allow-unsafe"]));
+}
+
+#[test]
+fn a_result_that_exists_is_never_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        import(dir.path(), SOURCE.as_bytes(), &[]).status.code(),
+        Some(1)
+    );
+    let before = std::fs::read(dir.path().join("out/policy.json")).unwrap();
+    let again = import(dir.path(), SOURCE.as_bytes(), &["--allow-unsafe"]);
+    assert_eq!(again.status.code(), Some(2));
+    assert_eq!(
+        std::fs::read(dir.path().join("out/policy.json")).unwrap(),
+        before
+    );
+
+    // One file of an earlier run is enough, and the others are not written.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("out")).unwrap();
+    std::fs::write(dir.path().join("out/report.json"), "mine").unwrap();
+    assert_eq!(
+        import(dir.path(), SOURCE.as_bytes(), &[]).status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("out/report.json")).unwrap(),
+        b"mine"
+    );
+    assert!(!dir.path().join("out/policy.json").exists());
+}
+
+#[test]
+fn a_file_that_is_refused_writes_nothing_and_shows_none_of_its_text() {
+    let limit = arkgate_policy::krakend::MAX_BYTES;
+    let large = format!(
+        "{{\"version\":3,\"hunter2secret\":\"{}\"}}",
+        "a".repeat(limit)
+    );
+    let cases: [&[u8]; 6] = [
+        large.as_bytes(),
+        b"{\"version\":3,\"hunter2secret\":1,\"hunter2secret\":2}",
+        b"{\"version\":2,\"name\":\"hunter2secret\"}",
+        b"{\"version\":3,\"name\":\"hunter2secret\"",
+        b"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\"hunter2secret\"]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+        b"\xff\xfehunter2secret",
+    ];
+    for source in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let output = import(dir.path(), source, &["--allow-unsafe"]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(!dir.path().join("out").exists());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            said.starts_with("error: ") && !said.contains("hunter2secret"),
+            "{said}"
+        );
+        assert!(output.stdout.is_empty());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let missing = arkgate(
+        &["import-krakend", "--out"],
+        &[&dir.path().join("out"), &dir.path().join("no.json")],
+    );
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(!dir.path().join("out").exists());
+}
