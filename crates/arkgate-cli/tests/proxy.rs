@@ -2287,3 +2287,109 @@ route "app" {
         assert_eq!(status(&call("GET", "")), 200);
     }
 }
+
+/// The aggregate of ADR 0049: one client request, several backends, one
+/// answer that carries the JSON of a backend and nothing else of it.
+#[test]
+fn an_aggregate_route_asks_every_backend_once() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let (one, seen_one) = counting_upstream();
+    let (two, seen_two) = counting_upstream();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        r#"schema-version 1
+rule "deny" {
+    when { path exact="/deny" }
+    action "block" status=403 reason="DENY"
+}
+route "app" {
+    match path-prefix="/"
+    upstream "one"
+    on-engine-error "fail-closed"
+    aggregate-response {
+        timeout "5s"
+        backend-timeout "2s"
+        on-failure "partial"
+        backend "one" path="/pub" key="one" {
+            forward-header "X-Key"
+        }
+        backend "two" path="/pub" key="two"
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"waf+gateway\"\nupstream name=\"one\" address=\"{one}\"\nupstream name=\"two\" address=\"{two}\"\n"
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    let heads = |seen: &Arc<Mutex<Vec<String>>>| seen.lock().unwrap().clone();
+
+    let answer = send(
+        gateway,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer x\r\n\
+         Cookie: sid=1\r\nX-Key: v\r\nX-Other: w\r\nConnection: close\r\n\r\n",
+    );
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let lower = answer.to_ascii_lowercase();
+    assert!(lower.contains("content-type: application/json"), "{answer}");
+    assert!(lower.contains("x-arkgate-aggregate: complete"), "{answer}");
+    assert!(lower.contains("cache-control: no-store"), "{answer}");
+    let body = answer.split("\r\n\r\n").nth(1).unwrap();
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["one"]["n"], 1);
+    assert_eq!(body["two"]["n"], 1);
+
+    let (first, second) = (heads(&seen_one), heads(&seen_two));
+    assert_eq!((first.len(), second.len()), (1, 1));
+    let (first, second) = (
+        first[0].to_ascii_lowercase(),
+        second[0].to_ascii_lowercase(),
+    );
+    for head in [&first, &second] {
+        assert!(!head.contains("authorization"), "{head}");
+        assert!(!head.contains("cookie"), "{head}");
+        assert!(!head.contains("x-other"), "{head}");
+        assert!(head.contains("accept-encoding: identity"), "{head}");
+        assert!(head.contains("host: example.com"), "{head}");
+    }
+    // Only the backend that names a header gets it.
+    assert!(first.contains("x-key: v"), "{first}");
+    assert!(!second.contains("x-key"), "{second}");
+    // One trace ID for both backends and for the client answer.
+    let trace = |head: &str| {
+        head.lines()
+            .find_map(|line| line.strip_prefix("x-arkgate-trace: "))
+            .map(str::to_owned)
+    };
+    let id = trace(&first).unwrap();
+    assert_eq!(Some(id.clone()), trace(&second));
+    assert!(
+        lower.contains(&format!("x-arkgate-trace: {id}")),
+        "{answer}"
+    );
+
+    // A blocked request reaches no backend.
+    let blocked = send(
+        gateway,
+        "GET /deny HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert!(blocked.starts_with("HTTP/1.1 403"), "{blocked}");
+    assert_eq!((heads(&seen_one).len(), heads(&seen_two).len()), (1, 1));
+
+    // Only GET without a body.
+    let post = send(
+        gateway,
+        "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert!(post.starts_with("HTTP/1.1 405"), "{post}");
+    assert!(post.to_ascii_lowercase().contains("allow: get"), "{post}");
+}

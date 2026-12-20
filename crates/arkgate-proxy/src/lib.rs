@@ -1,3 +1,4 @@
+pub mod aggregate;
 pub mod audit;
 pub mod auth;
 pub mod cache;
