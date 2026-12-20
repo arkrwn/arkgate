@@ -158,6 +158,17 @@ impl Directory {
     }
 }
 
+impl Directory {
+    /// Why a cached snapshot that is there was not used, for the one who
+    /// reads the error of a start.
+    fn refused(&self, check: &Check) -> Option<String> {
+        let files = ["a", "b"].map(|name| self.path.join(name));
+        let present = files.iter().filter(|path| path.exists());
+        let mut reasons = present.filter_map(|path| self.read(path, check).err());
+        reasons.next().map(|reason| reason.to_string())
+    }
+}
+
 impl SnapshotStore for Directory {
     fn load(&self, check: &Check) -> Option<Snapshot> {
         ["a", "b"]
@@ -342,6 +353,20 @@ impl Live {
             Source::Managed(_) => Directory::open(&state.join("managed"))?,
         };
         let old = store.load(&check);
+        // A cache that the host refuses now, for example after a rule for
+        // upstreams became stricter, is named in the error of the start.
+        let cached = match old {
+            Some(_) => None,
+            None => store.refused(&check),
+        };
+        let explain = |error: String| -> Box<dyn Error + Send + Sync> {
+            match &cached {
+                Some(reason) if !error.contains(reason.as_str()) => {
+                    format!("{error}. The cached snapshot was not used: {reason}").into()
+                }
+                _ => error.into(),
+            }
+        };
         let mut verified = Fingerprint::default();
         let next = candidate(&source, old.as_ref(), &mut verified, &check);
         let (active, recovered) = match next {
@@ -349,8 +374,11 @@ impl Live {
                 store.save(&next)?;
                 (next, false)
             }
-            Ok(None) => (old.ok_or("missing active policy")?, false),
-            Err(e) => (old.ok_or(e)?, true),
+            Ok(None) => (
+                old.ok_or_else(|| explain("missing active policy".into()))?,
+                false,
+            ),
+            Err(e) => (old.ok_or_else(|| explain(e.to_string()))?, true),
         };
         Ok(Self {
             active: ArcSwap::from_pointee(active),
@@ -584,5 +612,61 @@ mod tests {
         fs::remove_dir_all(at("store")).unwrap();
         assert!(live.reload().is_err());
         assert_eq!(boot().unwrap().get().version, third);
+    }
+    #[test]
+    fn a_start_names_the_upstream_that_the_host_no_longer_allows() {
+        use arkgate_state::Publisher;
+        let d = tempfile::tempdir().unwrap();
+        let at = |name: &str| d.path().join(name);
+        let publisher =
+            Publisher::open(&at("store"), &at("signing.pem"), &at("signing.pub")).unwrap();
+        let source = formats::parse(Format::Kdl, FIRST).unwrap();
+        let compiled = compile::compile(&source, d.path()).unwrap();
+        let settings = Settings {
+            upstreams: vec![Upstream {
+                name: "app".into(),
+                address: "10.0.0.5:8080".parse().unwrap(),
+                honeypot: false,
+            }],
+        };
+        publisher
+            .publish_with(1, &compiled, Some(&settings))
+            .unwrap();
+        let strict = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rule = strict.clone();
+        let check: Check = Arc::new(move |_, added| {
+            if rule.load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(upstream) = added.first()
+            {
+                return Err(format!("the upstream {} is no longer allowed", upstream.name).into());
+            }
+            Ok(Default::default())
+        });
+        let boot = || {
+            let reader = Reader::open(&at("store"), &at("signing.pub")).unwrap();
+            Live::boot(Source::Managed(reader), &at("state"), check.clone())
+        };
+        assert_eq!(boot().unwrap().get().upstreams, settings.upstreams);
+        // A rule that became stricter refuses the cached snapshot and the
+        // published one. The proxy does not start, and says why.
+        strict.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = boot().err().unwrap().to_string();
+        assert!(
+            error.contains("the upstream app is no longer allowed"),
+            "{error}"
+        );
+        // Also when the admin role cannot be asked.
+        fs::remove_dir_all(at("store")).unwrap();
+        fs::create_dir(at("store")).unwrap();
+        let error = boot().err().unwrap().to_string();
+        assert!(
+            error.contains("the upstream app is no longer allowed"),
+            "{error}"
+        );
+        assert!(error.contains("cached snapshot"), "{error}");
+        // A cache that is merely absent adds nothing to the error.
+        fs::remove_dir_all(at("state")).unwrap();
+        let error = boot().err().unwrap().to_string();
+        assert!(!error.contains("cached snapshot"), "{error}");
     }
 }
