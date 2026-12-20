@@ -450,21 +450,28 @@ JSON and TOML use an object `tls` with `server-name` and `ca`.
   certificate for it are not offered.
 - A handshake that fails, a certificate that is refused or an upstream that
   answers in plain is a 502 with the reason `UPSTREAM_TLS_ERROR`, or the
-  usual 403 for a diversion. The request is never sent in plain. The
-  handshake shares the 3 seconds of the connect deadline.
+  usual 403 for a diversion, whose record then has `UPSTREAM_TLS_ERROR`
+  after `DIVERT_FALLBACK_BLOCK`. The request is never sent in plain. The
+  handshake shares the 3 seconds of the connect deadline, and a connect or
+  handshake that takes longer is a 502 with `PROXY_ERROR`.
 - The CA file is read at start, where a file that cannot be used stops the
-  proxy, and again once a second. A file that is missing, too large or not
-  PEM certificates only is refused: the last good authorities stay in use,
+  proxy, and again once a second. A file that is missing, too large, not
+  PEM certificates only or not a regular file, such as a pipe, is refused: the last good authorities stay in use,
   the log says so once and `arkgate_upstream_ca_refused{upstream="app"}` is
   1 until a good file is there. Replace the file with a rename. A new file
   holds for every new connection, and open connections that the old one
   vouched for are not used again. A change of `server-name` needs a
   restart.
-- Two upstreams may share an address when both have `tls` and their names
-  differ. A connection is reused only for the same upstream, name and
+- Two upstreams may share an address when both have `tls`, their names
+  differ, and both are honeypots or neither is. A connection is reused only for the same upstream, name and
   authorities.
-- An upstream of a snapshot is plain, and a snapshot that names an upstream
-  which has `tls` here is refused as a whole.
+- An upstream of a snapshot is plain. A snapshot is refused as a whole when
+  one of its upstreams has the name of an upstream with `tls` here, also in
+  another case or with spaces around it, or its IP address on any port.
+- That does not make TLS a control on the admin role. On a listener whose
+  routes come from the snapshot, the admin role chooses the upstream of a
+  route and can still send it to another plain upstream at another address.
+  TLS protects the connection to the upstream that is named.
 - To go back, remove the block and start the proxy again.
 
 ## Upstreams from a snapshot

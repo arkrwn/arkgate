@@ -1,6 +1,6 @@
 # 0053. TLS to an upstream
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-20
 
 ## Context
@@ -70,8 +70,11 @@ block behaves as before, byte for byte on the wire.
 6. **The CA file.** PEM only, a regular file of at most 65536 bytes with
    1 to 32 certificates. It is read at start, where a missing or broken
    file stops the proxy, and once a second after that, in the thread that
-   reloads the policy. A file that is missing, too large, not PEM or
-   empty is refused, the last good set stays in use, the log says so once
+   reloads the policy. The kind of the file is asked by its path before
+   it is opened, and again on the open handle, because to open a pipe
+   waits for its other end without a limit. A link is followed. A file
+   that is missing, too large, not PEM, empty or not a regular file is
+   refused, the last good set stays in use, the log says so once
    for a series and the gauge `arkgate_upstream_ca_refused` of that
    upstream is 1. The process file itself is read at start only, as
    before.
@@ -95,23 +98,38 @@ block behaves as before, byte for byte on the wire.
    version below TLS 1.2 or an upstream that answers in plain HTTP is a
    502 through the existing error path with the reason
    `UPSTREAM_TLS_ERROR` in place of `PROXY_ERROR`. A diversion keeps its
-   own answer, 403 with `DIVERT_FALLBACK_BLOCK`. Nothing is sent in
+   own answer, 403 with `DIVERT_FALLBACK_BLOCK`, and its record has
+   `UPSTREAM_TLS_ERROR` as a second reason for the operator. A connect or
+   a handshake that takes too long is `PROXY_ERROR`, because Pingora
+   reports both as a connect that timed out
+   (`connectors/tls/boringssl_openssl/mod.rs`, lines 250 to 258) and
+   never produces its handshake timeout. Nothing is sent in
    plain: the scheme of a peer comes from the process file, and there is
    no path that tries again without TLS. The handshake shares the
    3 seconds of the connect deadline.
 10. **Snapshots.** In this stage TLS is a matter of the process file. A
     snapshot has no field for it, so its format does not change and an
     older proxy reads it as before. An upstream of a snapshot is plain. A
-    snapshot that names an upstream which has `tls` in the file is
-    refused as a whole, and the last good one stays: the admin role must
-    not be able to move a TLS upstream to an address where the proxy
-    then speaks plain. Carrying `server-name` in the snapshot would let
-    whoever approves a policy choose the name that is trusted, and needs
-    a decision about the format first.
+    snapshot is refused as a whole, and the last good one stays, when one
+    of its upstreams has the name of a file upstream with `tls`, also in
+    another case or with spaces around it, or the IP address of one, on
+    any port and also written as an IPv4 address inside IPv6. The admin
+    role must not be able to move a TLS upstream, or a second name for its
+    host, to where the proxy speaks plain. Carrying `server-name` in the
+    snapshot would let whoever approves a policy choose the name that is
+    trusted, and needs a decision about the format first.
+
+    What remains: on a listener whose routes come from the snapshot, the
+    admin role chooses which upstream a route uses. It can route to
+    another plain upstream, of the file or of the snapshot, at another
+    address. The proxy cannot know that two addresses are one host. TLS
+    protects the connection to the upstream that is named. It is not a
+    control on the admin role.
 11. **Shared addresses.** Two upstreams of the file may have the same
-    address when both have `tls` and their server names differ, as with
-    several names behind one TLS endpoint. Every other pair with one
-    address is refused as before.
+    address when both have `tls`, their server names differ, and both are
+    honeypots or neither is, as with several names behind one TLS
+    endpoint. A honeypot never shares an address with an application.
+    Every other pair with one address is refused as before.
 12. **Every path.** One function builds the peer for an upstream, and it
     is the only place that does. It serves the proxy flow of Pingora,
     WebSocket tunnels through it, the fetch of a held answer, the cache
@@ -129,12 +147,13 @@ block behaves as before, byte for byte on the wire.
 
 | Threat | Answer |
 | --- | --- |
-| Downgrade to plain | The scheme is fixed in the process file. No retry without TLS. A snapshot cannot take over a TLS upstream. A connection without TLS state is closed before the request |
+| Downgrade to plain | The scheme is fixed in the process file. No retry without TLS. A snapshot cannot take the name or the host of a TLS upstream, with the limit of point 10. A connection without TLS state is closed before the request |
 | The name comes from the client | SNI and verification name are the configured value. No request value reaches the peer settings |
 | A connection is reused for another name | The pool key has the SNI and the `group_key` of point 8 |
 | The CA file is changed on disk | Whoever can write it decides whom the proxy trusts, as with the process file. Keep it writable by the operator only. A half written file is refused and the last good set stays, so replace it with a rename |
 | A large or hostile chain | The file is bounded by point 6. The chain of the upstream is bounded by the limits of OpenSSL: its maximum certificate list size and its verification depth. Arkgate adds none of its own |
 | Old protocol versions | Point 7 |
+| A pipe or device as CA file | Point 6: refused before it is opened. Between the question and the open only somebody who can write the directory can change the file |
 | Reload at a bad moment | A request keeps the set it started with. A swap is one atomic pointer. Old pooled connections are not reused |
 | A slow handshake | The connect deadline of 3 seconds covers it |
 
