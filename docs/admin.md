@@ -630,6 +630,8 @@ clickhouse url="https://clickhouse.internal:8443/" user="arkgate" password-file=
   Without this column ClickHouse stores no trace ID and cannot answer a
   filter on it. The files then answer such a question, and `degraded` is
   `true`. Rows that were written before the column was added have no ID
+- For the trace ID of a W3C trace context that the caller sent:
+  `ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS trace_context Nullable(String)`
 - `history-days` changed on the Settings page does not change the TTL of
   the table. Alter the table yourself
 - An answer of Analytics says where it comes from: `storage` is
