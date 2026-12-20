@@ -36,11 +36,17 @@ names the report entry or explains the missing coverage.
 | Replica loss | admin probes the preferred replica before each request and switches to the survivor on failure. limits also checks a global denial after killing its originating replica. The ingress is synthetic. |
 | Total outage | shadow switches the client directly to Coraza after the first missed reply and verifies its rule still blocks. |
 | Response transformation refused | transform runs a `waf+gateway` listener with the experimental [transformation](config-kdl.md) and a JSON upstream on loopback. A body over `max-bytes`, a body that is not JSON, an encoded body and a body that ends before its length each get 502 without a byte of the upstream body. The audit log names the cause. A route without a transformation answers 200 unchanged meanwhile. A stopped upstream gives 502 or 503, and the transformation works again when it is back. |
+| Response cache | cache keeps a public answer and gives it again until its ttl, also after the upstream is gone; past the ttl the client gets the upstream error, not the old answer. An answer with `Set-Cookie`, `Cache-Control: private` or a `Vary` beyond the route is never a hit for another client, and a request with `Authorization` or `Cookie` is a bypass that leaves nothing. With `cache-memory 1` and answers of 600 KB only the newest entry can be a hit, so the older one is evicted and the proxy keeps answering. A reload that takes the cache off the route stops hits at once. |
 
 The keys case uses an unknown key ID and a fresh empty JWKS. It expects
 401 while cached, 503 with JWKS_STALE after expiry, continued refusal on
 an expired replacement, and 401 on refresh. The unit test
 `signed_tokens_and_rotation` covers valid signatures.
+
+The cache case measures the memory bound with the hit and miss counters
+only: the proxy exports no memory number, so it shows that an evicted entry
+is never a hit and that every answer stays complete, not how many bytes
+were held.
 
 The admin case kills the publisher, checks both proxies still enforce and
 replaces the publication with an unsigned higher sequence. Both must report
