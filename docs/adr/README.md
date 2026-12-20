@@ -54,6 +54,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0050](0050-websocket-message-inspection.md) | Inspection of WebSocket messages | Accepted |
 | [0051](0051-behavior-analysis.md) | Behavior analysis across requests | Accepted |
 | [0052](0052-upstream-pools.md) | An upstream can be a pool of endpoints | Accepted |
+| [0055](0055-krakend-translation.md) | A KrakenD configuration is translated with a compatibility report | Proposed |
 
 ## Template
 
