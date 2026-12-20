@@ -426,7 +426,15 @@ upstream name="trap" address="{}" honeypot=#true
     assert!(events.iter().any(|e| e["decision"] == "block"));
     // The path is there without its query, also for a request that passed.
     let of = |decision: &str| events.iter().find(|e| e["decision"] == decision);
-    let allowed = of("allow").unwrap();
+    // Everything that is known, for the day that the record is missing.
+    let allowed = of("allow").unwrap_or_else(|| {
+        let counters: Vec<_> = scrape(metrics)
+            .lines()
+            .filter(|line| line.starts_with("arkgate_audit") || line.contains("abandoned"))
+            .map(str::to_owned)
+            .collect();
+        panic!("no allowed request in {events:?}\n{counters:?}")
+    });
     assert_eq!(allowed["status"], 200);
     assert!(allowed["path"].as_str().unwrap().starts_with('/'));
     assert_eq!(allowed["host"], "example.com");

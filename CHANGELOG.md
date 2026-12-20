@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- The web UI and the analytics API find a request by its trace ID: the filter field `trace` with the operator `is`, and the details of an event show the ID. A ClickHouse table needs the new column `trace`, see [the admin guide](docs/admin.md#find-a-request-by-its-trace-id)
 - Every request has a trace ID of 16 hex digits. The client gets it in `x-arkgate-trace` on every answer, also on a block, the upstream gets it on the request, and the audit record has it as `trace`. It is random and says nothing about the request, the time or the proxy, see [the configuration reference](docs/config-kdl.md#trace-id)
 - Experimental: `cache-response` on a route keeps answers of the upstream in the memory of the proxy and gives them again, under the rules of [ADR 0045](docs/adr/0045-response-cache.md) and [ADR 0048](docs/adr/0048-the-cache-takes-requests-with-known-headers.md). `cache-memory` in the process file bounds it, the audit record gets a field `cache`, and `arkgate_cache_total` counts the results
 - `hsts=#true` on the `tls` setting of the admin role sends `Strict-Transport-Security` for a year
@@ -49,6 +50,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- A `request-header` edit of a name that Arkgate writes itself, or of `Content-Length` and the other refused names, is now also refused when the name is written with underscores, as in `x_arkgate_client_ip`
 - A path that upstreams read in more than one way is refused with `400`: with a backslash, also as `%5C`, with a dot segment written as `%2E`, and with `..` together with `%2F`, or with an empty segment or a segment of path parameters alone before it. Before, the proxy took one reading, and a route or rule for a place could miss a request that an upstream with the other reading serves there. See [ADR 0047](docs/adr/0047-ambiguous-dot-segments-are-refused.md)
 - At most 8 Analytics questions run or wait at the same time. One more gets a `503`. Before, somebody who may only read could pile them up until no thread was left
 - Only the newest 50 withdrawn proposals of an author are kept. Before, whoever may propose could fill the disk with proposals that they withdrew again. The audit log keeps the record of every one

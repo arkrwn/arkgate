@@ -64,9 +64,9 @@ Analytics and Events share one period and one set of filters:
   look at that part only
 - **Filters:** decision, path, host, client address or network, method,
   status, user agent, Referer, Origin, country, network, route, reason, rule,
-  proxy and recorded headers, each with operators such as "is not", "contains"
-  and "starts with". All filters have to match. Several values in one filter
-  are alternatives
+  proxy, trace ID and recorded headers, each with operators such as "is not",
+  "contains" and "starts with". All filters have to match. Several values in
+  one filter are alternatives
 - **Only and without:** a value in a list, in the legend of the chart or in a
   row of the events has two buttons. Plus shows only this value, minus leaves
   it out
@@ -75,6 +75,26 @@ Analytics and Events share one period and one set of filters:
 
 The address of the page holds the question, so a bookmark or a link opens the
 same view. It stands after the `#`, which browsers do not send to servers.
+
+### Find a request by its trace ID
+
+Somebody who was blocked can give the value of the header `x-arkgate-trace`
+of the answer, see [Trace ID](config-kdl.md#trace-id). To find that request:
+
+1. Open **Events** and choose a period that covers the time of the request
+2. Choose **Add filter**, the field **Trace ID**, and paste the ID
+3. Open the row. Its details show the reason, the rules and the trace ID
+
+The only operator is "is", and the value is the whole ID of 16 hex digits in
+lower case. The page says so when an ID has a typing mistake, and the admin
+role refuses a value of another form with status 422. Over the API the filter
+is `{"field": "trace", "op": "is", "values": ["a3f09c1b7e24d5c8"]}`.
+
+A request is found only while it is stored. Of a busy hour and of older
+hours a sample is kept, so a single request can be gone. Requests
+that were stored before the proxies gave IDs have none and are never found
+this way. An ID can repeat after many millions of requests, so look at the
+time too.
 
 ### What is stored
 
@@ -590,9 +610,16 @@ clickhouse url="https://clickhouse.internal:8443/" user="arkgate" password-file=
   again
 - A batch that is sent again carries the same deduplication token, so the
   server does not store it twice
-- A field that the table has no column for is left out of the row. For the
-  outcome of a response transformation, add the column yourself:
-  `ALTER TABLE arkgate_requests ADD COLUMN transform LowCardinality(Nullable(String))`
+- A field that the table has no column for is left out of the row, so a
+  table without the columns below keeps working. Add the columns that came
+  after the statement of the decision record yourself. For the outcome of a
+  response transformation:
+  `ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS transform LowCardinality(Nullable(String))`
+- For the trace ID of a request:
+  `ALTER TABLE arkgate_requests ADD COLUMN IF NOT EXISTS trace Nullable(String)`
+  Without this column ClickHouse stores no trace ID and cannot answer a
+  filter on it. The files then answer such a question, and `degraded` is
+  `true`. Rows that were written before the column was added have no ID
 - `history-days` changed on the Settings page does not change the TTL of
   the table. Alter the table yourself
 - An answer of Analytics says where it comes from: `storage` is

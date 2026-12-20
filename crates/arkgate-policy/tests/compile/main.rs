@@ -932,6 +932,51 @@ fn rewrite_rejections_are_reported() {
             },
             "cannot be rewritten",
         ),
+        (
+            Rewrite {
+                request_headers: vec![header("X_Arkgate_Trace", None, true)],
+                host: None,
+
+                ..Rewrite::default()
+            },
+            "cannot be rewritten",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![header("x_arkgate-client_ip", Some("1.2.3.4"), false)],
+                host: None,
+
+                ..Rewrite::default()
+            },
+            "cannot be rewritten",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![header("Content_Length", Some("0"), false)],
+                host: None,
+
+                ..Rewrite::default()
+            },
+            "cannot be rewritten",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![header("X_Forwarded_For", None, true)],
+                host: None,
+
+                ..Rewrite::default()
+            },
+            "cannot be rewritten",
+        ),
+        (
+            Rewrite {
+                request_headers: vec![header("x-arkgate-trace", Some("a00000000000002b"), false)],
+                host: None,
+
+                ..Rewrite::default()
+            },
+            "cannot be rewritten",
+        ),
     ];
     for (rewrite, fragment) in cases {
         let mut p = policy();

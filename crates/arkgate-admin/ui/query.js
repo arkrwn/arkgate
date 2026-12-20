@@ -26,7 +26,22 @@ export const FIELDS = {
   policy: "Policy version",
   score: "CRS score",
   duration: "Duration in ms",
+  trace: "Trace ID",
 };
+/**
+ * Whether a text has the form of a trace ID: `a`, 13 hex digits and two
+ * check digits. It only finds a typing mistake early. The admin role checks
+ * the value itself.
+ */
+export function isTrace(text) {
+  if (!/^a[0-9a-f]{15}$/.test(text)) return false;
+  let crc = 0;
+  for (let at = 0; at < 14; at += 2) {
+    crc ^= parseInt(text.slice(at, at + 2), 16);
+    for (let bit = 0; bit < 8; bit++) crc = (crc & 0x80 ? (crc << 1) ^ 7 : crc << 1) & 0xff;
+  }
+  return crc === parseInt(text.slice(14), 16);
+}
 const NUMBERS = ["status", "score", "duration"];
 const HEADER = "header:";
 export const nameOf = (field) => (field.startsWith(HEADER) ? `Header ${field.slice(HEADER.length)}` : (FIELDS[field] ?? field));
@@ -205,9 +220,12 @@ function filterSheet(old, apply, remove) {
   const list = el("div", { class: "known" });
   const lines = () => value.value.split("\n").map((one) => one.trim());
   const hint = el("p", { class: "soft" });
+  const wrong = el("p", { class: "soft", role: "alert" });
   const fill = () => {
     const name = field.value;
-    const usable = Object.entries(OPS).filter(([key]) => NUMBERS.includes(name) || !key.startsWith("at_"));
+    wrong.textContent = "";
+    // One request has one ID, so it is looked for as a whole.
+    const usable = Object.entries(OPS).filter(([key]) => (name === "trace" ? key === "is" : NUMBERS.includes(name) || !key.startsWith("at_")));
     const chosen = op.value || old?.op || "is";
     op.replaceChildren(...usable.map(([key, label]) => el("option", { value: key, selected: key === chosen }, label)));
     headerField.hidden = name !== "header";
@@ -219,7 +237,8 @@ function filterSheet(old, apply, remove) {
     list.replaceChildren(...offers.map(([one, label]) => el("button", { type: "button", class: "offer", title: `Add ${label}`, onclick: () => take(one) }, label)));
     list.hidden = !offers.length;
     hint.textContent = { client: "An address, or a network such as 192.0.2.0/24.", peer: "An address, or a network such as 192.0.2.0/24.", path: "Without the query.", decision: Object.keys(DECISION_NAMES).join(", "), asn: "The number, such as 64500." }[name] ?? "";
-    hint.append(hint.textContent ? " " : "", "One value per line. Empty finds requests without one.");
+    if (name === "trace") hint.textContent = "The 16 digits that the client got in the header x-arkgate-trace. One ID per line.";
+    else hint.append(hint.textContent ? " " : "", "One value per line. Empty finds requests without one.");
   };
   field.addEventListener("change", fill);
   fill();
@@ -230,6 +249,13 @@ function filterSheet(old, apply, remove) {
         event.preventDefault();
         const name = field.value === "header" ? HEADER + header.value.trim().toLowerCase() : field.value;
         if (name === HEADER) return header.focus();
+        if (name === "trace") {
+          const ids = [...new Set(lines().filter(Boolean).map((one) => one.toLowerCase()))];
+          const bad = ids.find((one) => !isTrace(one));
+          if (!ids.length) return (wrong.textContent = "Give the trace ID to look for.");
+          if (bad !== undefined) return (wrong.textContent = `${bad} is not a trace ID. Such an ID has 16 hex digits and starts with a. Check it for a typing mistake.`);
+          return apply({ field: name, op: "is", values: ids });
+        }
         const values = [...new Set(lines())];
         apply({ field: name, op: op.value, values: values.length > 1 ? values.filter(Boolean) : values });
       },
@@ -237,7 +263,7 @@ function filterSheet(old, apply, remove) {
     el("div", { class: "field" }, el("label", { for: "filter-field" }, "Field"), field),
     headerField,
     el("div", { class: "field" }, el("label", { for: "filter-op" }, "Operator"), op),
-    el("div", { class: "field" }, el("label", { for: "filter-value" }, "Value"), value, list, hint),
+    el("div", { class: "field" }, el("label", { for: "filter-value" }, "Value"), value, list, hint, wrong),
     el("div", { class: "row" }, el("button", { class: "main" }, old ? "Change filter" : "Add filter"), remove && el("button", { type: "button", onclick: remove }, "Remove")),
   );
 }
