@@ -674,6 +674,8 @@ route "app" {
 | `max-inspect-time` | Time limit for reading the body |
 | `on-incomplete` | `"block" status=...` or `"pass"` for a request that could not be inspected in full |
 | `inspect-responses #true` | Also hold each response body back, up to `max-bytes`, and run the response rules. Off by default. Not for streaming endpoints |
+| `detection-level 2` | Experimental. Rules of the report up to this paranoia level run and are logged, from 1 to 4. The default is 1. A rule above the level is not evaluated |
+| `blocking-level 2` | Experimental. Only the scores of the rules up to this paranoia level are compared with the threshold. The default is 1. It may not exceed `detection-level` |
 
 An enforcing route answers 403 with the reason `CRS_ANOMALY_SCORE` when
 the anomaly score reaches the threshold of the program. A shadow route
@@ -682,6 +684,14 @@ inspected gets the reason `CRS_INCOMPLETE`. A response that the
 response rules reject is replaced by an empty 502 with the reason
 `CRS_RESPONSE_SCORE`. See [ADR 0015](adr/0015-refused-responses-get-a-status.md). A route can have both `body` and `crs`. The
 body policy then decides what is buffered.
+
+A policy that names neither level runs at level 1 and compiles to the
+hash it had before the levels existed. A value outside 1 to 4, a blocking
+level above the detection level, and a detection level above the one the
+report was imported at are each refused when the policy is compiled.
+Levels above 1 are experimental, see
+[paranoia levels](crs.md#paranoia-levels). To go back, remove the two
+settings or set them to 1. That is a policy change and needs no restart.
 
 To cover every route at once, give the top level entry the same block.
 It applies to each route without a `crs` setting of its own. A route

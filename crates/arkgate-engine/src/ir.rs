@@ -181,6 +181,28 @@ pub struct CrsRoute {
     /// Hold back response bodies up to `max_bytes` and run the response rules.
     #[serde(default)]
     pub inspect_responses: bool,
+    /// Rules of the program up to this paranoia level run. Level 1 is not
+    /// written, so a policy at level 1 keeps the hash it had before levels.
+    #[serde(
+        default = "crate::crs::first_level",
+        skip_serializing_if = "crate::crs::is_first_level"
+    )]
+    pub detection_level: u8,
+    /// The scores up to this paranoia level are compared with the threshold.
+    #[serde(
+        default = "crate::crs::first_level",
+        skip_serializing_if = "crate::crs::is_first_level"
+    )]
+    pub blocking_level: u8,
+}
+
+impl CrsRoute {
+    pub fn levels(&self) -> crate::crs::Levels {
+        crate::crs::Levels {
+            detection: self.detection_level,
+            blocking: self.blocking_level,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -33,8 +33,26 @@ enum Command {
         /// Inspect XML attribute values in attack rules. Stock CRS 4.25 leaves this off.
         #[arg(long)]
         xml_attributes: bool,
+        /// The highest paranoia level to translate. Levels above 1 are experimental.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=4))]
+        paranoia_level: u8,
         #[arg(required = true)]
         files: Vec<PathBuf>,
+    },
+    /// Translate a KrakenD version 3 JSON file into a policy, upstream lines
+    /// and a compatibility report. Experimental, see docs/krakend.md.
+    ImportKrakend {
+        file: PathBuf,
+        /// Directory for policy.json, upstreams.kdl and report.json. None of
+        /// them may exist.
+        #[arg(long)]
+        out: PathBuf,
+        /// The kinds of `unsafe` entries to accept, separated by commas,
+        /// such as `header-allow-list,path-variable`. An endpoint gets its
+        /// route when every unsafe kind it has is named. Without a value the
+        /// command names the kinds of this file and writes nothing.
+        #[arg(long, num_args = 0..=1, value_delimiter = ',')]
+        allow_unsafe: Option<Vec<String>>,
     },
     /// Run a role from its process file.
     Serve {
@@ -84,8 +102,14 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         Command::ImportCrs {
             xml_attributes,
+            paranoia_level,
             files,
-        } => import_crs(files, *xml_attributes),
+        } => import_crs(files, *xml_attributes, *paranoia_level),
+        Command::ImportKrakend {
+            file,
+            out,
+            allow_unsafe,
+        } => import_krakend(file, out, allow_unsafe.as_deref()),
         Command::Serve { file, role } => serve(file, role),
         Command::Account { file, action } => account(file, action),
         Command::Check { file } => check(file),
@@ -98,7 +122,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn import_crs(paths: &[PathBuf], xml_attributes: bool) -> Result<(), Failed> {
+fn import_crs(paths: &[PathBuf], xml_attributes: bool, paranoia_level: u8) -> Result<(), Failed> {
     let mut files = Vec::new();
     for path in paths {
         let text = std::fs::read_to_string(path).map_err(|_| {
@@ -117,9 +141,94 @@ fn import_crs(paths: &[PathBuf], xml_attributes: bool) -> Result<(), Failed> {
     let report = arkgate_policy::crs::import::compile(
         &files,
         &data,
-        arkgate_policy::crs::import::Options { xml_attributes },
+        arkgate_policy::crs::import::Options {
+            xml_attributes,
+            paranoia_level,
+        },
     );
     serde_json::to_writer(std::io::stdout().lock(), &report).map_err(|_| Failed(EXIT_USAGE))
+}
+
+/// Exit 0 when every endpoint became a route, 1 when the files are written
+/// and at least one endpoint has no route, 2 when nothing is written.
+fn import_krakend(file: &Path, out: &Path, allow: Option<&[String]>) -> Result<(), Failed> {
+    use arkgate_policy::krakend;
+    use std::io::{Read, Write};
+    let usage = |message: &str| {
+        eprintln!("error: {message}");
+        Failed(EXIT_USAGE)
+    };
+    // One byte above the bound is enough to know that the file is too large.
+    let mut source = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|f| {
+            f.take(krakend::MAX_BYTES as u64 + 1)
+                .read_to_end(&mut source)
+        })
+        .map_err(|_| usage("cannot read the KrakenD file"))?;
+    let kinds: Vec<&str> = allow
+        .unwrap_or_default()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let output = krakend::translate(&source, &kinds).map_err(|error| usage(&error.to_string()))?;
+    if allow.is_some_and(<[String]>::is_empty) {
+        // One flag for everything would hide what is given up. The kinds
+        // are fixed words of the translator, not text of the file.
+        let found = |kind: &&str| output.report.entries.iter().any(|e| e.code == *kind);
+        let found: Vec<&str> = krakend::UNSAFE_KINDS.into_iter().filter(found).collect();
+        return Err(usage(&format!(
+            "--allow-unsafe needs the kinds to allow, nothing was written. This file has: {}",
+            if found.is_empty() {
+                "none".to_owned()
+            } else {
+                found.join(",")
+            }
+        )));
+    }
+    let json = |value: Result<Vec<u8>, serde_json::Error>| {
+        value
+            .map(|mut bytes| {
+                bytes.push(b'\n');
+                bytes
+            })
+            .map_err(|_| usage("cannot write the result as JSON"))
+    };
+    let files = [
+        (
+            "policy.json",
+            json(serde_json::to_vec_pretty(&output.policy))?,
+        ),
+        ("upstreams.kdl", output.upstreams.into_bytes()),
+        (
+            "report.json",
+            json(serde_json::to_vec_pretty(&output.report))?,
+        ),
+    ];
+    std::fs::create_dir_all(out).map_err(|_| usage("cannot create the output directory"))?;
+    if files.iter().any(|(name, _)| out.join(name).exists()) {
+        return Err(usage(
+            "the output directory already has a result, nothing was written",
+        ));
+    }
+    for (name, bytes) in &files {
+        // A file that appeared since the check is not replaced either.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out.join(name))
+            .and_then(|mut f| f.write_all(bytes))
+            .map_err(|_| usage("cannot write into the output directory"))?;
+    }
+    let summary = &output.report.summary;
+    eprintln!(
+        "{} of {} endpoints became routes, {} unsafe and {} manual-action entries, see report.json",
+        summary.routes, summary.endpoints, summary.unsafe_, summary.manual_action
+    );
+    if summary.routes < summary.endpoints {
+        return Err(Failed(EXIT_INVALID));
+    }
+    Ok(())
 }
 
 fn admin_config(file: &Path) -> Result<arkgate_admin::config::Config, Failed> {

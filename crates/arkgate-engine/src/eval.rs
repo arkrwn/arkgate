@@ -54,7 +54,7 @@ fn apply_crs(
         body,
         crate::xml::Limits::default(),
     );
-    let score = program.evaluate(&tx);
+    let score = program.evaluate_at(&tx, settings.levels());
     decision.score = Some(score.points);
     decision
         .matched
@@ -222,6 +222,12 @@ impl Engine {
                 });
         }
         let uses_crs = policy.routes.iter().any(|route| route.crs.is_some());
+        // A level outside the range would leave a route with fewer rules
+        // than its policy says, so such a policy does not load.
+        let mut settings = policy.routes.iter().filter_map(|route| route.crs.as_ref());
+        if settings.any(|crs| !crs.levels().valid()) {
+            return Err(EngineError::Rejected("CRS paranoia level of a route"));
+        }
         let crs = match policy.crs.clone() {
             Some(program) => Some(program.prepare()?),
             None if uses_crs => {
@@ -329,17 +335,19 @@ impl Engine {
         Ok(decision)
     }
 
-    /// Runs the response rules of the CRS program on one complete response.
-    /// Returns `None` when the policy has no program.
+    /// Runs the response rules of the CRS program on one complete response,
+    /// at the paranoia levels of the route. Returns `None` when the policy
+    /// has no program.
     pub fn evaluate_response(
         &self,
         status: u16,
         headers: &[(String, Vec<u8>)],
         body: Option<&[u8]>,
+        settings: &ir::CrsRoute,
     ) -> Option<ResponseVerdict> {
         let program = self.crs.as_ref()?;
         let tx = crate::crs::Transaction::response(status, headers, body);
-        let score = program.evaluate(&tx);
+        let score = program.evaluate_at(&tx, settings.levels());
         Some(ResponseVerdict {
             score: score.points,
             matched: score.matched.iter().map(|id| format!("crs-{id}")).collect(),
