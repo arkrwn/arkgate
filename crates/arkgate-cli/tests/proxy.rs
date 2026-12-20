@@ -420,9 +420,17 @@ upstream name="trap" address="{}" honeypot=#true
         let _ = client.shutdown(std::net::Shutdown::Write);
         !scrape(metrics).contains("arkgate_abandoned_requests_total 0\n")
     });
-    let events = local(metrics, "/events");
-    let events = events.split_once("\r\n\r\n").unwrap().1;
-    let events: Vec<serde_json::Value> = serde_json::from_str(events).unwrap();
+    // The audit thread writes after the answer, so wait for the allow line.
+    let events = {
+        let mut events: Vec<serde_json::Value> = Vec::new();
+        eventually(|| {
+            let answer = local(metrics, "/events");
+            let body = answer.split_once("\r\n\r\n").unwrap().1;
+            events = serde_json::from_str(body).unwrap();
+            events.iter().any(|e| e["decision"] == "allow")
+        });
+        events
+    };
     assert!(events.iter().any(|e| e["decision"] == "block"));
     // The path is there without its query, also for a request that passed.
     let of = |decision: &str| events.iter().find(|e| e["decision"] == decision);
