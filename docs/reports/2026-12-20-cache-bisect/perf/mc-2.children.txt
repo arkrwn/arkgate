@@ -1,0 +1,70 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 53K of event 'cpu-clock'
+# Event count (approx.): 26989488000
+#
+# Children      Self  Symbol                                                                                                                                                                            
+# ........  ........  ..................................................................................................................................................................................
+#
+    24.84%     0.00%  [k] entry_SYSCALL_64_after_hwframe                                                                                                                                                
+    24.60%     0.05%  [k] do_syscall_64                                                                                                                                                                 
+    24.28%     0.11%  [k] x64_sys_call                                                                                                                                                                  
+    14.70%     0.28%  [.] syscall                                                                                                                                                                       
+    14.35%     0.08%  [k] __x64_sys_futex                                                                                                                                                               
+    14.28%     0.05%  [k] do_futex                                                                                                                                                                      
+    12.24%     0.00%  [.] 0x0000000000000001                                                                                                                                                            
+    11.17%    11.15%  [.] arkgate_engine::crs::chain                                                                                                                                                    
+     8.97%     8.97%  [k] _raw_spin_unlock_irqrestore                                                                                                                                                   
+     8.83%     0.08%  [k] schedule                                                                                                                                                                      
+     8.75%     0.05%  [k] __sched_text_start                                                                                                                                                            
+     8.69%     8.69%  [k] finish_task_switch.isra.0                                                                                                                                                     
+     8.25%     0.00%  [.] 0000000000000000                                                                                                                                                              
+     7.43%     0.34%  [k] futex_wake                                                                                                                                                                    
+     6.94%     0.03%  [k] wake_up_q                                                                                                                                                                     
+     6.91%     0.02%  [k] try_to_wake_up                                                                                                                                                                
+     6.74%     0.06%  [k] futex_wait                                                                                                                                                                    
+     6.48%     0.05%  [k] futex_wait_queue                                                                                                                                                              
+     4.36%     4.35%  [.] malloc                                                                                                                                                                        
+     4.13%     0.02%  [.] __send                                                                                                                                                                        
+     4.08%     0.01%  [k] __x64_sys_sendto                                                                                                                                                              
+     4.06%     0.01%  [k] __sys_sendto                                                                                                                                                                  
+     4.01%     0.00%  [k] __sock_sendmsg                                                                                                                                                                
+     4.01%     0.00%  [k] inet_sendmsg                                                                                                                                                                  
+     4.00%     0.00%  [k] tcp_sendmsg                                                                                                                                                                   
+     3.97%     0.08%  [k] tcp_sendmsg_locked                                                                                                                                                            
+     3.62%     0.01%  [k] tcp_push                                                                                                                                                                      
+     3.61%     0.00%  [k] __tcp_push_pending_frames                                                                                                                                                     
+     3.59%     0.03%  [k] tcp_write_xmit                                                                                                                                                                
+     3.51%     0.05%  [k] __tcp_transmit_skb                                                                                                                                                            
+     3.47%     0.00%  [.] 0x50000394ffffffff                                                                                                                                                            
+     3.39%     0.00%  [k] ip_queue_xmit                                                                                                                                                                 
+     3.38%     0.03%  [k] __ip_queue_xmit                                                                                                                                                               
+     3.34%     0.00%  [k] ip_local_out                                                                                                                                                                  
+     3.30%     0.01%  [k] ip_output                                                                                                                                                                     
+     3.29%     0.01%  [k] ip_finish_output                                                                                                                                                              
+     3.28%     0.01%  [k] __ip_finish_output                                                                                                                                                            
+     3.26%     0.03%  [k] ip_finish_output2                                                                                                                                                             
+     3.23%     0.01%  [k] neigh_hh_output                                                                                                                                                               
+     3.22%     0.03%  [k] __dev_queue_xmit                                                                                                                                                              
+     3.19%     0.12%  [k] handle_softirqs                                                                                                                                                               
+     3.18%     0.07%  [.] epoll_wait                                                                                                                                                                    
+     3.12%     0.29%  [.] <std::sync::mpmc::waker::SyncWaker>::notify                                                                                                                                   
+     3.09%     0.01%  [k] __local_bh_enable_ip                                                                                                                                                          
+     3.09%     0.01%  [k] do_softirq                                                                                                                                                                    
+     3.07%     0.00%  [k] __softirqentry_text_start                                                                                                                                                     
+     3.05%     0.08%  [k] net_rx_action                                                                                                                                                                 
+     2.99%     0.02%  [k] __x64_sys_epoll_wait                                                                                                                                                          
+     2.92%     0.01%  [k] do_epoll_wait                                                                                                                                                                 
+     2.88%     0.07%  [.] <std::sync::mpmc::array::Channel<alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send>>>::recv::{closure#1}                                
+     2.88%     0.08%  [k] ep_poll                                                                                                                                                                       
+     2.86%     0.01%  [k] process_backlog                                                                                                                                                               
+     2.86%     0.00%  [k] __napi_poll                                                                                                                                                                   
+     2.84%     0.00%  [k] __netif_receive_skb_one_core                                                                                                                                                  
+     2.84%     0.00%  [k] __netif_receive_skb                                                                                                                                                           
+     2.81%     0.01%  [k] ip_rcv                                                                                                                                                                        
+     2.79%     0.03%  [.] <tokio::runtime::scheduler::multi_thread::park::Inner>::park_condvar                                                                                                          
+     2.78%     0.00%  [k] ip_local_deliver                                                                                                                                                              
+     2.77%     0.00%  [k] ip_local_deliver_finish                                                                                                                                                       
