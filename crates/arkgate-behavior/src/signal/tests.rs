@@ -155,6 +155,47 @@ fn a_block_that_no_compiler_would_emit_cannot_panic() {
     assert!(analyzer.reason(9, 1).is_none() && analyzer.reason(0, 5).is_none());
 }
 
+#[test]
+fn no_firing_is_lost_however_many_buckets_lie_between_two() {
+    // Buckets of 100 ticks, every failure is a sample, and cells that live
+    // long enough to be the same cell at the second firing.
+    let mut policy = block(
+        vec![signal(
+            ir::BehaviorSignalId::AuthFailureBurst,
+            600,
+            1,
+            None,
+            100,
+        )],
+        vec![score(ir::BehaviorScoreId::Auth, 864_000, &[])],
+    );
+    policy.idle_ticks = 1_000_000;
+    let analyzer = Analyzer::new(&policy);
+    for (entity, buckets) in [1u32, 2, 6, 254, 255, 256, 510, 65_536]
+        .into_iter()
+        .enumerate()
+    {
+        // A shard of its own, so that its clock starts at zero.
+        let mut shard = Shard::new(64, idle(&policy));
+        let key = hashed(TAG_IP, entity as u64);
+        let fired = |shard: &mut Shard, tick: Tick| {
+            analyzer.observe(shard, key, &failure(tick, 1)).fired[0].is_some()
+        };
+        let later = buckets * 100;
+        assert!(fired(&mut shard, later - 100 * buckets), "{buckets}");
+        // Once per bucket, and again in the bucket that many later.
+        assert!(!fired(&mut shard, later - 100 * buckets + 99), "{buckets}");
+        assert!(fired(&mut shard, later), "{buckets}");
+        assert!(!fired(&mut shard, later + 99), "{buckets}");
+        assert!(fired(&mut shard, later + 100), "{buckets}");
+        // The cell was the same one throughout: its score added up.
+        assert!(
+            shard.get(&key, later).unwrap().scores[AUTH].get() > 100,
+            "{buckets}"
+        );
+    }
+}
+
 /// The reference: every sample of an entity in a list, counted again from
 /// the start at each observation. Windows and scores are exact. A distinct
 /// count is exact here and an estimate there, see `settle`.
@@ -243,7 +284,7 @@ impl<'a> Reference<'a> {
                 .map(|(.., value)| *value)
                 .collect::<HashSet<u64>>()
                 .len();
-            let bucket = (now / width) % 255;
+            let bucket = now / width;
             if !sampled[index]
                 || samples < u32::from(signal.min_samples)
                 || e.fired[index] == Some(bucket)

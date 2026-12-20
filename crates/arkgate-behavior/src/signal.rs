@@ -22,8 +22,9 @@
 //!   so a burst inside one bucket contributes once.
 //! - A distinct set spans one window per generation. It holds the values of
 //!   the window and of up to one window before it, never fewer.
-//! - The cooldown keeps the number of the bucket of the last firing modulo
-//!   255. A firing exactly 255 buckets after the last one is lost.
+//! - The cooldown is one flag per signal: it has fired in the newest bucket
+//!   of its own window. A sample in a later bucket clears the flag before it
+//!   is counted, so no firing is lost however far apart two are.
 //! - A stage has no `hold` yet and ends after [`MAX_HOLD`], the default of
 //!   `max-hold`. Every change of a stage starts that time again.
 
@@ -33,7 +34,7 @@ use arkgate_engine::ReasonCode;
 use arkgate_engine::ir;
 
 use crate::cell::{AUTH, BOT, RECON, SCORES, SIGNALS};
-use crate::{Cell, DistinctSet, Estimate, Hashed, Score, Shard, Tick, window};
+use crate::{Cell, DistinctSet, Estimate, Hashed, Score, Shard, Tick, Window, window};
 
 /// The longest that a stage lasts without a change: one hour.
 pub const MAX_HOLD: Tick = 36_000;
@@ -188,6 +189,24 @@ impl<'a> Analyzer<'a> {
         let failed = seen.login == Some(Login::Failure);
         let [burst, stuffing, enumeration] = &self.signals;
 
+        // A sample that opens a new bucket of its window ends the cooldown.
+        let fresh = |window: &Window, signal: &Signal| window.newest() < now / signal.width;
+        if let (Some(signal), true) = (burst, failed)
+            && fresh(&cell.failures, signal)
+        {
+            cell.fired[0] = 0;
+        }
+        if let (Some(signal), true) = (stuffing, failed)
+            && fresh(&cell.stuffing, signal)
+        {
+            cell.fired[1] = 0;
+        }
+        if let (Some(signal), true) = (enumeration, seen.not_found.is_some())
+            && fresh(&cell.not_found, signal)
+        {
+            cell.fired[2] = 0;
+        }
+
         // Count, and note which signals got a sample.
         if let Some(signal) = burst {
             match seen.login {
@@ -238,11 +257,10 @@ impl<'a> Analyzer<'a> {
                 continue;
             };
             // Cold start, and one contribution per bucket of the window.
-            let bucket = ((now / signal.width) % 255) as u8 + 1;
-            if samples < signal.min || cell.fired[index] == bucket {
+            if samples < signal.min || cell.fired[index] != 0 {
                 continue;
             }
-            cell.fired[index] = bucket;
+            cell.fired[index] = 1;
             let confidence = match samples / signal.min {
                 0 | 1 => 50,
                 2 | 3 => 75,
