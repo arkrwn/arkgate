@@ -20,6 +20,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0014](0014-crs-response-inspection.md) | Response rules hold the response body back | Accepted |
 | [0015](0015-refused-responses-get-a-status.md) | A refused response gets a status of its own | Accepted |
 | [0016](0016-crs-default-for-every-route.md) | A policy wide CRS setting with a per route override | Accepted |
+| [0017](0017-crs-gate-closed.md) | The CRS regression gate is closed for the documented subset | Accepted |
 | [0018](0018-inspection-workers.md) | Large requests are inspected on bounded worker threads | Accepted |
 | [0019](0019-admission-limit.md) | A limit on inspections in progress | Accepted |
 | [0020](0020-overload-refusal-keeps-connection.md) | An overload refusal keeps the connection | Accepted |
@@ -34,12 +35,11 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0031](0031-request-history-of-the-admin-role.md) | The admin role keeps a history of requests | Accepted |
 | [0032](0032-access-tokens.md) | Personal access tokens and API compatibility | Accepted |
 | [0033](0033-admin-mcp.md) | MCP on the admin HTTPS listener | Accepted |
+| [0034](0034-experimental-http2-to-clients.md) | Experimental HTTP/2 to clients | Accepted |
 | [0035](0035-accounts-in-the-web-ui.md) | Accounts are managed in the web UI by a role of its own | Accepted |
 | [0036](0036-webhooks.md) | Webhooks are signed and sent at least once from a queue on disk | Accepted |
 | [0037](0037-proxy-settings-in-the-snapshot.md) | Upstreams of the proxies come with the signed snapshot | Accepted |
 | [0038](0038-alerts-on-request-counts.md) | Alerts count requests in the history and tell the webhooks | Accepted |
-| [0017](0017-crs-gate-closed.md) | The CRS regression gate is closed for the documented subset | Accepted |
-| [0034](0034-experimental-http2-to-clients.md) | Experimental HTTP/2 to clients | Accepted |
 | [0039](0039-optional-clickhouse-analytics.md) | Optional ClickHouse storage for analytics | Accepted |
 | [0040](0040-route-rewrite.md) | Request header and path rewrite on a gateway route | Accepted |
 | [0041](0041-body-transformation.md) | Declarative JSON transformation of a response | Accepted |
@@ -50,9 +50,11 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0046](0046-places-are-matched-leniently.md) | A place is matched as a lenient upstream reads it | Accepted |
 | [0047](0047-ambiguous-dot-segments-are-refused.md) | A dot segment that upstreams read differently is refused | Accepted |
 | [0048](0048-the-cache-takes-requests-with-known-headers.md) | The cache takes only requests whose headers it knows | Accepted |
+| [0049](0049-aggregation-of-several-backends.md) | Aggregation of several backends into one answer | Accepted |
 | [0050](0050-websocket-message-inspection.md) | Inspection of WebSocket messages | Accepted |
 | [0051](0051-behavior-analysis.md) | Behavior analysis across requests | Accepted |
 | [0052](0052-upstream-pools.md) | An upstream can be a pool of endpoints | Accepted |
+| [0054](0054-crs-all-paranoia-levels.md) | CRS at every paranoia level | Accepted |
 
 ## Template
 

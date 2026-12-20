@@ -7,6 +7,10 @@
 //! condition on a known setting is decided at import. A condition on the
 //! request becomes a condition of each rule it affects. A control rule that
 //! cannot be read causes every rule it could affect to be skipped.
+//!
+//! `SecRuleUpdateTargetById` takes targets away from a rule that was
+//! translated before it. A directive that cannot be applied is reported and
+//! leaves its rule as strict as it was.
 use super::{Entry, Outcome, Program, Report};
 use arkgate_engine::crs::{Piece, Removal};
 use arkgate_engine::{
@@ -308,6 +312,8 @@ pub fn compile(
     let mut settings: HashMap<String, String> = HashMap::new();
     let mut exemptions: Vec<Vec<Link>> = Vec::new();
     let mut producers: Vec<(String, Link)> = Vec::new();
+    // Where the first condition of each translated rule sits in its links.
+    let mut heads: HashMap<u32, usize> = HashMap::new();
     for (name, text) in files {
         let entry = |line, id, phase, outcome| Entry {
             file: name.clone(),
@@ -332,6 +338,14 @@ pub fn compile(
             let line = index + 1;
             let Some(rest) = directive.strip_prefix("SecRule ") else {
                 chain.clear();
+                if let Some(update) = directive.strip_prefix("SecRuleUpdateTargetById ") {
+                    let outcome = match update_targets(update, &mut report.program.rules, &heads) {
+                        Ok(effect) => Outcome::Control { effect },
+                        Err(reason) => skipped(reason),
+                    };
+                    report.entries.push(entry(line, None, None, outcome));
+                    continue;
+                }
                 if let Some(marker) = directive.strip_prefix("SecMarker ") {
                     let marker = marker.trim().trim_matches(['"', '\'']);
                     controls.retain(|c| !matches!(&c.scope, Scope::Marker(m, _) if m == marker));
@@ -457,8 +471,11 @@ pub fn compile(
                         });
                     }
                 }
+                let statements = rule.len();
                 match result {
                     Ok(rule) => {
+                        // A condition of an earlier rule may stand in front.
+                        heads.insert(id.get(), rule.links.len() - statements);
                         report.program.rules.push(rule);
                         Outcome::Translated
                     }
@@ -486,6 +503,91 @@ pub fn compile(
         }
     }
     report
+}
+
+/// Applies one `SecRuleUpdateTargetById` directive to a translated rule and
+/// describes the change. Only exclusions are read. They go to the first
+/// condition of the rule, as in the reference engines.
+fn update_targets(
+    text: &str,
+    rules: &mut [Rule],
+    heads: &HashMap<u32, usize>,
+) -> Result<String, String> {
+    let unsupported = || "unsupported target update".to_string();
+    let (id, rest) = text
+        .trim()
+        .split_once(char::is_whitespace)
+        .ok_or_else(unsupported)?;
+    let id: u32 = id.parse().map_err(|_| unsupported())?;
+    let rest = rest.trim();
+    let list = if rest.starts_with('"') {
+        // A second quoted argument would replace a target.
+        let (list, tail) = quoted(rest).ok_or_else(unsupported)?;
+        if !tail.trim().is_empty() {
+            return Err(unsupported());
+        }
+        list
+    } else if rest.contains(char::is_whitespace) {
+        return Err(unsupported());
+    } else {
+        rest.to_string()
+    };
+    let not_translated = || format!("rule {id} is not translated");
+    let head = *heads.get(&id).ok_or_else(not_translated)?;
+    let rule = rules
+        .iter_mut()
+        .find(|rule| rule.id.get() == id)
+        .ok_or_else(not_translated)?;
+    let mut added = Vec::new();
+    for target in targets(&list) {
+        if !target.starts_with('!') {
+            return Err(unsupported());
+        }
+        let (_, found) = selector(target, rule.phase)?;
+        if found.count {
+            return Err(unsupported());
+        }
+        added.push(found);
+    }
+    // The key of an exclusion can be an expression. It has to compile.
+    let probe = |excluded: &Selector| Rule {
+        id: NonZeroU32::MIN,
+        phase: rule.phase,
+        links: vec![Link {
+            include: vec![Selector {
+                variable: excluded.variable,
+                key: None,
+                count: false,
+            }],
+            exclude: vec![excluded.clone()],
+            transforms: vec![],
+            operator: Operator::UnconditionalMatch,
+            negated: false,
+            multi_match: false,
+            removals: vec![],
+            derive: vec![],
+            operand_header: None,
+            required: vec![],
+        }],
+        unless: vec![],
+        forces_request_body: false,
+        points: NonZeroU32::MIN,
+    };
+    let check = Program {
+        inbound: NonZeroU32::MIN,
+        outbound: NonZeroU32::MIN,
+        rules: added.iter().map(probe).collect(),
+    };
+    check
+        .prepare()
+        .map_err(|_| "unsupported or oversized expression")?;
+    let link = &mut rule.links[head];
+    for found in added {
+        if !link.exclude.contains(&found) {
+            link.exclude.push(found);
+        }
+    }
+    Ok(format!("removes {list} from rule {id}"))
 }
 
 /// Reads a double quoted string. Only `\"` is an escape at this level.
@@ -1173,6 +1275,193 @@ mod tests {
             expression(r"[\x7f-\x{ff}]\x{9}\x{100}\").source,
             r"[\x7f-\xff]\x09\x{100}\"
         );
+    }
+
+    const SCORE: &str = "setvar:'tx.inbound_anomaly_score_pl1=+%{tx.critical_anomaly_score}'";
+    const TAIL: &str = "msg:'x',tag:'paranoia-level/1',severity:'CRITICAL'";
+
+    /// Rule 942550 of CRS 4.25.2 with its own expression.
+    fn rule_942550() -> String {
+        let head = r##"SecRule REQUEST_FILENAME|REQUEST_COOKIES|REQUEST_COOKIES_NAMES|ARGS_NAMES|ARGS "@rx (?i)[\"'`][\[\{][^#\]\}]*[\]\}]+[\"'`]|(?:[\-@]>?|<@|@[\?@]|\?(?:(?:)|&|\|#>)|#(?:>>|-)|->>|[<>])[\"'`](?:[\[\{][^#\]\}]*[\]\}]+[\"'`]|\$[\.\[])|\bjson_extract\b[^\(]*\([^\)]*\)""##;
+        format!(
+            "{head} \"id:942550,phase:2,block,capture,t:none,t:urlDecodeUni,t:removeWhitespace,{TAIL},{SCORE}\""
+        )
+    }
+
+    /// Rule 930120 of CRS 4.25.2. The test supplies two lines of its phrase file.
+    fn rule_930120() -> String {
+        format!(
+            "SecRule REQUEST_COOKIES|REQUEST_COOKIES_NAMES|ARGS_NAMES|ARGS \"@pmFromFile lfi-os-files.data\" \
+             \"id:930120,phase:2,block,capture,t:none,t:utf8toUnicode,t:urlDecodeUni,t:normalizePathWin,{TAIL},{SCORE}\""
+        )
+    }
+
+    fn import(lines: &[String]) -> Report {
+        let files = [("rules.conf".to_string(), lines.join("\n"))];
+        let data = |_: &str, name: &str| {
+            (name == "lfi-os-files.data").then(|| ".profile\netc/profile\n".to_string())
+        };
+        compile(&files, &data, Options::default())
+    }
+
+    fn matched(report: &Report, headers: &[(&str, &str)], body: Option<&str>) -> Vec<u32> {
+        let headers: Vec<_> = headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
+            .collect();
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let tx = arkgate_engine::crs::Transaction::request(
+            method,
+            b"/",
+            "HTTP/1.1",
+            &headers,
+            body.map(str::as_bytes),
+            arkgate_engine::xml::Limits::default(),
+        );
+        let score = report.program.clone().prepare().unwrap().evaluate(&tx);
+        score.matched.iter().map(|id| id.get()).collect()
+    }
+
+    /// The outcome of every directive that is not a rule.
+    fn outcomes(report: &Report) -> Vec<String> {
+        report
+            .entries
+            .iter()
+            .filter(|entry| entry.id.is_none())
+            .map(|entry| match &entry.outcome {
+                Outcome::Control { effect } => format!("control: {effect}"),
+                Outcome::Skipped { reason } => format!("skipped: {reason}"),
+                Outcome::Translated => "translated".to_string(),
+            })
+            .collect()
+    }
+
+    const NONE: [u32; 0] = [];
+
+    /// The cookie of test 2 in the fixture file 999999 of CRS 4.25.2.
+    const FCCDCF: &str = "%5Bnull%2Cnull%2Cnull%2Cnull%2Cnull%2Cnull%2C%5B%5B32%2C%22%5B%5C%2217891cd2-fd1c-416b-a0c7-be2127c321b1%5C%22%2C%5B1764611074%2C138000000%5D%5D%22%5D%5D%5D";
+
+    #[test]
+    fn a_target_update_excludes_the_consent_cookie_from_942550() {
+        let cookie = format!("FCCDCF={FCCDCF}");
+        let other = format!("session={FCCDCF}");
+        let stock = import(&[rule_942550()]);
+        assert_eq!(matched(&stock, &[("Cookie", &cookie)], None), [942550]);
+
+        let update = r#"SecRuleUpdateTargetById 942550 "!REQUEST_COOKIES:FCCDCF""#;
+        let report = import(&[rule_942550(), update.to_string()]);
+        assert_eq!(
+            outcomes(&report),
+            ["control: removes !REQUEST_COOKIES:FCCDCF from rule 942550"]
+        );
+        assert_eq!(matched(&report, &[("Cookie", &cookie)], None), NONE);
+        // The same value under any other name is still inspected.
+        assert_eq!(matched(&report, &[("Cookie", &other)], None), [942550]);
+        // Only the exclusion list of the first condition changed.
+        let (before, after) = (&stock.program.rules[0], &report.program.rules[0]);
+        assert_eq!(after.links[0].exclude.len(), 1);
+        let mut same = after.clone();
+        same.links[0].exclude.clear();
+        assert_eq!(&same, before);
+    }
+
+    #[test]
+    fn a_target_update_excludes_one_json_name_from_930120() {
+        // Test 11 in the fixture file 999999.
+        let json = [("Content-Type", "application/json")];
+        let body = Some(r#"{"profile":"test"}"#);
+        let stock = import(&[rule_930120()]);
+        assert_eq!(matched(&stock, &json, body), [930120]);
+
+        let update = "SecRuleUpdateTargetById 930120 !ARGS_NAMES:json.profile";
+        let report = import(&[rule_930120(), update.to_string()]);
+        assert_eq!(
+            outcomes(&report),
+            ["control: removes !ARGS_NAMES:json.profile from rule 930120"]
+        );
+        assert_eq!(matched(&report, &json, body), NONE);
+        // Another name with the same phrase, and a value with it, still match.
+        let nested = Some(r#"{"a":{"profile":"x"}}"#);
+        assert_eq!(matched(&report, &json, nested), [930120]);
+        let value = Some(r#"{"profile":"/etc/profile"}"#);
+        assert_eq!(matched(&report, &json, value), [930120]);
+    }
+
+    #[test]
+    fn an_expression_key_excludes_every_name_it_matches() {
+        let update = r#"SecRuleUpdateTargetById 942550 "!REQUEST_COOKIES:/^_ga(?:_\w+)?$/""#;
+        let report = import(&[rule_942550(), update.to_string(), update.to_string()]);
+        // A repeated directive does not add the exclusion twice.
+        assert_eq!(report.program.rules[0].links[0].exclude.len(), 1);
+        let cases = [
+            ("_ga", vec![]),
+            ("_ga_5WLQM4K1ZX", vec![]),
+            ("_gab", vec![942550]),
+        ];
+        for (name, wanted) in cases {
+            let cookie = format!("{name}={FCCDCF}");
+            assert_eq!(
+                matched(&report, &[("Cookie", &cookie)], None),
+                wanted,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_target_update_that_cannot_be_applied_leaves_the_rule_alone() {
+        let stock = import(&[rule_942550()]);
+        let unsupported = "unsupported target update";
+        let cases = [
+            (
+                r#"942551 "!REQUEST_COOKIES:a""#,
+                "rule 942551 is not translated",
+            ),
+            // Adding a target, replacing one and a range of rules are not read.
+            (r#"942550 "REQUEST_COOKIES:a""#, unsupported),
+            (r#"942550 "!ARGS:a" "ARGS:b""#, unsupported),
+            (r#"942550-942560 "!ARGS:a""#, unsupported),
+            (r#"942550 "!&ARGS:a""#, unsupported),
+            ("942550", unsupported),
+            (
+                r#"942550 "!REQUEST_COOKIES:/(/""#,
+                "unsupported or oversized expression",
+            ),
+            (
+                r#"942550 "!RESPONSE_BODY""#,
+                "variable RESPONSE_BODY outside phase 2",
+            ),
+            (r#"942550 "!TX:a""#, "unsupported variable TX"),
+        ];
+        for (update, reason) in cases {
+            let update = format!("SecRuleUpdateTargetById {update}");
+            let report = import(&[rule_942550(), update.clone()]);
+            assert_eq!(
+                outcomes(&report),
+                [format!("skipped: {reason}")],
+                "{update}"
+            );
+            assert_eq!(report.program.rules, stock.program.rules, "{update}");
+        }
+    }
+
+    #[test]
+    fn a_target_update_reaches_the_condition_of_the_rule_not_a_borrowed_one() {
+        // Rule 2 reads a variable that rule 1 fills, so the condition of
+        // rule 1 stands in front of its own.
+        let lines = [
+            "SecRule REQUEST_HEADERS:X-A \"@rx ^(.+)$\" \
+             \"id:1,phase:2,pass,capture,t:none,nolog,setvar:'tx.seen=%{tx.1}'\""
+                .to_string(),
+            format!("SecRule TX:seen \"@rx evil\" \"id:2,phase:2,block,t:none,{TAIL},{SCORE}\""),
+            "SecRuleUpdateTargetById 2 \"!REQUEST_HEADERS:X-B\"".to_string(),
+        ];
+        let report = import(&lines);
+        let rule = &report.program.rules[0];
+        assert_eq!(rule.links.len(), 2);
+        assert!(rule.links[0].exclude.is_empty());
+        assert_eq!(rule.links[1].exclude.len(), 1);
+        assert_eq!(matched(&report, &[("X-A", "evil")], None), [2]);
     }
 
     #[test]
