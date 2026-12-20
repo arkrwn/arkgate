@@ -156,10 +156,25 @@ pub struct Receivers {
     /// Private addresses are allowed as receivers.
     pub private: bool,
     /// Networks whose addresses are receivers, loopback included when a
-    /// network names it.
-    pub networks: Vec<ipnet::IpNet>,
+    /// network names it. One with a port counts for that port only.
+    pub networks: Vec<crate::config::WebhookNetwork>,
     /// The sockets of the admin role itself, which are never a receiver.
     pub used: Vec<SocketAddr>,
+}
+
+impl Receivers {
+    /// Whether a delivery may connect to this address and port.
+    fn allows(&self, socket: SocketAddr) -> bool {
+        let open =
+            |one: &&crate::config::WebhookNetwork| one.port.is_none_or(|p| p == socket.port());
+        let networks: Vec<ipnet::IpNet> = self
+            .networks
+            .iter()
+            .filter(open)
+            .map(|n| n.network)
+            .collect();
+        address::receiver(socket, self.private, &networks, &self.used)
+    }
 }
 
 /// Looks a name up. The answer is checked and one of its addresses gets the
@@ -185,6 +200,8 @@ pub struct Change {
     pub enabled: Option<bool>,
 }
 
+const PORT: &str = "The port of a webhook is a number from 1 to 65535.";
+
 /// Host, port and path of a receiver. HTTPS only, and no credentials in it.
 fn address(url: &str) -> std::result::Result<(String, u16, String), &'static str> {
     const BAD: &str =
@@ -201,12 +218,18 @@ fn address(url: &str) -> std::result::Result<(String, u16, String), &'static str
     if host.is_empty() {
         return Err(BAD);
     }
+    // What follows the host is a port from 1 to 65535 or nothing.
+    let port = match authority.as_str()[authority.host().len()..].strip_prefix(':') {
+        Some(digits) => {
+            let number = digits.parse::<u16>().ok().filter(|port| *port > 0);
+            let plain = digits.len() <= 5 && digits.bytes().all(|b| b.is_ascii_digit());
+            number.filter(|_| plain).ok_or(PORT)?
+        }
+        None if authority.as_str().len() == authority.host().len() => 443,
+        None => return Err(BAD),
+    };
     let path = uri.path_and_query().map_or("/", |p| p.as_str());
-    Ok((
-        host.into(),
-        authority.port_u16().unwrap_or(443),
-        path.into(),
-    ))
+    Ok((host.into(), port, path.into()))
 }
 
 fn checked(change: &Change) -> std::result::Result<(), &'static str> {
@@ -709,9 +732,7 @@ impl Hooks {
             UNREACHABLE.to_string()
         })?;
         // Checked after the name is looked up, and the same address is used.
-        let rule = &self.receivers;
-        let passes =
-            |a: &&SocketAddr| address::receiver(**a, rule.private, &rule.networks, &rule.used);
+        let passes = |a: &&SocketAddr| self.receivers.allows(**a);
         let allowed: Vec<_> = found.iter().filter(passes).take(3).copied().collect();
         if allowed.is_empty() {
             eprintln!(
@@ -913,9 +934,32 @@ mod tests {
     fn local() -> Receivers {
         Receivers {
             private: true,
-            networks: vec!["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()],
+            networks: vec![network("127.0.0.0/8", None), network("::1/128", None)],
             used: Vec::new(),
         }
+    }
+
+    fn network(text: &str, port: Option<u16>) -> crate::config::WebhookNetwork {
+        crate::config::WebhookNetwork {
+            network: text.parse().unwrap(),
+            port,
+        }
+    }
+
+    /// Listeners at loopback addresses other than `127.0.0.1`, with what
+    /// tells whether somebody connected to one of them. Linux has all of
+    /// `127.0.0.0/8` and macOS only `127.0.0.1`, so `::1` is tried as well
+    /// and at least one of the two must be there.
+    fn elsewhere() -> (Vec<SocketAddr>, impl Fn() -> bool) {
+        let bind = |ip: &str| TcpListener::bind((ip, 0)).ok();
+        let listeners: Vec<TcpListener> =
+            ["127.0.0.2", "::1"].into_iter().filter_map(bind).collect();
+        assert!(!listeners.is_empty(), "no second loopback address");
+        for listener in &listeners {
+            listener.set_nonblocking(true).unwrap();
+        }
+        let at = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        (at, move || listeners.iter().any(|l| l.accept().is_ok()))
     }
 
     /// A listener that nothing may connect to. It tells whether somebody did.
@@ -1099,11 +1143,28 @@ mod tests {
             "ftp://example.com",
             "https://exa mple.com/",
             "example.com",
+            // A port is a number from 1 to 65535.
+            "https://example.com:0/",
+            "https://example.com:65536/",
+            "https://example.com:99999/",
+            "https://example.com:000000000443/x",
+            "https://example.com:/",
+            "https://[2001:db8::1]:0/",
+            "https://[2001:db8::1]:65536/",
         ] {
             assert!(
                 hooks.check(&hook(url.into(), &["change"]), true).is_err(),
                 "{url}"
             );
+        }
+        for (url, port) in [
+            ("https://example.com/x", 443),
+            ("https://example.com:1/x", 1),
+            ("https://example.com:65535/x", 65535),
+            ("https://[2001:db8::1]/x", 443),
+            ("https://[2001:db8::1]:8443/x", 8443),
+        ] {
+            assert_eq!(address(url).map(|found| found.1), Ok(port), "{url}");
         }
         assert!(
             hooks
@@ -1298,23 +1359,79 @@ mod tests {
         assert!(got.recv().is_ok());
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert!(!reached());
-        // Of several answers only those that pass get a connection.
+    }
+
+    #[test]
+    fn an_address_that_is_refused_gets_no_connection_beside_one_that_passes() {
         let dir = tempfile::tempdir().unwrap();
         let (port, got) = receiver(dir.path(), vec![200]);
+        // Somebody listens at every address of the answer. Only one of
+        // them is in the network of the file, and it is the last.
+        let (refused, reached) = elsewhere();
         let only = Receivers {
-            networks: vec!["127.0.0.1/32".parse().unwrap()],
+            networks: vec![network("127.0.0.1/32", None)],
             ..Receivers::default()
         };
         let mut hooks = Hooks::open(dir.path(), only, Some(&dir.path().join("ca.pem"))).unwrap();
         hooks.lookup = Box::new(move |_, _| {
-            let at = |ip: [u8; 4], port| SocketAddr::from((ip, port));
-            Ok(vec![
-                at([10, 0, 0, 1], other),
-                at([169, 254, 169, 254], other),
-                at([127, 0, 0, 1], port),
-            ])
+            let mut answer = refused.clone();
+            answer.push(SocketAddr::from(([127, 0, 0, 1], port)));
+            Ok(answer)
         });
         assert_eq!(tried(&hooks, "https://localhost/".into())["status"], 200);
+        assert!(got.recv().is_ok());
+        assert!(!reached());
+    }
+
+    #[test]
+    fn a_network_with_a_port_is_for_receivers_at_that_port() {
+        let rule = Receivers {
+            private: false,
+            networks: vec![
+                network("127.0.0.0/8", Some(8443)),
+                network("127.0.0.1/32", Some(9000)),
+                network("192.0.2.0/24", None),
+                network("169.254.169.254/32", Some(8443)),
+            ],
+            used: vec!["127.0.0.1:9000".parse().unwrap()],
+        };
+        for (socket, expected) in [
+            ("127.0.0.1:8443", true),
+            ("127.9.9.9:8443", true),
+            ("127.0.0.1:8444", false),
+            ("127.0.0.1:443", false),
+            ("127.0.0.2:9000", false),
+            // A socket of the admin role stays refused.
+            ("127.0.0.1:9000", false),
+            ("192.0.2.7:1", true),
+            ("192.0.2.7:65535", true),
+            ("169.254.169.254:8443", true),
+            ("169.254.169.254:80", false),
+            // The port of a network does not narrow the internet.
+            ("1.1.1.1:8444", true),
+            ("10.0.0.1:8443", false),
+        ] {
+            assert_eq!(rule.allows(socket.parse().unwrap()), expected, "{socket}");
+        }
+        // Through a delivery: the receiver at the port of the file gets the
+        // message, and a listener at another port gets no connection.
+        let dir = tempfile::tempdir().unwrap();
+        let (port, got) = receiver(dir.path(), vec![200]);
+        let (other, reached) = forbidden();
+        let one = Receivers {
+            networks: vec![network("127.0.0.0/8", Some(port))],
+            ..Receivers::default()
+        };
+        let mut hooks = Hooks::open(dir.path(), one, Some(&dir.path().join("ca.pem"))).unwrap();
+        hooks.lookup = Box::new(|_, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]));
+        let shown = tried(&hooks, format!("https://localhost:{other}/"));
+        assert_eq!(shown["error"], UNREACHABLE);
+        assert!(!reached());
+        let (id, _) = hooks
+            .create(hook(format!("https://localhost:{port}/"), &["account"]))
+            .unwrap();
+        hooks.test(&id, "ada").unwrap();
+        hooks.tick(&[], now()).unwrap();
         assert!(got.recv().is_ok());
         assert!(!reached());
     }
