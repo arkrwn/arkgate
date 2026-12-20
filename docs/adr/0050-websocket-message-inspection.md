@@ -1,6 +1,6 @@
 # 0050. Bounded inspection of WebSocket messages
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-20
 
 ## Context
@@ -120,6 +120,8 @@ They may be lowered per route but cannot be raised above the process caps.
 | Held message memory per connection | 1 MiB |
 | Time from first fragment to final fragment | 10 seconds |
 | Messages per connection | 100 per second, with excess treated as a policy failure |
+
+The message rate is counted per connection in a fixed window. It does not use a map keyed by client identity.
 | Total held message memory in one process | 256 MiB |
 
 The process-wide cap is shared by all listeners and routes. Allocation uses
