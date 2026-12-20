@@ -9,6 +9,8 @@ use arkgate_policy::PolicyError;
 use arkgate_policy::compile::{DEFAULT_MAX_DEPTH, compile};
 use arkgate_policy::hash::policy_hash;
 
+mod behavior;
+
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compile/fixtures")
 }
@@ -71,6 +73,7 @@ fn route(id: &str) -> Route {
         transform_response: None,
         cache_response: None,
         aggregate_response: None,
+        behavior: None,
     }
 }
 

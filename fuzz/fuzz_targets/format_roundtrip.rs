@@ -8,6 +8,12 @@ use arkgate_config::{Format, formats};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &str| {
+    check(data);
+    // The same text inside a `behavior` block, see ADR 0051.
+    check(&format!("schema-version 1\nbehavior {{\n{data}\n}}\n"));
+});
+
+fn check(data: &str) {
     let Ok(policy) = formats::parse(Format::Kdl, data) else {
         return;
     };
@@ -21,4 +27,4 @@ fuzz_target!(|data: &str| {
         };
         assert_eq!(policy, again, "the {format:?} form is a different policy");
     }
-});
+}

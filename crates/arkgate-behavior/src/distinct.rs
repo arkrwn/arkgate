@@ -7,6 +7,12 @@ use crate::{Hashed, Tick};
 /// The highest count that a [`DistinctSet`] reports.
 pub const LIMIT: u16 = 250;
 
+/// The highest threshold that a policy may put on a [`DistinctSet`]. Up to
+/// this many distinct values a set does not read as saturated, so a
+/// threshold up to here is met by a count and never by a full map. The
+/// compiler refuses a higher one.
+pub const MAX_THRESHOLD: u16 = 150;
+
 /// The linear counting estimate for each number of set bits, 0 to 128.
 ///
 /// Entry `n` is `128 * ln(128 / (128 - n))`, rounded to the nearest integer.
@@ -223,13 +229,13 @@ mod tests {
                         square += u64::from(u32::from(count).abs_diff(distinct).pow(2));
                         counted += 1;
                     }
-                    Estimate::Saturated => assert!(distinct > 150),
+                    Estimate::Saturated => assert!(distinct > u32::from(MAX_THRESHOLD)),
                 }
             }
-            match distinct {
-                0..=150 => assert_eq!(counted, rounds),
-                400.. => assert_eq!(counted, 0),
-                _ => {}
+            if distinct <= u32::from(MAX_THRESHOLD) {
+                assert_eq!(counted, rounds);
+            } else if distinct >= 400 {
+                assert_eq!(counted, 0);
             }
             // The root of the mean squared error is under 10 percent, or under 1.
             let allowed = u64::from((distinct / 10).max(1).pow(2));

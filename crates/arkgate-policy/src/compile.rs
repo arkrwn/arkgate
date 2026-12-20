@@ -13,6 +13,8 @@ use serde_json::Value;
 
 use crate::error::{Diagnostic, PolicyError};
 
+mod behavior;
+
 /// Only canonical serialized web origins. No URL parser or normalization
 /// runs on the request path.
 fn web_origin(origin: &str) -> bool {
@@ -99,6 +101,7 @@ pub fn compile(policy: &m::Policy, base_dir: &Path) -> Result<CompiledPolicy, Po
         diagnostics: Vec::new(),
         crs_default: None,
         crs_levels: Vec::new(),
+        has_behavior: policy.behavior.is_some(),
         reserved: [
             "x-forwarded-for",
             "forwarded",
@@ -205,6 +208,8 @@ struct Compiler<'a> {
     crs_default: Option<ir::CrsRoute>,
     /// Where each CRS setting names its detection level, and the level.
     crs_levels: Vec<(String, u8)>,
+    /// Whether the policy has a `behavior` block for a route to refer to.
+    has_behavior: bool,
     /// Headers that Arkgate writes itself, so a rewrite must not set them.
     reserved: HashSet<String>,
 }
@@ -364,6 +369,7 @@ impl Compiler<'_> {
             rules,
             exceptions,
             crs,
+            behavior: self.behavior(policy),
         }
     }
 
@@ -789,6 +795,7 @@ impl Compiler<'_> {
                 }
             }),
             aggregate: self.aggregate(route, &format!("{location}.aggregate-response")),
+            behavior: self.route_behavior(route, &format!("{location}.behavior")),
             cache: route.cache_response.as_ref().map(|c| {
                 let field = format!("{location}.cache-response");
                 if c.ttl == 0 || c.ttl > 3600 {
@@ -1604,17 +1611,21 @@ impl Compiler<'_> {
         }
     }
 
-    fn action(&mut self, action: &m::Action, location: &str) -> (Action, ReasonCode) {
-        let reason = ReasonCode::new(action.reason.clone()).unwrap_or_else(|_| {
+    /// The reason code of the action at `location`.
+    fn reason(&mut self, reason: &str, location: &str) -> ReasonCode {
+        ReasonCode::new(reason).unwrap_or_else(|_| {
             self.error(
                 &format!("{location}.reason"),
                 format!(
-                    "invalid reason code `{}`, use 1 to 64 characters of A-Z, 0-9, and _, starting with a letter",
-                    action.reason
+                    "invalid reason code `{reason}`, use 1 to 64 characters of A-Z, 0-9, and _, starting with a letter"
                 ),
             );
             ReasonCode::new("INVALID").expect("constant is a valid reason code")
-        });
+        })
+    }
+
+    fn action(&mut self, action: &m::Action, location: &str) -> (Action, ReasonCode) {
+        let reason = self.reason(&action.reason, location);
         let unused = |c: &mut Self, set: bool, name: &str, kind: &str| {
             if set {
                 c.error(location, format!("`{name}` does not apply to \"{kind}\""));
