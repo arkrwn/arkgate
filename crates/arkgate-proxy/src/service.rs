@@ -529,21 +529,35 @@ impl Proxy {
         upstreams: &[arkgate_state::Upstream],
         cors: Option<&arkgate_engine::ir::Cors>,
     ) -> Result<()> {
+        // A header that a backend would get is bounded before anything is
+        // reserved or asked. The whole request is refused, not only that
+        // backend: an answer made without what the client sent would look
+        // like an answer to its request.
+        let long = aggregate.backends.iter().any(|backend| {
+            backend
+                .forward_headers
+                .iter()
+                .any(|name| forwarded_bytes(&s.req_header().headers, name) > MAX_FORWARDED_VALUE)
+        });
+        if long {
+            audit.aggregate = Some("failed:header".into());
+            audit.aggregate_failed = Some(0);
+            self.metrics.aggregate("failed");
+            return aggregate_error(s, 400, AGGREGATE_LONG_HEADER, cors, None).await;
+        }
         // What this fan out can hold, reserved before a backend is
         // contacted. A request that cannot get it is told to come back.
         let reserve =
             aggregate.backends.len() as u64 * aggregate.max_bytes + aggregate.max_total_bytes;
-        let Ok(permit) = self
-            .budget
-            .clone()
-            .try_acquire_many_owned(reserve.div_ceil(1024) as u32)
-        else {
+        let kibibytes = reserve.div_ceil(1024) as u32;
+        let Ok(permit) = self.budget.clone().try_acquire_many_owned(kibibytes) else {
             audit.aggregate = Some("failed:memory".into());
             audit.aggregate_failed = Some(0);
             self.metrics.aggregate("refused");
-            return aggregate_error(s, 503, AGGREGATE_BUSY, false, Some("1")).await;
+            return aggregate_error(s, 503, AGGREGATE_BUSY, cors, Some("1")).await;
         };
-        let _permit = permit;
+        // Given back when this function ends, however it ends.
+        let _reserved = Reserved::new(permit, self.metrics.aggregate_reserved(), kibibytes);
         let client = s.req_header().clone();
         let host = crate::strict::request_host(&client)
             .unwrap_or("")
@@ -564,7 +578,7 @@ impl Proxy {
                 audit.aggregate = Some("failed:backend".into());
                 audit.aggregate_failed = Some(0);
                 self.metrics.aggregate("failed");
-                return aggregate_error(s, 502, AGGREGATE_FAILED, false, None).await;
+                return aggregate_error(s, 502, AGGREGATE_FAILED, cors, None).await;
             };
             let connector = self.connector.clone();
             let (client, host, trace, backend, max) = (
@@ -632,17 +646,17 @@ impl Proxy {
             Ok(crate::aggregate::Answer::Failed) if timed_out => {
                 audit.aggregate = Some("failed:timeout".into());
                 self.metrics.aggregate("failed");
-                aggregate_error(s, 504, AGGREGATE_TIMED_OUT, false, None).await
+                aggregate_error(s, 504, AGGREGATE_TIMED_OUT, cors, None).await
             }
             Ok(crate::aggregate::Answer::Failed) => {
                 audit.aggregate = Some("failed:backend".into());
                 self.metrics.aggregate("failed");
-                aggregate_error(s, 502, AGGREGATE_FAILED, false, None).await
+                aggregate_error(s, 502, AGGREGATE_FAILED, cors, None).await
             }
             Err(reason) => {
                 audit.aggregate = Some(format!("failed:{reason}"));
                 self.metrics.aggregate("failed");
-                aggregate_error(s, 502, AGGREGATE_FAILED, false, None).await
+                aggregate_error(s, 502, AGGREGATE_FAILED, cors, None).await
             }
         }
     }
@@ -687,23 +701,74 @@ const AGGREGATE_TIMED_OUT: &str = r#"{"error":"aggregation timed out"}"#;
 const AGGREGATE_ONLY_GET: &str = r#"{"error":"aggregation takes only GET"}"#;
 const AGGREGATE_NO_BODY: &str = r#"{"error":"aggregation takes no request body"}"#;
 const AGGREGATE_BUSY: &str = r#"{"error":"aggregation is busy"}"#;
+const AGGREGATE_LONG_HEADER: &str = r#"{"error":"aggregation header too long"}"#;
+
+/// The most bytes of one client header that a backend gets, all lines of
+/// the header together. See ADR 0049.
+const MAX_FORWARDED_VALUE: usize = 8192;
+
+/// The bytes that the client sent under one header name.
+fn forwarded_bytes(headers: &http::HeaderMap, name: &str) -> usize {
+    headers
+        .get_all(name)
+        .iter()
+        .fold(0usize, |sum, value| sum.saturating_add(value.len()))
+}
+
+/// The reservation of one fan out, and its part of the gauge. Both are
+/// given back when it is dropped: at the answer, at an error, or when the
+/// client left and the fan out was cancelled.
+struct Reserved {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    gauge: prometheus::IntGauge,
+    bytes: i64,
+}
+
+impl Reserved {
+    fn new(
+        permit: tokio::sync::OwnedSemaphorePermit,
+        gauge: prometheus::IntGauge,
+        kibibytes: u32,
+    ) -> Self {
+        let bytes = i64::from(kibibytes) * 1024;
+        gauge.add(bytes);
+        Self {
+            _permit: permit,
+            gauge,
+            bytes,
+        }
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        self.gauge.sub(self.bytes);
+    }
+}
 
 /// A fixed answer of an aggregate route. It never has anything of a backend.
+/// No cache keeps it: it is about one moment, and on a route with
+/// credentials about one client. It is decorated as every answer of a route
+/// with `cors` is, so that a page of an allowed origin can read the status.
 async fn aggregate_error(
     s: &mut Session,
     status: u16,
     body: &'static str,
-    allow: bool,
+    cors: Option<&arkgate_engine::ir::Cors>,
     retry: Option<&'static str>,
 ) -> Result<()> {
     let mut header = ResponseHeader::build(status, None)?;
     header.insert_header("content-type", "application/json")?;
     header.insert_header("content-length", body.len().to_string())?;
-    if allow {
+    header.insert_header("cache-control", "no-store")?;
+    if status == 405 {
         header.insert_header("allow", "GET")?;
     }
     if let Some(retry) = retry {
         header.insert_header("retry-after", retry)?;
+    }
+    if let Some(c) = cors {
+        crate::cors::decorate(c, &s.req_header().headers, &mut header)?;
     }
     crate::trace::stamp(s, &mut header);
     s.write_response_header(Box::new(header), false).await?;
@@ -1078,7 +1143,7 @@ impl ProxyHttp for Proxy {
                     a.aggregate = Some("failed:method".into());
                     a.aggregate_failed = Some(0);
                     self.metrics.aggregate("failed");
-                    aggregate_error(s, 405, AGGREGATE_ONLY_GET, true, None).await?;
+                    aggregate_error(s, 405, AGGREGATE_ONLY_GET, cors, None).await?;
                     return Ok(true);
                 }
                 // A body is in no sub-request, and some upstreams answer
@@ -1088,7 +1153,7 @@ impl ProxyHttp for Proxy {
                     a.aggregate = Some("failed:body".into());
                     a.aggregate_failed = Some(0);
                     self.metrics.aggregate("failed");
-                    aggregate_error(s, 400, AGGREGATE_NO_BODY, false, None).await?;
+                    aggregate_error(s, 400, AGGREGATE_NO_BODY, cors, None).await?;
                     return Ok(true);
                 }
                 self.aggregate(s, a, aggregate, &inspection.snapshot.upstreams, cors)

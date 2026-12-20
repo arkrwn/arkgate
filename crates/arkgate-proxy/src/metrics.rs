@@ -25,6 +25,7 @@ pub struct Metrics {
     cache: IntCounterVec,
     aggregate: IntCounterVec,
     aggregate_backends: IntCounterVec,
+    aggregate_reserved: prometheus::IntGauge,
     dropped: IntCounterVec,
     reloads: IntCounterVec,
     abandoned: prometheus::IntCounter,
@@ -68,6 +69,11 @@ impl Metrics {
             ),
             &["result"],
         )?;
+        let aggregate_reserved = prometheus::IntGauge::new(
+            "arkgate_aggregate_reserved_bytes",
+            "Bytes of aggregate-memory that fan-outs hold now",
+        )?;
+        registry.register(Box::new(aggregate_reserved.clone()))?;
         let reloads = IntCounterVec::new(
             Opts::new("arkgate_reload_total", "Policy updates"),
             &["result"],
@@ -157,6 +163,7 @@ impl Metrics {
             cache,
             aggregate,
             aggregate_backends,
+            aggregate_reserved,
             abandoned,
             active,
             connections,
@@ -217,6 +224,11 @@ impl Metrics {
     /// One backend of an aggregate: `ok`, `error` or `timeout`.
     pub fn aggregate_backend(&self, result: &str) {
         self.aggregate_backends.with_label_values(&[result]).inc();
+    }
+    /// The bytes that fan-outs have reserved. The holder of a reservation
+    /// adds them and takes them away again.
+    pub fn aggregate_reserved(&self) -> prometheus::IntGauge {
+        self.aggregate_reserved.clone()
     }
     pub fn abandoned(&self) {
         self.abandoned.inc();
