@@ -34,17 +34,25 @@ impl Refused {
 
 /// Reads the raw body and refuses what a later value would silently change.
 pub fn check(body: &[u8], max_bytes: u64) -> Result<(), Refused> {
+    check_within(body, max_bytes, MAX_DEPTH)
+}
+
+/// The same checks for a body that becomes a part of a larger one, and so
+/// may not use every level itself. `depth` is the deepest value that the
+/// body may hold, with its outermost value at 0. It never raises the limit
+/// of this module.
+pub fn check_within(body: &[u8], max_bytes: u64, depth: usize) -> Result<(), Refused> {
     if body.len() as u64 > max_bytes {
         return Err(Refused::TooLarge);
     }
-    check_raw(body)
+    check_raw(body, depth.min(MAX_DEPTH))
 }
 
 // ---------------------------------------------------------------------------
 // Raw text checks, before any value is built
 // ---------------------------------------------------------------------------
 
-fn check_raw(body: &[u8]) -> Result<(), Refused> {
+fn check_raw(body: &[u8], limit: usize) -> Result<(), Refused> {
     // Checked once for the whole body. A check for each character of a
     // string would read the rest of the body every time.
     let text = std::str::from_utf8(body).map_err(|_| Refused::Parse)?;
@@ -52,6 +60,7 @@ fn check_raw(body: &[u8]) -> Result<(), Refused> {
         bytes: body,
         text,
         at: 0,
+        limit,
     };
     scan.space();
     scan.value(0)?;
@@ -68,6 +77,8 @@ struct Scan<'a> {
     /// The same body as text.
     text: &'a str,
     at: usize,
+    /// The deepest value that the body may hold.
+    limit: usize,
 }
 
 impl Scan<'_> {
@@ -91,7 +102,7 @@ impl Scan<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Result<(), Refused> {
-        if depth > MAX_DEPTH {
+        if depth > self.limit {
             return Err(Refused::Depth);
         }
         self.space();

@@ -13,12 +13,25 @@ use std::collections::BTreeMap;
 /// because `_` comes before `a`, and the members are written in that order.
 pub const RESERVED: &str = "_arkgate";
 
+/// The most levels of the combined body, the object that the proxy writes
+/// counted as the first. A client that reads the answer with a limit of 32
+/// can read every answer that this module gives.
+pub const MAX_DEPTH: usize = 32;
+
+/// The deepest value of one backend answer, its outermost value at 0. That
+/// value is the second level of the combined body, so 30 here is level 32
+/// there. The limit of a transformation is its own and two higher: an
+/// answer that it takes whole would be too deep under a key.
+const BACKEND_DEPTH: usize = MAX_DEPTH - 2;
+
 /// Checks one backend answer in one pass and gives its text back.
 pub fn value(body: &[u8], max_bytes: u64) -> Result<&[u8], &'static str> {
-    // The checks of a transformation apply here too: UTF-8, depth, duplicate
-    // keys, numbers that cannot be kept, trailing bytes and the size. They
-    // walk the bytes once and keep no tree.
-    crate::transform::check(body, max_bytes).map_err(|refused| match refused {
+    // The checks of a transformation apply here too: UTF-8, duplicate keys,
+    // numbers that cannot be kept, trailing bytes and the size, by the same
+    // code. They walk the bytes once and keep no tree. Only the depth is
+    // lower, by the level that the combined object adds.
+    let checked = crate::transform::check_within(body, max_bytes, BACKEND_DEPTH);
+    checked.map_err(|refused| match refused {
         crate::transform::Refused::TooLarge => "size",
         crate::transform::Refused::Parse => "parse",
         crate::transform::Refused::Number => "number",
@@ -136,6 +149,78 @@ mod tests {
         assert_eq!(value(deep.as_bytes(), 1024).unwrap_err(), "depth");
         assert_eq!(value(br#"{"a":1e400}"#, 1024).unwrap_err(), "number");
         assert_eq!(value(br#"{"a":1}"#, 4).unwrap_err(), "size");
+    }
+
+    /// The levels of a JSON text, counted without the code under test: one
+    /// for each open bracket around a value, and one for a value that is
+    /// not a container.
+    fn levels(text: &str) -> usize {
+        let (mut open, mut deepest, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+        let mut previous = b' ';
+        for byte in text.bytes() {
+            if in_string {
+                match byte {
+                    _ if escaped => escaped = false,
+                    b'\\' => escaped = true,
+                    b'"' => in_string = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match byte {
+                b'[' | b'{' => {
+                    open += 1;
+                    deepest = deepest.max(open);
+                }
+                b']' | b'}' => open -= 1,
+                b'"' => {
+                    in_string = true;
+                    deepest = deepest.max(open + 1);
+                }
+                b'0'..=b'9' | b't' | b'f' | b'n' if matches!(previous, b'[' | b':' | b',') => {
+                    deepest = deepest.max(open + 1);
+                }
+                _ => {}
+            }
+            previous = byte;
+        }
+        deepest
+    }
+
+    fn nested(arrays: usize, inside: &str) -> String {
+        "[".repeat(arrays) + inside + &"]".repeat(arrays)
+    }
+
+    #[test]
+    fn the_combined_body_has_at_most_32_levels() {
+        // At the limit: the combined object and 31 levels of a backend.
+        let deepest = [nested(31, ""), nested(30, "1"), nested(30, r#""x""#)];
+        for text in &deepest {
+            assert_eq!(value(text.as_bytes(), 1024), Ok(text.as_bytes()), "{text}");
+            let answers = vec![some(text), some("{}")];
+            let Answer::Complete(body) = answer(&route(AggregateFailure::All), answers).unwrap()
+            else {
+                panic!("not a complete answer");
+            };
+            let body = String::from_utf8(body).unwrap();
+            assert_eq!(levels(&body), MAX_DEPTH, "{body}");
+            // A reader with the usual limits takes it.
+            assert!(serde_json::from_str::<serde_json::Value>(&body).is_ok());
+        }
+        // One level more. The transformation takes two more than that.
+        for text in [nested(32, ""), nested(31, "1"), nested(31, r#"{"a":1}"#)] {
+            assert_eq!(value(text.as_bytes(), 1024).unwrap_err(), "depth", "{text}");
+            assert!(crate::transform::check(text.as_bytes(), 1024).is_ok());
+        }
+        // The marker of a partial answer is far from the limit.
+        let Answer::Partial(body) = answer(
+            &route(AggregateFailure::Partial),
+            vec![some(&deepest[0]), None],
+        )
+        .unwrap() else {
+            panic!("not a partial answer");
+        };
+        assert_eq!(levels(&String::from_utf8(body).unwrap()), MAX_DEPTH);
     }
 
     #[test]
