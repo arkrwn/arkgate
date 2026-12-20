@@ -49,6 +49,10 @@ pub enum Class {
     Benchmark,
     /// `100::/64`.
     Discard,
+    /// `64:ff9b:1::/48`, where the translators of one network live. How
+    /// such an address carries an IPv4 address is the choice of that
+    /// network, so it is not read.
+    Translation,
     /// Kept back by the registries: the rest of `0.0.0.0/8`, `192.0.0.0/24`,
     /// `192.88.99.0/24`, `240.0.0.0/4`, the rest of `2001::/23` and every
     /// IPv6 address outside `2000::/3` that has no class of its own.
@@ -71,6 +75,7 @@ impl fmt::Display for Class {
             Self::Documentation => "documentation",
             Self::Benchmark => "benchmark",
             Self::Discard => "discard",
+            Self::Translation => "local translation",
             Self::Reserved => "reserved",
         })
     }
@@ -89,9 +94,6 @@ pub enum Form {
     Translated,
     /// `64:ff9b::/96`, the well-known prefix of a translator.
     Nat64,
-    /// `64:ff9b:1::/48`, the prefix for translators of one network. The
-    /// last 32 bits are read, as with a prefix of 96 bits.
-    Nat64Local,
     /// `2002::/16`, with the IPv4 address after the first 16 bits.
     SixToFour,
     /// `2001::/32`, with the IPv4 address of the client in the last 32
@@ -147,7 +149,6 @@ fn inside(address: Ipv6Addr) -> (Form, Option<Ipv4Addr>) {
         [0, 0, 0, 0, 0, 0, _, _] => found(Form::Compatible),
         [0, 0, 0, 0, 0xffff, 0, _, _] => found(Form::Translated),
         [0x64, 0xff9b, 0, 0, 0, 0, _, _] => found(Form::Nat64),
-        [0x64, 0xff9b, 1, ..] => found(Form::Nat64Local),
         [0x2002, first, second, ..] => {
             let inner = (u32::from(first) << 16) | u32::from(second);
             (Form::SixToFour, Some(Ipv4Addr::from(inner)))
@@ -163,6 +164,7 @@ fn v6(address: Ipv6Addr) -> Class {
     match s[0] {
         _ if bits == 0 => Class::Unspecified,
         _ if bits == 1 => Class::Loopback,
+        0x64 if s[1] == 0xff9b && s[2] == 1 => Class::Translation,
         0x100 if s[1..4] == [0, 0, 0] => Class::Discard,
         0x2001 if s[1] == 2 && s[2] == 0 => Class::Benchmark,
         0x2001 if s[1] == 0xdb8 => Class::Documentation,
@@ -198,20 +200,27 @@ pub fn classify(address: IpAddr) -> Seen {
     }
 }
 
-/// Whether an address is one where a cloud serves the credentials of the
-/// machine: `169.254.169.254`, `100.100.100.200` and `fd00:ec2::254`, also
-/// when written in a form that carries one of them.
+/// Whether an address is a known place where a provider serves the
+/// credentials or the settings of a machine, also when it is written in a
+/// form that carries such an address. The list holds what is known and is
+/// not complete.
 pub fn metadata(address: IpAddr) -> bool {
-    const V4: [Ipv4Addr; 2] = [
+    const V4: [Ipv4Addr; 4] = [
         Ipv4Addr::new(169, 254, 169, 254),
         Ipv4Addr::new(100, 100, 100, 200),
+        Ipv4Addr::new(168, 63, 129, 16),
+        Ipv4Addr::new(192, 0, 0, 192),
     ];
-    const V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
+    const V6: [Ipv6Addr; 3] = [
+        Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254),
+        Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x23),
+        Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254),
+    ];
     match address {
         IpAddr::V4(address) => V4.contains(&address),
         IpAddr::V6(address) => match inside(address) {
             (_, Some(inner)) => V4.contains(&inner),
-            (_, None) => address == V6,
+            (_, None) => V6.contains(&address),
         },
     }
 }
@@ -244,7 +253,9 @@ impl Refusal {
     }
 }
 
-/// An IPv4 network that was written as IPv6 is read as IPv4.
+/// An IPv4 network that was written as IPv6 is read as IPv4. A network of
+/// fewer than 96 bits is no IPv4 network and stays as it is, so it holds
+/// no IPv4 address.
 fn plain(network: &IpNet) -> IpNet {
     if let IpNet::V6(wide) = network
         && wide.prefix_len() >= 96
@@ -268,8 +279,9 @@ fn whole(network: &IpNet, seen: Seen) -> bool {
 pub fn own(address: SocketAddr, own: &[SocketAddr]) -> bool {
     let ip = address.ip().to_canonical();
     own.iter().any(|bind| {
-        let everywhere = bind.ip().is_unspecified() && ip.is_loopback();
-        bind.port() == address.port() && (bind.ip().to_canonical() == ip || everywhere)
+        let listens = bind.ip().to_canonical();
+        let everywhere = listens.is_unspecified() && ip.is_loopback();
+        bind.port() == address.port() && (listens == ip || everywhere)
     })
 }
 
@@ -277,10 +289,12 @@ pub fn own(address: SocketAddr, own: &[SocketAddr]) -> bool {
 /// that the host allows and the sockets that the role uses itself.
 ///
 /// - The address is inside an allowed network. An IPv4 address or network
-///   that is written as IPv6 is read as IPv4 first.
-/// - A loopback or link-local address passes only when an allowed network
-///   lies wholly inside that range, so a wide network never allows one.
-///   A metadata address outside these ranges needs a network of its own.
+///   that is written as IPv6 is read as IPv4 first, so `::ffff:10.0.0.1`
+///   needs an IPv4 network and no IPv6 network allows it.
+/// - A loopback or link-local address and one of a local translation
+///   prefix pass only when an allowed network lies wholly inside that
+///   range, so a wide network never allows one. A metadata address outside
+///   these ranges needs a network of its own.
 /// - The unspecified address, multicast and broadcast never pass, and
 ///   neither does a socket of `used`.
 pub fn upstream(
@@ -288,14 +302,12 @@ pub fn upstream(
     networks: &[IpNet],
     used: &[SocketAddr],
 ) -> Result<(), Refusal> {
-    let ip = address.ip();
-    let canonical = ip.to_canonical();
+    let canonical = address.ip().to_canonical();
     let seen = classify(canonical);
-    let has = |network: &IpNet| network.contains(&canonical) || network.contains(&ip);
     let around: Vec<IpNet> = networks
         .iter()
-        .flat_map(|network| [*network, plain(network)])
-        .filter(has)
+        .map(plain)
+        .filter(|network| network.contains(&canonical))
         .collect();
     if around.is_empty() {
         return Err(Refusal::Outside);
@@ -304,7 +316,9 @@ pub fn upstream(
         Class::Unspecified | Class::Multicast | Class::Broadcast => {
             return Err(Refusal::Special(seen.class));
         }
-        Class::Loopback | Class::LinkLocal => around.iter().any(|network| whole(network, seen)),
+        Class::Loopback | Class::LinkLocal | Class::Translation => {
+            around.iter().any(|network| whole(network, seen))
+        }
         _ if metadata(canonical) => around
             .iter()
             .any(|network| network.prefix_len() == network.max_prefix_len()),
@@ -374,7 +388,6 @@ mod tests {
             (Form::Compatible, v6(low)),
             (Form::Translated, v6((0xffff << 48) | low)),
             (Form::Nat64, v6((0x64_ff9b << 96) | low)),
-            (Form::Nat64Local, v6((0x64_ff9b_0001 << 80) | low)),
             (Form::SixToFour, v6((0x2002 << 112) | (low << 80))),
             (
                 Form::Teredo,
@@ -448,6 +461,11 @@ mod tests {
         let ranges = [
             ("::", "::", Unspecified),
             ("::1", "::1", Loopback),
+            (
+                "64:ff9b:1::",
+                "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+                Translation,
+            ),
             ("100::", "100::ffff:ffff:ffff:ffff", Discard),
             ("2001:2::", "2001:2:0:ffff:ffff:ffff:ffff:ffff", Benchmark),
             (
@@ -589,7 +607,6 @@ mod tests {
             ("::127.0.0.1", Form::Compatible, Loopback),
             ("::ffff:0:127.0.0.1", Form::Translated, Loopback),
             ("64:ff9b::7f00:1", Form::Nat64, Loopback),
-            ("64:ff9b:1::7f00:1", Form::Nat64Local, Loopback),
             ("2002:7f00:1::", Form::SixToFour, Loopback),
             ("2001:0:c000:201::80ff:fffe", Form::Teredo, Loopback),
             ("::ffff:10.0.0.1", Form::Mapped, Private),
@@ -624,8 +641,8 @@ mod tests {
             ("64:ff9b::", Form::Nat64),
             ("64:ff9b::ffff:ffff", Form::Nat64),
             ("64:ff9b::1:0:0", Form::Plain),
-            ("64:ff9b:1::", Form::Nat64Local),
-            ("64:ff9b:1:ffff:ffff:ffff:ffff:ffff", Form::Nat64Local),
+            ("64:ff9b:1::", Form::Plain),
+            ("64:ff9b:1:ffff:ffff:ffff:ffff:ffff", Form::Plain),
             ("64:ff9b:2::", Form::Plain),
             ("2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff", Form::Plain),
             ("2001::", Form::Teredo),
@@ -839,6 +856,161 @@ mod tests {
                 expected,
                 "{address} in {networks:?}"
             );
+        }
+    }
+
+    #[test]
+    fn an_ipv4_address_written_as_ipv6_needs_an_ipv4_network() {
+        for (address, networks, expected) in [
+            ("::ffff:10.0.0.1", vec!["::/0"], Err(Refusal::Outside)),
+            (
+                "::ffff:10.0.0.1",
+                vec!["::ffff:0:0/95"],
+                Err(Refusal::Outside),
+            ),
+            ("::ffff:10.0.0.1", vec!["::/80"], Err(Refusal::Outside)),
+            ("::ffff:10.0.0.1", vec!["::ffff:0:0/96"], Ok(())),
+            ("::ffff:10.0.0.1", vec!["::ffff:10.0.0.0/104"], Ok(())),
+            ("::ffff:10.0.0.1", vec!["::ffff:10.0.0.1/128"], Ok(())),
+            ("::ffff:10.0.0.1", vec!["0.0.0.0/0"], Ok(())),
+            ("::ffff:10.0.0.1", vec!["::/0", "10.0.0.0/8"], Ok(())),
+            ("10.0.0.1", vec!["::/0"], Err(Refusal::Outside)),
+            ("10.0.0.1", vec!["::ffff:0:0/95"], Err(Refusal::Outside)),
+            ("::ffff:127.0.0.1", vec!["::/0"], Err(Refusal::Outside)),
+            (
+                "::ffff:127.0.0.1",
+                vec!["::ffff:0:0/95"],
+                Err(Refusal::Outside),
+            ),
+            ("::ffff:127.0.0.1", vec!["::ffff:127.0.0.0/104"], Ok(())),
+            // Other IPv6 addresses are not touched by this.
+            ("fd00::1", vec!["::/0"], Ok(())),
+            ("64:ff9b::a00:1", vec!["::/0"], Ok(())),
+        ] {
+            assert_eq!(
+                verdict(address, &networks),
+                expected,
+                "{address} in {networks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_listener_written_as_ipv6_is_the_same_socket() {
+        let used: Vec<SocketAddr> = ["[::ffff:0.0.0.0]:9200", "[::ffff:10.0.0.9]:7000"]
+            .iter()
+            .map(|text| text.parse().unwrap())
+            .collect();
+        for (address, expected) in [
+            ("127.0.0.1:9200", true),
+            ("[::1]:9200", true),
+            ("[::ffff:127.0.0.1]:9200", true),
+            ("10.0.0.1:9200", false),
+            ("127.0.0.1:9201", false),
+            ("10.0.0.9:7000", true),
+            ("[::ffff:10.0.0.9]:7000", true),
+            ("10.0.0.9:7001", false),
+            ("10.0.0.8:7000", false),
+        ] {
+            assert_eq!(own(address.parse().unwrap(), &used), expected, "{address}");
+        }
+    }
+
+    #[test]
+    fn a_local_translation_prefix_needs_a_network_inside_it() {
+        for address in [
+            "64:ff9b:1::",
+            "64:ff9b:1::7f00:1",
+            "64:ff9b:1:7f00:1::",
+            "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            let seen = Seen {
+                form: Form::Plain,
+                class: Translation,
+            };
+            assert_eq!(classify(ip(address)), seen, "{address}");
+            assert!(!webhook(ip(address), true), "{address}");
+            for wide in [
+                vec!["::/0"],
+                vec!["64:ff9b::/32"],
+                vec!["64:ff9b:1::/47"],
+                vec!["64::/16"],
+            ] {
+                let expected = Err(Refusal::Special(Translation));
+                assert_eq!(verdict(address, &wide), expected, "{address} in {wide:?}");
+            }
+            assert_eq!(verdict(address, &["64:ff9b:1::/48"]), Ok(()), "{address}");
+        }
+        assert_eq!(
+            verdict("64:ff9b:1:a::7f00:1", &["64:ff9b:1:a::/96"]),
+            Ok(())
+        );
+        assert_eq!(
+            verdict("64:ff9b:1:b::7f00:1", &["64:ff9b:1:a::/96"]),
+            Err(Refusal::Outside)
+        );
+        for outside in ["64:ff9b:0:ffff:ffff:ffff:ffff:ffff", "64:ff9b:2::"] {
+            assert_eq!(class(ip(outside)), Reserved, "{outside}");
+        }
+    }
+
+    #[test]
+    fn every_known_metadata_address_needs_a_network_of_its_own() {
+        for (address, network, wide) in [
+            (
+                "100.100.100.200",
+                "100.100.100.200/32",
+                "100.100.100.200/31",
+            ),
+            ("168.63.129.16", "168.63.129.16/32", "168.63.129.16/31"),
+            ("192.0.0.192", "192.0.0.192/32", "192.0.0.192/31"),
+            ("fd00:ec2::254", "fd00:ec2::254/128", "fd00:ec2::254/127"),
+            ("fd00:ec2::23", "fd00:ec2::23/128", "fd00:ec2::22/127"),
+            ("fd20:ce::254", "fd20:ce::254/128", "fd20:ce::254/127"),
+        ] {
+            assert!(metadata(ip(address)), "{address}");
+            assert!(!webhook(ip(address), true), "{address}");
+            let class = class(ip(address));
+            for networks in [vec![wide], vec!["0.0.0.0/0", "::/0"]] {
+                let expected = Err(Refusal::Special(class));
+                assert_eq!(
+                    verdict(address, &networks),
+                    expected,
+                    "{address} in {networks:?}"
+                );
+            }
+            assert_eq!(
+                verdict(address, &["0.0.0.0/0", "::/0", network]),
+                Ok(()),
+                "{address}"
+            );
+            if let IpAddr::V4(inner) = ip(address) {
+                for (form, written) in forms(inner) {
+                    assert!(metadata(written), "{written}");
+                    // Also behind a translator, where only its own
+                    // network of 128 bits allows it.
+                    if form != Form::Mapped {
+                        let got = upstream(SocketAddr::new(written, 80), &nets(&["::/0"]), &[]);
+                        assert!(matches!(got, Err(Refusal::Special(_))), "{written}");
+                        let own = [IpNet::new(written, 128).unwrap()];
+                        assert_eq!(upstream(SocketAddr::new(written, 80), &own, &[]), Ok(()));
+                    }
+                }
+            }
+        }
+        // The address of most clouds follows the rule of its range.
+        assert_eq!(verdict("169.254.169.254", &["169.254.0.0/16"]), Ok(()));
+        for other in [
+            "168.63.129.15",
+            "168.63.129.17",
+            "192.0.0.191",
+            "192.0.0.193",
+            "fd00:ec2::22",
+            "fd00:ec2::24",
+            "fd20:ce::253",
+            "fd20:ce::255",
+        ] {
+            assert!(!metadata(ip(other)), "{other}");
         }
     }
 
