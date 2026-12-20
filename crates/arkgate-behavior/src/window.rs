@@ -44,7 +44,7 @@ impl Window {
     /// nothing, so time that stands still or goes back is no movement. A jump
     /// of six buckets or more clears the window in one step.
     pub fn advance(&mut self, now: Tick, width: NonZeroU32) {
-        let bucket = now / width.get();
+        let bucket = now / width;
         if bucket <= self.newest {
             return;
         }
@@ -74,7 +74,7 @@ impl Window {
     /// It is what [`Window::advance`] to `now` would leave. The most is
     /// `6 * u16::MAX`.
     pub fn sum(&self, now: Tick, width: NonZeroU32) -> u32 {
-        let gap = (now / width.get()).saturating_sub(self.newest);
+        let gap = (now / width).saturating_sub(self.newest);
         let live = (BUCKETS as u32).saturating_sub(gap);
         let newest = slot(self.newest);
         (0..live as usize)
