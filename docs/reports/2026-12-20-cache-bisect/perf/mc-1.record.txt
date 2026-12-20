@@ -1,0 +1,2 @@
+[ perf record: Woken up 17 times to write data ]
+[ perf record: Captured and wrote 5.078 MB /home/user/perf/mc-1.data (54053 samples) ]
