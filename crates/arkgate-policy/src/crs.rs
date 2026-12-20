@@ -8,6 +8,10 @@ use std::num::NonZeroU32;
 pub struct Report {
     /// Whether attack rules keep their XML attribute targets.
     pub xml_attributes: bool,
+    /// The highest paranoia level that was translated. Level 1 is not
+    /// written, so a report at level 1 keeps the form it had before levels.
+    #[serde(skip_serializing_if = "is_first_level")]
+    pub paranoia_level: u8,
     pub program: Program,
     pub entries: Vec<Entry>,
 }
@@ -32,6 +36,10 @@ pub enum Outcome {
     Control {
         effect: String,
     },
+}
+
+fn is_first_level(level: &u8) -> bool {
+    *level == 1
 }
 
 pub mod import;

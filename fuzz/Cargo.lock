@@ -178,6 +178,7 @@ dependencies = [
  "arkgate-behavior",
  "arkgate-config",
  "arkgate-engine",
+ "arkgate-policy",
  "arkgate-proxy",
  "arkgate-state",
  "http",

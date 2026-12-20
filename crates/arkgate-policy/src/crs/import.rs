@@ -12,7 +12,7 @@
 //! translated before it. A directive that cannot be applied is reported and
 //! leaves its rule as strict as it was.
 use super::{Entry, Outcome, Program, Report};
-use arkgate_engine::crs::{Piece, Removal};
+use arkgate_engine::crs::{MAX_LEVEL, Piece, Removal};
 use arkgate_engine::{
     crs::{Key, Link, Operator, Rule, Selector, Transform, Variable},
     ir::Pattern,
@@ -56,10 +56,22 @@ impl Statement {
 }
 
 /// Import choices that stock CRS exposes as setup variables.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     /// Keep `XML://@*` on attack rules, as `tx.crs_xml_attr_inspect=1` does.
     pub xml_attributes: bool,
+    /// The highest paranoia level to translate, 1 to [`MAX_LEVEL`]. A rule
+    /// above it is skipped. With any other value no rule is translated.
+    pub paranoia_level: u8,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            xml_attributes: false,
+            paranoia_level: 1,
+        }
+    }
 }
 
 /// Control rules whose effect is part of the transaction builder.
@@ -119,7 +131,7 @@ fn decided(chain: &[Statement], options: Options) -> Option<bool> {
         None => (false, only.variables.as_str()),
     };
     let value = match name.strip_prefix("TX:")?.to_ascii_lowercase().as_str() {
-        "detection_paranoia_level" => 1,
+        "detection_paranoia_level" => i64::from(options.paranoia_level),
         "sampling_percentage" => 100,
         "enforce_bodyproc_urlencoded" | "early_blocking" | "crs_skip_response_analysis" => 0,
         "crs_xml_attr_inspect" => i64::from(options.xml_attributes),
@@ -300,6 +312,7 @@ pub fn compile(
 ) -> Report {
     let mut report = Report {
         xml_attributes: options.xml_attributes,
+        paranoia_level: options.paranoia_level,
         program: Program {
             inbound: NonZeroU32::new(5).unwrap(),
             outbound: NonZeroU32::new(4).unwrap(),
@@ -437,7 +450,7 @@ pub fn compile(
                     .filter(|(name, _)| name == "tag")
                     .map(|(_, value)| value.as_str())
                     .collect();
-                let result = translate(id, phase, &rule, &ctx)
+                let result = translate(id, phase, &rule, &ctx, options.paranoia_level)
                     .and_then(|rule| constrain(rule, &tags, &controls));
                 // A rule that only fills a variable from its matches. A later
                 // rule that reads the variable gets this condition in front.
@@ -572,6 +585,7 @@ fn update_targets(
         unless: vec![],
         forces_request_body: false,
         points: NonZeroU32::MIN,
+        level: 1,
     };
     let check = Program {
         inbound: NonZeroU32::MIN,
@@ -1141,15 +1155,32 @@ fn translate(
     phase: Option<u8>,
     chain: &[Statement],
     ctx: &Context,
+    highest: u8,
 ) -> Result<Rule, String> {
     let head = &chain[0];
     let phase = phase
         .filter(|p| (1..=4).contains(p))
         .ok_or("unsupported phase")?;
-    let level = |(name, value): &(String, String)| name == "tag" && value == "paranoia-level/1";
-    if !head.actions.iter().any(level) {
-        return Err("outside explicit PL1".into());
+    if !(1..=MAX_LEVEL).contains(&highest) {
+        return Err(format!("unsupported import paranoia level {highest}"));
     }
+    // The level is the one `paranoia-level/N` tag of the rule.
+    let mut tagged = head
+        .actions
+        .iter()
+        .filter(|(name, _)| name == "tag")
+        .filter_map(|(_, value)| value.strip_prefix("paranoia-level/"));
+    let level = match (tagged.next().map(str::parse::<u8>), tagged.next()) {
+        (Some(Ok(level)), None) if (1..=MAX_LEVEL).contains(&level) => Some(level),
+        _ => None,
+    };
+    let level = match level {
+        Some(level) if level <= highest => level,
+        // The wording of a report at level 1 is kept as it was.
+        _ if highest == 1 => return Err("outside explicit PL1".into()),
+        Some(_) => return Err(format!("above paranoia level {highest}")),
+        None => return Err("no single paranoia level".into()),
+    };
     if !head.has("block") {
         return Err("requires block".into());
     }
@@ -1161,7 +1192,9 @@ fn translate(
         _ => return Err("unsupported severity".into()),
     };
     let direction = if phase <= 2 { "inbound" } else { "outbound" };
-    let update = format!("tx.{direction}_anomaly_score_pl1=+%{{tx.{severity}_anomaly_score}}");
+    // The score variable has to be the one of the rule's own level.
+    let update =
+        format!("tx.{direction}_anomaly_score_pl{level}=+%{{tx.{severity}_anomaly_score}}");
     let mut scored = false;
     let mut forces_request_body = false;
     for (index, statement) in chain.iter().enumerate() {
@@ -1229,6 +1262,7 @@ fn translate(
         },
         forces_request_body,
         points: NonZeroU32::new(points).unwrap(),
+        level,
     };
     let check = Program {
         inbound: NonZeroU32::MIN,
@@ -1337,6 +1371,117 @@ mod tests {
     }
 
     const NONE: [u32; 0] = [];
+
+    /// A rule at a level, behind the gate that stock CRS puts in front of it.
+    fn leveled(id: u32, level: u8, score: u8) -> [String; 2] {
+        [
+            format!(
+                "SecRule TX:DETECTION_PARANOIA_LEVEL \"@lt {level}\" \
+                 \"id:{},phase:2,pass,nolog,skipAfter:END-{level}\"",
+                id + 1000
+            ),
+            format!(
+                "SecRule ARGS \"@contains bad{id}\" \"id:{id},phase:2,block,t:none,msg:'x',\
+                 tag:'paranoia-level/{level}',severity:'CRITICAL',\
+                 setvar:'tx.inbound_anomaly_score_pl{score}=+%{{tx.critical_anomaly_score}}'\""
+            ),
+        ]
+    }
+
+    fn import_at(level: u8, lines: &[String]) -> Report {
+        let files = [("rules.conf".to_string(), lines.join("\n"))];
+        let options = Options {
+            paranoia_level: level,
+            ..Options::default()
+        };
+        compile(&files, &|_, _| None, options)
+    }
+
+    fn reason(report: &Report, id: u32) -> String {
+        let entry = report
+            .entries
+            .iter()
+            .find(|e| e.id.map(NonZeroU32::get) == Some(id));
+        match &entry.unwrap().outcome {
+            Outcome::Skipped { reason } => reason.clone(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_rule_keeps_its_level_up_to_the_highest_that_is_imported() {
+        let lines: Vec<String> = (1..=4)
+            .flat_map(|level| leveled(level.into(), level, level))
+            .collect();
+        for highest in 1..=4u8 {
+            let report = import_at(highest, &lines);
+            let levels: Vec<(u32, u8)> = report
+                .program
+                .rules
+                .iter()
+                .map(|r| (r.id.get(), r.level))
+                .collect();
+            let expected: Vec<(u32, u8)> = (1..=highest).map(|l| (l.into(), l)).collect();
+            assert_eq!(levels, expected, "highest {highest}");
+            assert_eq!(report.paranoia_level, highest);
+            report.program.clone().prepare().unwrap();
+        }
+        // The default is level 1, with the reason a report had before levels.
+        let stock = import(&lines);
+        let json = |report: &Report| serde_json::to_string(report).unwrap();
+        assert_eq!(json(&stock), json(&import_at(1, &lines)));
+        assert_eq!(reason(&stock, 2), "outside explicit PL1");
+        assert_eq!(reason(&import_at(2, &lines), 3), "above paranoia level 2");
+        // Level 1 is not written, so a report at level 1 is what it was.
+        let text = serde_json::to_string(&stock).unwrap();
+        assert!(!text.contains("level"), "{text}");
+        let text = serde_json::to_string(&import_at(2, &lines)).unwrap();
+        assert!(text.contains(r#""paranoia_level":2"#) && text.contains(r#""level":2"#));
+        assert!(!text.contains(r#""level":1"#));
+    }
+
+    #[test]
+    fn a_level_that_cannot_be_read_skips_the_rule() {
+        // The score variable of another level.
+        let [_, wrong] = leveled(7, 2, 1);
+        assert_eq!(
+            reason(&import_at(4, &[wrong]), 7),
+            "unsupported variable update"
+        );
+        let [_, plain] = leveled(8, 2, 2);
+        for (tag, expected) in [
+            ("tag:'paranoia-level/0'", "no single paranoia level"),
+            ("tag:'paranoia-level/5'", "no single paranoia level"),
+            ("tag:'paranoia-level/x'", "no single paranoia level"),
+            ("tag:'other'", "no single paranoia level"),
+            (
+                "tag:'paranoia-level/2',tag:'paranoia-level/1'",
+                "no single paranoia level",
+            ),
+        ] {
+            let rule = plain.replace("tag:'paranoia-level/2'", tag);
+            assert_eq!(
+                reason(&import_at(4, std::slice::from_ref(&rule)), 8),
+                expected,
+                "{tag}"
+            );
+            assert_eq!(
+                reason(&import_at(1, &[rule]), 8),
+                "outside explicit PL1",
+                "{tag}"
+            );
+        }
+        // An import level outside 1 to 4 translates nothing.
+        let lines: Vec<String> = leveled(1, 1, 1).into();
+        for level in [0, 5, u8::MAX] {
+            let report = import_at(level, &lines);
+            assert!(report.program.rules.is_empty());
+            assert_eq!(
+                reason(&report, 1),
+                format!("unsupported import paranoia level {level}")
+            );
+        }
+    }
 
     /// The cookie of test 2 in the fixture file 999999 of CRS 4.25.2.
     const FCCDCF: &str = "%5Bnull%2Cnull%2Cnull%2Cnull%2Cnull%2Cnull%2C%5B%5B32%2C%22%5B%5C%2217891cd2-fd1c-416b-a0c7-be2127c321b1%5C%22%2C%5B1764611074%2C138000000%5D%5D%22%5D%5D%5D";
