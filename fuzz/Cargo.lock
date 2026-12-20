@@ -128,6 +128,7 @@ dependencies = [
  "arkgate-state",
  "async-trait",
  "http",
+ "ipnet",
  "kdl",
  "openssl",
  "pingora",
@@ -135,6 +136,13 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "arkgate-behavior"
+version = "0.1.0-rc.3"
+dependencies = [
+ "sha2",
 ]
 
 [[package]]
@@ -167,6 +175,7 @@ name = "arkgate-fuzz"
 version = "0.0.0"
 dependencies = [
  "arkgate-admin",
+ "arkgate-behavior",
  "arkgate-config",
  "arkgate-engine",
  "arkgate-proxy",
