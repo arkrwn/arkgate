@@ -1,20 +1,23 @@
 //! The answer of an aggregate route of ADR 0049: what one backend answer
 //! must be, and how the answers become one JSON object.
 //!
-//! Pure: bytes in, a value out. It never touches Pingora, the filesystem or
-//! the network.
+//! Pure: bytes in, bytes out. It never touches Pingora, the filesystem or
+//! the network, and it builds no JSON tree: a checked answer stays the text
+//! that came, so the memory is the body and not a multiple of it.
 
 use arkgate_engine::ir::{AggregateFailure, AggregateRoute};
-use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 /// The member that only the proxy writes. A backend key may not start with
-/// it, so no backend answer can shadow it.
+/// it, so no backend answer can shadow it. It sorts before a lower case key
+/// because `_` comes before `a`, and the members are written in that order.
 pub const RESERVED: &str = "_arkgate";
 
-/// The parsed value of one backend answer, or the cause of its refusal.
-pub fn value(body: &[u8], max_bytes: u64) -> Result<Value, &'static str> {
-    // The checks of a transformation apply here too: depth, duplicate keys
-    // and numbers that cannot be kept exactly.
+/// Checks one backend answer in one pass and gives its text back.
+pub fn value(body: &[u8], max_bytes: u64) -> Result<&[u8], &'static str> {
+    // The checks of a transformation apply here too: UTF-8, depth, duplicate
+    // keys, numbers that cannot be kept, trailing bytes and the size. They
+    // walk the bytes once and keep no tree.
     crate::transform::check(body, max_bytes).map_err(|refused| match refused {
         crate::transform::Refused::TooLarge => "size",
         crate::transform::Refused::Parse => "parse",
@@ -23,7 +26,7 @@ pub fn value(body: &[u8], max_bytes: u64) -> Result<Value, &'static str> {
         crate::transform::Refused::Depth => "depth",
         crate::transform::Refused::Pointer => "pointer",
     })?;
-    serde_json::from_slice(body).map_err(|_| "parse")
+    Ok(body)
 }
 
 /// What the client gets from the backend answers, in the order of the block.
@@ -37,29 +40,44 @@ pub enum Answer {
 
 /// Combines the answers, one per backend and in the order of the block.
 /// `Err` is a refusal that no failure mode passes on.
-pub fn answer(route: &AggregateRoute, answers: Vec<Option<Value>>) -> Result<Answer, &'static str> {
-    let (mut members, mut failed) = (Map::new(), Vec::new());
-    for (backend, answer) in route.backends.iter().zip(answers) {
+pub fn answer(
+    route: &AggregateRoute,
+    answers: Vec<Option<Vec<u8>>>,
+) -> Result<Answer, &'static str> {
+    let mut members: BTreeMap<&str, &[u8]> = BTreeMap::new();
+    let mut failed = Vec::new();
+    for (backend, answer) in route.backends.iter().zip(&answers) {
         match answer {
-            Some(value) => {
-                members.insert(backend.key.clone(), value);
+            Some(text) => {
+                members.insert(backend.key.as_str(), text.as_slice());
             }
-            None => failed.push(backend.key.clone()),
+            None => failed.push(backend.key.as_str()),
         }
     }
     let partial = !failed.is_empty();
+    let mut marker = Vec::new();
     if partial {
         if route.on_failure == AggregateFailure::All || members.is_empty() {
             return Ok(Answer::Failed);
         }
         failed.sort();
-        let marker = Map::from_iter([(
-            "partial".to_owned(),
-            Value::Array(failed.into_iter().map(Value::String).collect()),
-        )]);
-        members.insert(RESERVED.to_owned(), Value::Object(marker));
+        marker =
+            serde_json::to_vec(&serde_json::json!({ "partial": failed })).map_err(|_| "parse")?;
+        members.insert(RESERVED, &marker);
     }
-    let body = serde_json::to_vec(&Value::Object(members)).map_err(|_| "parse")?;
+    // The text of a backend goes in as it came: a number keeps its spelling
+    // and nothing is parsed twice.
+    let mut body = Vec::new();
+    body.push(b'{');
+    for (position, (key, text)) in members.iter().enumerate() {
+        if position > 0 {
+            body.push(b',');
+        }
+        serde_json::to_writer(&mut body, key).map_err(|_| "parse")?;
+        body.push(b':');
+        body.extend_from_slice(text);
+    }
+    body.push(b'}');
     if body.len() as u64 > route.max_total_bytes {
         return Err("size");
     }
@@ -74,7 +92,6 @@ pub fn answer(route: &AggregateRoute, answers: Vec<Option<Value>>) -> Result<Ans
 mod tests {
     use super::*;
     use arkgate_engine::ir::AggregateBackend;
-    use serde_json::json;
 
     fn route(on_failure: AggregateFailure) -> AggregateRoute {
         AggregateRoute {
@@ -100,11 +117,17 @@ mod tests {
         }
     }
 
+    fn some(text: &str) -> Option<Vec<u8>> {
+        Some(text.as_bytes().to_vec())
+    }
+
     #[test]
     fn a_value_is_read_only_as_a_whole_checked_json() {
-        assert_eq!(value(br#"{"a":1}"#, 1024), Ok(json!({"a": 1})));
+        assert_eq!(value(br#"{"a":1}"#, 1024), Ok(br#"{"a":1}"#.as_slice()));
+        // The text is kept as it came, so a number keeps its spelling.
+        assert_eq!(value(br#"{"a":1e2}"#, 1024), Ok(br#"{"a":1e2}"#.as_slice()));
         assert_eq!(value(br#"{"a":1"#, 1024).unwrap_err(), "parse");
-        assert_eq!(value(br#"[]"#, 1024), Ok(json!([])));
+        assert_eq!(value(br#"[]"#, 1024), Ok(b"[]".as_slice()));
         assert_eq!(
             value(br#"{"a":1,"a":2}"#, 1024).unwrap_err(),
             "duplicate-key"
@@ -117,7 +140,7 @@ mod tests {
 
     #[test]
     fn every_answer_goes_under_its_key() {
-        let answers = vec![Some(json!({"n": 1})), Some(json!({"n": 2}))];
+        let answers = vec![some(r#"{"n":1}"#), some(r#"{"n":2}"#)];
         let Answer::Complete(body) = answer(&route(AggregateFailure::All), answers).unwrap() else {
             panic!("not a complete answer");
         };
@@ -129,7 +152,7 @@ mod tests {
 
     #[test]
     fn a_failure_follows_the_mode() {
-        let one_failed = || vec![Some(json!({"n": 1})), None];
+        let one_failed = || vec![some(r#"{"n":1}"#), None];
         assert!(matches!(
             answer(&route(AggregateFailure::All), one_failed()).unwrap(),
             Answer::Failed
@@ -139,10 +162,10 @@ mod tests {
         else {
             panic!("not a partial answer");
         };
-        let value: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value["a"], json!({"n": 1}));
-        assert_eq!(value[RESERVED]["partial"], json!(["b"]));
-        assert!(value.get("b").is_none());
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            r#"{"_arkgate":{"partial":["b"]},"a":{"n":1}}"#
+        );
         // Nothing succeeded, whatever the mode.
         assert!(matches!(
             answer(&route(AggregateFailure::Partial), vec![None, None]).unwrap(),
@@ -155,7 +178,7 @@ mod tests {
         let mut route = route(AggregateFailure::All);
         route.max_total_bytes = 10;
         assert_eq!(
-            answer(&route, vec![Some(json!({"n": 1})), Some(json!({"n": 2}))]).unwrap_err(),
+            answer(&route, vec![some(r#"{"n":1}"#), some(r#"{"n":2}"#)]).unwrap_err(),
             "size"
         );
     }

@@ -2459,3 +2459,105 @@ fn an_aggregate_keeps_a_key_with_its_backend() {
         assert_eq!(body["_arkgate"]["partial"], serde_json::json!(["broken"]));
     }
 }
+
+/// One fan-out of 8 MiB holds about that much, not a multiple of it. The
+/// proxy process is measured, because a counting allocator needs `unsafe`,
+/// which the workspace forbids.
+#[test]
+fn an_aggregate_does_not_multiply_the_memory_of_a_body() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    // Valid JSON whose tree is far larger than its text.
+    let unit = "{\"\":0},";
+    let count = ((1 << 20) - 3) / unit.len();
+    let body = Arc::new(format!("[{}0]", unit.repeat(count)));
+    let listener = bind();
+    let app = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for socket in listener.incoming().flatten() {
+            let body = body.clone();
+            thread::spawn(move || {
+                let mut socket = socket;
+                let mut raw = Vec::new();
+                let mut chunk = [0; 2048];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut chunk) {
+                        Ok(n) if n > 0 => raw.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                // Hold the answer so that the peak lasts long enough to see.
+                thread::sleep(Duration::from_millis(500));
+            });
+        }
+    });
+    let mut block = String::from(
+        "    aggregate-response {\n        timeout \"5s\"\n        backend-timeout \"4s\"\n        max-bytes 1048576\n        max-total-bytes 1048576\n        on-failure \"partial\"\n",
+    );
+    for n in 0..8 {
+        block += &format!("        backend \"app\" path=\"/big\" key=\"k{n}\"\n");
+    }
+    block += "    }\n";
+    fs::write(
+        root.join("policy.kdl"),
+        format!(
+            "schema-version 1\nroute \"app\" {{\n    match path-prefix=\"/\"\n    upstream \"app\"\n    on-engine-error \"fail-closed\"\n{block}}}\n"
+        ),
+    )
+    .unwrap();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"waf+gateway\"\nupstream name=\"app\" address=\"{app}\"\n"
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let process = start(root, metrics);
+    let pid = process.0.id();
+    let rss = move || -> u64 {
+        let out = Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    };
+    let baseline = rss();
+    let peak = Arc::new(Mutex::new(baseline));
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let (peak, done) = (peak.clone(), done.clone());
+        thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                let now = rss();
+                let mut high = peak.lock().unwrap();
+                *high = (*high).max(now);
+                thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+    let answer = send(
+        gateway,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    );
+    done.store(true, Ordering::Relaxed);
+    watcher.join().unwrap();
+    let peak = *peak.lock().unwrap();
+    // 8 MiB of answers do not fit into max-total-bytes, but they were all
+    // held first.
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    assert!(
+        peak.saturating_sub(baseline) < 128 * 1024,
+        "peak {peak} KiB, baseline {baseline} KiB"
+    );
+}

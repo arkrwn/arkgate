@@ -675,7 +675,7 @@ async fn aggregate_answer(
 }
 
 /// One backend answer, before it is combined.
-type BackendAnswer = std::result::Result<serde_json::Value, &'static str>;
+type BackendAnswer = std::result::Result<Vec<u8>, &'static str>;
 type BackendFuture = Pin<Box<dyn Future<Output = (usize, BackendAnswer)> + Send>>;
 
 /// Waits for every future at once in this task. There is no `futures`
@@ -839,7 +839,9 @@ async fn read_answer(
     if declared.is_some_and(|length| length != body.len() as u64) {
         return Err("framing");
     }
-    crate::aggregate::value(&body, max_bytes)
+    // Checked, not parsed: the text goes into the combined answer as it came.
+    crate::aggregate::value(&body, max_bytes)?;
+    Ok(body)
 }
 
 /// The length that an answer declares, or `None` for chunks. An end that is
