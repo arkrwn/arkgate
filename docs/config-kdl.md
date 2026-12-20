@@ -569,9 +569,11 @@ an upstream with several endpoints and a split between upstreams, as
 checks these blocks and does nothing else with them: **there are no health
 checks, no outlier detection, no circuit breaker, no retries, no limits, no
 DNS lookups and no traffic split.** A proxy does not start with a file that
-asks for one of them, and its error names the pool or the split. The one
-pool that is served is a pool of one `endpoint` with no other line than
-`tls`, which behaves exactly as a single upstream with that address. An
+asks for one of them. The command line prints its general start error for
+that, without the name of the pool or the split. The one pool that is
+served is a pool of one `endpoint` with no other line than `tls`, which
+behaves exactly as a single upstream with that address. A `weight` on that
+endpoint and a `split-key` without a split are read and have no effect. An
 `upstream` with an `address` is unchanged in every way.
 
 ```kdl
