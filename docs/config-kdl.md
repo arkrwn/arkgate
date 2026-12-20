@@ -494,9 +494,49 @@ JSON and TOML use a list `upstream_networks`. There are at most 64.
 - An upstream of the snapshot replaces the address of the upstream with the
   same name and kind in the file, or adds a name. The file cannot lose one.
 - Refused inside an allowed network too: an address and port that this proxy
-  listens on, its metrics address included, and an address that another
+  listens on, its metrics address included, the address of its `store`, the
+  admin role when `managed` names it by address, and an address that another
   upstream has. The proxy does not know every address of its host, so keep
   the networks narrow.
+- A loopback or link-local address is allowed only by a network that lies
+  wholly inside that range, such as `127.0.0.0/8` or `169.254.169.254/32`. A
+  wide network such as `0.0.0.0/0` or `::/0` does not allow one.
+- An address where a provider serves the credentials or the settings of a
+  machine needs a network of its own, with `/32` or `/128`:
+  `100.100.100.200`, `168.63.129.16`, `192.0.0.192`, `fd00:ec2::254`,
+  `fd00:ec2::23` and `fd20:ce::254`. `169.254.169.254` is link-local and
+  follows the rule above. This is a list of known addresses of providers and
+  it is not complete. An ordinary host that happens to have one of them, as
+  can be in `100.64.0.0/10`, needs that line too.
+- Multicast, broadcast and the unspecified address are never an upstream.
+- An IPv4 address or network that is written as IPv6, as in
+  `::ffff:10.20.0.7` or `::ffff:10.20.0.0/112`, is read as IPv4. Such an
+  address needs an IPv4 network. An IPv6 network such as `::/0` does not
+  allow it, and two upstreams at `10.20.0.7:80` and `[::ffff:10.20.0.7]:80`
+  share one address.
+- An address that carries an IPv4 address behind a translator, in
+  `64:ff9b::/96`, `2002::/16` and the like, is judged by the address inside
+  it and needs a network in that form. An address in `64:ff9b:1::/48`, the
+  prefix for the translators of one network, is allowed only by a network
+  that lies wholly inside `64:ff9b:1::/48`, because where it leads is not
+  written in it. A translator with another prefix cannot be recognised: its
+  addresses look like any other IPv6 address, so do not allow the network of
+  a translator unless every address behind it may be an upstream.
+- The admin role applies the same rule with its own networks when a change
+  is proposed and approved. It also refuses the address where it listens and
+  the `metrics` address of a `proxy` line of its file, unless that address is
+  loopback. It cannot see the listeners, the `store` or the `managed`
+  address of a proxy. A version that it accepted can therefore still be
+  refused by a proxy.
+- A proxy that refuses a snapshot keeps the one it has, counts
+  `arkgate_reload_total{result="failure"}` and writes one line to its log.
+  The line does not name the reason. The Overview of the admin role shows
+  the proxy on its older version, and a webhook gets `proxy.policy_refused`.
+- A proxy that starts checks its cached snapshot again. One with an upstream
+  that the rules above refuse is not used, and when the admin role has
+  nothing else the proxy does not start. The error names the upstream and
+  the rule. Before an upgrade that makes a rule stricter, publish a version
+  without such upstreams, or allow the network that the rule asks for.
 - A refusal counts for the whole snapshot. The policy in it is not taken
   alone.
 - Whoever can approve a policy in the admin role can then move traffic
