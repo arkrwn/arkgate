@@ -4,6 +4,9 @@
 //
 // A request is [method, target, protocol, headers, body]. A response is
 // [status, headers, body]. This is the input format of the crs-eval adapter.
+//
+// An optional second argument sets the detection paranoia level, 1 to 4.
+// Without it the rules run at the level of the stock setup, which is 1.
 package main
 
 import (
@@ -11,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 
 	"github.com/corazawaf/coraza/v3"
 	"github.com/corazawaf/coraza/v3/types"
@@ -28,8 +32,21 @@ SecRule REQUEST_HEADERS:Content-Type "^(?:application(?:/soap\+|/)|text/)xml" "i
 SecRule REQUEST_HEADERS:Content-Type "^application/json" "id:200001,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"
 Include crs-setup.conf.example
 SecAction "id:900511,phase:1,pass,nolog,setvar:tx.crs_xml_attr_inspect=1"
+%s
 Include rules/*.conf
 `
+
+// Sets the detection level before the rules read it. The blocking level
+// stays at the default, and nothing blocks in detection only mode.
+const level = `SecAction "id:900512,phase:1,pass,nolog,setvar:tx.detection_paranoia_level=%d"`
+
+// The headers a fixture request carries by default. A request without
+// them matches the rules for a missing header at levels above 1.
+var plain = []header{
+	{"Host", "localhost"},
+	{"User-Agent", "OWASP CRS test agent"},
+	{"Accept", "text/xml,application/xml,application/xhtml+xml,text/html;q=0.9,text/plain;q=0.8,image/png,*/*;q=0.5"},
+}
 
 type header [2]string
 
@@ -58,7 +75,7 @@ func request(tx types.Transaction, method, target, protocol string, headers []he
 }
 
 func response(tx types.Transaction, status int, headers []header, body *string) error {
-	if err := request(tx, "GET", "/", "HTTP/1.1", []header{{"Host", "localhost"}}, nil); err != nil {
+	if err := request(tx, "GET", "/", "HTTP/1.1", plain, nil); err != nil {
 		return err
 	}
 	typed := false
@@ -81,10 +98,21 @@ func response(tx types.Transaction, status int, headers []header, body *string) 
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		fail(fmt.Errorf("usage: coraza-diff <directory of the pinned rule set>"))
+	if len(os.Args) != 2 && len(os.Args) != 3 {
+		fail(fmt.Errorf("usage: coraza-diff <directory of the pinned rule set> [paranoia level]"))
 	}
-	config := coraza.NewWAFConfig().WithRootFS(os.DirFS(os.Args[1])).WithDirectives(directives)
+	extra := ""
+	if len(os.Args) == 3 {
+		wanted, err := strconv.Atoi(os.Args[2])
+		if err != nil || wanted < 1 || wanted > 4 {
+			fail(fmt.Errorf("paranoia level must be 1 to 4, got %q", os.Args[2]))
+		}
+		if wanted > 1 {
+			extra = fmt.Sprintf(level, wanted)
+		}
+	}
+	rules := fmt.Sprintf(directives, extra)
+	config := coraza.NewWAFConfig().WithRootFS(os.DirFS(os.Args[1])).WithDirectives(rules)
 	waf, err := coraza.NewWAF(config)
 	if err != nil {
 		fail(err)

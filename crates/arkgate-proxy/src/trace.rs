@@ -32,7 +32,13 @@ fn check(bytes: &[u8]) -> u8 {
 fn written(mut bytes: [u8; 8]) -> String {
     bytes[0] = 0xa0 | (bytes[0] & 0x0f);
     bytes[7] = check(&bytes[..7]);
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(16);
+    for byte in bytes {
+        text.push(DIGITS[usize::from(byte >> 4)] as char);
+        text.push(DIGITS[usize::from(byte & 0x0f)] as char);
+    }
+    text
 }
 
 /// A new ID, or `None` when the system gives no random bytes. There is no
@@ -63,14 +69,18 @@ pub fn valid(text: &str) -> bool {
 /// that an upstream may take for it, is removed.
 pub fn begin(s: &mut Session) -> Option<String> {
     let req = s.req_header_mut();
-    let sent: Vec<_> = req
-        .headers
-        .keys()
-        .filter(|name| crate::identity::same_name(name.as_str(), HEADER))
-        .cloned()
-        .collect();
-    for name in sent {
-        req.remove_header(&name);
+    // Almost no request carries the name, so nothing is collected then.
+    let same = |name: &http::HeaderName| crate::identity::same_name(name.as_str(), HEADER);
+    if req.headers.keys().any(same) {
+        let sent: Vec<_> = req
+            .headers
+            .keys()
+            .filter(|name| same(name))
+            .cloned()
+            .collect();
+        for name in sent {
+            req.remove_header(&name);
+        }
     }
     let id = new()?;
     req.insert_header(HEADER, id.as_str()).ok()?;
@@ -123,14 +133,17 @@ pub fn forget(s: &mut Session) {
 /// Writes the ID of the request into an answer. An upstream cannot set
 /// it, in no spelling.
 pub fn stamp(s: &Session, header: &mut ResponseHeader) {
-    let named: Vec<_> = header
-        .headers
-        .keys()
-        .filter(|name| crate::identity::same_name(name.as_str(), HEADER))
-        .cloned()
-        .collect();
-    for name in named {
-        header.remove_header(&name);
+    let same = |name: &http::HeaderName| crate::identity::same_name(name.as_str(), HEADER);
+    if header.headers.keys().any(same) {
+        let named: Vec<_> = header
+            .headers
+            .keys()
+            .filter(|name| same(name))
+            .cloned()
+            .collect();
+        for name in named {
+            header.remove_header(&name);
+        }
     }
     if let Some(id) = s.req_header().headers.get(HEADER).cloned() {
         let _ = header.insert_header(HEADER, id);
