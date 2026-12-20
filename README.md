@@ -278,6 +278,7 @@ they started with. Process file changes require a restart.
 | `arkgate explain <policy>` | Print the compiled representation and hash |
 | `arkgate serve <process-file>` | Start Pingora listeners and watch the referenced policy |
 | `arkgate import-crs <files>...` | Translate local SecRule files into a JSON program and diagnostic report |
+| `arkgate import-krakend <file> --out <dir>` | Experimental: translate a KrakenD version 3 JSON file into a policy, upstream lines and a [compatibility report](docs/krakend.md) |
 
 The offline policy evaluator has no shared counters. The proxy enforces rate
 limits. Importing a CRS file does not activate it.
@@ -407,6 +408,7 @@ No production traffic has run through any of it yet.
 | [Route rewrite](docs/config-kdl.md#request-rewrite) | Request header changes, an explicit Host and an upstream path prefix, after inspection, off by default | | Yes | Yes | |
 | [Response transformation](docs/config-kdl.md#response-transformation) | Removes, renames or keeps fields of a JSON answer by declaration, off by default | | Yes | Yes | |
 | [Response cache](docs/config-kdl.md#response-cache) | Keeps answers that are for everybody, in memory with a bound. A blocked request never reaches it, off by default | | Yes | Yes | |
+| [KrakenD translation](docs/krakend.md) | Offline command that turns a KrakenD version 3 file into routes and a report of what is supported, translated, emulated, unsupported, unsafe or needs manual action. Not compared with a running KrakenD yet | No | Yes | Yes | |
 | [Trace ID](docs/config-kdl.md#trace-id) | 16 random hex digits per request, for the client, the upstream and the audit record | Yes | Yes | | |
 | **Detection** | | | | | |
 | Own rules | Conditions on address, method, host, path, query, headers and JSON fields | Yes | Yes | | |
