@@ -287,7 +287,10 @@ impl Proxy {
             let error = || fs::read_to_string(base.join("error.log")).unwrap();
             assert!(process.try_wait().unwrap().is_none(), "{}", error());
             // Any answer of the listener: no route has the path.
-            TcpStream::connect(metrics).is_ok() && send(addr, "/").starts_with("HTTP/1.1 ")
+            // The listener may open after the metrics, and `send` needs it.
+            TcpStream::connect(metrics).is_ok()
+                && TcpStream::connect(addr).is_ok()
+                && send(addr, "/").starts_with("HTTP/1.1 ")
         });
         Self {
             process,
