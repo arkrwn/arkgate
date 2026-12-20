@@ -442,7 +442,8 @@ No production traffic has run through any of it yet.
 | More than one admin process | For the same state | | | | Yes |
 | Combined scoring | One score from several signals | | | | Yes |
 | AI scoring | Asynchronous and in shadow mode only | | | | Yes |
-| Weighted traffic split and response compression | Planned in detail later | | | | Yes |
+| Weighted traffic split | Planned, see [ADR 0052](docs/adr/0052-upstream-pools.md) | | | | Yes |
+| Response compression | Planned in detail later | | | | Yes |
 
 <p align="center">
   <a href="docs/assets/arkgate-mark.jpeg"><img src="docs/assets/arkgate-mark.jpeg" width="40" alt="Arkgate gate icon"></a><br>

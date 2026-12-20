@@ -5,9 +5,13 @@
 //! every counter saturates, so no input can make one grow or wrap. See
 //! `docs/adr/0051-behavior-analysis.md`.
 
+pub mod distinct;
+pub mod hash;
 pub mod score;
 pub mod window;
 
+pub use distinct::{DistinctSet, Estimate};
+pub use hash::{HashKey, Hashed};
 pub use score::Score;
 pub use window::Window;
 

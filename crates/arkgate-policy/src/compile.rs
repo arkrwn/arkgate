@@ -912,11 +912,14 @@ impl Compiler<'_> {
             if path.len() > 8192 {
                 self.error(&format!("{at}.path"), "is at most 8192 bytes");
             }
-            if path.contains('#') || path.chars().any(|c| c.is_control() || c == ' ') {
+            if !path.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
                 self.error(
                     &format!("{at}.path"),
-                    "has no `#`, control or space characters",
+                    "has only printable ASCII characters, as a request target",
                 );
+            }
+            if path.contains('#') {
+                self.error(&format!("{at}.path"), "has no `#`");
             }
             let key = &backend.key;
             if key.is_empty() || key.len() > 128 {
