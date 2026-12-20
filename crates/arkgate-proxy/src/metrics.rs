@@ -23,6 +23,9 @@ pub struct Metrics {
     evicted: prometheus::IntGauge,
     decisions: IntCounterVec,
     cache: IntCounterVec,
+    aggregate: IntCounterVec,
+    aggregate_backends: IntCounterVec,
+    aggregate_reserved: prometheus::IntGauge,
     dropped: IntCounterVec,
     reloads: IntCounterVec,
     abandoned: prometheus::IntCounter,
@@ -53,6 +56,25 @@ impl Metrics {
             ),
             &["result"],
         )?;
+        let aggregate = IntCounterVec::new(
+            Opts::new(
+                "arkgate_aggregate_total",
+                "Requests on routes with aggregation",
+            ),
+            &["result"],
+        )?;
+        let aggregate_backends = IntCounterVec::new(
+            Opts::new(
+                "arkgate_aggregate_backends_total",
+                "Backend answers of aggregate routes",
+            ),
+            &["result"],
+        )?;
+        let aggregate_reserved = prometheus::IntGauge::new(
+            "arkgate_aggregate_reserved_bytes",
+            "Bytes of aggregate-memory that fan-outs hold now",
+        )?;
+        registry.register(Box::new(aggregate_reserved.clone()))?;
         let reloads = IntCounterVec::new(
             Opts::new("arkgate_reload_total", "Policy updates"),
             &["result"],
@@ -114,7 +136,14 @@ impl Metrics {
             "arkgate_request_seconds",
             "End to end request latency",
         ))?;
-        for metric in [&decisions, &dropped, &reloads, &cache] {
+        for metric in [
+            &decisions,
+            &dropped,
+            &reloads,
+            &cache,
+            &aggregate,
+            &aggregate_backends,
+        ] {
             registry.register(Box::new(metric.clone()))?
         }
         registry.register(Box::new(active.clone()))?;
@@ -141,6 +170,9 @@ impl Metrics {
             dropped,
             reloads,
             cache,
+            aggregate,
+            aggregate_backends,
+            aggregate_reserved,
             abandoned,
             active,
             connections,
@@ -198,6 +230,21 @@ impl Metrics {
         self.reloads.with_label_values(&[result]).inc();
         self.active.reset();
         self.active.with_label_values(&[version]).set(1);
+    }
+    /// What an aggregate route did: `applied`, `partial`, `failed` after a
+    /// backend was contacted, `refused` before one was, or `abandoned`
+    /// when the client went away.
+    pub fn aggregate(&self, result: &str) {
+        self.aggregate.with_label_values(&[result]).inc();
+    }
+    /// One backend of an aggregate: `ok`, `error` or `timeout`.
+    pub fn aggregate_backend(&self, result: &str) {
+        self.aggregate_backends.with_label_values(&[result]).inc();
+    }
+    /// The bytes that fan-outs have reserved. The holder of a reservation
+    /// adds them and takes them away again.
+    pub fn aggregate_reserved(&self) -> prometheus::IntGauge {
+        self.aggregate_reserved.clone()
     }
     pub fn abandoned(&self) {
         self.abandoned.inc();

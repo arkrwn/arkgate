@@ -228,6 +228,93 @@ cache-response {
 - `vary` names up to 8 request headers whose values are part of the key. `Authorization` and `Cookie` are refused, because a request with one of them is never cached.
 - Names of media types and headers are compared in lower case.
 
+### Response aggregation
+
+Experimental and off by default. A route on a `gateway` or `waf+gateway`
+listener can ask 2 to 8 backends at once for one client `GET` and answer
+with one JSON object that holds each answer under its own key. The rules are
+in [ADR 0049](adr/0049-aggregation-of-several-backends.md). In short:
+
+- On a `waf+gateway` listener every request is checked first, as without the block: the strict HTTP checks, the identity, the WAF and the rate limits. A blocked request reaches no backend.
+- **On a `gateway` listener no WAF rule and no rate limit runs before the fan-out,** as for every route there. One client request is then up to 8 backend requests, and the only things that limit them are `aggregate-memory` below and the connection limit of the listener. Over HTTP/2 one connection carries many requests, so the connection limit is no limit of fan-outs. Put a route with this block on a `waf+gateway` listener with a rate limit unless something in front of the proxy limits its clients.
+- Only a `GET` without a body takes part. Another method, also `HEAD`, gets `405` with `Allow: GET`. A `GET` with a body gets `400`: a body is seen by `Transfer-Encoding`, by a `Content-Length` other than `0`, or by body bytes, which over HTTP/2 need no header.
+- A backend is the name of an upstream that the process file or the snapshot declares, and never a honeypot. A policy with an undeclared backend is refused when it loads, and a proxy that starts with one does not start. A backend entry has a name and a path, never an address.
+- The proxy writes each backend request itself: `GET` over HTTP/1.1 with the configured `path`, the `Host` of the client request, `Accept`, `Accept-Language` and `User-Agent` of the client, `X-Arkgate-Client-Ip`, `Accept-Encoding: identity` and one trace ID for all backends and the client. The path and the query of the client go nowhere. No `Cookie`, no `Authorization` and no other client header is sent unless the backend names it.
+- `forward-header` gives one backend one more client header. **A backend that names `Authorization` or `Cookie` receives the credential of the client.** All lines of a forwarded header together are at most 8192 bytes. A longer one refuses the whole request with `400` before any backend is asked, also the backends that do not get it. Refused as a name: `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `TE`, `Trailer`, `Upgrade`, `Expect`, every `Proxy-` name, the headers that the proxy writes itself (`Accept`, `Accept-Encoding`, `Accept-Language`, `User-Agent`, the trace header and the client address headers), and each of them spelled with an underscore.
+- A backend answer counts only with status `200`, exactly one `Content-Type` of `application/json` or ending in `+json`, no encoding, a known end, at most `max-bytes`, and a body that is one JSON value without a duplicate member name. A number needs only the grammar of JSON and a size that a double holds, so `1e400` is refused and a long decimal such as `0.1000000000000000055511151231257827` is taken: its text is passed on and no value is made of it that could differ. A backend may send up to 16 interim answers such as `103` before its answer. A redirect is a failure and is not followed. Everything else of the answer is dropped: no header of a backend reaches the client, not `Set-Cookie`, not `Location`, not `ETag`, not a cache header, and no trailer.
+- A backend answer with both `Content-Length` and `Transfer-Encoding`, or with `chunked` twice, is read as chunks. Pingora drops the length and reads the chunks before the proxy code sees the head, as it does for every upstream. A body that ends before its length or its last chunk is a failure.
+- The checked text of a backend goes into the combined body as it came. It is not parsed into values and written again, so **a number keeps its spelling**: `1.50` stays `1.50` and `1E2` stays `1E2`.
+- The combined body is `{"key":<answer>,...}` with the keys in byte order. On a partial answer the reserved member `"_arkgate":{"partial":["<key>",...]}` is **written first**, before every key of a backend, with the keys that failed in sorted order. A key may not start with `_arkgate`, in any case of the letters.
+- The combined body has at most 32 levels, the outer object counted as the first. A backend answer may so nest 31 levels deep. This limit is the one of aggregation alone. A transformation has its own.
+- `on-failure "all"` (the default) fails the answer when one backend fails. `on-failure "partial"` gives the answers that came with status `200`, the marker and the header `X-Arkgate-Aggregate: partial`. A whole answer has `X-Arkgate-Aggregate: complete`. When no backend answered, or the combined body is over `max-total-bytes`, the answer fails in both modes: it is never cut.
+- A failed answer has a fixed JSON body without anything of a backend: `504` when a timeout was among the failures, `502` otherwise, `503` with `Retry-After: 1` when the byte budget is used up.
+- **A client that goes away ends its fan-out.** The proxy learns it on every system while the backends are asked: the end of an HTTP/1.1 connection, or the reset or the end of an HTTP/2 stream. The backend requests are dropped, the reservation is given back, and nothing is written. **A client that ends only its sending half after the request, which HTTP/1.1 allows, is taken as gone too,** and so is one that sends a byte after its request: a client of an aggregate route has to keep its connection open and send nothing until the answer.
+- The answer has to be taken by the client within the `timeout` of the route, counted from the moment it is ready. After that the connection is closed. The reservation does not wait for it: it is given back before the first byte is written.
+- Every answer of the route, also each of these errors, has `Cache-Control: no-store` and the headers of the `cors` block of the route. It is never stored by the response cache.
+- A connection to a backend is used again only after an answer that was read whole and taken. After an error, a refused answer or a timeout it is closed.
+- `cache-response`, `rewrite`, `transform-response` and the inspection of responses by CRS are refused on the same route when the policy is compiled. A cookie that a backend sets has no effect on the client.
+- The audit record has a field `aggregate` with `complete`, `partial`, `abandoned` or `failed:<cause>`, where the cause is `timeout`, `backend`, `size`, `method`, `body`, `header` or `memory`, and a field `aggregate_failed` with the number of backends that failed, which `abandoned` does not have. Neither holds a backend name, a path or a header value.
+- `arkgate_aggregate_total` counts the requests by `result`. `refused` is a request that was answered before any backend was contacted: `405`, `400` for a body or a long header, and `503` for the budget. `failed` is a `502` or `504` after backends were contacted. `applied` and `partial` are the answers with status `200`, and `abandoned` is a fan-out that ended because its client went away. `arkgate_aggregate_backends_total` counts the backend answers by `ok`, `error` and `timeout`, and `arkgate_aggregate_reserved_bytes` is what fan-outs hold of the budget now.
+
+An answer never streams: the client gets its first byte when the slowest
+backend has answered or was cut by its timeout.
+
+`aggregate-memory 64` in the process file is the byte budget of all fan-outs
+of a proxy together, in mebibytes from 1 to 4096. The default is 64. A
+fan-out reserves `max-bytes` for each backend plus `max-total-bytes` before
+it asks a backend, and gives that back when the answer is ready to be
+written, or when the fan-out fails or its client goes away. A request that
+cannot reserve gets `503` and asks no backend.
+
+A route that reserves more than the whole budget could never be served. A
+proxy does not start with one, and a new version of the policy with one is
+refused while the old version stays active. Both times the process log names
+the route and the two numbers, as in `the aggregate route "dashboard"
+reserves 3072 KiB and aggregate-memory is 1024 KiB`.
+
+**The budget has no queue and no share for a client or a route.** A request
+either gets its reservation at once or gets `503`. Backends that answer
+slowly keep reservations for as long as their timeouts allow, and other
+requests of every aggregate route of the proxy then get `503`: in a review
+under load with slow backends and a budget of 1 MiB, 876 of 1,000 requests
+did. Size the budget for the number of fan-outs that may run at once, keep
+`timeout` short, and put a rate limit in front of the route.
+
+The budget counts the bodies. It does not count what the check of a body
+needs for a moment: up to 3 times the body of one backend, for a body made
+of very many short member names, and nothing for a body without objects
+(measured for a body of 1 MiB: 3.0 times at most, where it was 10.3 before
+member names stopped being copied). The bodies of one request are checked
+one after another, so one request needs this once at a time, and with the
+largest `max-bytes` that is 3 MiB above its reservation for a few
+milliseconds.
+
+```kdl
+route "dashboard" {
+    match path="/dashboard"
+    upstream "users"
+    on-engine-error "fail-closed"
+    aggregate-response {
+        timeout "2s"
+        backend-timeout "1500ms"
+        max-bytes 262144
+        max-total-bytes 524288
+        on-failure "partial"
+        backend "users" path="/api/users" key="users"
+        backend "orders" path="/api/orders?owner=me" key="orders" {
+            forward-header "Authorization"
+        }
+    }
+}
+```
+
+- `timeout` is required: the whole fan-out, from 10 ms to 30 s, as `"2s"` or `"1500ms"`.
+- `backend-timeout` is the limit of one backend, connection, head and body together. It defaults to `timeout` and is at most `timeout`.
+- `max-bytes` is the largest body of one backend and `max-total-bytes` the largest combined body. Each defaults to 262144 and is at most 1048576.
+- `backend` appears 2 to 8 times: the name of a declared upstream, a `path` of 1 to 8192 printable ASCII bytes that starts with one `/` and has no `#`, and a `key` of 1 to 128 bytes that no other backend of the route has.
+- `forward-header` appears up to 8 times in a backend.
+- The `upstream` of the route must name the first backend.
+
 ## Rule
 
 ```kdl

@@ -1327,18 +1327,56 @@ fn a_bad_aggregate_is_refused() {
     );
     refuses!(|a| a.max_bytes = Some(0), "1 and 1048576");
     refuses!(|a| a.max_total_bytes = Some(1048577), "1 and 1048576");
-    for header in ["connection", "host", "te"] {
+    // What changes the framing, the encoding or the connection of a
+    // sub-request, also in the spelling that some upstreams read as the
+    // same name.
+    for header in [
+        "connection",
+        "host",
+        "te",
+        "Content-Length",
+        "content_length",
+        "Transfer-Encoding",
+        "transfer_encoding",
+        "Upgrade",
+        "Expect",
+        "Trailer",
+        "Keep-Alive",
+        "keep_alive",
+        "Proxy-Authorization",
+        "proxy_authorization",
+        "Proxy-Connection",
+        "proxy-anything",
+        "proxy_anything",
+    ] {
         refuses!(
             |a| a.backends[1].forward_headers = vec![header.into()],
             "cannot be forwarded"
         );
     }
-    for header in ["forwarded", "x-arkgate-trace"] {
+    // What every sub-request has already, from the proxy.
+    for header in [
+        "forwarded",
+        "x-arkgate-trace",
+        "x_arkgate_trace",
+        "Accept",
+        "Accept-Encoding",
+        "accept_encoding",
+        "Accept-Language",
+        "accept_language",
+        "User-Agent",
+        "user_agent",
+    ] {
         refuses!(
             |a| a.backends[1].forward_headers = vec![header.into()],
             "written by the proxy"
         );
     }
+    // A name that only starts like one of them is a header like any other.
+    let p = with_aggregate(|a| {
+        a.backends[1].forward_headers = vec!["Accept-Version".into(), "X-Proxy-Id".into()]
+    });
+    assert!(problems(&p).is_empty(), "{:?}", problems(&p));
     refuses!(
         |a| a.backends[1].forward_headers = vec!["bad name".into()],
         "invalid header name"
@@ -1380,6 +1418,19 @@ fn a_policy_without_aggregation_keeps_its_hash() {
         policy_hash(&compiled).unwrap(),
         policy_hash(&with_block).unwrap()
     );
+}
+
+#[test]
+fn an_aggregate_is_not_combined_with_a_skipped_response_step() {
+    let mut p = with_aggregate(|_| {});
+    p.routes[0].transform_response = Some(transform(vec![remove("/a")], None));
+    assert_problem(&p, AT, "transform-response");
+    let mut p = with_aggregate(|_| {});
+    p.routes[0].crs = Some(Crs {
+        inspect_responses: true,
+        ..crs()
+    });
+    assert_problem(&p, AT, "inspection of responses");
 }
 
 #[test]

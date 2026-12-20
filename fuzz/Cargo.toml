@@ -74,6 +74,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "aggregate_value"
+path = "fuzz_targets/aggregate_value.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "body_parse"
 path = "fuzz_targets/body_parse.rs"
 test = false

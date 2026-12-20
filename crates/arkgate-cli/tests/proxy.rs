@@ -258,14 +258,31 @@ fn answers(addr: SocketAddr) -> bool {
 }
 
 fn answer(addr: SocketAddr) -> Option<String> {
+    answer_to(
+        addr,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+}
+
+fn answer_to(addr: SocketAddr, request: &str) -> Option<String> {
     let mut socket = TcpStream::connect(addr).ok()?;
     // A connection that the limit refused is closed already.
     socket.set_read_timeout(Some(LIMIT)).ok()?;
-    let request = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
     let mut response = String::new();
-    socket.write_all(request).ok()?;
+    socket.write_all(request.as_bytes()).ok()?;
     socket.read_to_string(&mut response).ok()?;
     Some(response)
+}
+
+/// Waits until a listener has answered this request with this status. The
+/// metrics listener can answer before a proxy listener serves, and a first
+/// request in that time was reset. The request is one that reaches no
+/// upstream, so the test still counts every request that does.
+fn served_with(addr: SocketAddr, request: &str, status: u16) {
+    eventually(|| {
+        answer_to(addr, request)
+            .is_some_and(|response| response.starts_with(&format!("HTTP/1.1 {status}")))
+    });
 }
 
 /// The connections that the proxy serves on a listener at this moment.
@@ -2286,4 +2303,295 @@ route "app" {
     for _ in 0..2 {
         assert_eq!(status(&call("GET", "")), 200);
     }
+}
+
+/// The aggregate of ADR 0049: one client request, several backends, one
+/// answer that carries the JSON of a backend and nothing else of it.
+#[test]
+fn an_aggregate_route_asks_every_backend_once() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let (one, seen_one) = counting_upstream();
+    let (two, seen_two) = counting_upstream();
+    let dead = bind().local_addr().unwrap();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        r#"schema-version 1
+rule "deny" {
+    when { path exact="/deny" }
+    action "block" status=403 reason="DENY"
+}
+route "half" {
+    match path="/half"
+    upstream "one"
+    on-engine-error "fail-closed"
+    aggregate-response {
+        timeout "2s"
+        backend-timeout "1s"
+        on-failure "partial"
+        backend "one" path="/pub" key="one"
+        backend "dead" path="/x" key="dead"
+    }
+}
+route "app" {
+    match path-prefix="/"
+    upstream "one"
+    on-engine-error "fail-closed"
+    aggregate-response {
+        timeout "5s"
+        backend-timeout "2s"
+        on-failure "partial"
+        backend "one" path="/pub" key="one" {
+            forward-header "X-Key"
+        }
+        backend "two" path="/pub" key="two"
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"waf+gateway\"\nupstream name=\"one\" address=\"{one}\"\nupstream name=\"two\" address=\"{two}\"\nupstream name=\"dead\" address=\"{dead}\"\n"
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    served_with(
+        gateway,
+        "GET /deny HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+        403,
+    );
+    let heads = |seen: &Arc<Mutex<Vec<String>>>| seen.lock().unwrap().clone();
+
+    let answer = send(
+        gateway,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer x\r\n\
+         Cookie: sid=1\r\nX-Key: v\r\nX-Other: w\r\nConnection: close\r\n\r\n",
+    );
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let lower = answer.to_ascii_lowercase();
+    assert!(lower.contains("content-type: application/json"), "{answer}");
+    assert!(lower.contains("x-arkgate-aggregate: complete"), "{answer}");
+    assert!(lower.contains("cache-control: no-store"), "{answer}");
+    let body = answer.split("\r\n\r\n").nth(1).unwrap();
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["one"]["n"], 1);
+    assert_eq!(body["two"]["n"], 1);
+
+    let (first, second) = (heads(&seen_one), heads(&seen_two));
+    assert_eq!((first.len(), second.len()), (1, 1));
+    let (first, second) = (
+        first[0].to_ascii_lowercase(),
+        second[0].to_ascii_lowercase(),
+    );
+    for head in [&first, &second] {
+        assert!(!head.contains("authorization"), "{head}");
+        assert!(!head.contains("cookie"), "{head}");
+        assert!(!head.contains("x-other"), "{head}");
+        assert!(head.contains("accept-encoding: identity"), "{head}");
+        assert!(head.contains("host: example.com"), "{head}");
+    }
+    // Only the backend that names a header gets it.
+    assert!(first.contains("x-key: v"), "{first}");
+    assert!(!second.contains("x-key"), "{second}");
+    // One trace ID for both backends and for the client answer.
+    let trace = |head: &str| {
+        head.lines()
+            .find_map(|line| line.strip_prefix("x-arkgate-trace: "))
+            .map(str::to_owned)
+    };
+    let id = trace(&first).unwrap();
+    assert_eq!(Some(id.clone()), trace(&second));
+    assert!(
+        lower.contains(&format!("x-arkgate-trace: {id}")),
+        "{answer}"
+    );
+
+    // A partial answer is marked in the answer and in the audit.
+    let half = send(
+        gateway,
+        "GET /half HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert!(half.starts_with("HTTP/1.1 200"), "{half}");
+    assert!(
+        half.to_ascii_lowercase()
+            .contains("x-arkgate-aggregate: partial"),
+        "{half}"
+    );
+    eventually(|| {
+        let log = fs::read_to_string(root.join("out")).unwrap();
+        log.contains("\"aggregate\":\"partial\"") && log.contains("\"aggregate_failed\":1")
+    });
+
+    // A blocked request reaches no backend.
+    let before = (heads(&seen_one).len(), heads(&seen_two).len());
+    let blocked = send(
+        gateway,
+        "GET /deny HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert!(blocked.starts_with("HTTP/1.1 403"), "{blocked}");
+    assert_eq!((heads(&seen_one).len(), heads(&seen_two).len()), before);
+
+    // Only GET without a body.
+    let post = send(
+        gateway,
+        "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert!(post.starts_with("HTTP/1.1 405"), "{post}");
+    assert!(post.to_ascii_lowercase().contains("allow: get"), "{post}");
+}
+
+/// One fan-out of 8 MiB holds about that much, not a multiple of it. The
+/// proxy process is measured, because a counting allocator needs `unsafe`,
+/// which the workspace forbids.
+#[test]
+fn an_aggregate_does_not_multiply_the_memory_of_a_body() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    // Valid JSON whose tree is far larger than its text.
+    let unit = "{\"\":0},";
+    let count = ((1 << 20) - 3) / unit.len();
+    let body = Arc::new(format!("[{}0]", unit.repeat(count)));
+    let listener = bind();
+    let app = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for socket in listener.incoming().flatten() {
+            let body = body.clone();
+            thread::spawn(move || {
+                let mut socket = socket;
+                let mut raw = Vec::new();
+                let mut chunk = [0; 2048];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut chunk) {
+                        Ok(n) if n > 0 => raw.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes());
+                // Slow enough that a fan out lasts, and the peak is seen.
+                for chunk in body.as_bytes().chunks(64 * 1024) {
+                    if socket.write_all(chunk).is_err() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                thread::sleep(Duration::from_millis(500));
+            });
+        }
+    });
+    let mut block = String::from(
+        "    aggregate-response {\n        timeout \"5s\"\n        backend-timeout \"4s\"\n        max-bytes 1048576\n        max-total-bytes 1048576\n        on-failure \"partial\"\n",
+    );
+    for n in 0..8 {
+        block += &format!("        backend \"app\" path=\"/big\" key=\"k{n}\"\n");
+    }
+    block += "    }\n";
+    fs::write(
+        root.join("policy.kdl"),
+        format!(
+            "schema-version 1\nroute \"app\" {{\n    match path-prefix=\"/\"\n    upstream \"app\"\n    on-engine-error \"fail-closed\"\n{block}}}\n"
+        ),
+    )
+    .unwrap();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\naggregate-memory 32\nlistener bind=\"{gateway}\" mode=\"waf+gateway\"\nupstream name=\"app\" address=\"{app}\"\n"
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let process = start(root, metrics);
+    // Refused before a backend is asked, so nothing is held yet.
+    served_with(
+        gateway,
+        "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        405,
+    );
+    let pid = process.0.id();
+    let rss = move || -> u64 {
+        let out = Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    };
+    let baseline = rss();
+    let peak = Arc::new(Mutex::new(baseline));
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let (peak, done) = (peak.clone(), done.clone());
+        thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                let now = rss();
+                let mut high = peak.lock().unwrap();
+                *high = (*high).max(now);
+                thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+    let answer = send(
+        gateway,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    );
+    done.store(true, Ordering::Relaxed);
+    watcher.join().unwrap();
+    let peak = *peak.lock().unwrap();
+    // 8 MiB of answers do not fit into max-total-bytes, but they were all
+    // held first.
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    assert!(
+        peak.saturating_sub(baseline) < 128 * 1024,
+        "peak {peak} KiB, baseline {baseline} KiB"
+    );
+
+    // The reservation bounds the fan outs at once: 32 MiB holds three of
+    // the 9 MiB that each of these reserves.
+    let storm: Vec<String> = (0..6)
+        .map(|_| {
+            thread::spawn(move || {
+                send(
+                    gateway,
+                    "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+                )
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect();
+    let refused = storm
+        .iter()
+        .filter(|answer| answer.starts_with("HTTP/1.1 503"))
+        .count();
+    assert!(refused >= 1, "no request was refused");
+    assert!(refused < storm.len(), "every request was refused");
+    for answer in &storm {
+        if answer.starts_with("HTTP/1.1 503") {
+            assert!(
+                answer.to_ascii_lowercase().contains("retry-after: 1"),
+                "{answer}"
+            );
+        }
+    }
+    // The budget comes back when the fan outs end.
+    let after = send(
+        gateway,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert!(!after.starts_with("HTTP/1.1 503"), "{after}");
 }

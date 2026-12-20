@@ -578,7 +578,7 @@ impl Compiler<'_> {
             })
             .collect();
 
-        ir::Route {
+        let compiled = ir::Route {
             id: route.id.clone(),
             matcher: ir::RouteMatch {
                 // A request host loses the dot at its end before it is
@@ -859,7 +859,23 @@ impl Compiler<'_> {
                     vary: lower(&c.vary),
                 }
             }),
+        };
+        if compiled.aggregate.is_some() {
+            // The answer of an aggregate is built here, so a step that would
+            // change it after the fact is refused rather than skipped.
+            let field = format!("{location}.aggregate-response");
+            if compiled.transform.is_some() {
+                self.error(&field, "cannot be used with `transform-response`");
+            }
+            if compiled
+                .crs
+                .as_ref()
+                .is_some_and(|crs| crs.inspect_responses)
+            {
+                self.error(&field, "cannot be used with the inspection of responses");
+            }
         }
+        compiled
     }
 
     /// Validates the `aggregate-response` block of a route. See ADR 0049.
@@ -946,13 +962,21 @@ impl Compiler<'_> {
                 let name = self.header_name(header, &format!("{at}.forward-headers"));
                 // Some upstreams read an underscore as a dash.
                 let plain = name.replace('_', "-");
-                if forbidden_header(&plain) {
+                // A sub-request has no body and one end, and the proxy
+                // chose both. A client header must not say otherwise.
+                if forbidden_header(&plain) || plain == "expect" || plain.starts_with("proxy-") {
                     self.error(
                         &format!("{at}.forward-headers"),
                         format!("header `{name}` cannot be forwarded"),
                     );
                 }
-                if self.reserved.iter().any(|r| r.replace('_', "-") == plain) {
+                // Every sub-request has these already. A second copy from
+                // the client would stand beside the one of the proxy.
+                if matches!(
+                    plain.as_str(),
+                    "accept" | "accept-encoding" | "accept-language" | "user-agent"
+                ) || self.reserved.iter().any(|r| r.replace('_', "-") == plain)
+                {
                     self.error(
                         &format!("{at}.forward-headers"),
                         format!("header `{name}` is written by the proxy"),
