@@ -401,6 +401,7 @@ No production traffic has run through any of it yet.
 | Listener modes | `waf` in front of one upstream, `waf+gateway` and `gateway` that route by path, method or host | Yes | Yes | | |
 | [Route CORS](docs/config-kdl.md#experimental-cors) | Local preflight and browser response headers on gateway listeners, off by default | | Yes | Yes | |
 | Strict HTTP validation | Refuses requests that two servers could read differently | Yes | Yes | | |
+| [Behavior analysis](docs/config-kdl.md#behavior-analysis) | Failed logins, credential stuffing and path scans per client across requests. Shadow only: it records and enforces nothing | No | Yes | Yes | |
 | HTTP/2 to clients | Experimental opt-in ALPN `h2` and `http/1.1` on TLS listeners, with stream, reset, header and idle limits | No | Yes | Yes | |
 | Mutual TLS and trusted ingress | Client certificates, and the client address only from peers you trust | Yes | Yes | | |
 | WebSocket | Inspects the handshake. Messages after it pass without inspection | Yes | Unit tests | | |

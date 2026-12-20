@@ -243,6 +243,12 @@ impl Compiler<'_> {
             self.error(at, "the policy has no top level `behavior` block");
         }
         let login = node.role == m::BehaviorRole::Login;
+        if login && route.matcher.methods.is_empty() {
+            self.error(
+                at,
+                "a route with the role \"login\" needs a `method`, or a page view counts as a sign-in",
+            );
+        }
         let account = node.account.as_ref().map(|account| {
             let at = format!("{at}.account");
             if !login {

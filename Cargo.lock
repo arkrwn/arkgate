@@ -204,6 +204,7 @@ name = "arkgate-proxy"
 version = "0.1.0-rc.3"
 dependencies = [
  "arc-swap",
+ "arkgate-behavior",
  "arkgate-config",
  "arkgate-engine",
  "arkgate-policy",

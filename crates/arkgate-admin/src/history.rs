@@ -1060,6 +1060,26 @@ mod tests {
         }
     }
 
+    /// A proxy with a `behavior` block writes one more field. The history
+    /// keeps such a record and finds it by the reason of its stage.
+    #[test]
+    fn a_record_with_the_behavior_field_is_read() {
+        let (_dir, history) = history();
+        let mut staged = event(NOW - 10, "/login", "allow");
+        staged["shadow_reasons"] = json!(["BHV_AUTH_SEEN"]);
+        staged["behavior"] = json!({"mode": "shadow", "entity": "ip",
+            "scores": {"auth": 50},
+            "stage": {"score": "auth", "level": 1, "action": "detect",
+                "reason": "BHV_AUTH_SEEN"},
+            "signals": [{"id": "auth-failure-burst", "contribution": 50,
+                "confidence": 50, "window_s": 60, "evidence": {"samples": 10}}]});
+        history.add(&[staged, event(NOW - 20, "/login", "allow")], NOW);
+        let filters = json!([{"field": "reason", "op": "is", "values": ["BHV_AUTH_SEEN"]}]);
+        let found = ask(&history, json!({"last": 86400, "filters": filters}));
+        assert_eq!(found.total, 1);
+        assert_eq!(ask(&history, json!({"last": 86400})).total, 2);
+    }
+
     #[test]
     fn a_trace_id_finds_its_request_and_no_other() {
         let (_dir, history) = history();

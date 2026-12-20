@@ -485,3 +485,14 @@ fn a_shard_without_a_free_slot_refuses_the_key_and_does_not_panic() {
     // A key that has a cell is still served.
     assert_eq!(see(&mut shard, key(1), 3), 2);
 }
+
+#[test]
+fn the_bytes_of_a_table_follow_from_the_constants() {
+    // What the documents say: 232 bytes a slot, 14.7 MiB by default and 234.5
+    // MiB at the most.
+    assert_eq!(SLOT_BYTES, 232);
+    assert_eq!(Table::bytes(DEFAULT_CELLS), 15_376_896);
+    assert_eq!(Table::bytes(MAX_CELLS), 245_899_776);
+    assert_eq!(Table::bytes(0), Table::bytes(MIN_CELLS));
+    assert_eq!(Table::bytes(u32::MAX), Table::bytes(MAX_CELLS));
+}

@@ -75,6 +75,9 @@ const _: () = assert!(MAX_SHARD < NIL && MIN_CELLS as usize / SHARDS >= MIN_SHAR
 /// The ADR budgets a cell with its entry at 640 bytes.
 const _: () = assert!(size_of::<Slot>() <= 640);
 
+/// The bytes of one cell with its place in a shard.
+pub const SLOT_BYTES: usize = size_of::<Slot>();
+
 /// A cell and its place in the shard. Slot numbers fit a `u16`.
 #[derive(Clone)]
 struct Slot {
@@ -552,6 +555,22 @@ impl Table {
     /// The number of cells that the table can hold.
     pub fn capacity(&self) -> usize {
         self.shards.iter().map(Shard::capacity).sum()
+    }
+
+    /// The bytes that a table of `cells` cells allocates, all of them in
+    /// [`Table::new`]: per cell the slot, the index entry and a quarter of
+    /// an entry of the pinned list.
+    pub const fn bytes(cells: u32) -> usize {
+        let cells = if cells < MIN_CELLS {
+            MIN_CELLS
+        } else if cells > MAX_CELLS {
+            MAX_CELLS
+        } else {
+            cells
+        };
+        let each = cells as usize / SHARDS;
+        let index = each.next_power_of_two() * size_of::<u16>();
+        SHARDS * (each * SLOT_BYTES + index + each / 4 * size_of::<u16>() + size_of::<Shard>())
     }
 
     /// The shards, in the order of [`Table::shard_of`].

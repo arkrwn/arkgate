@@ -599,4 +599,10 @@ fn a_route_node_is_checked_against_the_route_and_the_block() {
         &at_account,
         "only a route with the role \"login\"",
     );
+    // Without a method the page of the login would count as a sign-in.
+    refuses(
+        |p| p.routes[0].matcher.methods.clear(),
+        at,
+        "needs a `method`",
+    );
 }

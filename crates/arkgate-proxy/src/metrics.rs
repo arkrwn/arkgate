@@ -26,6 +26,12 @@ pub struct Metrics {
     aggregate: IntCounterVec,
     aggregate_backends: IntCounterVec,
     aggregate_reserved: prometheus::IntGauge,
+    behavior_errors: IntCounterVec,
+    behavior_signals: IntCounterVec,
+    behavior_stages: IntCounterVec,
+    behavior_evictions: IntCounterVec,
+    behavior_cells: IntGaugeVec,
+    behavior_seconds: Histogram,
     dropped: IntCounterVec,
     reloads: IntCounterVec,
     abandoned: prometheus::IntCounter,
@@ -75,6 +81,48 @@ impl Metrics {
             "Bytes of aggregate-memory that fan-outs hold now",
         )?;
         registry.register(Box::new(aggregate_reserved.clone()))?;
+        let behavior_errors = IntCounterVec::new(
+            Opts::new(
+                "arkgate_behavior_errors_total",
+                "Requests that the behavior layer could not count in full",
+            ),
+            &["cause"],
+        )?;
+        registry.register(Box::new(behavior_errors.clone()))?;
+        let behavior_signals = IntCounterVec::new(
+            Opts::new("arkgate_behavior_signals_total", "Firings of a signal"),
+            &["signal", "mode"],
+        )?;
+        let behavior_stages = IntCounterVec::new(
+            Opts::new(
+                "arkgate_behavior_stages_total",
+                "Clients that entered a stage",
+            ),
+            &["score", "action", "mode"],
+        )?;
+        let behavior_evictions = IntCounterVec::new(
+            Opts::new(
+                "arkgate_behavior_evictions_total",
+                "Cells that left the table, and pins that it gave up",
+            ),
+            &["kind", "cause"],
+        )?;
+        let behavior_cells = IntGaugeVec::new(
+            Opts::new("arkgate_behavior_cells", "Cells of the table in use"),
+            &["kind"],
+        )?;
+        let behavior_seconds = Histogram::with_opts(
+            HistogramOpts::new(
+                "arkgate_behavior_seconds",
+                "Time to count one request, after its answer",
+            )
+            .buckets(vec![0.000001, 0.00001, 0.0001, 0.001, 0.01]),
+        )?;
+        for metric in [&behavior_signals, &behavior_stages, &behavior_evictions] {
+            registry.register(Box::new(metric.clone()))?
+        }
+        registry.register(Box::new(behavior_cells.clone()))?;
+        registry.register(Box::new(behavior_seconds.clone()))?;
         let reloads = IntCounterVec::new(
             Opts::new("arkgate_reload_total", "Policy updates"),
             &["result"],
@@ -173,6 +221,12 @@ impl Metrics {
             aggregate,
             aggregate_backends,
             aggregate_reserved,
+            behavior_errors,
+            behavior_signals,
+            behavior_stages,
+            behavior_evictions,
+            behavior_cells,
+            behavior_seconds,
             abandoned,
             active,
             connections,
@@ -245,6 +299,40 @@ impl Metrics {
     /// adds them and takes them away again.
     pub fn aggregate_reserved(&self) -> prometheus::IntGauge {
         self.aggregate_reserved.clone()
+    }
+    /// Something the behavior layer could not do: `panic`, `lock` for a
+    /// lock that a panic poisoned, `refused` for a table without a slot, or
+    /// `account` for a login whose account could not be read.
+    pub fn behavior_error(&self, cause: &'static str) {
+        self.behavior_errors.with_label_values(&[cause]).inc();
+    }
+    /// One firing of a signal. The layer only records, so the mode is fixed.
+    pub fn behavior_signal(&self, signal: &'static str) {
+        let labels = [signal, "shadow"];
+        self.behavior_signals.with_label_values(&labels).inc();
+    }
+    /// One client entered a stage of a score.
+    pub fn behavior_stage(&self, score: &'static str) {
+        let labels = [score, "detect", "shadow"];
+        self.behavior_stages.with_label_values(&labels).inc();
+    }
+    /// Cells that left: `capacity` for a full list, `idle` for a client
+    /// that was not seen, `pinned` for a pin that the full list gave up.
+    pub fn behavior_evictions(&self, cause: &'static str, count: u64) {
+        if count > 0 {
+            let labels = ["ip", cause];
+            self.behavior_evictions
+                .with_label_values(&labels)
+                .inc_by(count);
+        }
+    }
+    pub fn behavior_cells(&self, cells: usize) {
+        self.behavior_cells
+            .with_label_values(&["ip"])
+            .set(cells as i64);
+    }
+    pub fn behavior_seconds(&self, seconds: f64) {
+        self.behavior_seconds.observe(seconds);
     }
     pub fn abandoned(&self) {
         self.abandoned.inc();
