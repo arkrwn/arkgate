@@ -80,6 +80,8 @@ pub struct Route {
     pub transform: Option<TransformRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<CacheRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate: Option<AggregateRoute>,
 }
 
 /// Stores answers of the upstream and serves them again. See ADR 0045.
@@ -92,6 +94,43 @@ pub struct CacheRoute {
     pub content_types: Vec<String>,
     /// Request headers in lower case whose values are part of the key.
     pub vary: Vec<String>,
+}
+
+/// Fans out to several upstreams and combines their JSON answers.
+/// See ADR 0049.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggregateRoute {
+    /// The whole fan-out, in milliseconds.
+    pub timeout_ms: u64,
+    /// One backend exchange, in milliseconds.
+    pub backend_timeout_ms: u64,
+    /// Largest body of one backend.
+    pub max_bytes: u64,
+    /// Largest combined body.
+    pub max_total_bytes: u64,
+    pub on_failure: AggregateFailure,
+    pub backends: Vec<AggregateBackend>,
+}
+
+/// One upstream of an aggregate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggregateBackend {
+    pub upstream: String,
+    /// The request target of this sub-request.
+    pub path: String,
+    /// The member name of this answer in the combined object.
+    pub key: String,
+    /// Client headers that this backend gets, and no other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_headers: Vec<String>,
+}
+
+/// What a failed backend does to an aggregate answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AggregateFailure {
+    All,
+    Partial,
 }
 
 /// Reshapes a JSON response after inspection and before the client sees it.
@@ -454,6 +493,7 @@ mod tests {
                 rewrite: None,
                 transform: None,
                 cache: None,
+                aggregate: None,
             }],
             rules: Vec::new(),
             exceptions: Vec::new(),

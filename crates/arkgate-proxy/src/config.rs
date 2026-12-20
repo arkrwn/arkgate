@@ -637,12 +637,31 @@ impl Config {
         {
             return Err("unknown jwt route".into());
         }
-        if self.listeners.iter().any(|l| l.mode != ListenerMode::Waf)
+        let gateway = self.listeners.iter().any(|l| l.mode != ListenerMode::Waf);
+        if gateway
             && p.routes
                 .iter()
                 .any(|r| self.peer_with(added, &r.upstream, false).is_none())
         {
             return Err("unknown route upstream".into());
+        }
+        for route in &p.routes {
+            let Some(aggregate) = &route.aggregate else {
+                continue;
+            };
+            // A waf listener has no gateway features.
+            if !gateway {
+                return Err("an aggregate route needs a gateway listener".into());
+            }
+            for backend in &aggregate.backends {
+                // The decoy is never a backend.
+                if self.peer_with(added, &backend.upstream, true).is_some() {
+                    return Err("an aggregate backend is not a honeypot".into());
+                }
+                if self.peer_with(added, &backend.upstream, false).is_none() {
+                    return Err("unknown aggregate backend".into());
+                }
+            }
         }
         for rule in p.rules.iter().chain(p.routes.iter().flat_map(|r| &r.rules)) {
             if let Action::Divert { upstream, .. } = &rule.action
@@ -1087,6 +1106,55 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
         ] {
             assert!(cfg.check_upstreams(&[added(fine)]).is_ok(), "{fine}");
         }
+    }
+
+    #[test]
+    fn an_aggregate_route_uses_declared_upstreams_only() {
+        const POLICY: &str = r#"schema-version 1
+route "orders" {
+    match path="/dashboard"
+    upstream "app"
+    on-engine-error "fail-closed"
+    aggregate-response {
+        timeout "2s"
+        backend "app" path="/a" key="a"
+        backend "second" path="/b" key="b"
+    }
+}
+"#;
+        let compiled = || {
+            arkgate_policy::compile::compile(
+                &arkgate_config::kdl::from_str(POLICY).unwrap(),
+                Path::new("."),
+            )
+            .unwrap()
+        };
+        let gateway = KDL.replace("mode=\"waf\" fixed=\"app\"", "mode=\"gateway\"");
+        let config = Config::parse(Format::Kdl, &gateway).unwrap();
+        // The second backend is not declared.
+        assert!(config.check_policy(&compiled(), &[]).is_err());
+        let added = Added {
+            name: "second".into(),
+            address: "10.1.2.3:8080".parse().unwrap(),
+            honeypot: false,
+        };
+        let open = Config::parse(
+            Format::Kdl,
+            &(gateway.clone() + "upstream_network \"10.0.0.0/8\"\n"),
+        )
+        .unwrap();
+        assert!(open.check_policy(&compiled(), &[added]).is_ok());
+        // A honeypot is not a backend, even when it is declared.
+        let trap = Config::parse(
+            Format::Kdl,
+            &(gateway.clone()
+                + "upstream_network \"10.0.0.0/8\"\nupstream name=\"second\" address=\"10.9.9.9:80\" honeypot=#true\n"),
+        )
+        .unwrap();
+        assert!(trap.check_policy(&compiled(), &[]).is_err());
+        // Only a gateway listener serves the block.
+        let waf = Config::parse(Format::Kdl, KDL).unwrap();
+        assert!(waf.check_policy(&compiled(), &[]).is_err());
     }
 
     #[test]

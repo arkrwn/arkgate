@@ -1,25 +1,18 @@
 //! Read one bounded JSON response. Only TLS close_notify delimits an unsized body.
 use crate::Result;
+use arkgate_state::deadline::Timed;
 use openssl::ssl::{ErrorCode, SslStream};
 use serde_json::Value;
-use std::{
-    io::{self, BufRead, BufReader, Read},
-    net::TcpStream,
-    time::{Duration, Instant},
-};
+use std::io::{self, BufRead, BufReader, Read};
 
 const MAX: usize = 256 * 1024;
 const BAD: &str = "invalid provider response";
 
-pub fn receive(stream: &mut SslStream<TcpStream>, timeout: Duration) -> Result<Value> {
-    struct Timed<'a>(&'a mut SslStream<TcpStream>, Instant);
-    impl Read for Timed<'_> {
+/// The stream ends a read that outlasts the deadline of the request.
+pub fn receive(stream: &mut SslStream<Timed>) -> Result<Value> {
+    struct Whole<'a>(&'a mut SslStream<Timed>);
+    impl Read for Whole<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let left = self
-                .1
-                .checked_duration_since(Instant::now())
-                .ok_or(io::ErrorKind::TimedOut)?;
-            self.0.get_ref().set_read_timeout(Some(left))?;
             match self.0.ssl_read(buf) {
                 Ok(n) if n > 0 => Ok(n),
                 Err(e) if e.code() == ErrorCode::ZERO_RETURN => Ok(0),
@@ -27,7 +20,7 @@ pub fn receive(stream: &mut SslStream<TcpStream>, timeout: Duration) -> Result<V
             }
         }
     }
-    parse(Timed(stream, Instant::now() + timeout))
+    parse(Whole(stream))
 }
 
 /// The same reader without a connection, for the fuzz targets.

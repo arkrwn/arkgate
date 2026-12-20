@@ -299,7 +299,7 @@ action "divert" to="honeypot" strip-credentials=#true reason="REASON_CODE"
 
 ## Rate limit
 
-A rate limit belongs to the WAF engine. A listener in `gateway` mode does not apply it.
+A rate limit belongs to the WAF engine. A listener in `gateway` mode does not apply it, except to a CORS preflight, which is limited before its answer, see [Experimental CORS](#experimental-cors).
 
 ```kdl
 schema-version 1
