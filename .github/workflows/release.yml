@@ -67,6 +67,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TARGET: ${{ matrix.target }}
       NAME: arkgate-${{ needs.check.outputs.version }}-linux-${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,7 +82,7 @@ jobs:
         run: cargo build --release --locked -p arkgate-cli --bins
       - name: Test the release build
         run: |
-          test "$(target/release/arkgate --version)" = "arkgate ${{ needs.check.outputs.version }}"
+          test "$(target/release/arkgate --version)" = "arkgate $VERSION"
           cargo test --release --locked -p arkgate-cli --test admin --test proxy
       - name: Pack
         run: |
@@ -88,7 +90,7 @@ jobs:
           cp target/release/arkgate LICENSE ATTRIBUTION.md README.md CHANGELOG.md "dist/$NAME/"
           # The archive has no docs directory, so links go to the repository.
           for file in README.md CHANGELOG.md; do
-            scripts/check-release.py --links "$file" "v${{ needs.check.outputs.version }}" > "dist/$NAME/$file"
+            scripts/check-release.py --links "$file" "v$VERSION" > "dist/$NAME/$file"
           done
           cp -r examples quickstart "dist/$NAME/"
           cargo about generate --locked --fail about.hbs -o "dist/$NAME/THIRD-PARTY.txt"
@@ -99,7 +101,7 @@ jobs:
           done >> "dist/$NAME/THIRD-PARTY.txt"
           grep -q "Ported code: libinjection" "dist/$NAME/THIRD-PARTY.txt"
           cargo cyclonedx --manifest-path crates/arkgate-cli/Cargo.toml --format json \
-            --target ${{ matrix.target }} --override-filename sbom
+            --target "$TARGET" --override-filename sbom
           mv crates/arkgate-cli/sbom.json "dist/$NAME.cdx.json"
           tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
             -C dist -cf - "$NAME" | gzip -n9 > "dist/$NAME.tar.gz"
