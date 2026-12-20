@@ -1,6 +1,6 @@
 # 0049. Aggregation of several backends into one answer
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-20
 
 ## Context
@@ -93,7 +93,8 @@ blocks. Fields:
   gets, up to 8. No other backend gets it.
 
 The route keeps its `upstream`, and it must name the first backend, so that
-no setting silently does nothing.
+no setting silently does nothing. The `Route` type of the IR keeps
+`upstream` as it is: this record changes no contract.
 
 ### Order
 
@@ -107,7 +108,8 @@ no setting silently does nothing.
    read, checked and parsed under its own limits.
 4. The answers are combined into one object.
 5. The CRS response rules run on the combined body when the route inspects
-   responses, as they run on a transformed answer today. They see one body,
+   responses, as they run on a transformed answer today. They run once, on
+   the combined body, not once for each backend answer. They see one body,
    the one the client would get, and a blocked combined answer becomes the
    local error of [ADR 0015](0015-refused-responses-get-a-status.md).
 6. The `transform-response` block, if any, runs on the combined body after
@@ -211,7 +213,9 @@ The combined object has one member per successful backend, named by its
 `key`, with the parsed value of its answer. Keys are unique: a duplicate is
 refused at compile time. `_arkgate` is reserved for the proxy and a key
 starting with it is refused. Members are written in sorted order by the
-JSON library, as in ADR 0041.
+JSON library, as in ADR 0041, and the `_arkgate` marker is written after
+them. A backend cannot shadow or overwrite it: its key may not start with
+`_arkgate`, and what its own answer holds stays under its own key.
 
 The combined body is serialized and then measured against
 `max-total-bytes`. Over it, the whole aggregate fails, in both failure modes:
@@ -229,9 +233,10 @@ check above. A backend that fails contributes nothing.
   for every other cause.
 - `on-failure "partial"`: the successful answers are combined and the answer
   is `200`. It carries the reserved member
-  `"_arkgate": {"partial": ["<key>", ...]}` with the keys that failed, sorted.
-  When no backend succeeded, the answer is the error of the `"all"` mode
-  instead, because there is nothing to return.
+  `"_arkgate": {"partial": ["<key>", ...]}` with the keys that failed, sorted,
+  and the header `X-Arkgate-Aggregate: partial`. When no backend succeeded,
+  the answer is the error of the `"all"` mode instead, because there is
+  nothing to return.
 - The total timeout ends the fan-out. Backends still running count as
   failed, and the answer follows the mode.
 - The error bodies are fixed. They never contain a backend's status, body,
@@ -243,6 +248,9 @@ The aggregate answer is written by Arkgate:
 
 - Status `200`, `Content-Type: application/json`, `Content-Length` of the
   combined body, the trace header, and `Cache-Control: no-store`.
+- `X-Arkgate-Aggregate`: `complete` when every backend answered, `partial`
+  when the answer is the partial one above, so that a monitor that does not
+  read the body sees it.
 - No header of any backend is copied. `Set-Cookie` is dropped, not passed on.
   Reason: the aggregate is one answer for several origins, the client would
   store such a cookie under the aggregate's address and send it to every
