@@ -773,6 +773,7 @@ impl Compiler<'_> {
                     operations,
                 }
             }),
+            aggregate: self.aggregate(route, &format!("{location}.aggregate-response")),
             cache: route.cache_response.as_ref().map(|c| {
                 let field = format!("{location}.cache-response");
                 if c.ttl == 0 || c.ttl > 3600 {
@@ -837,6 +838,140 @@ impl Compiler<'_> {
                 }
             }),
         }
+    }
+
+    /// Validates the `aggregate-response` block of a route. See ADR 0049.
+    fn aggregate(&mut self, route: &m::Route, location: &str) -> Option<ir::AggregateRoute> {
+        let aggregate = route.aggregate_response.as_ref()?;
+        if route.cache_response.is_some() {
+            self.error(location, "cannot be used with `cache-response`");
+        }
+        if route.rewrite.is_some() {
+            self.error(location, "cannot be used with `rewrite`");
+        }
+        if !(2..=8).contains(&aggregate.backends.len()) {
+            self.error(location, "needs 2 to 8 backends");
+        }
+        let timeout = self.duration(&aggregate.timeout, &format!("{location}.timeout"));
+        if !(10..=30_000).contains(&timeout) {
+            self.error(
+                &format!("{location}.timeout"),
+                "must be between 10ms and 30s",
+            );
+        }
+        let backend_timeout = aggregate.backend_timeout.as_ref().map_or(timeout, |text| {
+            self.duration(text, &format!("{location}.backend-timeout"))
+        });
+        if backend_timeout > timeout {
+            self.error(
+                &format!("{location}.backend-timeout"),
+                "must not be longer than `timeout`",
+            );
+        }
+        let max_bytes = aggregate.max_bytes.unwrap_or(262144);
+        if max_bytes == 0 || max_bytes > (1 << 20) {
+            self.error(
+                &format!("{location}.max-bytes"),
+                "must be between 1 and 1048576",
+            );
+        }
+        let max_total_bytes = aggregate.max_total_bytes.unwrap_or(262144);
+        if max_total_bytes == 0 || max_total_bytes > (1 << 20) {
+            self.error(
+                &format!("{location}.max-total-bytes"),
+                "must be between 1 and 1048576",
+            );
+        }
+        let mut keys = HashSet::new();
+        let mut backends = Vec::new();
+        for (position, backend) in aggregate.backends.iter().enumerate() {
+            let at = format!("{location}.backends[{position}]");
+            if backend.upstream.trim().is_empty() {
+                self.error(&format!("{at}.upstream"), "upstream must not be empty");
+            }
+            let path = &backend.path;
+            if !path.starts_with('/') || path.starts_with("//") {
+                self.error(&format!("{at}.path"), "must start with one `/`");
+            }
+            if path.len() > 8192 {
+                self.error(&format!("{at}.path"), "is at most 8192 bytes");
+            }
+            if !path.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                self.error(
+                    &format!("{at}.path"),
+                    "has only printable ASCII characters, as a request target",
+                );
+            }
+            if path.contains('#') {
+                self.error(&format!("{at}.path"), "has no `#`");
+            }
+            let key = &backend.key;
+            if key.is_empty() || key.len() > 128 {
+                self.error(&format!("{at}.key"), "is 1 to 128 bytes");
+            }
+            if key.chars().any(char::is_control) {
+                self.error(&format!("{at}.key"), "has no control characters");
+            }
+            // The marker of a partial answer lives under this name.
+            if key.to_ascii_lowercase().starts_with("_arkgate") {
+                self.error(&format!("{at}.key"), "`_arkgate` is reserved for the proxy");
+            }
+            if !keys.insert(key.clone()) {
+                self.error(&format!("{at}.key"), format!("duplicate key `{key}`"));
+            }
+            let mut headers: Vec<String> = Vec::new();
+            for header in &backend.forward_headers {
+                let name = self.header_name(header, &format!("{at}.forward-headers"));
+                // Some upstreams read an underscore as a dash.
+                let plain = name.replace('_', "-");
+                if forbidden_header(&plain) {
+                    self.error(
+                        &format!("{at}.forward-headers"),
+                        format!("header `{name}` cannot be forwarded"),
+                    );
+                }
+                if self.reserved.iter().any(|r| r.replace('_', "-") == plain) {
+                    self.error(
+                        &format!("{at}.forward-headers"),
+                        format!("header `{name}` is written by the proxy"),
+                    );
+                }
+                if headers.contains(&name) {
+                    self.error(
+                        &format!("{at}.forward-headers"),
+                        format!("header `{name}` appears more than once"),
+                    );
+                }
+                headers.push(name);
+            }
+            if headers.len() > 8 {
+                self.error(&format!("{at}.forward-headers"), "at most 8 headers");
+            }
+            backends.push(ir::AggregateBackend {
+                upstream: backend.upstream.clone(),
+                path: backend.path.clone(),
+                key: backend.key.clone(),
+                forward_headers: headers,
+            });
+        }
+        if aggregate
+            .backends
+            .first()
+            .is_some_and(|first| first.upstream != route.upstream)
+        {
+            self.error(location, "the route `upstream` must name the first backend");
+        }
+        Some(ir::AggregateRoute {
+            timeout_ms: timeout,
+            backend_timeout_ms: backend_timeout,
+            max_bytes,
+            max_total_bytes,
+            on_failure: match aggregate.on_failure {
+                m::AggregateFailure::All => ir::AggregateFailure::All,
+                m::AggregateFailure::Partial => ir::AggregateFailure::Partial,
+            },
+            backends,
+        })
     }
 
     fn json_pointer(&mut self, value: &str, location: &str) -> String {

@@ -107,6 +107,45 @@ them. The importer resolves these and records each one with the status
 - Two rules that exempt a web server's own loopback probes are not carried.
   Four rules that choose a body parser are part of the transaction builder.
 
+## Target exclusions
+
+`SecRuleUpdateTargetById` takes a target away from a rule that stands
+before it. Stock CRS 4.25.2 has 55 of these directives in
+`REQUEST-999-COMMON-EXCEPTIONS-AFTER.conf`, for 22 rules. They silence
+false positives on cookies that common third party scripts set.
+
+The importer applies a directive when its rule was translated. The
+exclusion goes to the first condition of the rule, as in the reference
+engines. The report records the directive with the status `control` and
+the effect `removes <target> from rule <id>`. A directive for a rule that
+was not translated is recorded as skipped with the reason `rule <id> is
+not translated`. A directive that adds or replaces a target, names a
+range of rules, or whose key does not compile is skipped with a reason
+and leaves its rule as strict as it was.
+
+Of the 22 rules, four are translated today. They lose these targets:
+
+| Rule | Targets no longer inspected |
+| --- | --- |
+| 941100, 942290, 942550 | The cookies `FCCDCF` and `__gads`, and every cookie whose name matches `^_ga(?:_\w+)?$` or `^pbjs-\w+$` |
+| 930120 | The argument name `json.profile`, which is the key `profile` at the top of a JSON body |
+
+The other 18 rules are above paranoia level 1. Their directives name
+the same cookies and also `__gpi`, `__eoi`, `FCNEC`, `sharedid`, `_clsk`,
+`_clck`, `_awl` and every cookie whose name starts with `_pk_ref`.
+
+This is an inherited risk. A client chooses its cookie names. A value
+sent in a cookie called `_ga`, `_ga_x`, `__gads`, `FCCDCF` or `pbjs-x`
+is not seen by rules 941100, 942290 and 942550. These are the XSS
+tokenizer rule and two SQL injection rules. Every other rule still reads
+that cookie, and the cookie name itself is still inspected. An
+application that puts the value of such a cookie into a query or a page
+without its own checks is exposed to the three attack classes those rules
+cover. CRS made this trade and the reference engines carry it. Arkgate
+follows them so that a move from Coraza does not add false positives.
+There is no switch to turn the exclusions off, short of removing the
+directives from the rule files before the import.
+
 ## XML attribute values
 
 Stock CRS 4.25 removes `XML://@*` from attack rules unless the operator
@@ -151,6 +190,12 @@ test with the fixture's log assertion. It never connects to a fixture
 address. Cases that need a status assertion or a raw encoded request
 count as skips.
 
+The file `REQUEST-999-COMMON-EXCEPTIONS-AFTER` holds the fixtures of the
+target exclusions. Its rule ID names no rule. Such a case sends a harmless
+request and passes when no translated rule matches, or when the rules it
+names behave as it says. It says nothing about rules that were not
+translated. The summary counts these cases on their own line.
+
 Response fixtures tell a reflecting backend which status, headers and
 body to return. The adapter reads that instruction and evaluates the
 response it describes. It does not model headers that a real server adds
@@ -159,6 +204,12 @@ skipped. A request that was not fully inspected can
 confirm a match. It cannot confirm the absence of one. PL comes from the
 rule tag. Cases without a known PL are reported separately and keep the
 gate incomplete.
+
+The summary also counts every case of the suite by direction and paranoia
+level, 4,987 for the pinned revision, with the reason for each skip. A
+case above level 1 is skipped with the reason from the import report,
+because its rule is not translated. That table is the denominator for any
+statement about more than level 1.
 
 ## Differential against Coraza
 
@@ -169,6 +220,13 @@ the same messages offline. A message counts as the same when both report
 the same set of translated rules, not only the rule under test. The
 summary lists the counts and every rule that only one side matched, and
 `differential.json` in the artifact holds each differing message.
+
+The adapter takes the detection paranoia level as a second argument, and
+the report script passes `CRS_PARANOIA_LEVEL` to it. The job leaves it at
+1. A higher level only shows what the reference adds, because the
+importer translates level 1. For a response the adapter first sends a
+request of its own, with the default headers of the fixtures, so that no
+rule for a missing header matches it.
 
 The job fails when a case fails or when the two engines differ in a way
 that is not on the list of accepted differences in the report script.

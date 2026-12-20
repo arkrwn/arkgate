@@ -11,6 +11,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 arkgate-admin = { path = "../crates/arkgate-admin" }
+arkgate-behavior = { path = "../crates/arkgate-behavior" }
 arkgate-config = { path = "../crates/arkgate-config" }
 arkgate-engine = { path = "../crates/arkgate-engine" }
 arkgate-proxy = { path = "../crates/arkgate-proxy" }
@@ -179,6 +180,13 @@ bench = false
 [[bin]]
 name = "admin_mcp"
 path = "fuzz_targets/admin_mcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "behavior_sketch"
+path = "fuzz_targets/behavior_sketch.rs"
 test = false
 doc = false
 bench = false
