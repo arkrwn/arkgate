@@ -115,6 +115,8 @@ pub struct Route {
     pub transform_response: Option<TransformResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_response: Option<CacheResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate_response: Option<AggregateResponse>,
 }
 
 /// Stores answers of the upstream and serves them again. See ADR 0045.
@@ -131,6 +133,55 @@ pub struct CacheResponse {
     /// Request headers whose values are part of the key.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vary: Vec<String>,
+}
+
+/// Fans out to several upstreams and combines their JSON answers.
+/// See ADR 0049.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct AggregateResponse {
+    /// The whole fan-out, as a duration such as `"2s"`.
+    pub timeout: String,
+    /// One backend exchange. Defaults to `timeout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_timeout: Option<String>,
+    /// Largest body of one backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    /// Largest combined body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_bytes: Option<u64>,
+    /// What a failed backend does to the answer.
+    #[serde(default)]
+    pub on_failure: AggregateFailure,
+    /// Two to eight.
+    pub backends: Vec<AggregateBackend>,
+}
+
+/// What a failed backend does to an aggregate answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AggregateFailure {
+    /// Any failed backend fails the answer.
+    #[default]
+    All,
+    /// The answer keeps what succeeded and says what failed.
+    Partial,
+}
+
+/// One upstream of an aggregate, with its target and the key of its answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct AggregateBackend {
+    /// The name of an upstream that the process file or the snapshot declares.
+    pub upstream: String,
+    /// The request target of this sub-request.
+    pub path: String,
+    /// The member name of this answer in the combined object.
+    pub key: String,
+    /// Client headers that this backend gets, and no other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_headers: Vec<String>,
 }
 
 /// Reshapes a JSON response before the client sees it.
@@ -533,6 +584,7 @@ mod tests {
                 rewrite: None,
                 transform_response: None,
                 cache_response: None,
+                aggregate_response: None,
             }],
             ..Policy::default()
         }
