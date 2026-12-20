@@ -1304,7 +1304,9 @@ fn counting_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
                 heads.push(raw.clone());
                 heads.len()
             };
-            let who = field("cookie:").unwrap_or_else(|| "nobody".into());
+            let who = field("cookie:")
+                .or_else(|| field("x-victim:"))
+                .unwrap_or_else(|| "nobody".into());
             let (kind, extra, body) = match path.as_str() {
                 "/me" if who != "nobody" => (
                     "application/json",
@@ -1316,6 +1318,11 @@ fn counting_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
                 "/session" => (
                     "application/json",
                     "Set-Cookie: sid=secret\r\n".to_owned(),
+                    format!(r#"{{"n":{number}}}"#),
+                ),
+                "/cookie" => (
+                    "application/json",
+                    format!("Set-Cookie: sid={number}\r\n"),
                     format!(r#"{{"n":{number}}}"#),
                 ),
                 "/lang" => (
@@ -1347,6 +1354,16 @@ fn counting_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
                     format!(r#"{{"n":{number}}}"#),
                 ),
                 "/missing" => ("application/json", String::new(), String::new()),
+                "/variant" => (
+                    "application/json",
+                    String::new(),
+                    format!(r#"{{"n":{number},"account":"{who}"}}"#),
+                ),
+                _ if path.starts_with("/account") => (
+                    "text/css",
+                    String::new(),
+                    format!(r#"{{"n":{number},"account":"{who}"}}"#),
+                ),
                 _ => (
                     "application/json",
                     "ETag: \"v1\"\r\nConnection: close\r\n".to_owned(),
@@ -1573,6 +1590,13 @@ route "app" {
         "X-Forwarded-Host: evil.example\r\n",
         "X-Original-URL: /other\r\n",
         "X-HTTP-Method-Override: DELETE\r\n",
+        "X-Forwarded-Proto: https\r\n",
+        "X-Rewrite-URL: /other\r\n",
+        "X-Random: value\r\n",
+        "x_forwarded_host: evil.example\r\n",
+        "X-FORWARDED-HOST: evil.example\r\n",
+        "X-Forwarded-Host: one\r\nX-Forwarded-Host: two\r\n",
+        "Range: bytes=0-1\r\n",
         "Origin: https://a.example\r\n",
         "Content-Length: 3\r\n\r\nabc",
     ] {
@@ -1615,6 +1639,58 @@ route "app" {
             "{attacker}"
         );
     }
+    // Deception: pages that look static but are served with victim data.
+    for (target, expected) in [
+        ("/account/x.css", "200"),
+        ("/account;x.css", "200"),
+        ("/account%2Fx.css", "200"),
+        ("/account/..%2Fstatic.css", "400"),
+    ] {
+        let victim = get(target, "Cookie: victim\r\n");
+        assert!(
+            victim.starts_with(&format!("HTTP/1.1 {expected}")),
+            "{target}: {victim}"
+        );
+        let attacker = get(target, "");
+        assert!(!attacker.contains("victim"), "{target}: {attacker}");
+    }
+    // A victim named by a header outside the key. ADR 0048 leaves this to
+    // the operator, so the test documents the answer and does not judge it.
+    let named = get("/variant", "X-Victim: victim\r\n");
+    assert!(named.contains("victim"), "{named}");
+    let unnamed = get("/variant", "");
+    eprintln!("variant without the victim header: {unnamed}");
+    // A HEAD answer must not leave an empty body for the next GET.
+    let head = send("HEAD", "/pub", "example.com", "");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let after = get("/pub", "");
+    assert!(after.contains("\"n\":"), "{after}");
+    // A stored answer never carries the cookie of another client.
+    let cookie = |response: &str| {
+        response
+            .lines()
+            .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
+            .map(str::to_owned)
+    };
+    let first_cookie = cookie(&get("/cookie", ""));
+    let second_cookie = cookie(&get("/cookie", ""));
+    assert!(first_cookie.is_some(), "no cookie");
+    assert_ne!(first_cookie, second_cookie);
+    // A chunked GET body is still a body and is not stored.
+    let mut socket = TcpStream::connect(gateway).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    write!(
+        socket,
+        "GET /pub HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+    )
+    .unwrap();
+    let mut chunked = String::new();
+    let _ = socket.read_to_string(&mut chunked);
+    assert!(
+        !chunked.to_ascii_lowercase().contains("\r\nage:"),
+        "{chunked}"
+    );
+
     // An answer of another kind than the route names is not stored, also
     // for requests without a cookie.
     let before = upstream();
