@@ -83,7 +83,7 @@ fn schemas() -> Value {
     let strings = json!({"type":"array","items":s});
     let event = object(
         json!({
-            "timestamp":n,"request_id":n,"trace":optional,"replica":s,"weight":{"type":"number","exclusiveMinimum":0},
+            "timestamp":n,"request_id":n,"trace":optional,"trace_context":optional,"replica":s,"weight":{"type":"number","exclusiveMinimum":0},
             "policy":s,"mode":s,"method":s,"protocol":s,"host":optional,"path":optional,
             "user_agent":optional,"origin":optional,"referer":optional,
             "headers":{"type":"object","additionalProperties":s},"country":optional,"asn":nullable,

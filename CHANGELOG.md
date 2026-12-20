@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- A release also has a CycloneDX list of the packages of the image for each architecture and `release-metadata.json` with the commit, the compiler, the hash of `Cargo.lock` and the digest of the base image. The image is signed with cosign without a stored key, and the release is built with a pinned compiler. Nothing claims that a build can be reproduced bit for bit, see [the release guide](docs/release.md#verify)
+- A W3C `traceparent` of the caller is checked, goes on to the upstream as it is, and its trace ID is in the audit record as `trace_context`. One in another form is removed together with `tracestate`, see [the configuration reference](docs/config-kdl.md#w3c-trace-context)
 - The ClickHouse guide documents the `cache` column of the audit table, next to `transform` and `trace`
 - The web UI and the analytics API find a request by its trace ID: the filter field `trace` with the operator `is`, and the details of an event show the ID. A ClickHouse table needs the new column `trace`, see [the admin guide](docs/admin.md#find-a-request-by-its-trace-id)
 - The Events page offers **Search the whole history** when a trace ID is not found in the chosen period, and names the likely causes when no stored request has the ID

@@ -184,6 +184,8 @@ impl Adapter for Inspection {
                 Ok(()) => {}
             }
         }
+        // A gateway listener does not inspect an ordinary request, so it does
+        // not apply the rate limit either. A CORS preflight goes on.
         if self.mode == ListenerMode::Gateway && !preflight {
             return Ok(Decision::allow(id));
         }
@@ -316,6 +318,8 @@ impl Adapter for Inspection {
                 asn,
             },
         };
+        // In gateway mode only a preflight arrives here, because the branch
+        // above returned for every other request. ADR 0028 limits it first.
         if self.mode == ListenerMode::Gateway {
             let mut decision = Decision::allow(id);
             if let (Some(governor), Some(route)) = (&self.governor, route)

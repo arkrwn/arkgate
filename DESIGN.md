@@ -556,21 +556,23 @@ Kontrak yang tidak boleh dilanggar:
 | --- | --- | --- |
 | Upstream tetap dan upstream honeypot | MVP | MVP |
 | Route berdasarkan host, path, method, header | Hanya untuk memilih policy | MVP |
-| Load balancing, health check, retry dan failover saat gagal konek | MVP | MVP |
-| Circuit breaker per upstream dan pengeluaran peer yang sering gagal | MVP | MVP |
+| Load balancing, health check, retry dan failover saat gagal konek | Planned, lihat [ADR 0052](docs/adr/0052-upstream-pools.md) | Planned, lihat [ADR 0052](docs/adr/0052-upstream-pools.md) |
+| Circuit breaker per upstream dan pengeluaran peer yang sering gagal | Planned, lihat [ADR 0052](docs/adr/0052-upstream-pools.md) | Planned, lihat [ADR 0052](docs/adr/0052-upstream-pools.md) |
 | Timeout per upstream, connection pool bersama antar thread | MVP | MVP |
-| TLS termination, mTLS downstream, TLS ke upstream | MVP | MVP |
+| TLS termination dan mTLS downstream | MVP | MVP |
+| TLS ke upstream | Planned | Planned |
 | HTTP/1.1 | MVP | MVP |
-| HTTP/2 dari klien | Setelah 0.1.0, lihat #217 | Setelah 0.1.0, lihat #217 |
+| HTTP/2 dari klien | Experimental, lihat [ADR 0034](docs/adr/0034-experimental-http2-to-clients.md) | Sama |
 | WebSocket | Passthrough, inspeksi hanya pada handshake | Sama |
 | gRPC | Menunggu HTTP/2 | Menunggu HTTP/2 |
 | Graceful upgrade tanpa putus koneksi | MVP | MVP |
 | Verifikasi JWT | MVP | MVP |
 | Inspeksi respons | MVP, opt-in per route | MVP, opt-in per route |
 | Rewrite header dan path, CORS | Tidak berlaku | MVP |
-| Agregasi backend dan transformasi body | Tidak berlaku | MVP |
+| Agregasi backend | Tidak berlaku | Planned |
+| Transformasi body | Tidak berlaku | Experimental, lihat [ADR 0041](docs/adr/0041-body-transformation.md) |
 | Cache | Tidak berlaku | MVP, opt-in per route |
-| Traffic split berbobot | Tidak berlaku | Berikutnya |
+| Traffic split berbobot | Tidak berlaku | Planned, lihat [ADR 0052](docs/adr/0052-upstream-pools.md) |
 | Kompresi respons | Berikutnya | Berikutnya |
 
 Catatan: WebSocket dan stream gRPC setelah handshake tidak diinspeksi. Itu batasan yang harus tertulis di dokumentasi operator.
