@@ -59,8 +59,12 @@ const MAX_METRICS: usize = 2 << 20;
 /// 1000 events, and one with every field at its limit has 4531 bytes.
 const MAX_PAGE: usize = 6 << 20;
 const MINUTES: usize = 60;
-/// Events of each kind, allowed and other, that one answer holds.
+/// Events of each kind, allowed and other, that one answer holds. A proxy
+/// serves as many in one page, and more than that is not taken from one.
 const MAX_EVENTS: usize = 500;
+/// The largest number that a counter of a page may show. Every whole
+/// number up to it is exact in the text format.
+const MAX_COUNT: f64 = 9_007_199_254_740_992.0;
 /// Most replicas that one service name can stand for.
 const MAX_FOUND: usize = 200;
 
@@ -615,9 +619,29 @@ fn ask(addr: SocketAddr, limits: Limits) -> (Option<Vec<Value>>, Option<Counters
     let connect = limits.connect;
     let events = fetch(&deadline, addr, "/events", MAX_PAGE, connect)
         .ok()
-        .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok());
+        .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok())
+        .map(page);
     let answer = fetch(&deadline, addr, "/metrics", MAX_METRICS, connect);
-    (events, answer.map(|text| parse(&text)).ok())
+    (events, answer.ok().and_then(|text| parse(&text)))
+}
+
+/// What is taken from one page of events: as many of each kind as a proxy
+/// serves, the first ones of the page.
+fn page(mut events: Vec<Value>) -> Vec<Value> {
+    let mut kept = [0; 2];
+    events.retain(|event| {
+        let kind = &mut kept[usize::from(event["decision"] == "allow")];
+        *kind += 1;
+        *kind <= MAX_EVENTS
+    });
+    events
+}
+
+/// A counter of a page as a whole number, when it is one that a proxy can
+/// have counted.
+fn count(value: f64) -> Option<u64> {
+    let whole = value.is_finite() && (0.0..=MAX_COUNT).contains(&value);
+    whole.then_some(value as u64)
 }
 
 fn fetch(
@@ -649,13 +673,17 @@ fn fetch(
     Ok(body.to_owned())
 }
 
-/// Reads the counters that matter from the Prometheus text format.
-fn parse(text: &str) -> Counters {
+/// Reads the counters that matter from the Prometheus text format. A page
+/// without a metric of Arkgate is not the page of a proxy, and neither is
+/// one with a counter that no proxy can have counted, so both give nothing.
+fn parse(text: &str) -> Option<Counters> {
     let mut counters = Counters::default();
+    let mut known = false;
     for line in text.lines().filter(|l| !l.starts_with('#')) {
         let Some((name, labels, value)) = sample(line) else {
             continue;
         };
+        known |= name.starts_with("arkgate_");
         let label = |key: &str| {
             let found = labels.iter().find(|(k, _)| k == key);
             found.map_or_else(String::new, |(_, v)| v.clone())
@@ -663,20 +691,21 @@ fn parse(text: &str) -> Counters {
         match name {
             "arkgate_decisions_total" => {
                 let group = (label("route"), label("reason"), label("decision"));
-                *counters.groups.entry(group).or_default() += value as u64;
+                let sum = counters.groups.entry(group).or_default();
+                *sum = count(*sum as f64 + count(value)? as f64)?;
             }
             "arkgate_engine_seconds_bucket" => {
                 let bound = label("le").parse().unwrap_or(f64::INFINITY);
-                counters.engine.push((bound, value as u64));
+                counters.engine.push((bound, count(value)?));
             }
             "arkgate_reload_total" if label("result") == "failure" => {
-                counters.reload_failures = value as u64;
+                counters.reload_failures = count(value)?;
             }
             "arkgate_reload_total" if label("result") == "recovered" => {
                 counters.recovered = true;
             }
             "arkgate_policy_info" if value == 1.0 => counters.version = label("version"),
-            "process_start_time_seconds" => counters.started = Some(value as u64),
+            "process_start_time_seconds" => counters.started = Some(count(value)?),
             _ => {}
         }
     }
@@ -684,7 +713,7 @@ fn parse(text: &str) -> Counters {
     if text.contains("arkgate_reload_total{result=\"success\"}") {
         counters.recovered = false;
     }
-    counters
+    known.then_some(counters)
 }
 
 type Labels = Vec<(String, String)>;
@@ -733,6 +762,7 @@ mod tests {
              arkgate_policy_info{{version=\"{version}\"}} 1\n",
             allow + block
         ))
+        .unwrap()
     }
 
     fn fleet(names: &[&str]) -> Fleet {
@@ -1283,6 +1313,124 @@ mod tests {
     #[test]
     fn a_slow_body_ends_at_the_deadline() {
         held(Slow::Body);
+    }
+
+    /// What `ask` takes from a peer that serves this body for both pages.
+    fn asked(head: &str, body: &[u8]) -> (Option<Vec<Value>>, Option<Counters>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (head, body) = (head.to_owned(), body.to_vec());
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten().take(2) {
+                let mut seen = Vec::new();
+                let mut byte = [0; 1];
+                while !seen.ends_with(b"\r\n\r\n") && socket.read(&mut byte).is_ok_and(|n| n == 1) {
+                    seen.push(byte[0]);
+                }
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.write_all(&body);
+            }
+        });
+        ask(addr, LIMITS)
+    }
+
+    #[test]
+    fn one_page_gives_no_more_events_than_a_proxy_serves() {
+        let event = |n: usize| {
+            let decision = if n % 3 == 0 { "allow" } else { "block" };
+            format!(r#"{{"timestamp":1,"request_id":{n},"decision":"{decision}"}}"#)
+        };
+        let all: Vec<String> = (0..60_000).map(event).collect();
+        let body = format!("[{}]", all.join(","));
+        assert!(body.len() < MAX_PAGE);
+        let (events, _) = asked("HTTP/1.1 200 OK\r\n\r\n", body.as_bytes());
+        let events = events.unwrap();
+        assert_eq!(events.len(), 2 * MAX_EVENTS);
+        let allowed = events.iter().filter(|e| e["decision"] == "allow").count();
+        assert_eq!(allowed, MAX_EVENTS);
+        // The first ones of the page are the ones that stay.
+        assert_eq!(events[0]["request_id"], 0);
+        assert_eq!(events[1]["request_id"], 1);
+        // A page of the size that a proxy serves is taken whole.
+        let whole: Vec<Value> = (0..2 * MAX_EVENTS)
+            .map(|n| {
+                let decision = if n % 2 == 0 { "allow" } else { "block" };
+                serde_json::json!({"request_id": n, "decision": decision})
+            })
+            .collect();
+        assert_eq!(page(whole.clone()), whole);
+    }
+
+    #[test]
+    fn a_page_with_a_number_that_no_proxy_counted_is_not_taken() {
+        let good = "arkgate_decisions_total{decision=\"allow\",reason=\"NONE\",route=\"a\"} 7\n";
+        assert!(parse(good).is_some());
+        // The largest number that is taken, and the first that is not.
+        let line = |value: &str| format!("arkgate_reload_total{{result=\"failure\"}} {value}\n");
+        assert_eq!(
+            parse(&line("9007199254740992")).unwrap().reload_failures,
+            1 << 53
+        );
+        for value in [
+            "9007199254740994",
+            "1e300",
+            "18446744073709551615",
+            "+Inf",
+            "NaN",
+            "-1",
+        ] {
+            assert!(parse(&line(value)).is_none(), "{value}");
+            let decisions = good.replace(" 7\n", &format!(" {value}\n"));
+            assert!(parse(&decisions).is_none(), "{value}");
+            let bucket = format!("{good}arkgate_engine_seconds_bucket{{le=\"1\"}} {value}\n");
+            assert!(parse(&bucket).is_none(), "{value}");
+            let started = format!("{good}process_start_time_seconds {value}\n");
+            assert!(parse(&started).is_none(), "{value}");
+        }
+        // Series of one group whose sum is too large.
+        let twice = good.replace(" 7\n", " 9007199254740000\n").repeat(2);
+        assert!(parse(&twice).is_none());
+        // A page of 1.5 MB with such numbers leaves the proxy as not
+        // answering and adds nothing to the counts.
+        let mut body = String::new();
+        let mut series = 0;
+        while body.len() < 1_500_000 {
+            body += &format!(
+                "arkgate_decisions_total{{decision=\"block\",reason=\"R\",route=\"r{series}\"}} 1e308\n"
+            );
+            series += 1;
+        }
+        let (_, answer) = asked("HTTP/1.1 200 OK\r\n\r\n", body.as_bytes());
+        assert!(answer.is_none());
+        let fleet = fleet(&["a"]);
+        fleet.record("a", Some(metrics(1, 0, "1-a")), None, &|_, _| false, 60);
+        fleet.record("a", answer, None, &|_, _| false, 65);
+        let overview = fleet.overview(70);
+        assert!(!overview.replicas[0].up);
+        assert_eq!(overview.points.iter().map(|p| p.total).sum::<u64>(), 0);
+    }
+
+    #[test]
+    fn an_answer_of_another_service_is_not_a_proxy() {
+        // A chunked answer with status 200, as a web server gives it.
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let (events, answer) = asked(head, b"1a\r\n<html><body>hello</body>\r\n0\r\n\r\n");
+        assert!(events.is_none() && answer.is_none());
+        // Metrics of another program, and an empty page.
+        for body in [
+            "# HELP up x\nup 1\nprocess_start_time_seconds 1700000000\nhttp_requests_total{code=\"200\"} 5\n",
+            "",
+            "[]",
+        ] {
+            let (_, answer) = asked("HTTP/1.1 200 OK\r\n\r\n", body.as_bytes());
+            assert!(answer.is_none(), "{body:?}");
+        }
+        // The page of a proxy that has not counted a request yet.
+        let fresh =
+            "arkgate_reload_total{result=\"startup\"} 1\narkgate_policy_info{version=\"1-a\"} 1\n";
+        let (_, answer) = asked("HTTP/1.1 200 OK\r\n\r\n", fresh.as_bytes());
+        assert_eq!(answer.unwrap().version, "1-a");
     }
 
     #[test]

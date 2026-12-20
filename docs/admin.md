@@ -569,6 +569,12 @@ sent to a proxy.
 - A `/metrics` page of more than 2 MiB and an `/events` page of more than
   6 MiB is not read. A page with 500 series of requests has about 50 KiB,
   and 1000 events with every field at its limit have about 4.5 MiB.
+- An answer counts as the answer of a proxy only when its `/metrics` page
+  holds a metric of Arkgate and every counter on it is a whole number up
+  to 2^53. Another service at the address, or a page with other numbers,
+  shows as a proxy that does not answer. Of one `/events` page the first
+  500 allowed requests and the first 500 others are taken, which is what
+  a proxy serves.
 - All proxies of one round have 10 seconds together. A turn begins only
   while 3 whole seconds of the round are left, so a proxy that answers
   within its time is never cut short. A proxy whose turn does not come in
