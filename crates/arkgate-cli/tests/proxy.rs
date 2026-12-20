@@ -2393,3 +2393,361 @@ route "app" {
     assert!(post.starts_with("HTTP/1.1 405"), "{post}");
     assert!(post.to_ascii_lowercase().contains("allow: get"), "{post}");
 }
+
+/// An upstream that answers the hostile cases of an aggregate by path, and
+/// counts every request. A path that holds its answer open sleeps, so the
+/// proxy has to give up on its own.
+fn hostile_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    fn full(socket: &mut TcpStream, body: &[u8]) {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let _ = socket.write_all(head.as_bytes());
+        let _ = socket.write_all(body);
+    }
+    fn hold(socket: &mut TcpStream) {
+        thread::sleep(Duration::from_secs(20));
+        let _ = socket.shutdown(std::net::Shutdown::Both);
+    }
+    let listener = bind();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let heads = seen.clone();
+    thread::spawn(move || {
+        for socket in listener.incoming().flatten() {
+            let heads = heads.clone();
+            thread::spawn(move || {
+                let mut socket = socket;
+                socket.set_read_timeout(Some(LIMIT)).unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0; 2048];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut chunk) {
+                        Ok(n) if n > 0 => raw.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                let raw = String::from_utf8_lossy(&raw).into_owned();
+                let target = raw.split(' ').nth(1).unwrap_or("").to_owned();
+                let path = target.split('?').next().unwrap_or("").to_owned();
+                heads.lock().unwrap().push(target);
+                match path.as_str() {
+                    "/ok" => full(&mut socket, br#"{"n":1}"#),
+                    // A length over max-bytes, and no body.
+                    "/huge" => {
+                        let _ = socket.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10000000\r\n\r\n",
+                        );
+                        hold(&mut socket);
+                    }
+                    // A body that ends before its length.
+                    "/short" => {
+                        let _ = socket.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"a\":",
+                        );
+                    }
+                    // Chunks without the last one.
+                    "/chunkless" => {
+                        let _ = socket.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                        );
+                        hold(&mut socket);
+                    }
+                    "/dup" => full(&mut socket, br#"{"a":1,"a":2}"#),
+                    "/trailing" => full(&mut socket, br#"{"a":1}x"#),
+                    "/utf8" => full(&mut socket, br#"{"a":"\xff"}"#),
+                    "/number" => full(&mut socket, br#"{"a":626626662666363.3}"#),
+                    "/huge-number" => full(&mut socket, br#"{"a":1e400}"#),
+                    // 33 and 34 levels: the limit of ADR 0041 is 32.
+                    "/depth-ok" => full(&mut socket, ("[".repeat(33) + &"]".repeat(33)).as_bytes()),
+                    "/depth-bad" => {
+                        full(&mut socket, ("[".repeat(34) + &"]".repeat(34)).as_bytes())
+                    }
+                    "/scalar" => full(&mut socket, b"42"),
+                    "/array" => full(&mut socket, b"[1,2]"),
+                    // A head that never ends, and a backend that says nothing.
+                    "/half-head" => {
+                        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Ty");
+                        hold(&mut socket);
+                    }
+                    "/silent" => hold(&mut socket),
+                    // One byte at a time, longer than the backend timeout.
+                    "/drip" => {
+                        let _ = socket.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n",
+                        );
+                        for _ in 0..100 {
+                            if socket.write_all(b"x").is_err() {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                    // A JSON body of about 700 bytes, for max-total-bytes.
+                    "/wide" => {
+                        let body = format!("{{\"pad\":\"{}\"}}", "x".repeat(680));
+                        full(&mut socket, body.as_bytes())
+                    }
+                    // Two whole answers on one connection: the second must
+                    // never reach another client.
+                    "/double" => {
+                        full(&mut socket, br#"{"n":1}"#);
+                        full(&mut socket, br#"{"left":"LEAK"}"#);
+                        hold(&mut socket);
+                    }
+                    _ => full(&mut socket, br#"{"n":0}"#),
+                }
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// The limits of one aggregate answer: what a backend sends, what JSON can
+/// keep, and how long a backend may take.
+#[test]
+fn an_aggregate_bounds_what_a_backend_can_send() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let (app, _seen) = hostile_upstream();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    let block = |mode: &str, backends: &[(&str, &str)]| {
+        let mut text = format!(
+            "    aggregate-response {{\n        timeout \"4s\"\n        backend-timeout \"400ms\"\n        max-bytes 1024\n        max-total-bytes 4096\n        on-failure \"{mode}\"\n"
+        );
+        for (key, path) in backends {
+            text += &format!("        backend \"app\" path=\"{path}\" key=\"{key}\"\n");
+        }
+        text + "    }\n"
+    };
+    let route = |name: &str, mode: &str, backends: &[(&str, &str)]| {
+        format!(
+            "route \"{name}\" {{\n    match path=\"/{name}\"\n    upstream \"app\"\n    on-engine-error \"fail-closed\"\n{}}}\n",
+            block(mode, backends)
+        )
+    };
+    let bounds = [
+        ("ok", "/ok"),
+        ("huge", "/huge"),
+        ("short", "/short"),
+        ("chunkless", "/chunkless"),
+        ("dup", "/dup"),
+        ("trailing", "/trailing"),
+        ("utf8", "/utf8"),
+        ("number", "/number"),
+    ];
+    let more = [
+        ("array", "/array"),
+        ("depth-bad", "/depth-bad"),
+        ("depth-ok", "/depth-ok"),
+        ("scalar", "/scalar"),
+    ];
+    let hanging = [
+        ("drip", "/drip"),
+        ("half-head", "/half-head"),
+        ("ok", "/ok"),
+        ("silent", "/silent"),
+    ];
+    // Two answers of about 700 bytes do not fit into 1000.
+    let wide = route("wide", "all", &[("a", "/wide"), ("b", "/wide")])
+        .replace("max-total-bytes 4096", "max-total-bytes 1000");
+    // A declared length over max-bytes is refused from the head, before a
+    // body that never comes. The long timeout would be reached otherwise.
+    let hugeonly = route("hugeonly", "all", &[("ok", "/ok"), ("huge", "/huge")])
+        .replace("timeout \"4s\"", "timeout \"5s\"")
+        .replace("backend-timeout \"400ms\"", "backend-timeout \"5s\"");
+    let policy = [
+        route("partial", "partial", &bounds),
+        route("all", "all", &bounds),
+        route("more", "partial", &more),
+        route("hang", "all", &hanging),
+        wide,
+        hugeonly,
+    ]
+    .concat();
+    fs::write(
+        root.join("policy.kdl"),
+        "schema-version 1\n".to_owned() + &policy,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"waf+gateway\"\nupstream name=\"app\" address=\"{app}\"\n"
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    let get = |path: &str| {
+        send(
+            gateway,
+            &format!("GET {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
+        )
+    };
+    let body = |answer: &str| -> serde_json::Value {
+        serde_json::from_str(answer.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+
+    let answer = get("/partial");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(
+        answer
+            .to_ascii_lowercase()
+            .contains("x-arkgate-aggregate: partial"),
+        "{answer}"
+    );
+    assert_eq!(
+        body(&answer)["_arkgate"]["partial"],
+        serde_json::json!([
+            "chunkless",
+            "dup",
+            "huge",
+            "number",
+            "short",
+            "trailing",
+            "utf8"
+        ])
+    );
+    assert_eq!(body(&answer)["ok"]["n"], 1);
+
+    let answer = get("/all");
+    assert!(answer.starts_with("HTTP/1.1 504"), "{answer}");
+    assert_eq!(
+        body(&answer),
+        serde_json::json!({"error": "aggregation timed out"})
+    );
+
+    // A scalar and an array are values like any other.
+    let answer = get("/more");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let value = body(&answer);
+    assert_eq!(
+        value["_arkgate"]["partial"],
+        serde_json::json!(["depth-bad"])
+    );
+    assert_eq!(value["scalar"], serde_json::json!(42));
+    assert_eq!(value["array"], serde_json::json!([1, 2]));
+    assert!(value["depth-ok"].is_array());
+
+    // One byte at a time does not move the deadline.
+    let started = Instant::now();
+    let answer = get("/hang");
+    let elapsed = started.elapsed();
+    assert!(answer.starts_with("HTTP/1.1 504"), "{answer}");
+    assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
+
+    let answer = get("/wide");
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+
+    let started = Instant::now();
+    let answer = get("/hugeonly");
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "read the body of an answer that it could not keep"
+    );
+}
+
+/// A backend connection that carries a second answer is not used again, so
+/// no client gets the rest of another one.
+#[test]
+fn a_backend_connection_with_a_second_answer_is_not_reused() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let (app, seen) = hostile_upstream();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        "schema-version 1\nroute \"app\" {\n    match path-prefix=\"/\"\n    upstream \"app\"\n    on-engine-error \"fail-closed\"\n    aggregate-response {\n        timeout \"4s\"\n        backend-timeout \"400ms\"\n        backend \"app\" path=\"/ok\" key=\"ok\"\n        backend \"app\" path=\"/double\" key=\"double\"\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"waf+gateway\"\nupstream name=\"app\" address=\"{app}\"\n"
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    let get = || {
+        send(
+            gateway,
+            "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+        )
+    };
+    let first = get();
+    let second = get();
+    for answer in [&first, &second] {
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(!answer.contains("LEAK"), "{answer}");
+    }
+    let doubles = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|head| head.contains("/double"))
+        .count();
+    assert_eq!(doubles, 2, "a connection was used twice");
+}
+
+/// With a waf and a gateway listener in one process, the aggregate runs only
+/// on the gateway one. The waf listener forwards the request as it is.
+#[test]
+fn an_aggregate_runs_only_on_a_gateway_listener() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let (app, seen) = counting_upstream();
+    let sockets = [bind(), bind(), bind()];
+    let [waf, gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        "schema-version 1\nroute \"app\" {\n    match path-prefix=\"/\"\n    upstream \"app\"\n    on-engine-error \"fail-closed\"\n    aggregate-response {\n        timeout \"4s\"\n        backend-timeout \"2s\"\n        backend \"app\" path=\"/pub\" key=\"one\"\n        backend \"app\" path=\"/other\" key=\"two\"\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{waf}\" mode=\"waf\" fixed=\"app\"\nlistener bind=\"{gateway}\" mode=\"gateway\"\nupstream name=\"app\" address=\"{app}\"\n"
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    let get = |address: SocketAddr, path: &str| {
+        send(
+            address,
+            &format!("GET {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
+        )
+    };
+    let plain = get(waf, "/plain");
+    assert!(
+        !plain.to_ascii_lowercase().contains("x-arkgate-aggregate"),
+        "{plain}"
+    );
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|head| head.starts_with("GET /plain")),
+        "the waf listener did not forward the request"
+    );
+    let aggregated = get(gateway, "/plain");
+    assert!(
+        aggregated
+            .to_ascii_lowercase()
+            .contains("x-arkgate-aggregate: complete"),
+        "{aggregated}"
+    );
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|head| head.starts_with("GET /pub")),
+        "the gateway listener did not aggregate"
+    );
+}
