@@ -156,7 +156,10 @@ impl Parser {
         if let Some(error) = self.failed.clone() {
             return Err(error);
         }
-        if self.header_read != 0 || self.mask_read != 0 || self.payload_read != self.payload_len {
+        if self.header_read != 0
+            || self.mask_read != 0
+            || (self.payload_read != 0 && self.payload_read < self.payload_len)
+        {
             return Err(ProtocolError::TruncatedFrame);
         }
         if self.fragment_opcode.is_some() {
