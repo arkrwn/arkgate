@@ -445,14 +445,16 @@ impl Provider {
         // The clock starts before the connection is made. No part of the
         // request has time of its own.
         let deadline = Deadline::new(total);
+        self.ask(url, body, &deadline)
+            .map_err(|error| if deadline.late() { LATE.into() } else { error })
+    }
+
+    fn ask(&self, url: &str, body: Option<&str>, deadline: &Deadline) -> Result<Value> {
         let uri = endpoint(url)?;
         let authority = uri.authority().ok_or(REFUSED)?;
         let (host, port) = address(&format!("https://{authority}"))?;
-        let socket = (host.as_str(), port)
-            .to_socket_addrs()?
-            .take(3)
-            .find_map(|addr| deadline.connect(&addr, CONNECT).ok())
-            .ok_or(REFUSED)?;
+        let found: Vec<_> = (host.as_str(), port).to_socket_addrs()?.take(3).collect();
+        let socket = deadline.connect_any(&found, CONNECT).map_err(|_| REFUSED)?;
         let mut stream = self.tls.connect(&host, socket).map_err(|_| REFUSED)?;
         let method = if body.is_some() { "POST" } else { "GET" };
         let mut request = format!(
@@ -475,9 +477,10 @@ impl Provider {
 /// One request to the provider: the connection, the TLS handshake, the
 /// request and the whole reply together.
 const TIMEOUT: Duration = Duration::from_secs(5);
-/// One address gets this long to accept the connection, so that a second
-/// one still has time.
+/// The longest that one address gets to accept the connection. Each one
+/// gets a share of the time that is left, see `Deadline::connect_any`.
 const CONNECT: Duration = Duration::from_millis(2500);
+const LATE: &str = "the OpenID provider answers too slowly";
 
 /// Sign-ins that are under way at the same time, and those of one address.
 const MAX_FLOWS: usize = 4096;
@@ -712,7 +715,7 @@ mod tests {
         let start = Instant::now();
         let result = provider.exchange_within(&provider.cfg.jwks, None, slow::TOTAL);
         peer.held(start.elapsed());
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().to_string(), LATE);
     }
 
     #[test]

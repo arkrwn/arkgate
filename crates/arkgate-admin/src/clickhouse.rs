@@ -282,8 +282,16 @@ impl Writer {
     }
 
     fn insert_within(&self, body: &[u8], token: &str, total: Duration) -> Result<()> {
-        let deadline = Deadline::new(total).silence(SILENCE);
-        let (mut stream, authority, credentials) = open(&self.settings, &deadline)?;
+        self.insert_by(body, token, &Deadline::new(total).silence(SILENCE))
+    }
+
+    fn insert_by(&self, body: &[u8], token: &str, deadline: &Deadline) -> Result<()> {
+        self.send(body, token, deadline)
+            .map_err(|error| slow(deadline, error))
+    }
+
+    fn send(&self, body: &[u8], token: &str, deadline: &Deadline) -> Result<()> {
+        let (mut stream, authority, credentials) = open(&self.settings, deadline)?;
         // A proxy that is newer than the table may send a field that the
         // table has no column for. That field is left out, the row is kept.
         let query = format!(
@@ -312,6 +320,16 @@ const QUESTION: Duration = Duration::from_secs(5);
 const INSERT: Duration = Duration::from_secs(30);
 /// Longest silence of the server while it takes a batch.
 const SILENCE: Duration = Duration::from_secs(5);
+const SLOW: &str = "ClickHouse answers too slowly";
+
+/// Names the cause when the time ran out. A wait that ends inside TLS
+/// looks like a connection that broke.
+fn slow(
+    deadline: &Deadline,
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    if deadline.late() { SLOW.into() } else { error }
+}
 
 /// The most that one answer to a question of Analytics may hold.
 const MAX_ANSWER: usize = 8 << 20;
@@ -345,10 +363,21 @@ fn select_within(
     values: &[(String, String)],
     total: Duration,
 ) -> Result<Vec<u8>> {
+    let deadline = Deadline::new(total);
+    ask(settings, statement, values, &deadline).map_err(|error| slow(&deadline, error))
+}
+
+fn ask(
+    settings: &Settings,
+    statement: &str,
+    values: &[(String, String)],
+    deadline: &Deadline,
+) -> Result<Vec<u8>> {
     // The server waits with its status until the answer is whole, and gives
-    // up a question that takes too long.
+    // up a question that takes too long. It does so a second before this
+    // side does, so that its reason arrives.
     let mut path = String::from(
-        "/?wait_end_of_query=1&max_execution_time=5&output_format_json_quote_64bit_integers=0",
+        "/?wait_end_of_query=1&max_execution_time=4&output_format_json_quote_64bit_integers=0",
     );
     for (name, value) in values {
         path.push_str("&param_");
@@ -371,7 +400,7 @@ fn select_within(
     if path.len() > MAX_QUESTION {
         return Err("the question is too long for ClickHouse".into());
     }
-    let (mut stream, authority, credentials) = open(settings, &Deadline::new(total))?;
+    let (mut stream, authority, credentials) = open(settings, deadline)?;
     // Version 1.0, so that the answer ends with the connection and needs no
     // decoding of chunks.
     let request = format!(
@@ -899,7 +928,7 @@ mod tests {
         let start = Instant::now();
         let result = select_within(&settings, "SELECT 1", &[], slow::TOTAL);
         peer.held(start.elapsed());
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().to_string(), SLOW);
     }
 
     #[test]
@@ -923,14 +952,53 @@ mod tests {
         held(false, Slow::Body);
     }
 
-    #[test]
-    fn a_slow_answer_ends_an_insert_at_the_deadline() {
+    /// An insert ends at its deadline wherever ClickHouse turns slow, and
+    /// says that this was the cause.
+    fn insert_held(tls: bool, slow: Slow, body: &[u8]) {
         let dir = tempfile::tempdir().unwrap();
-        let (settings, peer) = server(dir.path(), false, Slow::Head);
+        let (settings, peer) = server(dir.path(), tls, slow);
         let writer = Writer::new(settings, Queue::new()).unwrap();
         let start = Instant::now();
-        let result = writer.insert_within(b"{}\n", "token", slow::TOTAL);
-        peer.held(start.elapsed());
-        assert!(result.is_err());
+        let result = writer.insert_within(body, "token", slow::TOTAL);
+        peer.held_within(start.elapsed(), slow::SLACK / 2);
+        assert_eq!(result.unwrap_err().to_string(), SLOW);
+    }
+
+    #[test]
+    fn a_slow_answer_ends_an_insert_at_the_deadline() {
+        insert_held(false, Slow::Head, b"{}\n");
+    }
+
+    #[test]
+    fn a_batch_that_clickhouse_never_reads_ends_at_the_deadline() {
+        insert_held(false, Slow::Deaf, &slow::large());
+        insert_held(true, Slow::Deaf, &slow::large());
+    }
+
+    #[test]
+    fn a_batch_that_clickhouse_reads_slowly_ends_at_the_deadline() {
+        insert_held(false, Slow::Sip, &slow::large());
+        insert_held(true, Slow::Sip, &slow::large());
+    }
+
+    #[test]
+    fn a_silence_with_tls_is_reported_as_slow_and_not_as_a_broken_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, _peer) = server(dir.path(), true, Slow::Deaf);
+        let writer = Writer::new(settings, Queue::new()).unwrap();
+        // The silence ends the wait for the answer, long before the deadline.
+        let deadline = Deadline::new(slow::TOTAL * 20).silence(Duration::from_millis(300));
+        let error = writer.insert_by(b"{}\n", "token", &deadline).unwrap_err();
+        assert_eq!(error.to_string(), SLOW);
+    }
+
+    #[test]
+    fn the_server_gives_up_a_question_before_this_side_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Mock::start(vec![200]);
+        let _ = select(&settings(mock.addr, dir.path()), "SELECT 1", &[]);
+        eventually(|| !mock.requests().is_empty());
+        assert!(mock.requests()[0].contains("&max_execution_time=4&"));
+        assert_eq!(QUESTION, Duration::from_secs(5));
     }
 }

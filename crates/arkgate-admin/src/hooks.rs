@@ -49,8 +49,8 @@ const GIVE_UP: u64 = 24 * 3600;
 /// One delivery: the connection, the TLS handshake, the message and the
 /// status of the answer together.
 const TIMEOUT: Duration = Duration::from_secs(5);
-/// One address gets this long to accept the connection, so that a second
-/// one still has time.
+/// The longest that one address gets to accept the connection. Each one
+/// gets a share of the time that is left, see `Deadline::connect_any`.
 const CONNECT: Duration = Duration::from_millis(2500);
 const LATE: &str = "The receiver did not answer in time.";
 /// A proxy is reported after it did not answer for this long.
@@ -704,13 +704,8 @@ impl Hooks {
         // The clock starts before the connection is made. No part of the
         // delivery has time of its own.
         let deadline = Deadline::new(total);
-        self.send(hook, message, time, &deadline).map_err(|error| {
-            if deadline.passed() {
-                LATE.into()
-            } else {
-                error
-            }
-        })
+        self.send(hook, message, time, &deadline)
+            .map_err(|error| if deadline.late() { LATE.into() } else { error })
     }
 
     fn send(
@@ -730,16 +725,16 @@ impl Hooks {
             .iter()
             .filter(|a| self.private || public(a.ip()))
             .take(3)
+            .copied()
             .collect();
         if allowed.is_empty() {
             return Err(
                 "The receiver has a private address, which the process file does not allow.".into(),
             );
         }
-        let socket = allowed
-            .into_iter()
-            .find_map(|addr| deadline.connect(addr, CONNECT).ok())
-            .ok_or("The receiver did not accept a connection.")?;
+        let socket = deadline
+            .connect_any(&allowed, CONNECT)
+            .map_err(|_| "The receiver did not accept a connection.".to_string())?;
         let failed = |_| "The connection to the receiver failed.".to_string();
         let mut stream = self
             .tls

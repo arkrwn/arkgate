@@ -47,6 +47,10 @@ pub enum Slow {
     Head,
     /// One byte at a time after the head of the answer.
     Body,
+    /// Never reads the request. With TLS, after the handshake.
+    Deaf,
+    /// Reads the request in pieces with pauses, slower than it is sent.
+    Sip,
 }
 
 pub struct Peer {
@@ -59,13 +63,20 @@ impl Peer {
     /// Checks a caller that was held by a slow part: it gave up at its
     /// deadline, not before it and not when the peer lost its patience.
     pub fn held(&self, took: Duration) {
+        self.held_within(took, SLACK);
+    }
+
+    /// The same with less room. A write to a peer that does not read can
+    /// go on after some seconds on some systems, so a write that has no
+    /// timeout of its own is only told apart inside a smaller one.
+    pub fn held_within(&self, took: Duration, slack: Duration) {
         eprintln!("the caller was held for {took:?}");
         // The message was sent before the caller could give up.
         self.reached
             .recv_timeout(PATIENCE)
             .expect("the peer did not reach its slow part");
         assert!(took >= TOTAL, "ended early after {took:?}");
-        assert!(took < TOTAL + SLACK, "held for {took:?}");
+        assert!(took < TOTAL + slack, "held for {took:?}");
     }
 }
 
@@ -183,6 +194,18 @@ pub fn peer(tls: Option<SslAcceptor>, slow: Slow, head: &str, body: &[u8]) -> Pe
             },
             None => Box::new(drip),
         };
+        if slow == Slow::Deaf || slow == Slow::Sip {
+            let _ = reach.send(());
+            let until = Instant::now() + PATIENCE;
+            let mut sink = vec![0; 64 << 10];
+            while Instant::now() < until {
+                if slow == Slow::Sip && !matches!(stream.read(&mut sink), Ok(count) if count > 0) {
+                    return;
+                }
+                thread::sleep(STEP);
+            }
+            return;
+        }
         // The whole request, so that the close does not reset the answer.
         let mut seen = Vec::new();
         let mut byte = [0; 1];
@@ -221,4 +244,9 @@ pub fn peer(tls: Option<SslAcceptor>, slow: Slow, head: &str, body: &[u8]) -> Pe
 /// A header that makes a slow head longer than the patience of the peer.
 pub fn padding() -> String {
     format!("X-Pad: {}\r\n", "a".repeat(600))
+}
+
+/// More than the system keeps for a peer that does not read.
+pub fn large() -> Vec<u8> {
+    vec![b'a'; 16 << 20]
 }

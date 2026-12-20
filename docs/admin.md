@@ -642,8 +642,9 @@ clickhouse url="https://clickhouse.internal:8443/" user="arkgate" password-file=
   or returns too much, the files answer, `degraded` is `true`, and the page
   says so. The files hold a sample, so such an answer can be less exact.
   For 30 seconds after a failure the files answer without a new try
-- A question of Analytics may take ClickHouse 5 seconds and its answer may
-  hold 8 MiB. The values of a filter travel as query parameters and never
+- A question of Analytics may take 5 seconds with the connection and the
+  transfer of its answer, and ClickHouse is told to give it up after 4, so
+  that its reason arrives in time. The answer may hold 8 MiB. The values of a filter travel as query parameters and never
   become a part of a statement
 - The answers of both stores have the same form. Three things differ:
   ClickHouse counts every stored request, while the files thin out busy
@@ -660,11 +661,16 @@ A host that sends one byte at a time gets no more time than a silent one.
 
 | Request | Limit | Within it |
 | --- | --- | --- |
-| A proxy fetches a snapshot | 60 seconds | 5 seconds for each address to accept the connection, 10 seconds of silence |
-| A webhook is delivered | 5 seconds | 2.5 seconds for each address to accept the connection |
-| The token or the keys of the OpenID provider are fetched | 5 seconds | 2.5 seconds for each address to accept the connection |
-| A question to ClickHouse | 5 seconds | |
+| A proxy fetches a snapshot | 60 seconds | At most 5 seconds for each address to accept the connection, 10 seconds of silence |
+| A webhook is delivered | 5 seconds | At most 2.5 seconds for each address to accept the connection |
+| The token or the keys of the OpenID provider are fetched | 5 seconds | At most 2.5 seconds for each address to accept the connection |
+| A question to ClickHouse | 5 seconds | ClickHouse gives the question up after 4 seconds |
 | A batch is written to ClickHouse | 30 seconds | 5 seconds of silence |
+
+A name can have several addresses. Each one that is still to be tried gets
+an equal share of the time that is left, and one share stays for the
+exchange, so an address that does not answer cannot use up the time of the
+next one. With three addresses of a webhook, each gets 1.25 seconds.
 
 Known limit: the lookup of a name is not covered. It happens before the
 connection and the operating system gives no way to end it early without a
