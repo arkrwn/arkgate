@@ -1337,7 +1337,11 @@ mod tests {
     #[test]
     fn one_page_gives_no_more_events_than_a_proxy_serves() {
         let event = |n: usize| {
-            let decision = if n % 3 == 0 { "allow" } else { "block" };
+            let decision = if n.is_multiple_of(3) {
+                "allow"
+            } else {
+                "block"
+            };
             format!(r#"{{"timestamp":1,"request_id":{n},"decision":"{decision}"}}"#)
         };
         let all: Vec<String> = (0..60_000).map(event).collect();
@@ -1354,7 +1358,11 @@ mod tests {
         // A page of the size that a proxy serves is taken whole.
         let whole: Vec<Value> = (0..2 * MAX_EVENTS)
             .map(|n| {
-                let decision = if n % 2 == 0 { "allow" } else { "block" };
+                let decision = if n.is_multiple_of(2) {
+                    "allow"
+                } else {
+                    "block"
+                };
                 serde_json::json!({"request_id": n, "decision": decision})
             })
             .collect();
