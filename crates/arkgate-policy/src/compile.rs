@@ -940,13 +940,21 @@ impl Compiler<'_> {
                 let name = self.header_name(header, &format!("{at}.forward-headers"));
                 // Some upstreams read an underscore as a dash.
                 let plain = name.replace('_', "-");
-                if forbidden_header(&plain) {
+                // A sub-request has no body and one end, and the proxy
+                // chose both. A client header must not say otherwise.
+                if forbidden_header(&plain) || plain == "expect" || plain.starts_with("proxy-") {
                     self.error(
                         &format!("{at}.forward-headers"),
                         format!("header `{name}` cannot be forwarded"),
                     );
                 }
-                if self.reserved.iter().any(|r| r.replace('_', "-") == plain) {
+                // Every sub-request has these already. A second copy from
+                // the client would stand beside the one of the proxy.
+                if matches!(
+                    plain.as_str(),
+                    "accept" | "accept-encoding" | "accept-language" | "user-agent"
+                ) || self.reserved.iter().any(|r| r.replace('_', "-") == plain)
+                {
                     self.error(
                         &format!("{at}.forward-headers"),
                         format!("header `{name}` is written by the proxy"),
