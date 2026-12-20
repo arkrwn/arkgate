@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
@@ -375,14 +375,6 @@ fn one(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
-fn private(ip: IpAddr) -> bool {
-    ip.is_loopback()
-        || match ip {
-            IpAddr::V4(v) => v.is_private(),
-            IpAddr::V6(v) => v.is_unique_local(),
-        }
-}
-
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)?;
@@ -464,12 +456,16 @@ impl Config {
         if cfg.threads == Some(0) {
             return Err("threads must be positive".into());
         }
-        if cfg.replicas == Some(0) || cfg.store.is_some_and(|s| s.port() == 0 || !private(s.ip())) {
+        if cfg.replicas == Some(0)
+            || cfg
+                .store
+                .is_some_and(|s| s.port() == 0 || !address::internal(s.ip()))
+        {
             return Err("invalid private store or replica count".into());
         }
         if cfg.listeners.is_empty()
             || cfg.upstreams.is_empty()
-            || !(private(cfg.metrics.ip())
+            || !(address::internal(cfg.metrics.ip())
                 || (cfg.any_metrics_address && cfg.metrics.ip().is_unspecified()))
             || cfg.metrics.port() == 0
             || cfg.state.as_os_str().is_empty()
@@ -555,7 +551,7 @@ impl Config {
             }
             if tls != l.key.is_some()
                 || (!tls && l.ca.is_some())
-                || (!private(l.bind.ip()) && l.ca.is_none())
+                || (!address::internal(l.bind.ip()) && l.ca.is_none())
             {
                 return Err(
                     "public listeners require mutual TLS, TLS requires certificate and key".into(),

@@ -1,0 +1,16 @@
+arkgate_decisions_total{decision="allow",mode="gateway",reason="NONE",route="a"} 1
+arkgate_decisions_total{decision="allow",mode="waf",reason="NONE",route="a"} 4
+arkgate_decisions_total{decision="allow",mode="waf+gateway",reason="NONE",route=""} 1
+arkgate_decisions_total{decision="block",mode="waf",reason="R\"1",route="a"} 3
+arkgate_engine_seconds_bucket{le="0.00001"} 0
+arkgate_engine_seconds_bucket{le="0.0001"} 1
+arkgate_engine_seconds_bucket{le="0.001"} 3
+arkgate_engine_seconds_bucket{le="0.005"} 3
+arkgate_engine_seconds_bucket{le="0.05"} 4
+arkgate_engine_seconds_bucket{le="0.5"} 4
+arkgate_engine_seconds_bucket{le="+Inf"} 4
+arkgate_policy_info{version="7-abc"} 1
+arkgate_reload_total{result="failure"} 2
+arkgate_reload_total{result="startup"} 1
+arkgate_reload_total{result="success"} 1
+process_start_time_seconds 1700000000
