@@ -1315,6 +1315,7 @@ fn counting_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
                 ),
                 // An account page under a name that looks like a public file.
                 "/me/style.json" => ("text/html", String::new(), format!("<p>{number} {who}</p>")),
+                "/ctype" => ("text/html", String::new(), format!("<p>{number}</p>")),
                 "/session" => (
                     "application/json",
                     "Set-Cookie: sid=secret\r\n".to_owned(),
@@ -1690,6 +1691,22 @@ route "app" {
         !chunked.to_ascii_lowercase().contains("\r\nage:"),
         "{chunked}"
     );
+
+    // An answer whose type the route does not allow is not stored.
+    let before = upstream();
+    let first_type = get("/ctype", "");
+    let second_type = get("/ctype", "");
+    assert_ne!(first_type, second_type, "{first_type} {second_type}");
+    assert_eq!(upstream(), before + 2);
+    let log = fs::read_to_string(root.join("out")).unwrap();
+    let last: serde_json::Value = log
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .find(|event: &serde_json::Value| event["path"] == "/ctype")
+        .unwrap();
+    let cache = last["cache"].as_str().unwrap_or("none");
+    assert!(cache != "hit" && cache != "stored", "{cache}");
+    eprintln!("content-type audit: {cache}");
 
     // An answer of another kind than the route names is not stored, also
     // for requests without a cookie.
