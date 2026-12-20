@@ -405,6 +405,9 @@ No production traffic has run through any of it yet.
 | WebSocket | Inspects the handshake. Messages after it pass without inspection | Yes | Unit tests | | |
 | Overload protection | Limits inspections in progress and refuses the rest with 503 | Yes | Yes | | |
 | [Route rewrite](docs/config-kdl.md#request-rewrite) | Request header changes, an explicit Host and an upstream path prefix, after inspection, off by default | | Yes | Yes | |
+| [Response transformation](docs/config-kdl.md#response-transformation) | Removes, renames or keeps fields of a JSON answer by declaration, off by default | | Yes | Yes | |
+| [Response cache](docs/config-kdl.md#response-cache) | Keeps answers that are for everybody, in memory with a bound. A blocked request never reaches it, off by default | | Yes | Yes | |
+| [Trace ID](docs/config-kdl.md#trace-id) | 16 random hex digits per request, for the client, the upstream and the audit record | Yes | Yes | | |
 | **Detection** | | | | | |
 | Own rules | Conditions on address, method, host, path, query, headers and JSON fields | Yes | Yes | | |
 | Actions | Block, own answer, or diversion to a honeypot | Yes | Yes | | |
@@ -435,10 +438,7 @@ No production traffic has run through any of it yet.
 | Helm chart | Proxy and admin role on Kubernetes | Yes | Yes | | |
 | Binaries and image | Linux on amd64 and arm64 with build provenance. The first one is the release candidate | Partly | Yes | | |
 | **Planned** | | | | | |
-| Header and path rewrite | Planned [gateway features](https://github.com/arkrwn/arkgate/issues/175) | | | | Yes |
-| Body transformation | Changes fields of requests and responses by declaration | | | | Yes |
-| Aggregation | One answer from several backends | | | | Yes |
-| Response cache | Never reached by a blocked request | | | | Yes |
+| Aggregation | One answer from several backends, a planned [gateway feature](https://github.com/arkrwn/arkgate/issues/175) | | | | Yes |
 | More than one admin process | For the same state | | | | Yes |
 | Combined scoring | One score from several signals | | | | Yes |
 | AI scoring | Asynchronous and in shadow mode only | | | | Yes |
