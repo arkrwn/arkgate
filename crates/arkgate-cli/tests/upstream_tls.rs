@@ -168,7 +168,21 @@ fn serve(socket: TcpStream, tls: &SslAcceptor, all: &Mutex<Vec<Seen>>) {
                 return;
             }
         }
+        let upgrade = head.to_ascii_lowercase().contains("upgrade: websocket");
         all.lock().unwrap()[place].requests.push(head);
+        if upgrade {
+            // Pingora 0.9.1 ends an upgraded request when the 101 is there
+            // before it handled the end of the empty request body.
+            thread::sleep(Duration::from_millis(100));
+            let switch = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+            let mut bytes = [0; 64];
+            let mut open = reader.get_mut().write_all(switch).is_ok();
+            while open {
+                let count = reader.read(&mut bytes).unwrap_or(0);
+                open = count > 0 && reader.get_mut().write_all(&bytes[..count]).is_ok();
+            }
+            return;
+        }
         let answer =
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
         if reader.get_mut().write_all(answer.as_bytes()).is_err() {
@@ -224,12 +238,22 @@ impl Proxy {
     /// A proxy with one route for each upstream: `/name` goes to `name`.
     /// `settings` writes the files that the upstream lines name.
     fn start(upstreams: &[(&str, String)], cached: &[&str], files: impl Fn(&Path)) -> Self {
+        Self::with_rules("", upstreams, cached, files)
+    }
+
+    /// As `start`, with rules of the policy. A honeypot gets no route.
+    fn with_rules(
+        rules: &str,
+        upstreams: &[(&str, String)],
+        cached: &[&str],
+        files: impl Fn(&Path),
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         files(base);
         let sockets = [ports::bind(), ports::bind()];
         let [addr, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
-        let mut policy = String::from("schema-version 1\n");
+        let mut policy = format!("schema-version 1\n{rules}");
         let mut config = format!(
             "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\n\
              listener bind=\"{addr}\" mode=\"waf+gateway\"\n"
@@ -240,11 +264,14 @@ impl Proxy {
             } else {
                 ""
             };
+            config += &format!("upstream name=\"{name}\" {line}\n");
+            if line.contains("honeypot") {
+                continue;
+            }
             policy += &format!(
                 "route \"{name}\" {{\n match path-prefix=\"/{name}\"\n upstream \"{name}\"\n \
                  on-engine-error \"fail-closed\"\n{cache}}}\n"
             );
-            config += &format!("upstream name=\"{name}\" {line}\n");
         }
         fs::write(base.join("policy.kdl"), policy).unwrap();
         fs::write(base.join("arkgate.kdl"), config).unwrap();
@@ -411,14 +438,15 @@ fn two_names_on_one_address_do_not_share_a_connection() {
     assert!(seen.iter().all(|c| c.sni.is_some()), "{seen:?}");
 }
 
-#[test]
-fn a_broken_ca_file_keeps_the_last_good_one() {
+/// A CA file that breaks and changes while the proxy runs, on the flow of
+/// Pingora or, with a cache on the route, on the fetch of the proxy itself.
+fn rotation(cached: bool) {
     let trusted = authority();
     let other = authority();
     let mock = TlsMock::start(&certificate(&["app.test"], (-1, 1), Some(&trusted)));
     let proxy = Proxy::start(
         &[("app", tls(mock.addr, "app.test", Some("ca.pem")))],
-        &[],
+        if cached { &["app"] } else { &[] },
         |base| fs::write(base.join("ca.pem"), trusted.cert.to_pem().unwrap()).unwrap(),
     );
     let file = proxy.dir.path().join("ca.pem");
@@ -427,32 +455,120 @@ fn a_broken_ca_file_keeps_the_last_good_one() {
         fs::write(&new, bytes).unwrap();
         fs::rename(&new, &file).unwrap();
     };
+    // A path of its own for each request, so that none is a hit of the cache.
+    let count = std::cell::Cell::new(0);
+    let status = || {
+        count.set(count.get() + 1);
+        proxy.status(&format!("/app/{}", count.get()))
+    };
     let gauge = |value| format!("arkgate_upstream_ca_refused{{upstream=\"app\"}} {value}");
-    assert_eq!(proxy.status("/app"), 200);
+    assert_eq!(status(), 200);
+    let fetched = usize::from(cached);
+    eventually(|| proxy.audited("/app/1", "\"decision\":\"allow\"") == 1);
+    assert_eq!(proxy.audited("/app/1", "\"cache\":\"stored\""), fetched);
     eventually(|| proxy.metric(&gauge(0)));
     for broken in [&b"-----BEGIN CERTIFICATE-----\nAAAA\n"[..], b""] {
         replace(broken);
         eventually(|| proxy.metric(&gauge(1)));
-        assert_eq!(proxy.status("/app"), 200);
+        assert_eq!(status(), 200);
     }
     fs::remove_file(&file).unwrap();
     // Still refused a few reloads later, and still served.
     thread::sleep(Duration::from_secs(2));
     assert!(proxy.metric(&gauge(1)));
-    assert_eq!(proxy.status("/app"), 200);
+    assert_eq!(status(), 200);
     let error = fs::read_to_string(proxy.dir.path().join("error.log")).unwrap();
     assert_eq!(
         error.matches("the CA file is refused").count(),
         1,
         "{error}"
     );
+    // The upstream kept its connections open, so the pool was in use.
+    assert!(mock.seen().iter().any(|c| c.requests.len() > 1));
     // A new authority is taken, and the open connection that the old one
     // vouched for is not used again.
     replace(&other.cert.to_pem().unwrap());
-    eventually(|| proxy.metric(&gauge(0)) && proxy.status("/app") == 502);
+    eventually(|| proxy.metric(&gauge(0)) && status() == 502);
     let before = mock.requests();
-    assert_eq!(proxy.status("/app"), 502);
+    assert_eq!(status(), 502);
     assert_eq!(mock.requests(), before);
     replace(&trusted.cert.to_pem().unwrap());
-    eventually(|| proxy.status("/app") == 200);
+    eventually(|| status() == 200);
+}
+
+#[test]
+fn a_broken_ca_file_keeps_the_last_good_one() {
+    rotation(false);
+}
+
+#[test]
+fn a_broken_ca_file_keeps_the_last_good_one_for_a_fetched_answer() {
+    rotation(true);
+}
+
+#[test]
+fn a_decoy_with_tls_is_verified_like_any_upstream() {
+    let trusted = authority();
+    let app = TlsMock::start(&certificate(&["app.test"], (-1, 1), Some(&trusted)));
+    let trap = TlsMock::start(&certificate(&["trap.test"], (-1, 1), Some(&trusted)));
+    let broken = TlsMock::start(&certificate(&["other.test"], (-1, 1), Some(&trusted)));
+    let decoy = |addr, name| tls(addr, name, Some("ca.pem")).replacen(" {", " honeypot=#true {", 1);
+    let rule = |path: &str, to: &str| {
+        format!(
+            "rule \"{to}\" {{\n when {{ path exact=\"{path}\" }}\n \
+             action \"divert\" to=\"{to}\" strip-credentials=#true reason=\"DECOY\"\n}}\n"
+        )
+    };
+    let proxy = Proxy::with_rules(
+        &(rule("/app/trap", "trap") + &rule("/app/bad", "broken")),
+        &[
+            ("app", tls(app.addr, "app.test", Some("ca.pem"))),
+            ("trap", decoy(trap.addr, "trap.test")),
+            ("broken", decoy(broken.addr, "trap.test")),
+        ],
+        &[],
+        |base| fs::write(base.join("ca.pem"), trusted.cert.to_pem().unwrap()).unwrap(),
+    );
+    assert_eq!(proxy.status("/app/trap"), 200);
+    let seen = trap.seen();
+    let used = seen.iter().find(|c| !c.requests.is_empty()).unwrap();
+    assert_eq!(used.sni.as_deref(), Some("trap.test"));
+    let head = used.requests[0].to_ascii_lowercase();
+    assert!(head.contains("\r\nhost: honeypot.invalid\r\n"), "{head}");
+    // The client gets the answer of every failed diversion. The record
+    // tells the operator that it was the TLS of the decoy.
+    assert_eq!(proxy.status("/app/bad"), 403);
+    eventually(|| proxy.audited("/app/bad", "DIVERT_FALLBACK_BLOCK") == 1);
+    assert_eq!(proxy.audited("/app/bad", "UPSTREAM_TLS_ERROR"), 1);
+    eventually(|| !broken.seen().is_empty());
+    assert_eq!(broken.requests() + app.requests(), 0);
+}
+
+#[test]
+fn an_upgraded_connection_goes_over_tls_too() {
+    let trusted = authority();
+    let mock = TlsMock::start(&certificate(&["app.test"], (-1, 1), Some(&trusted)));
+    let proxy = Proxy::start(
+        &[("app", tls(mock.addr, "app.test", Some("ca.pem")))],
+        &[],
+        |base| fs::write(base.join("ca.pem"), trusted.cert.to_pem().unwrap()).unwrap(),
+    );
+    let mut socket = TcpStream::connect(proxy.addr).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    let request = b"GET /app/ws HTTP/1.1\r\nHost: client.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    socket.write_all(request).unwrap();
+    let mut reader = BufReader::new(socket.try_clone().unwrap());
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert!(reader.read_line(&mut head).unwrap() > 0, "{head}");
+    }
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    socket.write_all(b"ping").unwrap();
+    let mut echoed = [0u8; 4];
+    reader.read_exact(&mut echoed).unwrap();
+    assert_eq!(&echoed, b"ping");
+    let seen = mock.seen();
+    let used = seen.iter().find(|c| !c.requests.is_empty()).unwrap();
+    assert_eq!(used.sni.as_deref(), Some("app.test"));
+    assert!(used.requests[0].starts_with("GET /app/ws "), "{used:?}");
 }
