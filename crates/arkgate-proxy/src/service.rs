@@ -406,9 +406,11 @@ impl Proxy {
                 .release_http_session(upstream, &peer, Some(UPSTREAM_IDLE))
                 .await;
         }
-        if settings.is_some() && !crs_oversize {
+        if let Some(settings) = settings
+            && !crs_oversize
+        {
             let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                engine.evaluate_response(status, &headers, Some(&held))
+                engine.evaluate_response(status, &headers, Some(&held), settings)
             }));
             match verdict {
                 Ok(Some(verdict)) => {
@@ -881,7 +883,7 @@ impl ProxyHttp for Proxy {
             };
             let engine = &inspection.snapshot.engine;
             let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                engine.evaluate_response(held.status, &held.headers, Some(&held.body))
+                engine.evaluate_response(held.status, &held.headers, Some(&held.body), settings)
             }));
             match verdict {
                 Ok(Some(verdict)) => {

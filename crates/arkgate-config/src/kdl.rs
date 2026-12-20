@@ -431,6 +431,14 @@ fn write_crs(node: &mut KdlNode, crs: &Crs) {
         flag.push(KdlEntry::new(KdlValue::Bool(true)));
         push_child(node, flag);
     }
+    for (name, level) in [
+        ("detection-level", crs.detection_level),
+        ("blocking-level", crs.blocking_level),
+    ] {
+        if level != 1 {
+            push_child(node, leaf(name, int(level)));
+        }
+    }
 }
 
 fn write_body(body: &Body) -> KdlNode {
@@ -1453,6 +1461,7 @@ impl Reader<'_> {
         let mode = self.mode(entries)?;
         let (mut max_bytes, mut max_inspect_time, mut on_incomplete) = (None, None, None);
         let mut inspect_responses = None;
+        let (mut detection_level, mut blocking_level) = (None, None);
         for child in self.children(node)? {
             match child.name().value() {
                 "max-bytes" => {
@@ -1475,6 +1484,16 @@ impl Reader<'_> {
                     let value = self.boolean(entries.args[0])?;
                     self.set_once(&mut inspect_responses, child, value)?;
                 }
+                name @ ("detection-level" | "blocking-level") => {
+                    let entries = self.entries(child, 1, 1, &[])?;
+                    self.no_children(child)?;
+                    let value = self.integer::<u8>(entries.args[0])?;
+                    let level = match name {
+                        "detection-level" => &mut detection_level,
+                        _ => &mut blocking_level,
+                    };
+                    self.set_once(level, child, value)?;
+                }
                 _ => return self.unknown(child, "crs"),
             }
         }
@@ -1484,6 +1503,8 @@ impl Reader<'_> {
             max_inspect_time: self.require(max_inspect_time, node, "max-inspect-time")?,
             on_incomplete: self.require(on_incomplete, node, "on-incomplete")?,
             inspect_responses: inspect_responses.unwrap_or(false),
+            detection_level: detection_level.unwrap_or(1),
+            blocking_level: blocking_level.unwrap_or(1),
         })
     }
 
@@ -2367,6 +2388,89 @@ route "strict" {
             let (message, _, _) = error_of(&broken);
             assert!(message.contains(fragment), "{message}");
         }
+    }
+
+    #[test]
+    fn crs_levels_round_trip_and_default_to_the_first() {
+        let text = r#"schema-version 1
+crs "crs/report.json" {
+    max-bytes 2048
+    max-inspect-time "10ms"
+    on-incomplete "block" status=400
+    detection-level 2
+}
+route "strict" {
+    match path="/x"
+    upstream "app"
+    on-engine-error "fail-closed"
+    crs {
+        max-bytes 1
+        max-inspect-time "1s"
+        on-incomplete "pass"
+        detection-level 4
+        blocking-level 3
+    }
+}
+"#;
+        let policy = from_str(text).unwrap();
+        let levels = |crs: &Crs| (crs.detection_level, crs.blocking_level);
+        assert_eq!(levels(policy.crs_default.as_ref().unwrap()), (2, 1));
+        assert_eq!(levels(policy.routes[0].crs.as_ref().unwrap()), (4, 3));
+        let written = to_string(&policy).unwrap();
+        assert_eq!(written.matches("detection-level").count(), 2);
+        assert_eq!(written.matches("blocking-level").count(), 1);
+        assert_eq!(from_str(&written), Ok(policy.clone()));
+        let json = serde_json::to_string(&policy).unwrap();
+        assert!(json.contains(r#""detection-level":2"#) && json.contains(r#""blocking-level":3"#));
+        assert_eq!(serde_json::from_str::<Policy>(&json).unwrap(), policy);
+        let toml = toml::to_string(&policy).unwrap();
+        assert_eq!(toml::from_str::<Policy>(&toml).unwrap(), policy);
+
+        // A policy that names no level is at level 1 and is written as before.
+        let plain = text
+            .replace("        detection-level 4\n        blocking-level 3\n", "")
+            .replace("    detection-level 2\n", "");
+        let policy = from_str(&plain).unwrap();
+        assert_eq!(levels(policy.crs_default.as_ref().unwrap()), (1, 1));
+        assert_eq!(levels(policy.routes[0].crs.as_ref().unwrap()), (1, 1));
+        assert!(!to_string(&policy).unwrap().contains("level"));
+        assert!(!serde_json::to_string(&policy).unwrap().contains("level"));
+
+        // A value that is not a small whole number is refused where it is read.
+        for (broken, fragment) in [
+            (
+                text.replace("detection-level 4", "detection-level 256"),
+                "out of range",
+            ),
+            (
+                text.replace("detection-level 4", "detection-level -1"),
+                "out of range",
+            ),
+            (
+                text.replace("detection-level 4", "detection-level \"4\""),
+                "expected an integer",
+            ),
+            (
+                text.replace("blocking-level 3", "blocking-level 2.5"),
+                "expected an integer",
+            ),
+            (
+                text.replace("blocking-level 3", "blocking-level"),
+                "blocking-level",
+            ),
+            (
+                text.replace(
+                    "blocking-level 3",
+                    "blocking-level 3\n        blocking-level 3",
+                ),
+                "more than once",
+            ),
+        ] {
+            let (message, _, _) = error_of(&broken);
+            assert!(message.contains(fragment), "{message}");
+        }
+        let json = json.replace(r#""blocking-level":3"#, r#""blocking-level":300"#);
+        assert!(serde_json::from_str::<Policy>(&json).is_err());
     }
 
     #[test]

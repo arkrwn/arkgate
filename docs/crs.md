@@ -17,7 +17,7 @@ Nothing is approximated.
 
 | Part | Supported |
 | --- | --- |
-| Level and phase | Rules tagged `paranoia-level/1` in phases 1 to 4 with `block` and a severity |
+| Level and phase | Rules with one `paranoia-level/N` tag up to the level of the import, 1 unless `--paranoia-level` says more, in phases 1 to 4 with `block` and a severity. See [paranoia levels](#paranoia-levels) |
 | Request variables | `ARGS`, `ARGS_NAMES`, `ARGS_GET`, `ARGS_GET_NAMES`, `REQUEST_COOKIES`, `REQUEST_COOKIES_NAMES`, `REQUEST_HEADERS`, `REQUEST_HEADERS_NAMES`, `REQUEST_FILENAME`, `REQUEST_BASENAME`, `REQUEST_URI`, `REQUEST_URI_RAW`, `REQUEST_LINE`, `REQUEST_METHOD`, `REQUEST_PROTOCOL`, `QUERY_STRING`, `REQUEST_BODY`, `REQUEST_BODY_LENGTH`, `REQBODY_PROCESSOR`, `XML:/*`, `XML://@*`, `FILES`, `FILES_NAMES`, `FILES_COMBINED_SIZE`, `MULTIPART_PART_HEADERS` |
 | Response variables | `RESPONSE_STATUS`, `RESPONSE_HEADERS`, `RESPONSE_BODY` |
 | Selectors | A literal name, a `/expression/` name, `!` exclusions and `&` counts |
@@ -64,10 +64,77 @@ because such a condition does not run for every message.
 
 - `TX` variables that are not filled by the previous condition of the same rule, and operands that compare two captures
 - Rules that only act when an operator sets an optional limit, such as the argument length checks
-- Rules above paranoia level 1, persistent collections and phase 5
+- Rules above the paranoia level of the import, persistent collections and phase 5
 
 The per category score counters such as `tx.rce_score` are accepted and
 dropped. Stock rules only read them to write a log line.
+
+## Paranoia levels
+
+Levels above 1 are **experimental**.
+[ADR 0054](adr/0054-crs-all-paranoia-levels.md) sets what has to hold
+before one of them is called ready, and its gate is open. Arkgate still
+supports a documented subset at paranoia level 1 and nothing more.
+
+`arkgate import-crs --paranoia-level N` translates the rules up to level
+N, from 1 to 4. The default is 1. Each translated rule carries its level
+in the program. The level is the one `paranoia-level/N` tag of the rule,
+and the rule has to add to the score variable of that level, such as
+`tx.inbound_anomaly_score_pl2`. A rule with no such tag, with two, or
+with the score variable of another level is skipped with a reason. A
+report at level 1 is byte for byte what it was before, and a report at a
+higher level names its level as `paranoia_level`.
+
+A route chooses two levels in its
+[`crs` setting](config-kdl.md#crs-rules):
+
+- `detection-level`: the rules up to this level run and are in the audit
+  record. A rule above it is not evaluated at all.
+- `blocking-level`: the engine keeps one score per level, and only the
+  scores up to this level are compared with the threshold of the
+  program. A match above it is logged and never blocks.
+
+Both default to 1. The `score` of the audit record is the sum over every
+level that ran. The response rules of a route run at the same two levels.
+
+What is refused, and where:
+
+| Value | Refused by |
+| --- | --- |
+| `--paranoia-level` outside 1 to 4 | The command, with exit code 2 and no report |
+| A level outside 1 to 4 in a policy | The compiler |
+| `blocking-level` above `detection-level` | The compiler |
+| `detection-level` above the level of the report | The compiler. The rules are not in the report, so the route would run fewer rules than it asks for |
+| A program or a compiled policy with a level outside 1 to 4 | The engine, when the policy loads |
+
+A higher level costs what its rules cost. A report holds the rules of
+every level up to its own, and all of them are compiled when a policy
+loads, whatever level a route runs. So import at the highest level that
+a route uses, not above it. One request evaluates only the rules up to
+the detection level of its route. Neither cost has been measured under
+the [bounded benchmark](benchmark.md). ADR 0054 asks for that
+measurement in CI before a level above 1 is called ready.
+
+One local run on 2026-12-20, which is a measurement and not gate
+evidence, gave these numbers. The
+[report](reports/2026-12-20-crs-level-2.md) has the method, the cases
+that were not evaluated and a first look at the cost.
+
+| | Import at level 1 | Import at level 2 |
+| --- | --- | --- |
+| Rules translated | 205 | 283, of which 78 of the 89 rules at level 2 |
+| Fixture cases of 4,987: passed, failed, skipped | 2,857, 0, 2,130 | 4,086, 0, 901 |
+| Request cases at level 2, of 1,369 | all skipped | 1,218 passed, 0 failed, 151 skipped |
+| Messages with other matched rules than Coraza | 0 of 2,857 | 1 of 4,086: rule 932200 matches in Arkgate only |
+
+Levels 3 and 4 were not run.
+
+**Going back.** Level 1 is the rollback. Remove `detection-level` and
+`blocking-level` from the policy, or set them to 1, and publish it. That
+is a new policy generation and needs no restart. A report imported at a
+higher level can stay in place, because a route at level 1 does not
+evaluate its other rules. Importing again without `--paranoia-level`
+gives the level 1 report back.
 
 ## Values between conditions
 
@@ -95,7 +162,7 @@ them. The importer resolves these and records each one with the status
 `control`.
 
 - A condition on a setup variable with a known value is decided at import.
-  Known values are detection paranoia level 1, sampling at 100 percent,
+  Known values are the detection paranoia level of the import, sampling at 100 percent,
   early blocking off, forced form parsing off, response analysis on and
   the XML attribute choice below.
 - A condition on the request becomes a condition of every rule it covers.
@@ -207,8 +274,8 @@ gate incomplete.
 
 The summary also counts every case of the suite by direction and paranoia
 level, 4,987 for the pinned revision, with the reason for each skip. A
-case above level 1 is skipped with the reason from the import report,
-because its rule is not translated. That table is the denominator for any
+case above the level of the import is skipped with the reason from the
+import report, because its rule is not translated. That table is the denominator for any
 statement about more than level 1.
 
 ## Differential against Coraza
@@ -223,8 +290,8 @@ summary lists the counts and every rule that only one side matched, and
 
 The adapter takes the detection paranoia level as a second argument, and
 the report script passes `CRS_PARANOIA_LEVEL` to it. The job leaves it at
-1. A higher level only shows what the reference adds, because the
-importer translates level 1. For a response the adapter first sends a
+1 and imports at level 1. For a run at a higher level, import with
+`--paranoia-level N` and set `CRS_PARANOIA_LEVEL` to the same N. For a response the adapter first sends a
 request of its own, with the default headers of the fixtures, so that no
 rule for a missing header matches it.
 
