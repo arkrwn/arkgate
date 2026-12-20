@@ -631,7 +631,11 @@ async fn an_aggregate_over_http2_keeps_a_key_with_its_backend() {
         &[("app", app.addr)],
     );
     let mut client = h2wire::Client::connect(gateway.addr).await;
-    let waiting: Vec<_> = (0..40).map(|_| client.start_get("/").unwrap()).collect();
+    // 24 fan-outs are 96 connections to the backend at once. That is under
+    // the 128 that its listener holds before it accepts them: with 160 a
+    // whole fan-out was refused now and then, which is a 502 and says
+    // nothing about the keys.
+    let waiting: Vec<_> = (0..24).map(|_| client.start_get("/").unwrap()).collect();
     let expected: Vec<(&str, Value)> = ["d0", "d1", "d2", "d3"]
         .into_iter()
         .map(|key| (key, json!({"who": format!("/{key}")})))
@@ -639,7 +643,7 @@ async fn an_aggregate_over_http2_keeps_a_key_with_its_backend() {
     let mut present = 0;
     for response in waiting {
         let (status, headers, body) = whole(response).await;
-        assert_eq!(status, 200);
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         let state = headers["x-arkgate-aggregate"].to_str().unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         present += mapped(&body, state, &expected, &[]);
@@ -1297,9 +1301,13 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
 }
 
 /// A connection to a backend is used again only after an answer that was
-/// read whole and taken. After an error, an answer that is too long or a
-/// timeout it is closed, so the rest of that answer is never read as the
-/// answer to the request of another client.
+/// read whole and taken. After an error, a refused answer, an answer that
+/// is too long or a timeout it is closed, so the rest of that answer is
+/// never read as the answer to the request of another client.
+///
+/// Pingora 0.9.1 closes a connection whose body was not read to its end by
+/// itself. The case that only this code decides is `/refused`: an answer
+/// that was read whole and then not taken.
 #[test]
 fn an_aggregate_does_not_use_a_connection_again_after_a_failure() {
     let late = Arc::new(AtomicUsize::new(0));
@@ -1322,6 +1330,8 @@ fn an_aggregate_does_not_use_a_connection_again_after_a_failure() {
                 socket,
                 &answer_with("200 OK", "Content-Type: text/html\r\n", &rest),
             ),
+            // Read whole, and then refused for what it is.
+            "/refused" => say(socket, &ok(r#"{"n":2,"n":3}"#)),
             // Longer than `max-bytes`, and its body is a whole answer.
             "/long" => say(socket, &ok(&format!("{rest}{}", " ".repeat(200)))),
             // After the timeout of the backend, a whole answer.
@@ -1334,7 +1344,7 @@ fn an_aggregate_does_not_use_a_connection_again_after_a_failure() {
         })
     };
     let mut routes = Vec::new();
-    for case in ["ok", "500", "html", "long", "late"] {
+    for case in ["ok", "500", "html", "refused", "long", "late"] {
         routes.push(route(
             case,
             &format!("/{case}"),
@@ -1369,7 +1379,7 @@ fn an_aggregate_does_not_use_a_connection_again_after_a_failure() {
     let first = bad.conns("/ok");
     assert_eq!(first[0], first[1], "an idle connection was not used again");
 
-    for case in ["500", "html", "long", "late"] {
+    for case in ["500", "html", "refused", "long", "late"] {
         let path = format!("/{case}");
         assert_eq!(
             asks(&path),
@@ -1468,12 +1478,24 @@ fn an_aggregate_forwards_a_header_of_at_most_8_kib() {
     );
     // At the limit the backend gets every byte, and only that backend.
     let at = "k".repeat(8192);
-    let answer = gateway.get("/", &format!("X-Key: {at}\r\n"));
+    let spoofed = "X-Arkgate-Client-Ip: 203.0.113.9\r\nX-Forwarded-For: 203.0.113.9\r\n\
+                   Forwarded: for=203.0.113.9\r\nX-Real-Ip: 203.0.113.9\r\nX_Key: under\r\n";
+    let answer = gateway.get("/", &format!("X-Key: {at}\r\n{spoofed}"));
     assert_eq!(answer.status, 200, "{}", answer.raw);
     assert_eq!(answer.body, r#"{"a":{"n":1},"b":{"n":2}}"#);
     let head = one.heads()[0].to_ascii_lowercase();
     assert!(head.contains(&format!("x-key: {at}\r\n")));
     assert!(!two.heads()[0].to_ascii_lowercase().contains("x-key"));
+    // The address of the client is the one that the proxy saw, never one
+    // that the client wrote, and a name with an underscore is another name.
+    for head in [&head, &two.heads()[0].to_ascii_lowercase()] {
+        assert!(!head.contains("203.0.113.9"), "{head}");
+        assert!(!head.contains("x_key"), "{head}");
+        assert!(
+            head.contains("x-arkgate-client-ip: 127.0.0.1\r\n"),
+            "{head}"
+        );
+    }
     // A header that no backend gets has only the limits of the listener.
     let answer = gateway.get("/", &format!("X-Other: {}\r\n", "o".repeat(9000)));
     assert_eq!(answer.status, 200, "{}", answer.raw);
