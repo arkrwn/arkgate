@@ -1,6 +1,7 @@
 //! The model of a pool in the process file, see ADR 0052: an upstream with
 //! several endpoints. This module reads and checks it. Nothing here opens a
 //! connection or looks a name up.
+use super::tuning::{self, Breaker, Dns, Health, Limit, NoHealthy, Outlier, Retry};
 use crate::{
     config::{Config, UpstreamTls, check_tls},
     snapshot::Result,
@@ -32,6 +33,30 @@ pub struct Pool {
     /// authorities, as for a single upstream. See ADR 0053.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<UpstreamTls>,
+    /// The other source of endpoints. A pool has this or `endpoints`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<Dns>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Health>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_no_healthy: Option<NoHealthy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outlier: Option<Outlier>,
+    /// Statuses that count as a failure of an endpoint, from 502, 503, 504.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outlier_status: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker: Option<Breaker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<Retry>,
+    /// Methods that are retried besides the safe ones, from PUT and DELETE.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry_method: Vec<String>,
+    /// Statuses that are retried, from 502, 503 and 504.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry_status: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Limit>,
 }
 
 /// One address of a pool.
@@ -119,13 +144,36 @@ pub(crate) fn kdl_pool(node: &kdl::KdlNode) -> Result<Value> {
         if child.children().is_some() {
             return Err(format!("{name} of a pool takes no block").into());
         }
-        match name {
+        let value = match name {
             "endpoint" if values.len() == 1 => {
                 fields.insert("address".into(), values.remove(0));
                 endpoints.push(Value::Object(fields));
+                continue;
             }
             "endpoint" => return Err("endpoint takes one address".into()),
+            "dns" if values.len() == 1 => {
+                fields.insert("name".into(), values.remove(0));
+                Value::Object(fields)
+            }
+            "health" | "outlier" | "breaker" | "retry" | "limit" if values.is_empty() => {
+                Value::Object(fields)
+            }
+            "outlier-status" | "retry-status" | "retry-method"
+                if fields.is_empty() && !values.is_empty() =>
+            {
+                Value::Array(values)
+            }
+            "on-no-healthy" if values.len() == 1 && fields.is_empty() => values.remove(0),
+            "dns" | "health" | "outlier" | "breaker" | "retry" | "limit" | "outlier-status"
+            | "retry-status" | "retry-method" | "on-no-healthy" => {
+                return Err(
+                    format!("the line {name} of a pool has values that it does not take").into(),
+                );
+            }
             _ => return Err(format!("a pool has no line {name:?}").into()),
+        };
+        if pool.insert(name.into(), value).is_some() {
+            return Err(format!("a pool has {name} at most once").into());
         }
     }
     pool.insert("endpoints".into(), Value::Array(endpoints));
@@ -145,24 +193,25 @@ pub(crate) fn check(cfg: &mut Config) -> Result<()> {
     }
     let used = cfg.used();
     let networks = &cfg.upstream_networks;
+    // One namespace of names for single upstreams and pools.
     let mut names: HashSet<&str> = cfg.upstreams.iter().map(|u| u.name.as_str()).collect();
-    let mut total = 0;
+    if !cfg.pools.iter().all(|p| names.insert(&p.name)) {
+        return Err("invalid or repeated upstream".into());
+    }
+    let (mut total, mut asking) = (0, 0);
     for pool in &mut cfg.pools {
         let name = pool.name.as_str();
         let plain = !name.trim().is_empty() && !name.chars().any(char::is_control);
         if !plain || name.len() > MAX_NAME {
             return Err("a pool needs a name of at most 64 bytes".into());
         }
-        if !names.insert(name) {
-            return Err("invalid or repeated upstream".into());
-        }
-        if pool.endpoints.is_empty() {
-            return Err(format!("the pool {name} needs at least one endpoint").into());
-        }
         if pool.endpoints.len() > MAX_ENDPOINTS {
             return Err(format!("the pool {name} has more than 32 endpoints").into());
         }
-        total += pool.endpoints.len();
+        // An answer of a resolver counts with the most that it may bring.
+        let found = pool.dns.as_ref().map_or(0, |dns| dns.max as usize);
+        total += pool.endpoints.len().saturating_add(found);
+        asking += usize::from(pool.dns.is_some());
         if networks.is_empty() {
             let text = "needs an upstream_network that its endpoints are in";
             return Err(format!("the pool {name} {text}").into());
@@ -180,6 +229,10 @@ pub(crate) fn check(cfg: &mut Config) -> Result<()> {
         if let Some(tls) = &mut pool.tls {
             check_tls(tls)?;
         }
+        pool.tune()?;
+    }
+    if asking > tuning::MAX_DNS_POOLS {
+        return Err("at most 16 pools with a dns line".into());
     }
     if total > MAX_ENDPOINTS_TOTAL {
         return Err("at most 512 endpoints in all pools together".into());
@@ -188,14 +241,14 @@ pub(crate) fn check(cfg: &mut Config) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{config::Added, upstream::Trust};
     use arkgate_config::Format;
     use pingora::upstreams::peer::Peer;
 
     /// A process file of before, with the networks that pools need.
-    const BASE: &str = r#"policy "policy.kdl"
+    pub(crate) const BASE: &str = r#"policy "policy.kdl"
 state "snapshots"
 metrics "127.0.0.1:9000"
 listener bind="127.0.0.1:8080" mode="gateway"
@@ -203,16 +256,16 @@ upstream_network "10.20.0.0/16"
 upstream name="old" address="192.0.2.1:80"
 "#;
 
-    fn parse(rest: &str) -> Result<Config> {
+    pub(crate) fn parse(rest: &str) -> Result<Config> {
         Config::parse(Format::Kdl, &format!("{BASE}{rest}\n"))
     }
 
-    fn refusal(rest: &str) -> String {
+    pub(crate) fn refusal(rest: &str) -> String {
         parse(rest).expect_err(rest).to_string()
     }
 
     /// A pool `name` with the endpoints `first` to `last` of the row `row`.
-    fn pool(name: &str, row: usize, count: usize) -> String {
+    pub(crate) fn pool(name: &str, row: usize, count: usize) -> String {
         let line = |i: usize| format!("endpoint \"10.20.{row}.{}:80\"\n", i + 1);
         let lines: String = (0..count).map(line).collect();
         format!("upstream name=\"{name}\" {{\n{lines}}}\n")
@@ -330,10 +383,10 @@ upstream name="old" address="192.0.2.1:80"
     #[test]
     fn a_pool_with_more_than_one_endpoint_is_read_and_not_served_yet() {
         let cfg = parse(&pool("app", 0, 2)).unwrap();
+        let reason = cfg.unserved().unwrap();
         assert!(
-            cfg.unserved()
-                .unwrap()
-                .contains("the pool app has 2 endpoints")
+            reason.contains("the pool app has more than one endpoint"),
+            "{reason}"
         );
         let error = crate::service::serve(cfg).unwrap_err().to_string();
         assert!(error.contains("the pool app"), "{error}");
@@ -346,7 +399,7 @@ upstream name="old" address="192.0.2.1:80"
         assert_eq!(over, "the pool app has more than 32 endpoints");
         assert_eq!(
             refusal("upstream name=\"app\" { }"),
-            "the pool app needs at least one endpoint"
+            "the pool app needs endpoint lines or one dns line"
         );
         // 16 pools of 32 are 512 endpoints, and one more is one too many.
         let full: String = (0..16)

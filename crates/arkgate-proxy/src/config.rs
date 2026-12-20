@@ -207,7 +207,7 @@ pub struct Target {
 }
 
 /// Whether a name can be verified as a DNS name and sent as SNI.
-fn server_name(name: &str) -> bool {
+pub(crate) fn server_name(name: &str) -> bool {
     let label = |l: &str| {
         (1..=63).contains(&l.len())
             && !l.starts_with('-')
@@ -593,9 +593,7 @@ impl Config {
                 );
             }
             if (l.mode == ListenerMode::Waf) != l.fixed.is_some()
-                || l.fixed
-                    .as_ref()
-                    .is_some_and(|n| cfg.peer(n, false).is_none())
+                || l.fixed.as_ref().is_some_and(|n| !cfg.application(n))
             {
                 return Err("only waf listeners require a fixed application upstream".into());
             }
@@ -639,12 +637,19 @@ impl Config {
     /// see the plan of ADR 0052. A proxy does not start with such a file,
     /// so that nobody runs with a part that is believed to work.
     pub fn unserved(&self) -> Option<String> {
-        let many = self.pools.iter().find(|p| p.endpoints.len() > 1)?;
+        let (name, part) = self
+            .pools
+            .iter()
+            .find_map(|p| p.unserved().map(|part| (&p.name, part)))?;
         Some(format!(
-            "the pool {} has {} endpoints, and this release reads a pool without choosing among its endpoints yet",
-            many.name,
-            many.endpoints.len()
+            "the pool {name} has {part}, which this release reads and does not act on yet"
         ))
+    }
+
+    /// Whether a name is an application of this file: a single upstream
+    /// that is no honeypot, or a pool.
+    fn application(&self, name: &str) -> bool {
+        self.peer(name, false).is_some() || self.pools.iter().any(|p| p.name == name)
     }
 
     /// The address of an upstream, with those of the snapshot before those
@@ -758,11 +763,9 @@ impl Config {
             return Err("unknown jwt route".into());
         }
         let gateway = self.listeners.iter().any(|l| l.mode != ListenerMode::Waf);
-        if gateway
-            && p.routes
-                .iter()
-                .any(|r| self.peer_with(added, &r.upstream, false).is_none())
-        {
+        let known =
+            |name: &str| self.peer_with(added, name, false).is_some() || self.application(name);
+        if gateway && p.routes.iter().any(|r| !known(&r.upstream)) {
             return Err("unknown route upstream".into());
         }
         for route in &p.routes {
@@ -778,7 +781,7 @@ impl Config {
                 if self.peer_with(added, &backend.upstream, true).is_some() {
                     return Err("an aggregate backend is not a honeypot".into());
                 }
-                if self.peer_with(added, &backend.upstream, false).is_none() {
+                if !known(&backend.upstream) {
                     return Err("unknown aggregate backend".into());
                 }
             }
