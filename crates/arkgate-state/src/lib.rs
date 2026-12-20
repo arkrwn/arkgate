@@ -10,8 +10,11 @@
 //! A snapshot can also carry settings of the proxies, which are then part
 //! of what is signed. See `docs/adr/0037-proxy-settings-in-the-snapshot.md`.
 
+pub mod deadline;
 pub mod file;
 pub mod remote;
+#[cfg(test)]
+mod slow;
 
 use arkgate_engine::CompiledPolicy;
 use arkgate_policy::hash::policy_hash;
