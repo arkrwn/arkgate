@@ -18,6 +18,7 @@ pub mod strict;
 pub mod sync;
 pub mod trace;
 pub mod transform;
+pub mod upstream;
 
 // contract
 use arkgate_engine::{Decision, EngineError, RequestView};
