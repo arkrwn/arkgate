@@ -1,0 +1,251 @@
+use super::*;
+use arkgate_engine::body;
+
+/// A login route and a block whose first firing enters the stage.
+fn policy(window: &str) -> CompiledPolicy {
+    let text = format!(
+        r#"schema-version 1
+behavior {{
+    signal "auth-failure-burst" window="{window}" min-samples=10 weight=100
+    signal "credential-stuffing" window="{window}" min-samples=10 distinct=5 weight=100
+    signal "enumeration" window="{window}" min-samples=20 distinct=15 weight=100
+    score "auth" {{
+        stage enter=50 leave=20 {{
+            action "detect" reason="BHV_AUTH_SEEN"
+        }}
+    }}
+    score "recon" {{
+        stage enter=50 leave=20 {{
+            action "detect" reason="BHV_RECON_SEEN"
+        }}
+    }}
+}}
+route "login" {{
+    match method="POST" path="/login"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {{
+        max-bytes 8192
+        max-inspect-time "5ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }}
+    behavior role="login" {{
+        account json="/username" lowercase=#true
+        failure-status 401 403
+    }}
+}}
+route "api" {{
+    match path="/api"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}}
+"#
+    );
+    let source = arkgate_config::formats::parse(arkgate_config::Format::Kdl, &text).unwrap();
+    arkgate_policy::compile::compile(&source, std::path::Path::new(".")).unwrap()
+}
+
+fn tracker(cells: u32) -> Tracker {
+    Tracker::new(cells, Metrics::new().unwrap()).unwrap()
+}
+
+fn errors(tracker: &Tracker, cause: &str) -> bool {
+    let text = String::from_utf8(tracker.metrics.render().unwrap()).unwrap();
+    text.contains(&format!(
+        "arkgate_behavior_errors_total{{cause=\"{cause}\"}} 1\n"
+    ))
+}
+
+fn node(policy: &CompiledPolicy, route: usize) -> &ir::RouteBehavior {
+    policy.routes[route].behavior.as_ref().unwrap()
+}
+
+/// One failed login of `client` at `now`, and the stages it is in.
+fn fails(tracker: &Tracker, policy: &CompiledPolicy, client: &str, now: Tick) -> Vec<String> {
+    let seen = tracker.seen(client.parse().unwrap(), "/login", 0);
+    let said = tracker.observe(&seen, node(policy, 0), None, (401, false), now);
+    said.unwrap()
+}
+
+#[test]
+fn the_setting_has_the_range_of_the_table() {
+    assert_eq!(cells(None), Ok(65_536));
+    assert_eq!(cells(Some(1_024)), Ok(1_024));
+    assert_eq!(cells(Some(1_048_576)), Ok(1_048_576));
+    for outside in [0, 1_023, 1_048_577, u32::MAX] {
+        let said = cells(Some(outside)).unwrap_err();
+        assert_eq!(said, "behavior-cells is 1024 to 1048576 cells");
+    }
+}
+
+#[test]
+fn a_policy_without_the_block_has_no_table_and_observes_nothing() {
+    let tracker = tracker(1_024);
+    let source = "schema-version 1\n";
+    let source = arkgate_config::formats::parse(arkgate_config::Format::Kdl, source).unwrap();
+    let plain = arkgate_policy::compile::compile(&source, std::path::Path::new(".")).unwrap();
+    tracker.retain(&plain);
+    assert!(!tracker.active() && tracker.table.load().is_none());
+    // Even a caller that asks anyway gets nothing and counts nothing.
+    let with = policy("1m");
+    let seen = tracker.seen("192.0.2.1".parse().unwrap(), "/login", 0);
+    let said = tracker.observe(&seen, node(&with, 0), None, (401, false), 0);
+    assert_eq!(said, None);
+    assert_eq!(tracker.stats(), table::Stats::default());
+}
+
+#[test]
+fn a_burst_enters_a_stage_and_another_client_is_not_touched() {
+    let (tracker, policy) = (tracker(1_024), policy("1m"));
+    tracker.retain(&policy);
+    for now in 0..9 {
+        assert!(fails(&tracker, &policy, "192.0.2.1", now).is_empty());
+    }
+    assert_eq!(fails(&tracker, &policy, "192.0.2.1", 9), ["BHV_AUTH_SEEN"]);
+    // The stage shows on a later request of that client, whatever it is.
+    let seen = tracker.seen("192.0.2.1".parse().unwrap(), "/api", 1);
+    let said = tracker.observe(&seen, node(&policy, 1), None, (200, false), 10);
+    assert_eq!(said.unwrap(), ["BHV_AUTH_SEEN"]);
+    assert!(fails(&tracker, &policy, "192.0.2.2", 10).is_empty());
+    // An IPv6 client is its /64.
+    for now in 0..9 {
+        fails(&tracker, &policy, &format!("2001:db8:0:1::{now}"), now + 10);
+    }
+    assert!(fails(&tracker, &policy, "2001:db8:0:2::1", 20).is_empty());
+    assert_eq!(
+        fails(&tracker, &policy, "2001:db8:0:1::ffff", 20),
+        ["BHV_AUTH_SEEN"]
+    );
+    assert_eq!(tracker.stats().cells(), 4);
+}
+
+#[test]
+fn a_reload_keeps_the_cells_of_an_unchanged_block_and_drops_the_others() {
+    let (tracker, first) = (tracker(1_024), policy("1m"));
+    tracker.retain(&first);
+    for now in 0..10 {
+        fails(&tracker, &first, "192.0.2.1", now);
+    }
+    // Another route, the same block: every cell stays.
+    let mut other = first.clone();
+    other.routes.pop();
+    tracker.retain(&other);
+    assert_eq!(fails(&tracker, &first, "192.0.2.1", 10), ["BHV_AUTH_SEEN"]);
+    // Another window: the table is empty again, and as large as before.
+    let second = policy("2m");
+    tracker.retain(&second);
+    assert_eq!(tracker.stats().cells(), 0);
+    assert!(fails(&tracker, &second, "192.0.2.1", 11).is_empty());
+    let capacity = |tracker: &Tracker| -> usize {
+        let cells = tracker.table.load_full().unwrap();
+        let shards = cells.shards.iter();
+        shards.map(|shard| shard.lock().unwrap().capacity()).sum()
+    };
+    assert_eq!(capacity(&tracker), 1_024);
+    // No block: no table, and every stage ends at once.
+    let mut none = second.clone();
+    none.behavior = None;
+    tracker.retain(&none);
+    assert!(!tracker.active());
+}
+
+#[test]
+fn a_flood_of_keys_stays_within_the_table() {
+    let (tracker, policy) = (tracker(1_024), policy("1m"));
+    tracker.retain(&policy);
+    for client in 0..20_000u32 {
+        let address = std::net::Ipv4Addr::from(client).to_string();
+        fails(&tracker, &policy, &address, client / 100);
+    }
+    let stats = tracker.stats();
+    assert!(stats.cells() <= 1_024 && stats.evicted > 0, "{stats:?}");
+    assert_eq!(stats.refused, 0);
+}
+
+#[test]
+fn a_panic_and_a_poisoned_lock_are_counted_and_nothing_else_happens() {
+    let (tracker, policy) = (tracker(1_024), policy("1m"));
+    tracker.retain(&policy);
+    tracker
+        .fail
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let seen = tracker.seen("192.0.2.1".parse().unwrap(), "/login", 0);
+    let observe = |seen: &Seen| tracker.observe(seen, node(&policy, 0), None, (401, false), 0);
+    assert_eq!(observe(&seen), None);
+    assert!(errors(&tracker, "panic"));
+    tracker
+        .fail
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(observe(&seen), Some(vec![]));
+    // A panic under the lock of one shard: that shard is left alone.
+    let cells = tracker.table.load_full().unwrap();
+    let shard = &cells.shards[Table::shard_of(&seen.entity)];
+    let held = catch_unwind(AssertUnwindSafe(|| {
+        let _held = shard.lock().unwrap();
+        panic!("synthetic")
+    }));
+    assert!(held.is_err() && shard.is_poisoned());
+    assert_eq!(observe(&seen), None);
+    assert!(errors(&tracker, "lock"));
+    let other = (2..255u8)
+        .map(|last| tracker.seen(format!("192.0.2.{last}").parse().unwrap(), "/login", 0))
+        .find(|other| Table::shard_of(&other.entity) != Table::shard_of(&seen.entity));
+    assert_eq!(observe(&other.unwrap()), Some(vec![]));
+}
+
+#[test]
+fn an_account_is_a_short_string_and_only_its_hash_is_kept() {
+    let (tracker, policy) = (tracker(1_024), policy("1m"));
+    let route = &policy.routes[0];
+    let node = route.behavior.as_ref().unwrap().account.as_ref().unwrap();
+    let read = |text: &str| {
+        let body = body::parse(
+            route.body.as_ref().unwrap(),
+            "application/json",
+            text.as_bytes(),
+        );
+        tracker.account(node, body.unwrap().ok().as_ref())
+    };
+    let alice = read(r#"{"username":"Alice"}"#).unwrap();
+    assert_eq!(read(r#"{"username":"alice","password":"x"}"#), Some(alice));
+    assert_ne!(read(r#"{"username":"bob"}"#), Some(alice));
+    assert!(!errors(&tracker, "account"));
+    // The hash is keyed: another process gives another one.
+    let elsewhere = self::tracker(1_024);
+    let body = body::parse(
+        route.body.as_ref().unwrap(),
+        "application/json",
+        br#"{"username":"alice"}"#,
+    );
+    assert_ne!(
+        elsewhere.account(node, body.unwrap().ok().as_ref()),
+        Some(alice)
+    );
+    let long = format!(r#"{{"username":"{}"}}"#, "a".repeat(MAX_ACCOUNT + 1));
+    let longest = format!(r#"{{"username":"{}"}}"#, "a".repeat(MAX_ACCOUNT));
+    assert!(read(&longest).is_some());
+    for (number, text) in [
+        r#"{"user":"alice"}"#,
+        r#"{"username":7}"#,
+        r#"{"username":""}"#,
+        r#"{"username":["a"]}"#,
+        &long,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(read(text), None, "{text}");
+        let count = format!(
+            "arkgate_behavior_errors_total{{cause=\"account\"}} {}\n",
+            number + 1
+        );
+        assert!(
+            String::from_utf8(tracker.metrics.render().unwrap())
+                .unwrap()
+                .contains(&count)
+        );
+    }
+    assert_eq!(tracker.account(node, None), None);
+}

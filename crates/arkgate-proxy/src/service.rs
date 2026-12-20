@@ -47,6 +47,7 @@ struct Proxy {
     metrics: Metrics,
     keys: Arc<crate::auth::Keys>,
     governor: Arc<crate::limits::Governor>,
+    behavior: Arc<crate::behavior::Tracker>,
     /// Upstream connections for responses that are fetched whole before
     /// anything is sent to the client.
     connector: Arc<pingora::connectors::http::Connector>,
@@ -1175,6 +1176,7 @@ impl ProxyHttp for Proxy {
                 .insert(Inspection::new(snapshot, mode, self.listener.ca.is_some()));
         inspection.keys = self.keys.clone();
         inspection.governor = Some(self.governor.clone());
+        inspection.behavior = Some(self.behavior.clone());
         let decision = inspection.inspect(s, a).await?;
         ctx.authorized = enforce::apply(
             s,
@@ -1600,7 +1602,37 @@ impl ProxyHttp for Proxy {
                 event.status = resp.status.as_u16();
             }
             event.total_us = ctx.start.elapsed().as_micros() as u64;
+            self.observe(ctx.inspection.as_ref(), &mut event);
             self.audit.submit(event);
+        }
+    }
+}
+
+impl Proxy {
+    /// Gives a finished request to the behavior layer. The answer is with
+    /// the client by now. A stage of the client is recorded as a reason in
+    /// shadow mode and changes nothing else.
+    fn observe(&self, inspection: Option<&Inspection>, event: &mut AuditRecord) {
+        let Some((inspection, seen)) = inspection.and_then(|i| Some((i, i.seen.get()?))) else {
+            return;
+        };
+        let routes = &inspection.snapshot.engine.policy().routes;
+        let Some(node) = routes.get(seen.route).and_then(|r| r.behavior.as_ref()) else {
+            return;
+        };
+        let refused = event.reasons.iter().any(|reason| reason == "JWT_INVALID");
+        // The clock of the limiter, in ticks of 100 ms.
+        let now = (self.governor.micros() / 100_000) as u32;
+        let account = inspection.account.get().copied();
+        let outcome = (event.status, refused);
+        for reason in self
+            .behavior
+            .observe(seen, node, account, outcome, now)
+            .unwrap_or_default()
+        {
+            if !event.shadow_reasons.contains(&reason) {
+                event.shadow_reasons.push(reason);
+            }
         }
     }
 }
@@ -1753,6 +1785,11 @@ pub fn serve(config: Config) -> Startup<()> {
     warn_cors(live.get().engine.policy());
     governor.retain(live.get().engine.policy());
     let metrics = Metrics::new()?;
+    // The table is built here, before a listener is open, and again only
+    // by a reload that changes the block.
+    let behavior = crate::behavior::cells(cfg.behavior_cells)?;
+    let behavior = Arc::new(crate::behavior::Tracker::new(behavior, metrics.clone())?);
+    behavior.retain(live.get().engine.policy());
     if let Some(addr) = cfg.store {
         crate::sync::start(addr, &governor, metrics.clone())?;
     }
@@ -1800,6 +1837,7 @@ pub fn serve(config: Config) -> Startup<()> {
             metrics: metrics.clone(),
             keys: keys.clone(),
             governor: governor.clone(),
+            behavior: behavior.clone(),
             connector: connector.clone(),
             trust: trust.clone(),
             cache: cache.clone(),
@@ -1874,6 +1912,7 @@ pub fn serve(config: Config) -> Startup<()> {
                     Ok(true) => {
                         warn_cors(live.get().engine.policy());
                         governor.retain(live.get().engine.policy());
+                        behavior.retain(live.get().engine.policy());
                         refused = false;
                         eprintln!("policy: {} is active", live.get().version);
                         "success"
@@ -1922,6 +1961,8 @@ mod tests {
         let check: crate::snapshot::Check = Arc::new(|_, _| Ok(Default::default()));
         let live = Live::boot(Source::File(policy), &dir.join("state"), check).unwrap();
         let metrics = Metrics::new().unwrap();
+        let behavior = crate::behavior::Tracker::new(1_024, metrics.clone());
+        let behavior = Arc::new(behavior.unwrap());
         Proxy {
             listener: config.listeners[0].clone(),
             trust: Arc::new(Trust::above(&config.upstreams, floor).unwrap()),
@@ -1931,6 +1972,7 @@ mod tests {
             metrics,
             keys: Default::default(),
             governor: Arc::new(crate::limits::Governor::new(1)),
+            behavior,
             connector: Arc::new(pingora::connectors::http::Connector::new(None)),
             cache: Arc::new(crate::cache::Store::new(1 << 20)),
             budget: Arc::new(tokio::sync::Semaphore::new(1024)),

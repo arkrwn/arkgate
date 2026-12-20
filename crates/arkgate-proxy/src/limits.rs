@@ -158,15 +158,32 @@ impl Counters {
 
 use arc_swap::ArcSwap;
 use arkgate_engine::{
-    BodyView, CompiledPolicy, Decision, Mode, RequestView, body,
+    BodyView, CompiledPolicy, Decision, Mode, RequestView,
+    body::{self, ParsedBody},
     ir::{KeyPart, Route},
 };
 use sha2::{Digest, Sha256};
 use std::{
+    cell::LazyCell,
     collections::HashMap,
     sync::{Arc, OnceLock, mpsc::SyncSender},
     time::Instant,
 };
+
+/// The body of a request as the body policy of its route reads it, parsed
+/// when it is first asked for.
+pub fn parsed<'a>(
+    r: &'a Route,
+    v: &'a RequestView<'a>,
+) -> LazyCell<Option<ParsedBody>, impl FnOnce() -> Option<ParsedBody> + 'a> {
+    LazyCell::new(move || {
+        if let BodyView::Bytes { content_type, data } = v.body {
+            body::parse(r.body.as_ref()?, content_type, data).ok()?.ok()
+        } else {
+            None
+        }
+    })
+}
 
 pub struct Governor {
     pub health: StoreHealth,
@@ -249,16 +266,21 @@ impl Governor {
     }
 
     pub fn enforce(&self, r: &Route, v: &RequestView<'_>, d: &mut Decision) -> Option<u64> {
+        self.enforce_with(r, v, d, &parsed(r, v))
+    }
+
+    /// As [`Governor::enforce`], with a body that the caller reads too, so
+    /// that it is parsed at most once.
+    pub fn enforce_with<F: FnOnce() -> Option<ParsedBody>>(
+        &self,
+        r: &Route,
+        v: &RequestView<'_>,
+        d: &mut Decision,
+        parsed: &LazyCell<Option<ParsedBody>, F>,
+    ) -> Option<u64> {
         if d.stops_request() {
             return None;
         }
-        let parsed = std::cell::LazyCell::new(|| {
-            if let BodyView::Bytes { content_type, data } = v.body {
-                body::parse(r.body.as_ref()?, content_type, data).ok()?.ok()
-            } else {
-                None
-            }
-        });
         for rule in &r.rate_limits {
             // Client-controlled values add a stricter bucket. They cannot
             // replace the stable client budget, even when missing or rotated.

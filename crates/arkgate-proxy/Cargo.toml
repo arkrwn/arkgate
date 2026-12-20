@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+arkgate-behavior.workspace = true
 arkgate-config.workspace = true
 arkgate-engine.workspace = true
 arkgate-policy.workspace = true

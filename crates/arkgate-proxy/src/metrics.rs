@@ -26,6 +26,7 @@ pub struct Metrics {
     aggregate: IntCounterVec,
     aggregate_backends: IntCounterVec,
     aggregate_reserved: prometheus::IntGauge,
+    behavior_errors: IntCounterVec,
     dropped: IntCounterVec,
     reloads: IntCounterVec,
     abandoned: prometheus::IntCounter,
@@ -75,6 +76,14 @@ impl Metrics {
             "Bytes of aggregate-memory that fan-outs hold now",
         )?;
         registry.register(Box::new(aggregate_reserved.clone()))?;
+        let behavior_errors = IntCounterVec::new(
+            Opts::new(
+                "arkgate_behavior_errors_total",
+                "Requests that the behavior layer could not count in full",
+            ),
+            &["cause"],
+        )?;
+        registry.register(Box::new(behavior_errors.clone()))?;
         let reloads = IntCounterVec::new(
             Opts::new("arkgate_reload_total", "Policy updates"),
             &["result"],
@@ -173,6 +182,7 @@ impl Metrics {
             aggregate,
             aggregate_backends,
             aggregate_reserved,
+            behavior_errors,
             abandoned,
             active,
             connections,
@@ -245,6 +255,12 @@ impl Metrics {
     /// adds them and takes them away again.
     pub fn aggregate_reserved(&self) -> prometheus::IntGauge {
         self.aggregate_reserved.clone()
+    }
+    /// Something the behavior layer could not do: `panic`, `lock` for a
+    /// lock that a panic poisoned, `refused` for a table without a slot, or
+    /// `account` for a login whose account could not be read.
+    pub fn behavior_error(&self, cause: &'static str) {
+        self.behavior_errors.with_label_values(&[cause]).inc();
     }
     pub fn abandoned(&self) {
         self.abandoned.inc();

@@ -18,6 +18,10 @@ pub struct Inspection {
     pub snapshot: Arc<Snapshot>,
     pub keys: Arc<crate::auth::Keys>,
     pub governor: Option<Arc<crate::limits::Governor>>,
+    /// The behavior layer, and what this request gave it.
+    pub behavior: Option<Arc<crate::behavior::Tracker>>,
+    pub seen: OnceLock<crate::behavior::Seen>,
+    pub account: OnceLock<arkgate_behavior::Hashed>,
     pub retry_after: OnceLock<u64>,
     mode: ListenerMode,
     verified: bool,
@@ -139,6 +143,9 @@ impl Inspection {
             snapshot,
             keys: Arc::default(),
             governor: None,
+            behavior: None,
+            seen: OnceLock::new(),
+            account: OnceLock::new(),
             retry_after: OnceLock::new(),
             mode,
             verified,
@@ -172,6 +179,21 @@ impl Adapter for Inspection {
         let route = engine.route(req.method.as_str(), &target.host, &target.path);
         let id = route.map(|r| r.id.clone());
         audit.route = id.clone();
+        // Only a route with a `behavior` node is observed, and a gateway
+        // listener observes nothing.
+        if self.mode != ListenerMode::Gateway
+            && let Some(tracker) = self.behavior.as_ref().filter(|tracker| tracker.active())
+            && let Some(r) = route.filter(|r| r.behavior.is_some())
+            && let Some(index) = engine
+                .policy()
+                .routes
+                .iter()
+                .position(|x| std::ptr::eq(x, r))
+        {
+            let _ = self
+                .seen
+                .set(tracker.seen(identity.client, &target.path, index));
+        }
         let preflight =
             crate::cors::preflight(req, self.mode, route.is_some_and(|r| r.cors.is_some()));
         if !preflight && let Some(r) = route {
@@ -370,10 +392,21 @@ impl Adapter for Inspection {
             Ok(Err(_)) => failure(fail, id, "ENGINE_ERROR"),
             Err(reason) => failure(fail, id, reason),
         };
-        if let (Some(governor), Some(route)) = (&self.governor, route)
-            && let Some(seconds) = governor.enforce(route, &view, &mut decision)
+        let Some(route) = route else {
+            return Ok(decision);
+        };
+        let parsed = crate::limits::parsed(route, &view);
+        if let Some(governor) = &self.governor
+            && let Some(seconds) = governor.enforce_with(route, &view, &mut decision, &parsed)
         {
             let _ = self.retry_after.set(seconds);
+        }
+        // The account of a login is hashed here and the name goes no further.
+        if let (Some(tracker), Some(_)) = (&self.behavior, self.seen.get())
+            && let Some(node) = route.behavior.as_ref().and_then(|b| b.account.as_ref())
+            && let Some(account) = tracker.account(node, parsed.as_ref())
+        {
+            let _ = self.account.set(account);
         }
         Ok(decision)
     }

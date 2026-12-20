@@ -1,6 +1,7 @@
 pub mod aggregate;
 pub mod audit;
 pub mod auth;
+pub mod behavior;
 pub mod cache;
 pub mod config;
 mod cors;

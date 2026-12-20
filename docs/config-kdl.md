@@ -806,11 +806,11 @@ settings, and `crs` or `crs-off` in a route.
 
 ## Behavior analysis
 
-**Planned, not active yet: the proxy does not read this block.** A policy
-with it is parsed, checked and hashed, and that is all. No request is
-counted, nothing is recorded and nothing is blocked, so do not rely on it
-for protection. The design is [ADR 0051](adr/0051-behavior-analysis.md).
-This section describes what the compiler accepts today.
+**Experimental, and in shadow only: the proxy counts and records, and
+that is all.** No verdict of this layer changes an answer, a header or the
+time of a request, and `mode "enforce"` is refused. Do not rely on it for
+protection. The design is [ADR 0051](adr/0051-behavior-analysis.md), and
+this is the first of its stages.
 
 The layer looks at many requests of one client: failed logins, many
 account names from one address, many paths that do not exist. Every test is
@@ -855,12 +855,12 @@ route "auth-login" {
 | --- | --- |
 | `mode` | `"shadow"`, which is also the default. `"enforce"` is refused until there is something to enforce |
 | `on-store-error` | What a replica will do while the shared store is away: `"local"` (default, thresholds divided by the number of replicas), `"local-full"` or `"detect"`. No value blocks requests |
-| `on-error` | What will happen to a request when the layer itself fails: `"allow"` (default) or `"route"`, which follows `on-engine-error` of the route |
+| `on-error` | What will happen to a request when the layer itself fails: `"allow"` (default) or `"route"`, which follows `on-engine-error` of the route. While the layer only records, a failure is counted and the request goes on with either value |
 | `signal` | Turns one signal on. A signal that is not named is off, and at least one is needed |
 | `score` | Sets the half-life and the stages of `"auth"`, `"bot"` or `"recon"`. A score that a named signal feeds exists also without this node |
 | `stage` | Up to 4 per score, each entering and leaving above the one before. `action` is `"detect"` with a reason code |
 | `behavior` in a route | `role` is `"api"` (default) or `"login"`. At most 64 routes carry the node, and the policy must have the block |
-| `account` | On a `login` route with a `body` section: the JSON Pointer of the account name, 1 to 256 bytes. `lowercase` defaults to `#false` |
+| `account` | On a `login` route with a `body` section: the JSON Pointer of the account name, 1 to 256 bytes. `lowercase` defaults to `#false`. Only a string of 1 to 256 bytes counts as an account |
 | `failure-status` | On a `login` route: up to 8 statuses from 400 to 599 that mean a failed login. Defaults to `401 403` |
 
 The signals, with what they add to and what applies when a property is
@@ -882,13 +882,25 @@ Limits that the compiler enforces:
 - Each stage of a score has a higher `enter` and a higher `leave` than the stage before it.
 - A signal or a score is named once, and a `score` that no named signal feeds is refused.
 
-What is fixed and cannot be set:
+What the proxy does with the block:
 
-- The size of the table of clients belongs to the process file, not to the policy. A full table will never fail a request: the client that was seen longest ago leaves.
-- State will be dropped after twice the longest window without a request of that client, so after 48 hours at the most, and it will not outlive a restart.
-- An address, a token subject and an account name will only be counted as a keyed hash of 16 bytes. No setting keeps or logs one as text.
+- **Which requests count.** A request on a route with a `behavior` node, on a listener in the mode `waf` or `waf+gateway`. A route without the node and a request that matches no route are not counted, so a scan of paths that no route has is not seen. A request that the proxy refused itself counts with the status it got.
+- **The client** is the address that [trust](#trust) resolves: the peer, or what a trusted ingress says. A header of an untrusted peer is never used. An IPv6 address counts as its `/64`.
+- **A failed login** is an answer with a `failure-status` on a `login` route, or a token that the proxy refused. A login below 400 is a success. An application that answers a wrong password with 200 is not seen.
+- **The account** is read from the body that the `body` section of the route has already bounded and buffered. The name is hashed at once and is not kept, logged or put into the audit record. A body that is no JSON, a missing field, another type than a string and a name above 256 bytes give a login without an account, counted in `arkgate_behavior_errors_total{cause="account"}`.
+- **The record.** While a client is in a stage, the reason code of that stage is in `shadow_reasons` of the audit record of each of its requests on such a route, the request that entered the stage included.
+- **A new policy.** A version with the same `behavior` block keeps every counter. A version with another block starts with an empty table, because a counter is only right for the windows it was filled under. A version without the block drops the table and every stage ends at once.
+- **A failure** of the layer never fails a request. A panic is caught and counted in `arkgate_behavior_errors_total` with the cause `panic`. One sixty-fourth of the clients is then not counted until the process restarts, with the cause `lock` for each of their requests.
 
-Known limits of the signals as they are planned. Read them before a later
+What is fixed and cannot be set in the policy:
+
+- The size of the table of clients is `behavior-cells` in the process file, from 1024 to 1048576 with a default of 65536. A value outside is refused at the start. A new policy cannot change it. A cell with its entry takes 232 bytes and its share of the index, so the table is 14.7 MiB by default and 234.5 MiB at the most. It is allocated when a policy with the block becomes active: at the start, or at a reload that adds or changes the block. No request allocates. A process whose policy has no block has no table.
+- A full table never fails a request: the client that was seen longest ago leaves. A client that is seen once can only push out other clients that were seen fewer than 8 times.
+- State is dropped after twice the longest window without a request of that client, so after 48 hours at the most, and it does not outlive a restart.
+- An address and an account name are only counted as a keyed hash of 16 bytes. The key is drawn at the start of the process and is never written anywhere. No setting keeps or logs one as text.
+- A request on a route with the node costs up to three SHA-256 over the address, the path and the account, and one lock of one of 64 parts of the table after the answer was written. The lock is held for one update of fixed size, without I/O and without an allocation.
+
+Known limits of the signals of this stage. Read them before a later
 version lets a stage do more than record:
 
 - **An office reads as credential stuffing.** `credential-stuffing` counts failed logins and their accounts and does not look at the successes beside them. Ten or more typing errors by five or more people behind one address within 10 minutes meet its test. Nothing in this stage tells a shared address from one client.
