@@ -61,7 +61,8 @@ pub struct Cell {
     pub decayed: [Tick; SCORES],
     /// The stage of each score.
     pub levels: [Level; SCORES],
-    /// One byte per signal for its last firing.
+    /// One byte per signal: 1 when it has fired in the newest bucket of
+    /// its window, which is its cooldown.
     pub fired: [u8; SIGNALS],
 }
 

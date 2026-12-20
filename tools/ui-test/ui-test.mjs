@@ -845,7 +845,7 @@ async function main() {
       await page.waitFor("the webhook", `${line}?.children[1].innerText === "Changes"`);
       await page.js(`${line}.querySelectorAll("button")[0].click()`);
       await page.waitFor("the refused delivery", `${line}?.children[2].innerText.includes("Test failed")`, 20_000);
-      assert((await page.js(`document.querySelector("details.more").textContent`)).includes("private address"), "the reason is not shown");
+      assert((await page.js(`document.querySelector("details.more").textContent`)).includes("not allowed for webhooks"), "the reason is not shown");
       await page.js(`${line}.querySelectorAll("button")[3].click()`);
       await confirm({});
       await page.waitFor("the webhook to go", `!${line}`);

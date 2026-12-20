@@ -593,7 +593,8 @@ impl BehaviorScoreId {
 pub struct BehaviorScore {
     pub id: BehaviorScoreId,
     pub half_life_ticks: u32,
-    /// At most [`Behavior::MAX_STAGES`], each entering above the one before.
+    /// At most [`Behavior::MAX_STAGES`], each entering and leaving above
+    /// the one before.
     pub stages: Vec<BehaviorStage>,
 }
 

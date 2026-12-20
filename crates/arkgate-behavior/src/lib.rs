@@ -9,7 +9,9 @@
 pub mod cell;
 pub mod distinct;
 pub mod hash;
+pub mod replay;
 pub mod score;
+pub mod signal;
 pub mod table;
 pub mod window;
 
@@ -17,6 +19,7 @@ pub use cell::{Cell, Level};
 pub use distinct::{DistinctSet, Estimate};
 pub use hash::{HashKey, Hashed};
 pub use score::Score;
+pub use signal::{Analyzer, Fired, Login, Observation, Verdict};
 pub use table::{Shard, Stats, Table};
 pub use window::Window;
 
