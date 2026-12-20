@@ -205,6 +205,12 @@ confirm a match. It cannot confirm the absence of one. PL comes from the
 rule tag. Cases without a known PL are reported separately and keep the
 gate incomplete.
 
+The summary also counts every case of the suite by direction and paranoia
+level, 4,987 for the pinned revision, with the reason for each skip. A
+case above level 1 is skipped with the reason from the import report,
+because its rule is not translated. That table is the denominator for any
+statement about more than level 1.
+
 ## Differential against Coraza
 
 The same job builds a [small adapter](../tools/coraza-diff/main.go) around
@@ -214,6 +220,13 @@ the same messages offline. A message counts as the same when both report
 the same set of translated rules, not only the rule under test. The
 summary lists the counts and every rule that only one side matched, and
 `differential.json` in the artifact holds each differing message.
+
+The adapter takes the detection paranoia level as a second argument, and
+the report script passes `CRS_PARANOIA_LEVEL` to it. The job leaves it at
+1. A higher level only shows what the reference adds, because the
+importer translates level 1. For a response the adapter first sends a
+request of its own, with the default headers of the fixtures, so that no
+rule for a missing header matches it.
 
 The job fails when a case fails or when the two engines differ in a way
 that is not on the list of accepted differences in the report script.
