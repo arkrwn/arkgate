@@ -413,7 +413,10 @@ fn an_approved_upstream_moves_the_traffic_of_a_proxy_that_allows_its_network() {
     };
     eventually(|| sequence("p0") == Some(json!(2)));
     assert!(from(1, "old"));
-    assert_eq!(sequence("p1"), Some(json!(1)));
+    // What a proxy applied reaches the admin role with its next report,
+    // so the first snapshot of this proxy can still be on its way.
+    eventually(|| sequence("p1") == Some(json!(1)));
+    assert!(from(1, "old"));
 
     // A proposal without settings keeps the upstream, and one with an
     // empty list gives the file its say again, for both proxies.
