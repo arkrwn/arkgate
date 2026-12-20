@@ -141,7 +141,8 @@ at all. No flag writes such a route.
 | A namespace the translator does not know | `unsafe` | Held back |
 | Several backends | `unsupported`, see [ADR 0049](adr/0049-aggregation-of-several-backends.md) | None |
 | `host` with a name | `manual-action`: give an address | None |
-| `host` with `https://`, several hosts, `sd` | `unsupported`, planned in ADR 0053 and [ADR 0052](adr/0052-upstream-pools.md) | None |
+| `host` with `https://` | `unsupported`: this command does not translate a TLS host yet. Arkgate itself has [TLS to an upstream](config-kdl.md#tls-to-an-upstream), see [ADR 0053](adr/0053-tls-to-an-upstream.md), so write that `upstream` by hand | None |
+| Several hosts, `sd` | `unsupported`, planned in [ADR 0052](adr/0052-upstream-pools.md) | None |
 | `host` with credentials | `manual-action` | None |
 | Backend `method` that differs, `url_pattern` of another shape | `unsupported` | None |
 | `modifier/*`, `plugin/*`, `backend/*`, `proxy` | `manual-action` or `unsupported` | None |

@@ -827,7 +827,7 @@
       "implied": false,
       "class": "unsupported",
       "code": "host-tls",
-      "detail": "Needs TLS to an upstream, see ADR 0053. Not built yet.",
+      "detail": "This command does not translate a TLS host yet. Arkgate has TLS to an upstream, see ADR 0053: write the `upstream` with its `tls` block by hand.",
       "blocking": true,
       "unverified": false
     },

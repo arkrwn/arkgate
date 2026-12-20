@@ -305,7 +305,7 @@ verdicts! {
     BACKEND_KIND: Unsupported BLOCKS ASSUMED "backend-kind" "Changes how the backend is called. Arkgate speaks plain HTTP/1.1 to one address.";
     PROXY: Unsupported BLOCKS ASSUMED "proxy-behavior" "Changes how the backends of an endpoint are called or combined.";
     NO_HOST: Unsupported BLOCKS KNOWN "no-host" "The backend has no host.";
-    HOST_TLS: Unsupported BLOCKS KNOWN "host-tls" "Needs TLS to an upstream, see ADR 0053. Not built yet.";
+    HOST_TLS: Unsupported BLOCKS KNOWN "host-tls" "This command does not translate a TLS host yet. Arkgate has TLS to an upstream, see ADR 0053: write the `upstream` with its `tls` block by hand.";
     HOST_SCHEME: Unsupported BLOCKS KNOWN "host-scheme" "Only `http://` with an address is read.";
     HOST_ADDRESS: Unsupported BLOCKS KNOWN "host-address" "Not an address that a request can be sent to.";
     HOST_NAME: ManualAction BLOCKS KNOWN "host-name" "An upstream is an address today, and a name is never resolved here. Give the address, or wait for the DNS source of ADR 0052.";
