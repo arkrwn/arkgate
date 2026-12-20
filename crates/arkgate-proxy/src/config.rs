@@ -307,29 +307,33 @@ fn kdl_config(text: &str) -> Result<Config> {
 }
 
 impl Upstream {
-    fn server_name(&self) -> Option<&str> {
-        self.tls.as_ref().map(|tls| tls.server_name.as_str())
+    fn place(&self) -> (SocketAddr, Option<&str>, bool) {
+        let name = self.tls.as_ref().map(|tls| tls.server_name.as_str());
+        (self.address, name, self.honeypot)
     }
 }
 
 /// Adds the addresses of upstreams to those that are taken. No two share
-/// one, except upstreams with TLS whose server names differ: one TLS
-/// endpoint can serve several names.
+/// one, except upstreams with TLS whose server names differ and that are
+/// of one kind: one TLS endpoint can serve several names, but a honeypot
+/// is never at the address of an application.
 fn distinct<'a>(
     mut taken: HashSet<SocketAddr>,
-    places: impl Iterator<Item = (SocketAddr, Option<&'a str>)>,
+    places: impl Iterator<Item = (SocketAddr, Option<&'a str>, bool)>,
 ) -> Option<HashSet<SocketAddr>> {
-    let mut names: std::collections::HashMap<SocketAddr, Vec<&str>> = Default::default();
-    for (address, name) in places {
+    let mut names: std::collections::HashMap<SocketAddr, Vec<(&str, bool)>> = Default::default();
+    for (address, name, honeypot) in places {
         let known = names.entry(address).or_default();
         let free = match name {
-            Some(name) if !known.is_empty() => !known.contains(&name),
+            Some(name) if !known.is_empty() => {
+                known.iter().all(|(n, h)| *n != name && *h == honeypot)
+            }
             _ => taken.insert(address),
         };
         if !free {
             return None;
         }
-        known.extend(name);
+        known.extend(name.map(|name| (name, honeypot)));
     }
     Some(taken)
 }
@@ -472,7 +476,7 @@ impl Config {
                 }
             }
         }
-        let places = cfg.upstreams.iter().map(|u| (u.address, u.server_name()));
+        let places = cfg.upstreams.iter().map(Upstream::place);
         let Some(mut addresses) = distinct(HashSet::from([cfg.metrics]), places) else {
             return Err("invalid or repeated upstream".into());
         };
@@ -589,26 +593,29 @@ impl Config {
                 return Err(format!("the upstream {} points at this proxy", upstream.name).into());
             }
         }
-        // A snapshot has no TLS settings. One that moved an upstream with
-        // `tls` would have its requests sent in plain, see ADR 0053.
-        let taken = |u: &Upstream| {
-            added
-                .iter()
-                .any(|a| a.name == u.name && a.honeypot == u.honeypot)
-        };
-        if let Some(u) = self.upstreams.iter().find(|u| u.tls.is_some() && taken(u)) {
-            return Err(format!("the upstream {} has tls in the process file", u.name).into());
+        // A snapshot has no TLS settings, so its upstreams are plain. One
+        // that took the name of an upstream with `tls`, or a name that reads
+        // like it, or any port of its host, would have requests for that
+        // host leave in plain. See ADR 0053.
+        let like = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+        for u in self.upstreams.iter().filter(|u| u.tls.is_some()) {
+            let host = u.address.ip().to_canonical();
+            let near = |a: &&Added| a.address.ip().to_canonical() == host || like(&a.name, &u.name);
+            if added.iter().any(|a| near(&a)) {
+                return Err(format!("the upstream {} has tls in the process file", u.name).into());
+            }
         }
         // As in the file, no two upstreams share an address, so that a
-        // honeypot is never the application.
+        // honeypot is never the application. The exception for TLS needs
+        // server names, which a snapshot does not have.
         let kept = self.upstreams.iter().filter(|u| {
             !added
                 .iter()
                 .any(|a| a.name == u.name && a.honeypot == u.honeypot)
         });
         let places = kept
-            .map(|u| (u.address, u.server_name()))
-            .chain(added.iter().map(|u| (u.address, None)));
+            .map(Upstream::place)
+            .chain(added.iter().map(|u| (u.address, None, u.honeypot)));
         if distinct(HashSet::new(), places).is_none() {
             return Err("two upstreams share an address".into());
         }
@@ -797,7 +804,15 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
             ))
         };
         assert!(second(r#"{ tls { server-name "b" } }"#).is_ok());
-        assert!(second(r#"honeypot=#true { tls { server-name "b" } }"#).is_ok());
+        // A honeypot is never at the address of an application.
+        assert!(second(r#"honeypot=#true { tls { server-name "b" } }"#).is_err());
+        let traps = with_tls(
+            "honeypot=#true { tls { server-name \"a\" } }\nupstream name=\"two\" address=\"192.0.2.2:443\" honeypot=#true { tls { server-name \"b\" } }",
+        );
+        assert!(traps.is_ok());
+        let plain_trap =
+            format!("{KDL}upstream name=\"t\" address=\"192.0.2.1:80\" honeypot=#true\n");
+        assert!(Config::parse(Format::Kdl, &plain_trap).is_err());
         assert!(second(r#"{ tls { server-name "A" } }"#).is_err());
         assert!(second("").is_err());
         // The plain one first.
@@ -812,21 +827,37 @@ upstream name="app" address="192.0.2.1:80" honeypot=#false
     #[test]
     fn a_snapshot_cannot_take_an_upstream_with_tls() {
         let text = format!(
-            "{KDL}upstream_network \"10.0.0.0/8\"\nupstream name=\"api\" address=\"10.0.0.2:443\" {{ tls {{ server-name \"a\" }} }}\n"
+            "{KDL}upstream_network \"10.0.0.0/8\"\nupstream_network \"::ffff:10.0.0.0/104\"\nupstream name=\"api\" address=\"10.0.0.2:443\" {{ tls {{ server-name \"a\" }} }}\n"
         );
         let cfg = Config::parse(Format::Kdl, &text).unwrap();
-        let added = |name: &str, address: &str| Added {
+        let kind = |name: &str, address: &str, honeypot| Added {
             name: name.into(),
             address: address.parse().unwrap(),
-            honeypot: false,
+            honeypot,
         };
-        // Moved, the requests of `api` would leave in plain.
-        assert!(cfg.check_upstreams(&[added("api", "10.0.0.3:80")]).is_err());
-        // Nor may a plain upstream sit on the address of the TLS one.
-        assert!(
-            cfg.check_upstreams(&[added("new", "10.0.0.2:443")])
-                .is_err()
-        );
+        let added = |name: &str, address: &str| kind(name, address, false);
+        for (name, address) in [
+            // Moved, the requests of `api` would leave in plain.
+            ("api", "10.0.0.3:80"),
+            // A name that reads like it.
+            ("API", "10.0.0.3:80"),
+            (" api ", "10.0.0.3:80"),
+            ("api\t", "10.0.0.3:80"),
+            // A new name on the socket of the TLS upstream, on another
+            // port of its host, and on the same host written as IPv6.
+            ("new", "10.0.0.2:443"),
+            ("new", "10.0.0.2:80"),
+            ("new", "[::ffff:10.0.0.2]:443"),
+            ("new", "[::ffff:10.0.0.2]:80"),
+        ] {
+            for honeypot in [false, true] {
+                let refused = cfg.check_upstreams(&[kind(name, address, honeypot)]);
+                assert!(refused.is_err(), "{name:?} {address} {honeypot}");
+            }
+        }
+        // The IPv6 form of another host is inside the allowed networks.
+        let mapped = [added("new", "[::ffff:10.0.0.3]:80")];
+        assert!(cfg.check_upstreams(&mapped).is_ok());
         let fine = [added("new", "10.0.0.3:80")];
         assert!(cfg.check_upstreams(&fine).is_ok());
         assert_eq!(cfg.peer_with(&fine, "new", false), plain("10.0.0.3:80"));
