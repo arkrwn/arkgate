@@ -222,7 +222,9 @@ fn address(url: &str) -> std::result::Result<(String, u16, String), &'static str
     let port = match authority.as_str()[authority.host().len()..].strip_prefix(':') {
         Some(digits) => {
             let number = digits.parse::<u16>().ok().filter(|port| *port > 0);
-            let plain = digits.len() <= 5 && digits.bytes().all(|b| b.is_ascii_digit());
+            // As a plain number, so not `0443` and not `+443`.
+            let digit = digits.bytes().all(|b| b.is_ascii_digit());
+            let plain = digits.len() <= 5 && digit && !digits.starts_with('0');
             number.filter(|_| plain).ok_or(PORT)?
         }
         None if authority.as_str().len() == authority.host().len() => 443,
@@ -1148,6 +1150,9 @@ mod tests {
             "https://example.com:65536/",
             "https://example.com:99999/",
             "https://example.com:000000000443/x",
+            "https://example.com:0443/x",
+            "https://example.com:08/x",
+            "https://[2001:db8::1]:0443/",
             "https://example.com:/",
             "https://[2001:db8::1]:0/",
             "https://[2001:db8::1]:65536/",

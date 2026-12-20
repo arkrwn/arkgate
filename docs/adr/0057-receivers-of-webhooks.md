@@ -43,7 +43,9 @@ lookup for each attempt and a connection to the address that was checked.
    without bits after its prefix. With `port=` it counts for receivers at
    that port only, so one relay on a host does not open the other ports of
    that host. `webhook-private` has no ports: it stands for the networks of
-   an organisation as a whole, and who wants less names the networks.
+   an organisation as a whole, and who wants less names the networks. The
+   rules add up, so a port narrows nothing that a wider rule allows, and a
+   file with a port line inside a line without a port is refused.
 5. An address where a provider serves the credentials or the settings of a
    machine needs a `webhook-network` of its own with `/32` or `/128`. For a
    receiver that also holds for the one in the link-local range.

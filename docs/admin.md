@@ -192,7 +192,7 @@ Paths are relative to the file. JSON and TOML work as well. Start it with
 | `snapshot-token "token"` | File with a token of 32 to 256 visible characters. Lets proxies on other hosts fetch snapshots |
 | `history-days 31` | Days that requests stay in the history, 1 to 366 |
 | `webhook-private #true` | Lets webhooks go to private addresses, for a receiver in the same network. Not to loopback, see [Receivers of webhooks](#receivers-of-webhooks) |
-| `webhook-network "127.0.0.1/32" port=8443` | A network whose addresses are receivers of webhooks, one line for each, at most 64. With `port` only at that port. The only way to a receiver on loopback |
+| `webhook-network "127.0.0.1/32" port=8443` | A network whose addresses are receivers of webhooks, one line for each, at most 64 lines. With `port` only at that port. The only way to a receiver on loopback |
 | `webhook-ca "trust/hooks.pem"` | Extra certificate authorities for the receivers of webhooks |
 | `any-address #true` | Allows `0.0.0.0` or `[::]`, for a container whose port is published on a private address |
 | `name "waf.example.com"` | An extra name or address in the self-signed certificate. Can be repeated |
@@ -485,19 +485,29 @@ never to the name again. The reasons are in
   or link-local address is allowed only by a network that lies wholly
   inside that range, so `0.0.0.0/0` does not allow one. The network is
   written without bits after its prefix: `127.0.0.5/8` is refused at the
-  start. There are at most 64 networks in every format.
+  start. There are at most 64 entries in every format, and a network
+  with two ports is two entries.
 - `port=` on that line allows the network for receivers at one port, as in
   `webhook-network "127.0.0.1/32" port=8443` for one relay, so that the
   other ports of the host stay closed. A second line with the same network
   allows a second port. Without `port` every port is allowed.
+- The rules add up and the widest one wins. A line with a port narrows
+  nothing that another rule allows: an address of the internet is a
+  receiver at every port, `webhook-private` allows the private ranges at
+  every port, and a line without a port allows its network at every port.
+  So a port line is of use only for addresses that no such rule covers,
+  as on loopback. The admin role does not start with a port line whose
+  network lies inside a line without a port, or with the same entry
+  twice. It does not compare a port line with `webhook-private`.
   `webhook-private` has no list of ports: it stands for the networks of an
   organisation as a whole. Where that is too wide, leave it out and name
   the networks and their ports.
 - JSON and TOML use a list `webhook-networks`. An entry is a text such as
   `"127.0.0.1/32"` or a table such as
   `{ "network": "127.0.0.1/32", "port": 8443 }`.
-- The address of a webhook has a port from 1 to 65535, or none for 443.
-  Another port is refused when the webhook is saved.
+- The address of a webhook has a port from 1 to 65535, written without a
+  zero in front, or none for 443. Another port is refused when the webhook
+  is saved.
 - An address where a provider serves the credentials or the settings of a
   machine is a receiver only with a `webhook-network` of its own, with
   `/32` or `/128`. The addresses are those of
@@ -569,19 +579,38 @@ sent to a proxy.
 - A `/metrics` page of more than 2 MiB and an `/events` page of more than
   6 MiB is not read. A page with 500 series of requests has about 50 KiB,
   and 1000 events with every field at its limit have about 4.5 MiB.
-- An answer counts as the answer of a proxy only when its `/metrics` page
-  holds a metric of Arkgate and every counter on it is a whole number up
-  to 2^53. Another service at the address, or a page with other numbers,
-  shows as a proxy that does not answer. Of one `/events` page the first
-  500 allowed requests and the first 500 others are taken, which is what
-  a proxy serves.
+- The admin role reads five series of a `/metrics` page:
+  `arkgate_decisions_total`, `arkgate_engine_seconds_bucket`,
+  `arkgate_reload_total`, `arkgate_policy_info` and
+  `process_start_time_seconds`. Every value of these is a whole number
+  from 0 to 2^53, with or without a time stamp after it, and the page
+  holds one of the four series of Arkgate. Otherwise the page is not
+  taken and the address shows as a proxy that does not answer, as another
+  service at the address does. The other series of the page are not read
+  and not checked. Of one `/events` page the first 500 allowed requests
+  and the first 500 others are taken, which is what a proxy serves.
 - All proxies of one round have 10 seconds together. A turn begins only
-  while 3 whole seconds of the round are left, so a proxy that answers
-  within its time is never cut short. A proxy whose turn does not come in
-  a round keeps what it said last and is the first of the next one, so
-  many proxies that do not answer delay the others and do not stop them.
-  The lookup of a name is outside this limit and takes as long as the
+  while 3 whole seconds of the round are left, so the admin role never
+  ends a turn before its 3 seconds are over. The proxy whose last turn is
+  the longest ago has the first turn, and one that is new in the list
+  comes before all others, wherever it stands in the answer of a lookup.
+  A proxy whose turn does not come in a round keeps what it said last.
+- A proxy that answers takes little of a round. One that is silent takes
+  its 3 seconds, so a round has 3 turns when every proxy is silent, and
+  with the pause a round takes about 15 seconds. All proxies have had a
+  turn after about 4 minutes with 50 silent ones and after about 16
+  minutes with 200. So long a healthy proxy among them can wait for its
+  next reading, and its events and counts arrive that much later.
+- What a proxy said counts for the time in which all proxies have a turn
+  when every one is silent, and one round more: 30 seconds with up to 3
+  proxies, 4.5 minutes with 50, 17 minutes with 200. A proxy that had no
+  turn for longer shows as not answering, and `proxy.unreachable` is sent
+  for it. This happens when the lookups of names take long, because the
+  lookup of a name is outside every limit here and takes as long as the
   resolver of the system allows.
+- All `proxy` lines together have at most 200 proxies, which is also the
+  most that one `find` name stands for. The log says once when there are
+  more, and the lines at the end of the file are then not read.
 
 ## Upstreams of the proxies
 

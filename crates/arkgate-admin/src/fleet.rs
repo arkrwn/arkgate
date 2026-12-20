@@ -34,13 +34,32 @@ struct Limits {
     round: Duration,
     each: Duration,
     connect: Duration,
+    /// The pause between two rounds.
+    every: Duration,
 }
 
 const LIMITS: Limits = Limits {
     round: ROUND,
     each: REPLICA,
     connect: CONNECT,
+    every: EVERY,
 };
+
+impl Limits {
+    /// How many turns a round has when every replica uses its whole time.
+    fn turns(&self) -> usize {
+        let after = self.round.saturating_sub(self.each).as_nanos();
+        (after / self.each.as_nanos().max(1)) as usize + 1
+    }
+
+    /// How old the last turn of a replica may be before what it said then
+    /// stops to count: the time in which `replicas` all have a turn when
+    /// every one of them uses its whole time, and one round more.
+    fn stale(&self, replicas: usize) -> Duration {
+        let rounds = replicas.div_ceil(self.turns()) + 1;
+        (self.round + self.every).saturating_mul(rounds as u32)
+    }
+}
 
 /// What the thread keeps from one round to the next.
 #[derive(Default)]
@@ -49,8 +68,15 @@ struct Rounds {
     found: Vec<Vec<(String, SocketAddr)>>,
     /// The line was named in the log for the addresses that are left out.
     warned: Vec<bool>,
-    /// The replica that has the first turn.
-    first: usize,
+    /// More replicas than are read were named in the log.
+    crowded: bool,
+    /// The number of the last turn of each replica that is in the list
+    /// now, by its `proxy` line and its address. Who has none was never
+    /// asked. A name is not used: it can pass from one replica to another
+    /// when the answer of a lookup changes.
+    asked: std::collections::HashMap<(usize, SocketAddr), u64>,
+    /// The turns that were given since the start.
+    turn: u64,
 }
 /// The largest `/metrics` page that is read, head included. A page with
 /// 500 series of requests has 50 KiB, so this is room for about 20000.
@@ -117,6 +143,8 @@ struct Member {
     replica: Replica,
     last: Option<Counters>,
     events: Vec<Value>,
+    /// When the replica had its last turn, whatever it answered.
+    asked: Option<Instant>,
     /// The events were read before, so the next ones are compared with them.
     read: bool,
     /// Counted requests per group that no stored event stands for yet.
@@ -327,9 +355,12 @@ impl Fleet {
     }
 
     /// One round: looks the names up, gives the replicas their turns and
-    /// takes in what they answer. A replica whose turn did not come keeps
-    /// what it said last and has the first turn of the next round. Returns
-    /// how many were asked.
+    /// takes in what they answer. The replica whose last turn is the
+    /// longest ago is the first, and one that never had a turn comes before
+    /// all others, so the order does not depend on where a replica stands
+    /// in the answer of a lookup. A replica whose turn did not come keeps
+    /// what it said last, for as long as `Limits::stale` allows. Returns how
+    /// many were asked.
     fn pass(
         &self,
         proxies: &[Proxy],
@@ -360,6 +391,19 @@ impl Fleet {
                 *warned = refused > 0;
             }
         }
+        // All lines together have as many replicas as one name may have.
+        let (mut room, mut crowded) = (MAX_FOUND, false);
+        for targets in &mut rounds.found {
+            crowded |= targets.len() > room;
+            targets.truncate(room);
+            room -= targets.len();
+        }
+        if crowded && !rounds.crowded {
+            eprintln!(
+                "fleet: the proxy lines have more than {MAX_FOUND} replicas together, the last lines are not read"
+            );
+        }
+        rounds.crowded = crowded;
         // Two replicas with one name would share their counters.
         let mut taken = HashSet::new();
         for (name, addr) in rounds.found.iter_mut().flatten() {
@@ -378,24 +422,46 @@ impl Fleet {
                     .chain(targets.iter().map(|t| t.0.clone()))
             });
         self.list(names.collect());
-        let targets: Vec<&(String, SocketAddr)> = rounds.found.iter().flatten().collect();
-        let asked = round(
-            &targets,
-            rounds.first,
-            limits.round,
-            limits.each,
-            |(name, addr)| {
-                let (events, answer) = ask(*addr, limits);
-                let stored = |time, number| history.has(name, time, number);
-                let fresh = self.record(name, answer, events, &stored, now());
-                history.add(&fresh, now());
-                push_clickhouse(clickhouse, &fresh);
-            },
-        );
-        rounds.first = (rounds.first + asked) % targets.len().max(1);
+        let mut order: Vec<(usize, &String, SocketAddr)> = Vec::new();
+        for (at, targets) in rounds.found.iter().enumerate() {
+            order.extend(targets.iter().map(|(name, addr)| (at, name, *addr)));
+        }
+        let last = |target: &(usize, &String, SocketAddr)| {
+            rounds.asked.get(&(target.0, target.2)).copied()
+        };
+        // Stable, so replicas of the same age keep the order of the list.
+        order.sort_by_key(last);
+        let mut turns = Vec::new();
+        let asked = round(&order, limits.round, limits.each, |(at, name, addr)| {
+            let (events, answer) = ask(*addr, limits);
+            let stored = |time, number| history.has(name, time, number);
+            let fresh = self.record(name, answer, events, &stored, now());
+            history.add(&fresh, now());
+            push_clickhouse(clickhouse, &fresh);
+            turns.push((*at, *addr));
+        });
+        let stale = limits.stale(order.len());
+        // What is remembered is what is in the list now.
+        let listed: HashSet<(usize, SocketAddr)> = order.iter().map(|t| (t.0, t.2)).collect();
+        rounds.asked.retain(|key, _| listed.contains(key));
+        for key in turns {
+            rounds.turn += 1;
+            rounds.asked.insert(key, rounds.turn);
+        }
+        self.expire(stale);
         // Old requests also go when no proxy answers.
         history.add(&[], now());
         asked
+    }
+
+    /// A replica whose last turn is too long ago does not count as
+    /// answering any more.
+    fn expire(&self, stale: Duration) {
+        let Ok(mut inner) = self.0.lock() else { return };
+        for member in &mut inner.members {
+            let old = member.asked.is_none_or(|asked| asked.elapsed() > stale);
+            member.replica.up &= !old;
+        }
     }
 
     fn refuse(&self, count: usize) {
@@ -427,6 +493,7 @@ impl Fleet {
         let Some(member) = inner.members.iter_mut().find(|m| m.replica.name == name) else {
             return fresh;
         };
+        member.asked = Some(Instant::now());
         // A proxy that started again counts from zero, also when it has
         // passed its old numbers by now. Its old events are gone as well.
         if let (Some(last), Some(next)) = (&member.last, &answer)
@@ -589,24 +656,18 @@ fn locate(
     ))
 }
 
-/// Gives each target its turn, beginning with `first`, while the time of
-/// the round still holds a whole turn of `each`. A turn is not started with
-/// less, because a target that answers within its time would be cut short
-/// and counted as silent. Returns how many had their turn.
-fn round<T>(
-    targets: &[T],
-    first: usize,
-    total: Duration,
-    each: Duration,
-    mut turn: impl FnMut(&T),
-) -> usize {
+/// Gives each target its turn, in the order of the list, while the time
+/// of the round still holds a whole turn of `each`. A turn is not started
+/// with less, because a target that answers within its time would be cut
+/// short and counted as silent. Returns how many had their turn.
+fn round<T>(targets: &[T], total: Duration, each: Duration, mut turn: impl FnMut(&T)) -> usize {
     let start = Instant::now();
     let mut asked = 0;
-    for at in 0..targets.len() {
+    for target in targets {
         if total.saturating_sub(start.elapsed()) < each {
             break;
         }
-        turn(&targets[(first + at) % targets.len()]);
+        turn(target);
         asked += 1;
     }
     asked
@@ -635,13 +696,6 @@ fn page(mut events: Vec<Value>) -> Vec<Value> {
         *kind <= MAX_EVENTS
     });
     events
-}
-
-/// A counter of a page as a whole number, when it is one that a proxy can
-/// have counted.
-fn count(value: f64) -> Option<u64> {
-    let whole = value.is_finite() && (0.0..=MAX_COUNT).contains(&value);
-    whole.then_some(value as u64)
 }
 
 fn fetch(
@@ -673,16 +727,41 @@ fn fetch(
     Ok(body.to_owned())
 }
 
-/// Reads the counters that matter from the Prometheus text format. A page
-/// without a metric of Arkgate is not the page of a proxy, and neither is
-/// one with a counter that no proxy can have counted, so both give nothing.
+/// The series of a metrics page that the admin role reads. A page with
+/// none of the first four is not the page of a proxy.
+const READ: [&str; 5] = [
+    "arkgate_decisions_total",
+    "arkgate_engine_seconds_bucket",
+    "arkgate_reload_total",
+    "arkgate_policy_info",
+    "process_start_time_seconds",
+];
+
+/// The value of a sample that the admin role reads: a whole number from 0
+/// to 2^53. A time stamp may follow it, as the text format allows, and is
+/// not used.
+fn count(text: &str) -> Option<u64> {
+    let mut words = text.split_ascii_whitespace();
+    let value: f64 = words.next()?.parse().ok()?;
+    let stamp = words.next().is_none_or(|word| word.parse::<i64>().is_ok());
+    let whole = value.fract() == 0.0 && (0.0..=MAX_COUNT).contains(&value);
+    (whole && stamp && words.next().is_none()).then_some(value as u64)
+}
+
+/// Reads the counters that matter from the Prometheus text format. Every
+/// sample of a series in `READ` must be a whole number that a proxy can
+/// have counted, and the page must hold a series of Arkgate. Otherwise the
+/// page is not taken at all. Other series are not read and not checked.
 fn parse(text: &str) -> Option<Counters> {
     let mut counters = Counters::default();
     let mut known = false;
     for line in text.lines().filter(|l| !l.starts_with('#')) {
-        let Some((name, labels, value)) = sample(line) else {
+        let name = line.split(['{', ' ']).next().unwrap_or("");
+        if !READ.contains(&name) {
             continue;
-        };
+        }
+        let (_, labels, value) = sample(line)?;
+        let value = count(value)?;
         known |= name.starts_with("arkgate_");
         let label = |key: &str| {
             let found = labels.iter().find(|(k, _)| k == key);
@@ -692,20 +771,22 @@ fn parse(text: &str) -> Option<Counters> {
             "arkgate_decisions_total" => {
                 let group = (label("route"), label("reason"), label("decision"));
                 let sum = counters.groups.entry(group).or_default();
-                *sum = count(*sum as f64 + count(value)? as f64)?;
+                *sum = sum
+                    .checked_add(value)
+                    .filter(|sum| *sum as f64 <= MAX_COUNT)?;
             }
             "arkgate_engine_seconds_bucket" => {
                 let bound = label("le").parse().unwrap_or(f64::INFINITY);
-                counters.engine.push((bound, count(value)?));
+                counters.engine.push((bound, value));
             }
             "arkgate_reload_total" if label("result") == "failure" => {
-                counters.reload_failures = count(value)?;
+                counters.reload_failures = value;
             }
             "arkgate_reload_total" if label("result") == "recovered" => {
                 counters.recovered = true;
             }
-            "arkgate_policy_info" if value == 1.0 => counters.version = label("version"),
-            "process_start_time_seconds" => counters.started = Some(count(value)?),
+            "arkgate_policy_info" if value == 1 => counters.version = label("version"),
+            "process_start_time_seconds" => counters.started = Some(value),
             _ => {}
         }
     }
@@ -718,10 +799,11 @@ fn parse(text: &str) -> Option<Counters> {
 
 type Labels = Vec<(String, String)>;
 
-fn sample(line: &str) -> Option<(&str, Labels, f64)> {
+/// The name, the labels and the text after them of one sample.
+fn sample(line: &str) -> Option<(&str, Labels, &str)> {
     let Some((name, rest)) = line.split_once('{') else {
         let (name, value) = line.split_once(' ')?;
-        return Some((name, Vec::new(), value.trim().parse().ok()?));
+        return Some((name, Vec::new(), value));
     };
     let mut labels = Vec::new();
     let mut rest = rest;
@@ -742,7 +824,7 @@ fn sample(line: &str) -> Option<(&str, Labels, f64)> {
         labels.push((key.to_owned(), value));
         rest = &after[end + 1..];
     }
-    Some((name, labels, rest[1..].trim().parse().ok()?))
+    Some((name, labels, &rest[1..]))
 }
 
 #[cfg(test)]
@@ -995,9 +1077,105 @@ mod tests {
     }
 
     #[test]
-    fn broken_lines_are_skipped() {
+    fn broken_lines_are_skipped_in_a_series_that_is_not_read() {
+        let good = "arkgate_policy_info{version=\"1-a\"} 1\n";
         for line in ["", "x", "x{", "x{a=\"b", "x{a=\"b\"} y", "x{a} 1"] {
-            assert!(sample(line).is_none(), "{line}");
+            let value = sample(line).and_then(|found| count(found.2));
+            assert!(value.is_none(), "{line}");
+            let page = format!("{good}{line}\n");
+            assert_eq!(parse(&page).unwrap().version, "1-a", "{line}");
+            // The same mistake in a series that is read.
+            if line.starts_with('x') {
+                let read = line.replacen('x', "arkgate_decisions_total", 1);
+                assert!(parse(&format!("{good}{read}\n")).is_none(), "{read}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_series_that_are_read_hold_whole_numbers_and_the_others_anything() {
+        let decisions = |value: &str| {
+            let labels = "decision=\"allow\",reason=\"NONE\",route=\"a\"";
+            parse(&format!("arkgate_decisions_total{{{labels}}} {value}\n"))
+        };
+        let sum = |counters: Counters| counters.groups.values().sum::<u64>();
+        // A whole number, also with an exponent, and a time stamp after it.
+        for (value, expected) in [
+            ("7", 7),
+            ("7.0", 7),
+            ("7e2", 700),
+            ("0", 0),
+            ("7 1700000000000", 7),
+            ("7 -1", 7),
+            ("7  1700000000000 ", 7),
+        ] {
+            assert_eq!(decisions(value).map(sum), Some(expected), "{value}");
+        }
+        // A fraction, a text, nothing, and more than a time stamp.
+        for value in [
+            "7.5", "0.1", "1e-3", "seven", "", " ", "7 x", "7 1.5", "7 1 2", "0x7", "7,0",
+        ] {
+            assert!(decisions(value).is_none(), "{value:?}");
+            for series in [
+                "arkgate_engine_seconds_bucket{le=\"1\"}",
+                "arkgate_reload_total{result=\"failure\"}",
+                "arkgate_reload_total{result=\"success\"}",
+                "arkgate_policy_info{version=\"1-a\"}",
+                "process_start_time_seconds",
+            ] {
+                let page = format!("arkgate_policy_info{{version=\"1-a\"}} 1\n{series} {value}\n");
+                assert!(parse(&page).is_none(), "{series} {value:?}");
+            }
+        }
+        // A series that is not read is not checked.
+        let good = "arkgate_policy_info{version=\"1-a\"} 1\n";
+        for other in [
+            "arkgate_engine_seconds_sum 0.5",
+            "arkgate_request_seconds_sum 1e300",
+            "arkgate_store_up NaN",
+            "arkgate_limit_evictions -1",
+            "go_goroutines 7.5",
+            "arkgate_decisions_totals{route=\"a\"} 1e300",
+        ] {
+            let counters = parse(&format!("{good}{other}\n")).unwrap();
+            assert_eq!(counters.version, "1-a", "{other}");
+            // And it does not make a page the page of a proxy.
+            assert!(parse(&format!("{other}\n")).is_none(), "{other}");
+        }
+        assert!(parse("process_start_time_seconds 1700000000\n").is_none());
+    }
+
+    /// The series that the admin role reads, as the renderer of the proxy
+    /// writes them. A test of the proxy fails when its output for them
+    /// changes, so that this file is written again and read here.
+    #[test]
+    fn the_page_of_a_proxy_is_read() {
+        let page = include_str!("../../arkgate-proxy/tests/fixtures/metrics-read.txt");
+        let counters = parse(page).unwrap();
+        let group = |route: &str, reason: &str, decision: &str| {
+            let key = (route.to_owned(), reason.to_owned(), decision.to_owned());
+            counters.groups.get(&key).copied()
+        };
+        // One group for both modes of a route.
+        assert_eq!(group("a", "NONE", "allow"), Some(5));
+        assert_eq!(group("a", "R\"1", "block"), Some(3));
+        assert_eq!(group("", "NONE", "allow"), Some(1));
+        assert_eq!(counters.groups.len(), 3);
+        let buckets: Vec<u64> = counters.engine.iter().map(|bucket| bucket.1).collect();
+        assert_eq!(buckets, [0, 1, 3, 3, 4, 4, 4]);
+        assert!(counters.engine.last().unwrap().0.is_infinite());
+        assert_eq!(counters.reload_failures, 2);
+        assert_eq!(counters.version, "7-abc");
+        assert!(!counters.recovered);
+        assert_eq!(counters.started, Some(1_700_000_000));
+        // Every line of the file is one that is read.
+        for line in page.lines() {
+            let name = line.split(['{', ' ']).next().unwrap();
+            assert!(READ.contains(&name), "{line}");
+            assert!(
+                sample(line).and_then(|found| count(found.2)).is_some(),
+                "{line}"
+            );
         }
     }
 
@@ -1093,13 +1271,13 @@ mod tests {
     }
 
     #[test]
-    fn a_round_ends_in_time_and_goes_on_where_it_stopped() {
+    fn a_round_ends_in_time_and_begins_no_turn_that_it_cannot_hold() {
         let targets: Vec<usize> = (0..200).collect();
         let (total, each) = (Duration::from_millis(300), Duration::from_millis(60));
         // Every target is dead and uses all the time of its turn.
         let mut seen = Vec::new();
         let start = Instant::now();
-        let asked = round(&targets, 0, total, each, |target| {
+        let asked = round(&targets, total, each, |target| {
             // No turn begins with less than its whole time.
             assert!(start.elapsed() + each <= total);
             seen.push(*target);
@@ -1109,22 +1287,21 @@ mod tests {
         assert!(took < total + Duration::from_secs(2), "{took:?}");
         assert!((3..=4).contains(&asked), "{asked}");
         assert_eq!(seen, (0..asked).collect::<Vec<_>>());
-        // The next round begins with the one whose turn did not come.
-        let mut next = Vec::new();
-        round(&targets, asked, total, each, |target| {
-            next.push(*target);
-            std::thread::sleep(each);
-        });
-        assert_eq!(next[0], asked);
-        // Targets that answer at once all have their turn, the last ones
-        // of the list first when the round begins there.
+        // Targets that answer at once all have their turn, in the order of
+        // the list.
         let mut order = Vec::new();
-        let asked = round(&targets, 198, total, each, |target| order.push(*target));
+        let asked = round(&targets, total, each, |target| order.push(*target));
         assert_eq!(asked, 200);
-        assert_eq!(order[..3], [198, 199, 0]);
-        assert_eq!(round(&[] as &[usize], 0, total, each, |_| ()), 0);
+        assert_eq!(order, targets);
+        assert_eq!(round(&[] as &[usize], total, each, |_| ()), 0);
         // A round that is shorter than one turn asks nobody.
-        assert_eq!(round(&targets, 0, each / 2, each, |_| ()), 0);
+        assert_eq!(round(&targets, each / 2, each, |_| ()), 0);
+        // The turns of a round when every target uses its time, and the
+        // age that a state may have with so many replicas.
+        assert_eq!(LIMITS.turns(), 3);
+        assert_eq!(LIMITS.stale(1), Duration::from_secs(30));
+        assert_eq!(LIMITS.stale(50), Duration::from_secs(270));
+        assert_eq!(LIMITS.stale(200), Duration::from_secs(1020));
     }
 
     /// A proxy for the tests of a round. It answers both pages, each after
@@ -1169,6 +1346,31 @@ mod tests {
         Err(std::io::ErrorKind::NotFound.into())
     }
 
+    /// How often each of these replicas was asked for its counters.
+    type Asked = Vec<Arc<std::sync::atomic::AtomicUsize>>;
+
+    fn counts(asked: &Asked) -> Vec<usize> {
+        let load = |one: &Arc<std::sync::atomic::AtomicUsize>| {
+            one.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        asked.iter().map(load).collect()
+    }
+
+    /// Replicas in the order in which a lookup lists them.
+    fn replicas(count: usize, wait: Duration) -> (Vec<SocketAddr>, Asked) {
+        let mut all: Vec<_> = (0..count).map(|_| replica(wait)).collect();
+        all.sort_by_key(|one| one.0);
+        all.into_iter().unzip()
+    }
+
+    fn found_line() -> Vec<Proxy> {
+        vec![Proxy {
+            name: "pod".into(),
+            metrics: None,
+            find: Some("pods:9090".into()),
+        }]
+    }
+
     #[test]
     fn a_replica_that_answers_within_its_time_is_never_recorded_as_silent() {
         // Eight replicas need 300 ms each of the 600 ms that one may take,
@@ -1179,6 +1381,7 @@ mod tests {
             round: Duration::from_secs(2),
             each: Duration::from_millis(600),
             connect: Duration::from_millis(300),
+            every: Duration::from_secs(5),
         };
         let replicas: Vec<_> = (0..8).map(|_| replica(wait).0).collect();
         let proxies = lines(&replicas);
@@ -1191,7 +1394,6 @@ mod tests {
             let now = fleet.pass(&proxies, &mut rounds, &nobody, limits, &history, &None);
             assert!((3..=5).contains(&now), "{now}");
             asked += now;
-            assert_eq!(rounds.first, asked % 8);
             // Who was asked answers, and who was not asked yet is not
             // recorded as failed: the state is the one of the start.
             for (at, replica) in fleet.replicas().iter().enumerate() {
@@ -1204,17 +1406,18 @@ mod tests {
 
     #[test]
     fn a_replica_whose_turn_did_not_come_keeps_its_state_and_goes_first() {
-        use std::sync::atomic::Ordering;
         let fast = Duration::ZERO;
         let limits = Limits {
             round: Duration::from_millis(1200),
             each: Duration::from_millis(800),
             connect: Duration::from_millis(300),
+            every: Duration::from_secs(5),
         };
         let ((a, asked_a), (c, asked_c)) = (replica(fast), replica(fast));
         // The second replica uses 500 ms of the round, so the third has no
         // whole turn left in it.
-        let (b, _) = replica(Duration::from_millis(250));
+        let (b, asked_b) = replica(Duration::from_millis(250));
+        let asked = vec![asked_a, asked_b, asked_c];
         let proxies = lines(&[a, b, c]);
         let dir = tempfile::tempdir().unwrap();
         let history = History::open(dir.path(), 1).unwrap();
@@ -1231,26 +1434,228 @@ mod tests {
             3
         );
         assert_eq!(up(&fleet), [true, true, true]);
-        assert_eq!(rounds.first, 0);
         let seen = fleet.replicas()[2].seen;
         // In the short round the third is not asked. It stays up.
         assert_eq!(
             fleet.pass(&proxies, &mut rounds, &nobody, limits, &history, &None),
             2
         );
-        assert_eq!(asked_c.load(Ordering::SeqCst), 1);
+        assert_eq!(counts(&asked), [2, 2, 1]);
         assert_eq!(up(&fleet), [true, true, true]);
         assert_eq!(fleet.replicas()[2].seen, seen);
-        // It has the first turn of the next round, in which the two
-        // quick ones come before the slow one and so all three are asked.
-        assert_eq!(rounds.first, 2);
-        let before = asked_a.load(Ordering::SeqCst);
-        let asked = fleet.pass(&proxies, &mut rounds, &nobody, limits, &history, &None);
-        assert_eq!(asked, 3);
-        assert_eq!(asked_c.load(Ordering::SeqCst), 2);
-        assert_eq!(asked_a.load(Ordering::SeqCst), before + 1);
-        assert_eq!(rounds.first, 2);
+        // It has the first turn of the next round. The quick one follows,
+        // and the slow one is the last and still has a whole turn.
+        assert_eq!(
+            fleet.pass(&proxies, &mut rounds, &nobody, limits, &history, &None),
+            3
+        );
+        assert_eq!(counts(&asked), [3, 3, 2]);
+        assert_eq!(rounds.asked[&(2, c)] + 1, rounds.asked[&(0, a)]);
+        assert_eq!(rounds.asked[&(0, a)] + 1, rounds.asked[&(1, b)]);
         assert_eq!(up(&fleet), [true, true, true]);
+    }
+
+    #[test]
+    fn every_replica_has_its_turn_when_the_answer_of_a_lookup_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Seven replicas, of which three fit into a round. The first one
+        // is in every second answer only, so the places of the others in
+        // the list change from round to round.
+        let limits = Limits {
+            round: Duration::from_millis(450),
+            each: Duration::from_millis(200),
+            connect: Duration::from_millis(150),
+            every: Duration::from_secs(5),
+        };
+        let (addrs, asked) = replicas(7, Duration::from_millis(50));
+        let proxies = found_line();
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path(), 1).unwrap();
+        let fleet = Fleet::new(&proxies);
+        let mut rounds = Rounds::default();
+        let calls = AtomicUsize::new(0);
+        let lookup = |_: &str| {
+            let whole = calls.fetch_add(1, Ordering::SeqCst).is_multiple_of(2);
+            Ok(addrs[usize::from(!whole)..].to_vec())
+        };
+        let mut turns = 0;
+        for _ in 0..10 {
+            let before = counts(&asked);
+            let now = fleet.pass(&proxies, &mut rounds, &lookup, limits, &history, &None);
+            assert!((2..=3).contains(&now), "{now}");
+            turns += now;
+            // Nobody is asked twice in a round, and what is remembered is
+            // no more than the list.
+            let grown = counts(&asked)
+                .iter()
+                .zip(&before)
+                .filter(|(a, b)| a > b)
+                .count();
+            assert_eq!(grown, now);
+            assert!(rounds.asked.len() <= 7);
+        }
+        // Six replicas are in every answer and share the turns evenly.
+        let each = counts(&asked);
+        let least = (turns - each[0]) / 6;
+        for (at, count) in each.iter().enumerate().skip(1) {
+            assert!(
+                *count >= least && *count <= least + 1,
+                "replica {at}: {each:?}"
+            );
+            assert!(*count >= 2, "replica {at}: {each:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_shrinks_and_grows_gives_the_new_replicas_the_first_turns() {
+        let limits = Limits {
+            round: Duration::from_millis(450),
+            each: Duration::from_millis(200),
+            connect: Duration::from_millis(150),
+            every: Duration::from_secs(5),
+        };
+        let (addrs, asked) = replicas(6, Duration::from_millis(50));
+        let proxies = found_line();
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path(), 1).unwrap();
+        let fleet = Fleet::new(&proxies);
+        let mut rounds = Rounds::default();
+        let listed = std::cell::Cell::new(5);
+        let lookup = |_: &str| Ok(addrs[..listed.get()].to_vec());
+        let mut pass = || fleet.pass(&proxies, &mut rounds, &lookup, limits, &history, &None);
+        // Five replicas, then two, then six.
+        for _ in 0..3 {
+            pass();
+        }
+        listed.set(2);
+        for _ in 0..3 {
+            pass();
+        }
+        let before = counts(&asked);
+        assert_eq!(fleet.replicas().len(), 2);
+        listed.set(6);
+        let mut turns = pass();
+        assert_eq!(fleet.replicas().len(), 6);
+        // The ones that came back and the new one are asked before the two
+        // that stayed.
+        let after = counts(&asked);
+        assert_eq!(after[..2], before[..2]);
+        turns += pass();
+        let after = counts(&asked);
+        assert!(turns >= 4, "{turns}");
+        for at in 2..6 {
+            assert_eq!(after[at], before[at] + 1, "replica {at}");
+        }
+        drop(pass);
+        assert_eq!(rounds.asked.len(), turns.min(6));
+        // Nothing is remembered of a replica that left the list.
+        listed.set(1);
+        fleet.pass(&proxies, &mut rounds, &lookup, limits, &history, &None);
+        assert_eq!(rounds.asked.len(), 1);
+    }
+
+    #[test]
+    fn a_replica_that_uses_its_whole_time_does_not_push_the_others_out() {
+        let limits = Limits {
+            round: Duration::from_millis(450),
+            each: Duration::from_millis(200),
+            connect: Duration::from_millis(150),
+            every: Duration::from_secs(5),
+        };
+        // The first replica never answers within a turn.
+        let (silent, _) = replica(Duration::from_secs(1));
+        let (quick, asked) = replicas(3, Duration::ZERO);
+        let all: Vec<SocketAddr> = [silent].into_iter().chain(quick).collect();
+        let proxies = lines(&all);
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path(), 1).unwrap();
+        let fleet = Fleet::new(&proxies);
+        let mut rounds = Rounds::default();
+        for _ in 0..6 {
+            fleet.pass(&proxies, &mut rounds, &nobody, limits, &history, &None);
+        }
+        let each = counts(&asked);
+        assert!(each.iter().all(|count| *count >= 4), "{each:?}");
+        let up: Vec<bool> = fleet.replicas().iter().map(|r| r.up).collect();
+        assert_eq!(up, [false, true, true, true]);
+    }
+
+    #[test]
+    fn what_a_replica_said_counts_for_a_limited_time() {
+        let asks = Limits {
+            round: Duration::from_secs(2),
+            each: Duration::from_millis(500),
+            connect: Duration::from_millis(300),
+            every: Duration::ZERO,
+        };
+        // A round that is shorter than a turn asks nobody. Two replicas
+        // have one turn each in two such rounds, and one round more is
+        // allowed: 3 rounds of 500 ms.
+        let waits = Limits {
+            round: Duration::from_millis(50),
+            every: Duration::from_millis(450),
+            ..asks
+        };
+        assert_eq!(waits.turns(), 1);
+        assert_eq!(waits.stale(2), Duration::from_millis(1500));
+        let (addrs, asked) = replicas(2, Duration::ZERO);
+        let proxies = lines(&addrs);
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path(), 1).unwrap();
+        let fleet = Fleet::new(&proxies);
+        let mut rounds = Rounds::default();
+        let up = |fleet: &Fleet| -> Vec<bool> { fleet.replicas().iter().map(|r| r.up).collect() };
+        let start = Instant::now();
+        assert_eq!(
+            fleet.pass(&proxies, &mut rounds, &nobody, asks, &history, &None),
+            2
+        );
+        assert_eq!(
+            fleet.pass(&proxies, &mut rounds, &nobody, waits, &history, &None),
+            0
+        );
+        // Not asked, and still what they said.
+        if start.elapsed() < Duration::from_millis(1400) {
+            assert_eq!(up(&fleet), [true, true]);
+        }
+        std::thread::sleep(Duration::from_millis(1600));
+        fleet.pass(&proxies, &mut rounds, &nobody, waits, &history, &None);
+        assert_eq!(up(&fleet), [false, false]);
+        assert_eq!(counts(&asked), [1, 1]);
+        // The next answer counts again.
+        fleet.pass(&proxies, &mut rounds, &nobody, asks, &history, &None);
+        assert_eq!(up(&fleet), [true, true]);
+    }
+
+    #[test]
+    fn all_lines_together_have_no_more_replicas_than_one_name() {
+        let line = |name: &str| Proxy {
+            name: name.into(),
+            metrics: None,
+            find: Some(format!("{name}:9090")),
+        };
+        let proxies = vec![line("a"), line("b"), line("c")];
+        let lookup = |name: &str| {
+            let net = if name.starts_with('a') { 1 } else { 2 };
+            let at = |n: u8| SocketAddr::from(([10, net, 0, n], 9090));
+            Ok((1..=150).map(at).collect())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path(), 1).unwrap();
+        let fleet = Fleet::new(&proxies);
+        let mut rounds = Rounds::default();
+        // A round without time, so that nobody is asked.
+        let limits = Limits {
+            round: Duration::ZERO,
+            ..LIMITS
+        };
+        fleet.pass(&proxies, &mut rounds, &lookup, limits, &history, &None);
+        let lens: Vec<usize> = rounds.found.iter().map(Vec::len).collect();
+        assert_eq!(lens, [150, 50, 0]);
+        assert!(rounds.crowded);
+        // The line without a replica shows as one proxy that does not
+        // answer.
+        assert_eq!(fleet.replicas().len(), MAX_FOUND + 1);
     }
 
     #[test]
@@ -1259,6 +1664,7 @@ mod tests {
             round: Duration::from_secs(3),
             each: Duration::from_millis(500),
             connect: Duration::from_millis(300),
+            every: Duration::from_secs(5),
         };
         // The first replica needs four times the time of a turn.
         let (slow, _) = replica(Duration::from_secs(1));
