@@ -4,7 +4,7 @@
 //! filesystem or the network.
 use arkgate_engine::ir::{TransformOp, TransformRoute};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::{collections::HashSet, hash::BuildHasher};
 
 /// The most a body or a pointer can make this module do.
 const MAX_DEPTH: usize = 32;
@@ -45,14 +45,27 @@ pub fn check_within(body: &[u8], max_bytes: u64, depth: usize) -> Result<(), Ref
     if body.len() as u64 > max_bytes {
         return Err(Refused::TooLarge);
     }
-    check_raw(body, depth.min(MAX_DEPTH))
+    check_raw(body, depth.min(MAX_DEPTH), false)
+}
+
+/// The checks for a body that is passed on as the text that came and never
+/// becomes a value here: the grammar of JSON, UTF-8, the depth and the
+/// duplicate member names. A number needs only its grammar, since no value
+/// is made of it that could differ from its text, and a string that is not
+/// a member name is read without a copy. `depth` is as in `check_within`.
+pub fn check_text(body: &[u8], max_bytes: u64, depth: usize) -> Result<(), Refused> {
+    // A place in the body fits into 31 bits below, with one bit to spare.
+    if body.len() as u64 > max_bytes || body.len() > i32::MAX as usize {
+        return Err(Refused::TooLarge);
+    }
+    check_raw(body, depth.min(MAX_DEPTH), true)
 }
 
 // ---------------------------------------------------------------------------
 // Raw text checks, before any value is built
 // ---------------------------------------------------------------------------
 
-fn check_raw(body: &[u8], limit: usize) -> Result<(), Refused> {
+fn check_raw(body: &[u8], limit: usize, as_text: bool) -> Result<(), Refused> {
     // Checked once for the whole body. A check for each character of a
     // string would read the rest of the body every time.
     let text = std::str::from_utf8(body).map_err(|_| Refused::Parse)?;
@@ -61,6 +74,10 @@ fn check_raw(body: &[u8], limit: usize) -> Result<(), Refused> {
         text,
         at: 0,
         limit,
+        as_text,
+        names: Vec::new(),
+        written: String::new(),
+        hasher: std::collections::hash_map::RandomState::new(),
     };
     scan.space();
     scan.value(0)?;
@@ -79,7 +96,24 @@ struct Scan<'a> {
     at: usize,
     /// The deepest value that the body may hold.
     limit: usize,
+    /// The body is passed on as text, see `check_text`.
+    as_text: bool,
+    /// The member names of the objects that are open, for `as_text`.
+    names: Vec<Name>,
+    /// The names among them that had an escape, written out.
+    written: String,
+    /// Keyed anew for each body, so that no sender can choose names with
+    /// one hash.
+    hasher: std::collections::hash_map::RandomState,
 }
+
+/// A member name of an object in a body that is passed on as text: a hash
+/// of it, where it starts and how long it is, in the body or, with the
+/// highest bit of the start, in the names that had an escape and were
+/// written out. Twelve bytes for a name, where a set of copies took its
+/// length and far more.
+type Name = (u32, u32, u32);
+const WRITTEN_OUT: u32 = 1 << 31;
 
 impl Scan<'_> {
     fn peek(&self) -> Option<u8> {
@@ -107,8 +141,10 @@ impl Scan<'_> {
         }
         self.space();
         match self.peek().ok_or(Refused::Parse)? {
+            b'{' if self.as_text => self.object_as_text(depth),
             b'{' => self.object(depth),
             b'[' => self.array(depth),
+            b'"' if self.as_text => self.string_to(None).map(|_| ()),
             b'"' => self.string().map(|_| ()),
             b't' => self.literal(b"true"),
             b'f' => self.literal(b"false"),
@@ -152,6 +188,94 @@ impl Scan<'_> {
         }
     }
 
+    /// An object of a body that is passed on as text. The names are not
+    /// copied: each is a place in the body, or in `written` when an escape
+    /// makes its text differ from what it names, with a hash of what it
+    /// names. They are compared when the object ends, by sorting the
+    /// hashes. Both lists are shared by all objects of the body, each
+    /// using the end of them, so that an object costs no allocation.
+    fn object_as_text(&mut self, depth: usize) -> Result<(), Refused> {
+        self.at += 1;
+        self.space();
+        if self.peek() == Some(b'}') {
+            self.at += 1;
+            return Ok(());
+        }
+        let (first, kept) = (self.names.len(), self.written.len());
+        loop {
+            self.space();
+            if self.peek() != Some(b'"') {
+                return Err(Refused::Parse);
+            }
+            let quote = self.at;
+            let (start, length, name) = if self.string_to(None)? {
+                // With an escape: read again, this time written out.
+                self.at = quote;
+                let start = self.written.len();
+                let mut written = std::mem::take(&mut self.written);
+                let read = self.string_to(Some(&mut written));
+                self.written = written;
+                read?;
+                let name = self.written.get(start..).unwrap_or("");
+                let start = u32::try_from(start).map_err(|_| Refused::TooLarge)?;
+                (start | WRITTEN_OUT, name.len() as u32, name)
+            } else {
+                // Between the quotes. `check_text` bounds the body, so both
+                // numbers fit.
+                let name = self.text.get(quote + 1..self.at - 1).unwrap_or("");
+                (quote as u32 + 1, name.len() as u32, name)
+            };
+            let hash = self.hasher.hash_one(name) as u32;
+            if self.names.len() == self.names.capacity() {
+                // A list that doubles holds three times its content for a
+                // moment. So it grows by no more than the rest of the body
+                // can still need: a further name takes five bytes or more,
+                // but for one in each object that is open.
+                let left = (self.bytes.len() - self.at) / 5 + MAX_DEPTH + 1;
+                self.names.reserve_exact(self.names.len().clamp(4, left));
+            }
+            self.names.push((hash, start, length));
+            self.space();
+            if self.peek() != Some(b':') {
+                return Err(Refused::Parse);
+            }
+            self.at += 1;
+            self.value(depth + 1)?;
+            self.space();
+            match self.peek() {
+                Some(b',') => self.at += 1,
+                Some(b'}') => {
+                    self.at += 1;
+                    break;
+                }
+                _ => return Err(Refused::Parse),
+            }
+        }
+        let (text, written) = (self.text, self.written.as_str());
+        let name = |&(_, start, length): &Name| -> &str {
+            let (from, start) = if start & WRITTEN_OUT == 0 {
+                (text, start)
+            } else {
+                (written, start & !WRITTEN_OUT)
+            };
+            let start = start as usize;
+            from.get(start..start + length as usize).unwrap_or("")
+        };
+        let names = self.names.get_mut(first..).unwrap_or_default();
+        // By hash, which is a comparison of two numbers, and by the name
+        // itself only for two that have the same one.
+        names.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| name(a).cmp(name(b))));
+        let twice = names
+            .windows(2)
+            .any(|pair| pair[0].0 == pair[1].0 && name(&pair[0]) == name(&pair[1]));
+        self.names.truncate(first);
+        self.written.truncate(kept);
+        if twice {
+            return Err(Refused::DuplicateKey);
+        }
+        Ok(())
+    }
+
     fn array(&mut self, depth: usize) -> Result<(), Refused> {
         self.at += 1;
         self.space();
@@ -174,36 +298,61 @@ impl Scan<'_> {
     }
 
     fn hex4(&mut self) -> Result<u32, Refused> {
-        let text = self.bytes.get(self.at..self.at + 4).ok_or(Refused::Parse)?;
-        let text = std::str::from_utf8(text).map_err(|_| Refused::Parse)?;
-        let value = u32::from_str_radix(text, 16).map_err(|_| Refused::Parse)?;
+        // Exactly four hex digits, read by hand. A parser of the standard
+        // library takes a sign in front of them, and JSON does not: `\u+041`
+        // was read as `A` here and is no escape for any JSON parser.
+        let digits = self.bytes.get(self.at..self.at + 4).ok_or(Refused::Parse)?;
+        let mut value = 0;
+        for digit in digits {
+            let digit = match digit {
+                b'0'..=b'9' => digit - b'0',
+                b'a'..=b'f' => digit - b'a' + 10,
+                b'A'..=b'F' => digit - b'A' + 10,
+                _ => return Err(Refused::Parse),
+            };
+            value = (value << 4) | u32::from(digit);
+        }
         self.at += 4;
         Ok(value)
     }
 
     fn string(&mut self) -> Result<String, Refused> {
-        self.at += 1;
         let mut out = String::new();
+        self.string_to(Some(&mut out))?;
+        Ok(out)
+    }
+
+    /// Reads a string and says whether it had an escape. What the string
+    /// holds goes to `out` when there is one. Without one it is only read.
+    fn string_to(&mut self, mut out: Option<&mut String>) -> Result<bool, Refused> {
+        self.at += 1;
+        let mut escaped = false;
+        let push = |c: char, out: &mut Option<&mut String>| {
+            if let Some(out) = out {
+                out.push(c);
+            }
+        };
         loop {
             let byte = self.peek().ok_or(Refused::Parse)?;
             match byte {
                 b'"' => {
                     self.at += 1;
-                    return Ok(out);
+                    return Ok(escaped);
                 }
                 b'\\' => {
+                    escaped = true;
                     self.at += 1;
                     let escape = self.peek().ok_or(Refused::Parse)?;
                     self.at += 1;
                     match escape {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                        b'"' => push('"', &mut out),
+                        b'\\' => push('\\', &mut out),
+                        b'/' => push('/', &mut out),
+                        b'b' => push('\u{8}', &mut out),
+                        b'f' => push('\u{c}', &mut out),
+                        b'n' => push('\n', &mut out),
+                        b'r' => push('\r', &mut out),
+                        b't' => push('\t', &mut out),
                         b'u' => {
                             let high = self.hex4()?;
                             let code = if (0xD800..=0xDBFF).contains(&high) {
@@ -221,7 +370,7 @@ impl Scan<'_> {
                             } else {
                                 high
                             };
-                            out.push(char::from_u32(code).ok_or(Refused::Parse)?);
+                            push(char::from_u32(code).ok_or(Refused::Parse)?, &mut out);
                         }
                         _ => return Err(Refused::Parse),
                     }
@@ -234,7 +383,10 @@ impl Scan<'_> {
                     let rest = &self.bytes[self.at..];
                     let stop = |b: &u8| matches!(b, b'"' | b'\\' | 0..=0x1f);
                     let end = self.at + rest.iter().position(stop).unwrap_or(rest.len());
-                    out.push_str(self.text.get(self.at..end).ok_or(Refused::Parse)?);
+                    let run = self.text.get(self.at..end).ok_or(Refused::Parse)?;
+                    if let Some(out) = &mut out {
+                        out.push_str(run);
+                    }
                     self.at = end;
                 }
             }
@@ -246,6 +398,7 @@ impl Scan<'_> {
         if self.peek() == Some(b'-') {
             self.at += 1;
         }
+        let whole = self.at;
         match self.peek() {
             Some(b'0') => {
                 self.at += 1;
@@ -258,7 +411,9 @@ impl Scan<'_> {
             }
             _ => return Err(Refused::Parse),
         }
+        let whole = &self.bytes[whole..self.at];
         let mut float = false;
+        let mut fraction: &[u8] = &[];
         if self.peek() == Some(b'.') {
             float = true;
             self.at += 1;
@@ -269,10 +424,13 @@ impl Scan<'_> {
             if self.at == digits {
                 return Err(Refused::Parse);
             }
+            fraction = &self.bytes[digits..self.at];
         }
+        let mut exponent: (bool, &[u8]) = (false, &[]);
         if matches!(self.peek(), Some(b'e' | b'E')) {
             float = true;
             self.at += 1;
+            let negative = self.peek() == Some(b'-');
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.at += 1;
             }
@@ -283,12 +441,50 @@ impl Scan<'_> {
             if self.at == digits {
                 return Err(Refused::Parse);
             }
+            exponent = (negative, &self.bytes[digits..self.at]);
         }
         let token = std::str::from_utf8(&self.bytes[start..self.at]).map_err(|_| Refused::Parse)?;
-        if !number_is_exact(token, float) {
-            return Err(Refused::Number);
-        }
-        Ok(())
+        // The text of a number that is passed on is what the client gets,
+        // so there is no value here that could differ from it. Only a
+        // number that no double holds is refused, because a common parser
+        // refuses the whole body for it.
+        let kept = if self.as_text {
+            fits_a_double(token, whole, fraction, exponent)
+        } else {
+            number_is_exact(token, float)
+        };
+        if kept { Ok(()) } else { Err(Refused::Number) }
+    }
+}
+
+/// Whether a number with these digits is finite as a double. It is decided
+/// from where the first digit that is not zero stands, without reading the
+/// number: below 10^308 it fits, from 10^309 on it does not. Only a number
+/// in between is read, by the parser that a reader of the answer may use.
+fn fits_a_double(token: &str, whole: &[u8], fraction: &[u8], exponent: (bool, &[u8])) -> bool {
+    // Far more than any double has, and far less than the type holds.
+    const MOST: i64 = 1 << 40;
+    let (negative, digits) = exponent;
+    let mut power: i64 = 0;
+    for digit in digits {
+        power = (power * 10 + i64::from(digit - b'0')).min(MOST);
+    }
+    if negative {
+        power = -power;
+    }
+    let not_zero = |digit: &u8| *digit != b'0';
+    // The power of ten of the first digit that is not zero.
+    let first = if let Some(at) = whole.iter().position(not_zero) {
+        power + (whole.len() - at - 1) as i64
+    } else if let Some(at) = fraction.iter().position(not_zero) {
+        power - at as i64 - 1
+    } else {
+        return true;
+    };
+    match first {
+        ..=307 => true,
+        308 => serde_json::from_str::<f64>(token).is_ok(),
+        _ => false,
     }
 }
 
