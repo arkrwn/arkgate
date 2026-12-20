@@ -14,10 +14,16 @@ on:
       - 'README.md'
       - 'scripts/check-release.py'
       - 'scripts/first-run.py'
+      - 'scripts/release-metadata.py'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  # The compiler of every release build. A newer one is a change of this line,
+  # and the rehearsal of that pull request builds and tests with it.
+  RUST_TOOLCHAIN: 1.100.1
 
 concurrency:
   group: release-${{ github.ref }}
@@ -74,7 +80,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - name: Install the compiler that the release names
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc -V | grep -Fq "rustc $RUST_TOOLCHAIN "
+          # Build dates inside the binary and the archive are those of the commit.
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-about@0.9.3,cargo-cyclonedx@0.5.10
@@ -103,15 +115,19 @@ jobs:
           cargo cyclonedx --manifest-path crates/arkgate-cli/Cargo.toml --format json \
             --target "$TARGET" --override-filename sbom
           mv crates/arkgate-cli/sbom.json "dist/$NAME.cdx.json"
-          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
             -C dist -cf - "$NAME" | gzip -n9 > "dist/$NAME.tar.gz"
           tar -tzf "dist/$NAME.tar.gz"
+          scripts/release-metadata.py build "$TARGET" "dist/$NAME.tar.gz" "dist/$NAME/arkgate" \
+            > "dist/$NAME.build.json"
+          cat "dist/$NAME.build.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.arch }}
           path: |
             dist/*.tar.gz
             dist/*.cdx.json
+            dist/*.build.json
           if-no-files-found: error
 
   first-run:
@@ -162,21 +178,54 @@ jobs:
             mv "image/arkgate-$VERSION-linux-$arch/arkgate" "image/bin/$arch/"
             mv "image/arkgate-$VERSION-linux-$arch"/{LICENSE,ATTRIBUTION.md,THIRD-PARTY.txt} image/
           done
-          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
       - &qemu
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           platforms: arm64
       - &buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - &tools
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: syft@1.57.2,cosign@3.1.6
+      - &base
+        name: Find the base image that the tag names now
+        run: |
+          # The build then takes exactly this one, and the metadata names it.
+          base=$(sed -n 's/^FROM //p' deploy/image/Dockerfile)
+          digest=$(docker buildx imagetools inspect "$base" --format '{{json .Manifest}}' \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])')
+          printf '%s' "$base" | grep -Eq '^[a-z0-9./-]+:[a-z0-9.-]+$'
+          printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          {
+            echo "BASE_IMAGE=$base"
+            echo "BASE_DIGEST=$digest"
+            echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)"
+          } >> "$GITHUB_ENV"
       - name: Build and start the image for both architectures
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           for arch in amd64 arm64; do
-            docker buildx build --platform "linux/$arch" --load -t "arkgate:$arch" -f deploy/image/Dockerfile image
+            docker buildx build --platform "linux/$arch" --load -t "arkgate:$arch" \
+              --build-context "$BASE_IMAGE=docker-image://$BASE_IMAGE@$BASE_DIGEST" \
+              -f deploy/image/Dockerfile image
             test "$(docker run --rm --platform "linux/$arch" "arkgate:$arch" --version)" = "arkgate $VERSION"
+            docker save "arkgate:$arch" -o "$RUNNER_TEMP/image-$arch.tar"
+            syft scan --from docker-archive "$RUNNER_TEMP/image-$arch.tar" \
+              --source-name arkgate --source-version "$VERSION" \
+              -o "cyclonedx-json=dist/arkgate-$VERSION-image-$arch.cdx.json"
           done
+          # Nothing is signed here. This only shows that the tool starts.
+          cosign version
+      - name: Write the metadata and the checksums
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          IMAGE: ghcr.io/${{ github.repository }}
+        run: |
+          scripts/release-metadata.py release dist
+          cat dist/release-metadata.json
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
 
   publish:
     name: Image and draft release
@@ -199,6 +248,8 @@ jobs:
       - *unpack
       - *qemu
       - *buildx
+      - *tools
+      - *base
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -210,6 +261,8 @@ jobs:
           context: image
           file: deploy/image/Dockerfile
           platforms: linux/amd64,linux/arm64
+          build-contexts: |
+            ${{ env.BASE_IMAGE }}=docker-image://${{ env.BASE_IMAGE }}@${{ env.BASE_DIGEST }}
           push: true
           provenance: mode=max
           sbom: true
@@ -227,6 +280,28 @@ jobs:
           for arch in amd64 arm64; do
             test "$(docker run --rm --pull always --platform "linux/$arch" "$IMAGE@$DIGEST" --version)" = "arkgate $VERSION"
           done
+      - name: List the components of the uploaded image
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          for arch in amd64 arm64; do
+            syft scan --from registry --platform "linux/$arch" "$IMAGE@$DIGEST" \
+              -o "cyclonedx-json=dist/arkgate-$VERSION-image-$arch.cdx.json"
+          done
+      - name: Sign the image without a stored key
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        # The certificate names this workflow and the tag, and lives minutes.
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+      - name: Write the metadata and the checksums
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          scripts/release-metadata.py release dist
+          cat dist/release-metadata.json
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
       - name: Attest the files
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -245,5 +320,7 @@ jobs:
         run: |
           scripts/check-release.py --notes "$TAG" > notes.md
           printf '\n\nImage: `%s:%s@%s`\n' "$IMAGE" "${TAG#v}" "$DIGEST" >> notes.md
+          printf '\nCommit, compiler and base image are in `release-metadata.json`. [How to verify](%s/blob/%s/docs/release.md#verify)\n' \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$TAG" >> notes.md
           pre=; case "$TAG" in *-*) pre=--prerelease ;; esac
           gh release create "$TAG" --draft --verify-tag $pre --title "Arkgate ${TAG#v}" --notes-file notes.md dist/*
