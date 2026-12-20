@@ -1,5 +1,9 @@
 //! Startup-only settings. Policy files have a separate reload lifecycle.
-use crate::{ListenerMode, snapshot::Result};
+use crate::{
+    ListenerMode,
+    snapshot::Result,
+    upstream::{model, split},
+};
 use arkgate_config::Format;
 use arkgate_engine::{Action, CompiledPolicy, ir::ClientIpSource};
 use arkgate_state::address;
@@ -80,6 +84,17 @@ pub struct Config {
     /// a snapshot with upstreams is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upstream_networks: Vec<ipnet::IpNet>,
+    /// Upstreams with several endpoints, see ADR 0052. Left out of the
+    /// written form when there is none, so a file of before is written as
+    /// before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<model::Pool>,
+    /// Names that stand for several upstreams with weights, see ADR 0052.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<split::Split>,
+    /// File with the key that splits assign clients with.
+    #[serde(default, rename = "split-key", skip_serializing_if = "Option::is_none")]
+    pub split_key: Option<PathBuf>,
 }
 
 fn yes() -> bool {
@@ -202,7 +217,7 @@ pub struct Target {
 }
 
 /// Whether a name can be verified as a DNS name and sent as SNI.
-fn server_name(name: &str) -> bool {
+pub(crate) fn server_name(name: &str) -> bool {
     let label = |l: &str| {
         (1..=63).contains(&l.len())
             && !l.starts_with('-')
@@ -224,6 +239,11 @@ fn kdl_tls(upstream: &kdl::KdlNode) -> Result<Option<serde_json::Value>> {
     let [tls] = children.nodes() else {
         return Err("an upstream has at most one tls block".into());
     };
+    tls_block(tls).map(Some)
+}
+
+/// One `tls` block, of a single upstream or of a pool.
+pub(crate) fn tls_block(tls: &kdl::KdlNode) -> Result<serde_json::Value> {
     let plain = |n: &kdl::KdlNode| n.ty().is_none() && n.entries().is_empty();
     let Some(settings) = tls.children().filter(|_| tls.name().value() == "tls") else {
         return Err("an upstream can only have a tls block".into());
@@ -249,7 +269,20 @@ fn kdl_tls(upstream: &kdl::KdlNode) -> Result<Option<serde_json::Value>> {
             return Err("tls takes server-name and ca, each once".into());
         }
     }
-    Ok(Some(fields.into()))
+    Ok(fields.into())
+}
+
+/// Makes the TLS settings of an upstream or a pool ready for use, or says
+/// why they cannot be verified.
+pub(crate) fn check_tls(tls: &mut UpstreamTls) -> Result<()> {
+    tls.server_name.make_ascii_lowercase();
+    if !server_name(&tls.server_name) {
+        return Err("the server-name of an upstream must be a DNS name".into());
+    }
+    if tls.ca.as_ref().is_some_and(|ca| ca.as_os_str().is_empty()) {
+        return Err("the ca of an upstream needs a file".into());
+    }
+    Ok(())
 }
 
 fn kdl_config(text: &str) -> Result<Config> {
@@ -259,11 +292,24 @@ fn kdl_config(text: &str) -> Result<Config> {
     let mut jwt = Vec::new();
     let mut listeners = Vec::new();
     let mut upstreams = Vec::new();
+    let mut pools = Vec::new();
+    let mut splits = Vec::new();
     let mut networks = Vec::new();
     for node in kdl::KdlDocument::parse_v2(text)?.nodes() {
         let name = node.name().value();
-        if node.ty().is_some() || (node.children().is_some() && name != "upstream") {
+        let block = matches!(name, "upstream" | "split");
+        if node.ty().is_some() || (node.children().is_some() && !block) {
             return Err("unexpected node type or children".into());
+        }
+        if name == "split" {
+            splits.push(split::kdl_split(node)?);
+            continue;
+        }
+        // An upstream with a block and no address of its own is a pool.
+        let single = |e: &kdl::KdlEntry| e.name().is_some_and(|n| n.value() == "address");
+        if name == "upstream" && node.children().is_some() && !node.entries().iter().any(single) {
+            pools.push(model::kdl_pool(node)?);
+            continue;
         }
         let mut fields = Map::new();
         if let Some(tls) = kdl_tls(node)? {
@@ -317,7 +363,13 @@ fn kdl_config(text: &str) -> Result<Config> {
                     return Err("repeated replicas or threads".into());
                 }
             }
-            "store" | "metrics" | "any_metrics_address" | "log_details" | "state" | "policy"
+            "store"
+            | "metrics"
+            | "any_metrics_address"
+            | "log_details"
+            | "state"
+            | "policy"
+            | "split-key"
                 if fields.len() == 1 =>
             {
                 let value = fields.remove("").ok_or("expected positional argument")?;
@@ -333,6 +385,12 @@ fn kdl_config(text: &str) -> Result<Config> {
     object.insert("listeners".into(), Value::Array(listeners));
     object.insert("upstreams".into(), Value::Array(upstreams));
     object.insert("upstream_networks".into(), Value::Array(networks));
+    if !pools.is_empty() {
+        object.insert("pools".into(), Value::Array(pools));
+    }
+    if !splits.is_empty() {
+        object.insert("splits".into(), Value::Array(splits));
+    }
     Ok(serde_json::from_value(Value::Object(object))?)
 }
 
@@ -371,7 +429,7 @@ fn distinct<'a>(
 }
 
 /// A socket in the one way that it is compared.
-fn one(address: SocketAddr) -> SocketAddr {
+pub(crate) fn one(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
@@ -409,8 +467,14 @@ impl Config {
                 *path = base.join(&*path).to_str().ok_or("invalid TLS path")?.into();
             }
         }
-        for tls in config.upstreams.iter_mut().filter_map(|u| u.tls.as_mut()) {
+        let single = config.upstreams.iter_mut().map(|u| &mut u.tls);
+        let pooled = config.pools.iter_mut().map(|p| &mut p.tls);
+        for tls in single.chain(pooled).flatten() {
             tls.ca = tls.ca.take().map(|ca| base.join(ca));
+        }
+        config.split_key = config.split_key.map(|key| base.join(key));
+        if let Some(key) = &config.split_key {
+            split::key_file(key)?;
         }
         Ok(config)
     }
@@ -464,7 +528,7 @@ impl Config {
             return Err("invalid private store or replica count".into());
         }
         if cfg.listeners.is_empty()
-            || cfg.upstreams.is_empty()
+            || (cfg.upstreams.is_empty() && cfg.pools.is_empty())
             || !(address::internal(cfg.metrics.ip())
                 || (cfg.any_metrics_address && cfg.metrics.ip().is_unspecified()))
             || cfg.metrics.port() == 0
@@ -506,16 +570,13 @@ impl Config {
                 return Err("invalid or repeated upstream".into());
             }
             if let Some(tls) = &mut u.tls {
-                tls.server_name.make_ascii_lowercase();
-                if !server_name(&tls.server_name) {
-                    return Err("the server-name of an upstream must be a DNS name".into());
-                }
-                if tls.ca.as_ref().is_some_and(|ca| ca.as_os_str().is_empty()) {
-                    return Err("the ca of an upstream needs a file".into());
-                }
+                check_tls(tls)?;
             }
         }
-        let places = cfg.upstreams.iter().map(Upstream::place);
+        model::check(&mut cfg)?;
+        split::check(&cfg)?;
+        let pooled = cfg.pools.iter().flat_map(model::Pool::places);
+        let places = cfg.upstreams.iter().map(Upstream::place).chain(pooled);
         let Some(mut addresses) = distinct(HashSet::from([one(cfg.metrics)]), places) else {
             return Err("invalid or repeated upstream".into());
         };
@@ -558,9 +619,7 @@ impl Config {
                 );
             }
             if (l.mode == ListenerMode::Waf) != l.fixed.is_some()
-                || l.fixed
-                    .as_ref()
-                    .is_some_and(|n| cfg.peer(n, false).is_none())
+                || l.fixed.as_ref().is_some_and(|n| !cfg.application(n))
             {
                 return Err("only waf listeners require a fixed application upstream".into());
             }
@@ -573,11 +632,54 @@ impl Config {
 
     pub fn peer(&self, name: &str, honeypot: bool) -> Option<Target> {
         let found = |u: &Upstream| u.name == name && u.honeypot == honeypot;
-        let (index, upstream) = self.upstreams.iter().enumerate().find(|(_, u)| found(u))?;
+        if let Some((index, upstream)) = self.upstreams.iter().enumerate().find(|(_, u)| found(u)) {
+            return Some(Target {
+                address: upstream.address,
+                tls: upstream.tls.as_ref().map(|_| index),
+            });
+        }
+        // A pool is never a honeypot. Nothing chooses among its endpoints
+        // yet: `unserved` keeps a file with more than one from being served.
+        let pooled = |(_, p): &(usize, &model::Pool)| !honeypot && p.name == name;
+        let (index, pool) = self.pools.iter().enumerate().find(pooled)?;
         Some(Target {
-            address: upstream.address,
-            tls: upstream.tls.as_ref().map(|_| index),
+            address: pool.endpoints.first()?.address,
+            tls: pool.tls.as_ref().map(|_| self.upstreams.len() + index),
         })
+    }
+
+    /// The name and the TLS settings of every upstream and then of every
+    /// pool, which is the order that the `tls` of a `Target` counts in.
+    pub fn trust(&self) -> impl Iterator<Item = (&str, Option<&UpstreamTls>)> {
+        let single = self
+            .upstreams
+            .iter()
+            .map(|u| (u.name.as_str(), u.tls.as_ref()));
+        let pooled = self.pools.iter().map(|p| (p.name.as_str(), p.tls.as_ref()));
+        single.chain(pooled)
+    }
+
+    /// What this file asks for that this release reads and does not do yet,
+    /// see the plan of ADR 0052. A proxy does not start with such a file,
+    /// so that nobody runs with a part that is believed to work.
+    pub fn unserved(&self) -> Option<String> {
+        let later = "which this release reads and does not act on yet";
+        if let Some(split) = self.splits.first() {
+            return Some(format!("the file has the split {}, {later}", split.name));
+        }
+        let (name, part) = self
+            .pools
+            .iter()
+            .find_map(|p| p.unserved().map(|part| (&p.name, part)))?;
+        Some(format!("the pool {name} has {part}, {later}"))
+    }
+
+    /// Whether a name is an application of this file: a single upstream
+    /// that is no honeypot, a pool or a split.
+    fn application(&self, name: &str) -> bool {
+        self.peer(name, false).is_some()
+            || self.pools.iter().any(|p| p.name == name)
+            || self.splits.iter().any(|s| s.name == name)
     }
 
     /// The address of an upstream, with those of the snapshot before those
@@ -599,7 +701,7 @@ impl Config {
     /// The sockets that this proxy listens on or depends on, which are never
     /// an upstream: its listeners, its metrics, the shared store and the
     /// admin role when the file names it by address.
-    fn used(&self) -> Vec<SocketAddr> {
+    pub(crate) fn used(&self) -> Vec<SocketAddr> {
         let binds = self.listeners.iter().map(|l| l.bind);
         let mut used: Vec<SocketAddr> = binds.chain([self.metrics]).chain(self.store).collect();
         if let Some(url) = self.managed.as_ref().and_then(|m| m.url.as_deref())
@@ -642,6 +744,30 @@ impl Config {
                 return Err(format!("the upstream {} has tls in the process file", u.name).into());
             }
         }
+        // A pool stays what the file says. A snapshot has single upstreams
+        // only, and one with the name of a pool would put one plain address
+        // in its place. With `tls` the rule above holds for a pool too.
+        for pool in &self.pools {
+            let hosts = || pool.endpoints.iter().map(|e| e.address.ip().to_canonical());
+            let near = |a: &Added| {
+                let host = a.address.ip().to_canonical();
+                like(&a.name, &pool.name) || hosts().any(|h| h == host)
+            };
+            let taken = |a: &Added| a.name == pool.name || (pool.tls.is_some() && near(a));
+            if added.iter().any(taken) {
+                return Err(
+                    format!("the upstream {} is a pool of the process file", pool.name).into(),
+                );
+            }
+        }
+        if let Some(split) = self
+            .splits
+            .iter()
+            .find(|s| added.iter().any(|a| a.name == s.name))
+        {
+            let text = "is a split of the process file";
+            return Err(format!("the upstream {} {text}", split.name).into());
+        }
         // As in the file, no two upstreams share an address, so that a
         // honeypot is never the application. The exception for TLS needs
         // server names, which a snapshot does not have.
@@ -652,6 +778,7 @@ impl Config {
         });
         let places = kept
             .map(Upstream::place)
+            .chain(self.pools.iter().flat_map(model::Pool::places))
             .chain(added.iter().map(|u| (u.address, None, u.honeypot)));
         if distinct(HashSet::new(), places).is_none() {
             return Err("two upstreams share an address".into());
@@ -674,11 +801,9 @@ impl Config {
             return Err("unknown jwt route".into());
         }
         let gateway = self.listeners.iter().any(|l| l.mode != ListenerMode::Waf);
-        if gateway
-            && p.routes
-                .iter()
-                .any(|r| self.peer_with(added, &r.upstream, false).is_none())
-        {
+        let known =
+            |name: &str| self.peer_with(added, name, false).is_some() || self.application(name);
+        if gateway && p.routes.iter().any(|r| !known(&r.upstream)) {
             return Err("unknown route upstream".into());
         }
         for route in &p.routes {
@@ -694,7 +819,7 @@ impl Config {
                 if self.peer_with(added, &backend.upstream, true).is_some() {
                     return Err("an aggregate backend is not a honeypot".into());
                 }
-                if self.peer_with(added, &backend.upstream, false).is_none() {
+                if !known(&backend.upstream) {
                     return Err("unknown aggregate backend".into());
                 }
             }
