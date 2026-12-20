@@ -70,6 +70,7 @@ fn route(id: &str) -> Route {
         rewrite: None,
         transform_response: None,
         cache_response: None,
+        aggregate_response: None,
     }
 }
 
@@ -1202,4 +1203,168 @@ fn transform_rejections_are_reported() {
         Some(262144),
     ));
     assert!(problems(&p).is_empty(), "{:?}", problems(&p));
+}
+
+fn aggregate() -> AggregateResponse {
+    AggregateResponse {
+        timeout: "2s".into(),
+        backend_timeout: Some("1500ms".into()),
+        max_bytes: Some(262144),
+        max_total_bytes: None,
+        on_failure: AggregateFailure::All,
+        backends: vec![
+            AggregateBackend {
+                upstream: "krakend".into(),
+                path: "/api/users".into(),
+                key: "users".into(),
+                forward_headers: Vec::new(),
+            },
+            AggregateBackend {
+                upstream: "orders".into(),
+                path: "/api/orders?owner=me".into(),
+                key: "orders".into(),
+                forward_headers: vec!["Authorization".into()],
+            },
+        ],
+    }
+}
+
+fn with_aggregate(change: impl FnOnce(&mut AggregateResponse)) -> Policy {
+    let mut p = policy();
+    let mut block = aggregate();
+    change(&mut block);
+    p.routes[0].aggregate_response = Some(block);
+    p
+}
+
+const AT: &str = "routes[search].aggregate-response";
+
+macro_rules! refuses {
+    ($change:expr, $fragment:expr) => {
+        assert_problem(&with_aggregate($change), AT, $fragment)
+    };
+}
+
+#[test]
+fn an_aggregate_compiles_to_its_limits() {
+    let compiled = compile(&with_aggregate(|_| {}), &fixtures()).unwrap();
+    let a = compiled.routes[0].aggregate.as_ref().unwrap();
+    assert_eq!(
+        (
+            a.timeout_ms,
+            a.backend_timeout_ms,
+            a.max_bytes,
+            a.max_total_bytes
+        ),
+        (2000, 1500, 262144, 262144)
+    );
+    assert_eq!(a.on_failure, ir::AggregateFailure::All);
+    assert_eq!(a.backends[1].forward_headers, ["authorization"]);
+    let compiled = compile(
+        &with_aggregate(|a| {
+            a.on_failure = AggregateFailure::Partial;
+            a.backend_timeout = None;
+        }),
+        &fixtures(),
+    )
+    .unwrap();
+    let a = compiled.routes[0].aggregate.as_ref().unwrap();
+    // The backend timeout defaults to the whole one.
+    assert_eq!(
+        (a.backend_timeout_ms, a.on_failure),
+        (a.timeout_ms, ir::AggregateFailure::Partial)
+    );
+}
+
+#[test]
+fn a_bad_aggregate_is_refused() {
+    refuses!(|a| a.backends.truncate(1), "2 to 8 backends");
+    refuses!(
+        |a| a.backends = vec![a.backends[0].clone(); 9],
+        "2 to 8 backends"
+    );
+    refuses!(|a| a.backends[1].key = "users".into(), "duplicate key");
+    refuses!(|a| a.backends[1].key = "_ArkGate".into(), "reserved");
+    refuses!(|a| a.backends[1].key = "a".repeat(129), "1 to 128 bytes");
+    refuses!(|a| a.backends[1].key = "a\u{7}".into(), "control");
+    refuses!(
+        |a| a.backends[1].path = "api".into(),
+        "must start with one `/`"
+    );
+    refuses!(
+        |a| a.backends[1].path = "//api".into(),
+        "must start with one `/`"
+    );
+    refuses!(|a| a.backends[1].path = "/a#b".into(), "`#`");
+    refuses!(|a| a.backends[1].path = "/a b".into(), "space");
+    refuses!(
+        |a| a.backends[1].path = format!("/{}", "a".repeat(8192)),
+        "8192"
+    );
+    refuses!(
+        |a| a.backends[1].upstream = " ".into(),
+        "upstream must not be empty"
+    );
+    refuses!(|a| a.timeout = "soon".into(), "invalid duration");
+    refuses!(|a| a.timeout = "5ms".into(), "10ms and 30s");
+    refuses!(|a| a.timeout = "31s".into(), "10ms and 30s");
+    refuses!(
+        |a| a.backend_timeout = Some("3s".into()),
+        "longer than `timeout`"
+    );
+    refuses!(|a| a.max_bytes = Some(0), "1 and 1048576");
+    refuses!(|a| a.max_total_bytes = Some(1048577), "1 and 1048576");
+    for header in ["connection", "host", "te"] {
+        refuses!(
+            |a| a.backends[1].forward_headers = vec![header.into()],
+            "cannot be forwarded"
+        );
+    }
+    for header in ["forwarded", "x-arkgate-trace"] {
+        refuses!(
+            |a| a.backends[1].forward_headers = vec![header.into()],
+            "written by the proxy"
+        );
+    }
+    refuses!(
+        |a| a.backends[1].forward_headers = vec!["bad name".into()],
+        "invalid header name"
+    );
+    refuses!(
+        |a| a.backends[1].forward_headers = vec!["x".into(), "X".into()],
+        "more than once"
+    );
+    refuses!(
+        |a| a.backends[1].forward_headers = (0..9).map(|n| format!("x-h{n}")).collect(),
+        "at most 8"
+    );
+
+    let mut p = with_aggregate(|_| {});
+    p.routes[0].upstream = "other".into();
+    assert_problem(&p, AT, "first backend");
+    let mut p = with_aggregate(|_| {});
+    p.routes[0].cache_response = Some(CacheResponse {
+        ttl: 60,
+        max_bytes: None,
+        content_types: vec!["application/json".into()],
+        vary: Vec::new(),
+    });
+    assert_problem(&p, AT, "cache-response");
+    let mut p = with_aggregate(|_| {});
+    p.routes[0].rewrite = Some(Rewrite::default());
+    assert_problem(&p, AT, "rewrite");
+}
+
+#[test]
+fn a_policy_without_aggregation_keeps_its_hash() {
+    let compiled = compile(&policy(), &fixtures()).unwrap();
+    // The field is left out when it is absent, so the canonical form and
+    // the hash of a policy without the block do not change.
+    let route = serde_json::to_value(&compiled.routes[0]).unwrap();
+    assert!(route.get("aggregate").is_none());
+    let with_block = compile(&with_aggregate(|_| {}), &fixtures()).unwrap();
+    assert_ne!(
+        policy_hash(&compiled).unwrap(),
+        policy_hash(&with_block).unwrap()
+    );
 }

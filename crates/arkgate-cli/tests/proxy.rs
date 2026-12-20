@@ -2220,3 +2220,70 @@ fn a_route_without_transform_is_unchanged() {
     assert!(empty.contains(" 204 "), "{empty}");
     assert!(empty.to_ascii_lowercase().contains("etag"), "{empty}");
 }
+
+#[test]
+fn a_gateway_listener_limits_only_cors_preflights() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let app = Mock::start();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        r#"schema-version 1
+route "budget" {
+    match path="/budget"
+    upstream "app"
+    on-engine-error "fail-closed"
+    cors {
+        origins "https://app.example"
+        methods "GET"
+        headers "origin"
+    }
+    rate-limit "one" {
+        key "client-ip"
+        limit 1 per="1m"
+        scope "local"
+        on-store-error "local"
+        action "block" status=429 reason="ONE"
+    }
+}
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"gateway\"\nupstream name=\"app\" address=\"{}\"\n",
+            app.addr
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    let call = |method: &str, extra: &str| {
+        send(
+            gateway,
+            &format!(
+                "{method} /budget HTTP/1.1\r\nHost: example.com\r\n{extra}Connection: close\r\n\r\n"
+            ),
+        )
+    };
+    let preflight = "Origin: https://app.example\r\nAccess-Control-Request-Method: GET\r\n";
+    assert_eq!(status(&call("OPTIONS", preflight)), 204);
+    let limited = call("OPTIONS", preflight);
+    assert_eq!(status(&limited), 429, "{limited}");
+    assert!(
+        limited.to_ascii_lowercase().contains("retry-after:"),
+        "{limited}"
+    );
+    // An ordinary request on the same route is not limited in gateway mode.
+    for _ in 0..2 {
+        assert_eq!(status(&call("GET", "")), 200);
+    }
+}
