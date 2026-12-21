@@ -2,4 +2,4 @@
 # Ten fall into a window of 5 minutes, so auth-failure-burst fires once per
 # bucket of 50 seconds and the auth score climbs through both stages.
 # A client that kept a stale password looks exactly like this.
-t=0 ip=slow role=login status=401 account=alice times=90 step=200
+t=0 ip=slow role=login status=401 account=acct-0c780cd9 times=90 step=200

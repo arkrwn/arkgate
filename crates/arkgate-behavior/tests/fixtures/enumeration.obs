@@ -1,13 +1,13 @@
 # A scanner: 150 paths that do not exist, one every 2 seconds.
-t=0 ip=scanner status=404 path=/probe* times=150 step=20
+t=0 ip=scanner status=404 path=/probec93f139b-* times=150 step=20
 # Twin 1: a crawler that asks for one missing path again and again.
-t=4000 ip=crawler status=404 path=/favicon.ico times=40 step=20
+t=4000 ip=crawler status=404 path=/favicon030d9ac1.ico times=40 step=20
 # Twin 2: 10 dead links, each followed 6 times. Fewer than 15 paths.
-t=5000 ip=deadlinks status=404 path=/old* times=10 step=10
-t=5100 ip=deadlinks status=404 path=/old* times=10 step=10
-t=5200 ip=deadlinks status=404 path=/old* times=10 step=10
-t=5300 ip=deadlinks status=405 path=/old* times=10 step=10
-t=5400 ip=deadlinks status=404 path=/old* times=10 step=10
-t=5500 ip=deadlinks status=404 path=/old* times=10 step=10
+t=5000 ip=deadlinks status=404 path=/oldaf5a7c49-* times=10 step=10
+t=5100 ip=deadlinks status=404 path=/oldaf5a7c49-* times=10 step=10
+t=5200 ip=deadlinks status=404 path=/oldaf5a7c49-* times=10 step=10
+t=5300 ip=deadlinks status=405 path=/oldaf5a7c49-* times=10 step=10
+t=5400 ip=deadlinks status=404 path=/oldaf5a7c49-* times=10 step=10
+t=5500 ip=deadlinks status=404 path=/oldaf5a7c49-* times=10 step=10
 # Twin 3: answers that are not 404 or 405 are not counted at all.
-t=6200 ip=forbidden status=403 path=/admin* times=40 step=10
+t=6200 ip=forbidden status=403 path=/adminfd22e2dd-* times=40 step=10
