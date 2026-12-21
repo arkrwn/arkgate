@@ -498,6 +498,17 @@ upstream name="old" address="192.0.2.1:80"
         assert!(parse(&format!("{single}\n{pooled}")).is_err());
         assert!(parse(&format!("{pooled}\n{single}")).is_err());
         assert!(parse(&format!("{single}\n{other}\n{pooled}")).is_err());
+        // Two pools never share an endpoint address either, also not with
+        // different server names.
+        let first = format!(
+            "upstream name=\"p1\" {{ endpoint \"10.20.0.1:443\"; {} }}",
+            named("a")
+        );
+        let second = format!(
+            "upstream name=\"p2\" {{ endpoint \"10.20.0.1:443\"; {} }}",
+            named("b")
+        );
+        assert!(parse(&format!("{first}\n{second}")).is_err());
     }
 
     #[test]
