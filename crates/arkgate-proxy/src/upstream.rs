@@ -1,5 +1,7 @@
 //! TLS to an upstream: whom the proxy trusts, and the one place that builds
 //! a peer. See ADR 0053. Only the reload thread reads CA files after boot.
+//! It also holds the pools of the file and chooses the endpoint of a
+//! request for one, see ADR 0052.
 use crate::{
     config::{Target, Upstream, UpstreamTls},
     snapshot::Result,
@@ -32,6 +34,7 @@ const MAX_CA_CERTS: usize = 32;
 const BEGIN: &str = "-----BEGIN ";
 
 pub mod model;
+pub mod pools;
 pub mod select;
 pub mod split;
 pub mod tuning;
@@ -79,6 +82,9 @@ pub struct Trust {
     entries: Vec<Option<Entry>>,
     /// `FLOOR` in a proxy. Nothing in a file or a request reaches it.
     floor: Version,
+    /// The pools of the file, with the requests in progress on each
+    /// endpoint. Empty for a file without a pool.
+    pools: pools::Pools,
 }
 
 /// At most `MAX_CA_BYTES` of a regular file. To open a pipe waits for its
@@ -163,7 +169,22 @@ impl Trust {
 
     /// As `load`, for the upstreams and the pools of a process file.
     pub fn of(config: &crate::config::Config) -> Result<Self> {
-        Self::named(config.trust(), FLOOR)
+        let mut trust = Self::named(config.trust(), FLOOR)?;
+        trust.pools = pools::Pools::of(config)?;
+        Ok(trust)
+    }
+
+    /// Where a request for `target` goes: an endpoint of its pool, chosen
+    /// now and counted until the `Lease` is dropped, or the target itself
+    /// when it is a single upstream. Every way to an upstream asks here
+    /// first and builds its peer from the answer.
+    pub fn resolve(&self, target: Target) -> pingora::Result<pools::Chosen> {
+        self.pools.resolve(target)
+    }
+
+    /// The pools that are served, for the metrics.
+    pub fn pools(&self) -> &pools::Pools {
+        &self.pools
     }
 
     /// One entry for each name, at its place in the list.
@@ -188,7 +209,12 @@ impl Trust {
             Ok(Some(entry))
         };
         let entries = all.by_ref().map(entry).collect::<Result<_>>()?;
-        Ok(Self { entries, floor })
+        let pools = pools::Pools::default();
+        Ok(Self {
+            entries,
+            floor,
+            pools,
+        })
     }
 
     /// Reads the CA files again. A file that cannot be used leaves the last

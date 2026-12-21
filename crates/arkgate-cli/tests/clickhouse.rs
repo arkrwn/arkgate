@@ -21,6 +21,8 @@ fn record() -> AuditRecord {
         cache: Some("hit".into()),
         aggregate: Some("partial".into()),
         aggregate_failed: Some(1),
+        upstream: None,
+        endpoint: None,
         headers: [("accept".to_string(), "*/*".to_string())].into(),
         country: None,
         asn: None,

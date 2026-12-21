@@ -406,15 +406,14 @@ upstream name="old" address="192.0.2.1:80"
     }
 
     #[test]
-    fn a_pool_with_more_than_one_endpoint_is_read_and_not_served_yet() {
-        let cfg = parse(&pool("app", 0, 2)).unwrap();
-        let reason = cfg.unserved().unwrap();
-        assert!(
-            reason.contains("the pool app has more than one endpoint"),
-            "{reason}"
-        );
-        let error = crate::service::serve(cfg).unwrap_err().to_string();
-        assert!(error.contains("the pool app"), "{error}");
+    fn a_pool_with_more_than_one_endpoint_is_served() {
+        for count in [2, MAX_ENDPOINTS] {
+            let cfg = parse(&pool("app", 0, count)).unwrap();
+            assert_eq!(cfg.unserved(), None);
+            // The first endpoint stands for the pool until one is chosen.
+            let first = cfg.peer("app", false).unwrap();
+            assert_eq!(first.address, cfg.pools[0].endpoints[0].address);
+        }
     }
 
     #[test]
@@ -524,6 +523,17 @@ upstream name="old" address="192.0.2.1:80"
         assert!(parse(&format!("{single}\n{pooled}")).is_err());
         assert!(parse(&format!("{pooled}\n{single}")).is_err());
         assert!(parse(&format!("{single}\n{other}\n{pooled}")).is_err());
+        // Two pools never share an endpoint address either, also not with
+        // different server names.
+        let first = format!(
+            "upstream name=\"p1\" {{ endpoint \"10.20.0.1:443\"; {} }}",
+            named("a")
+        );
+        let second = format!(
+            "upstream name=\"p2\" {{ endpoint \"10.20.0.1:443\"; {} }}",
+            named("b")
+        );
+        assert!(parse(&format!("{first}\n{second}")).is_err());
     }
 
     #[test]

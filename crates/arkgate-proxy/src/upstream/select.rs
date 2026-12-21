@@ -6,8 +6,8 @@
 //! The decision is a function over plain state with the random numbers
 //! passed in, so that a test can drive it. No value of a client enters it.
 //! It looks at each endpoint at most three times, and a pool has at most 32,
-//! so its cost has a fixed ceiling. It allocates nothing. Nothing calls it
-//! yet: a proxy does not start with a pool of more than one endpoint.
+//! so its cost has a fixed ceiling. It allocates nothing. `pools` calls it
+//! for each request to a pool of more than one endpoint.
 use super::model::MAX_ENDPOINTS;
 use crate::snapshot::Result;
 

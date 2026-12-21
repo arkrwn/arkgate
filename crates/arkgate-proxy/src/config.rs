@@ -666,8 +666,8 @@ impl Config {
                 tls: upstream.tls.as_ref().map(|_| index),
             });
         }
-        // A pool is never a honeypot. Nothing chooses among its endpoints
-        // yet: `unserved` keeps a file with more than one from being served.
+        // A pool is never a honeypot. Its first endpoint stands for the pool
+        // here, and `Trust::resolve` chooses the one of each request.
         let pooled = |(_, p): &(usize, &model::Pool)| !honeypot && p.name == name;
         let (index, pool) = self.pools.iter().enumerate().find(pooled)?;
         Some(Target {
@@ -695,7 +695,9 @@ impl Config {
         if let Some(split) = self.splits.first() {
             return Some(format!("the file has the split {}, {later}", split.name));
         }
-        if self.split_key.is_some() {
+        // A pool reads the key for the names of its endpoints. Without a
+        // pool the key has no use.
+        if self.split_key.is_some() && self.pools.is_empty() {
             return Some("the file has a split-key and no split".to_owned());
         }
         let (name, part) = self
