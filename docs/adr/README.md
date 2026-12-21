@@ -59,6 +59,7 @@ Each record captures one decision that is expensive to reverse. An accepted reco
 | [0055](0055-krakend-translation.md) | A KrakenD configuration is translated with a compatibility report | Proposed |
 | [0056](0056-aggregation-as-executed.md) | Aggregation as the execution decided it | Accepted |
 | [0057](0057-receivers-of-webhooks.md) | The receivers of webhooks follow the shared address rule (amends 0036) | Accepted |
+| [0058](0058-behavior-analysis-stage-1-as-executed.md) | Behavior analysis stage 1 as executed (amends 0051) | Accepted |
 
 ## Template
 

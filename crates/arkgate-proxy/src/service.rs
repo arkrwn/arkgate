@@ -124,6 +124,8 @@ struct Context {
     /// The place of this request on an endpoint of a pool. It is given
     /// back when the context is dropped, however the request ends.
     lease: Option<crate::upstream::pools::Lease>,
+    /// The final answer came from the upstream of the route.
+    upstream_answer: bool,
     _open: Request,
 }
 
@@ -147,6 +149,8 @@ struct ResponseRules<'a> {
     /// The request looked into the cache and found nothing: its answer is
     /// stored under this key when the rules of the cache allow it.
     cache: Option<(&'a arkgate_engine::ir::CacheRoute, crate::cache::Key)>,
+    /// The final answer came from the upstream of the route.
+    answered: &'a mut bool,
 }
 
 fn stop(reason: &'static str) -> Box<Error> {
@@ -167,8 +171,12 @@ impl Proxy {
     ) -> Result<()> {
         use arkgate_engine::eval::{REASON_CRS_RESPONSE_INCOMPLETE, REASON_CRS_RESPONSE_SCORE};
         use arkgate_engine::{Mode, ir::BodyFailure};
-        let (settings, transform) = (rules.settings, rules.transform);
-        let mut cache = rules.cache;
+        let ResponseRules {
+            settings,
+            transform,
+            mut cache,
+            answered: upstream_answer,
+        } = rules;
         let peer = self.trust.peer(target)?;
         let (mut upstream, _) = self.connector.get_http_session(&peer).await?;
         // Before the first byte of the request, as in `connected_to_upstream`.
@@ -294,6 +302,7 @@ impl Proxy {
                     header.remove_header(name);
                 }
                 crate::trace::stamp(s, &mut header);
+                *upstream_answer = true;
                 s.write_response_header(Box::new(header), false).await?;
                 // No limit on the whole: this answer is not held, and a
                 // route without a cache has none either. Each read has
@@ -336,6 +345,7 @@ impl Proxy {
                 header.remove_header(name);
             }
             crate::trace::stamp(s, &mut header);
+            *upstream_answer = true;
             s.write_response_header(Box::new(header), true).await?;
             return Ok(());
         }
@@ -380,6 +390,7 @@ impl Proxy {
         {
             cache = None;
             if settings.is_none() && transform.is_none() {
+                *upstream_answer = true;
                 return pass_on(s, header, held, upstream).await;
             }
         }
@@ -406,6 +417,7 @@ impl Proxy {
             }
             if transform.is_none() {
                 // Pass the held part and the rest without inspection.
+                *upstream_answer = true;
                 return pass_on(s, header, held, upstream).await;
             }
         }
@@ -494,6 +506,7 @@ impl Proxy {
             }
         }
         crate::trace::stamp(s, &mut header);
+        *upstream_answer = true;
         s.write_response_header(Box::new(header), false).await?;
         s.write_response_body(Some(body), true).await
     }
@@ -1149,6 +1162,7 @@ impl ProxyHttp for Proxy {
             response: None,
             cors_route: None,
             lease: None,
+            upstream_answer: false,
             _open: self.open.enter(),
         }
     }
@@ -1315,6 +1329,7 @@ impl ProxyHttp for Proxy {
                         settings: settings.as_ref(),
                         transform: transform.as_ref(),
                         cache: store,
+                        answered: &mut ctx.upstream_answer,
                     },
                     &inspection.snapshot.engine,
                     cors,
@@ -1364,6 +1379,24 @@ impl ProxyHttp for Proxy {
             upstream_request.remove_header("range");
             upstream_request.remove_header("if-range");
             upstream_request.insert_header("accept-encoding", "identity")?;
+        }
+        Ok(())
+    }
+
+    async fn upstream_response_filter(
+        &self,
+        _: &mut Session,
+        response: &mut ResponseHeader,
+        ctx: &mut Context,
+    ) -> Result<()> {
+        if !response.status.is_informational() || response.status == 101 {
+            let diverted = ctx
+                .audit
+                .as_ref()
+                .is_some_and(|audit| audit.decision == "divert");
+            if !diverted {
+                ctx.upstream_answer = true;
+            }
         }
         Ok(())
     }
@@ -1579,6 +1612,7 @@ impl ProxyHttp for Proxy {
             e.etype(),
             ErrorType::InvalidCert | ErrorType::TLSHandshakeFailure
         );
+        ctx.upstream_answer = false;
         let mut status = 502;
         if let Some(a) = ctx.audit.as_mut() {
             if a.decision == "divert" {
@@ -1628,7 +1662,8 @@ impl ProxyHttp for Proxy {
                 event.status = resp.status.as_u16();
             }
             event.total_us = ctx.start.elapsed().as_micros() as u64;
-            self.observe(ctx.inspection.as_ref(), &mut event);
+            let upstream = ctx.upstream_answer && matches!(event.decision, "allow" | "shadow");
+            self.observe(ctx.inspection.as_ref(), upstream, &mut event);
             self.audit.submit(event);
         }
     }
@@ -1638,7 +1673,7 @@ impl Proxy {
     /// Gives a finished request to the behavior layer. The answer is with
     /// the client by now. A stage of the client is recorded as a reason in
     /// shadow mode and changes nothing else.
-    fn observe(&self, inspection: Option<&Inspection>, event: &mut AuditRecord) {
+    fn observe(&self, inspection: Option<&Inspection>, upstream: bool, event: &mut AuditRecord) {
         let Some((inspection, seen)) = inspection.and_then(|i| Some((i, i.seen.get()?))) else {
             return;
         };
@@ -1650,7 +1685,7 @@ impl Proxy {
         // The clock of the limiter, in ticks of 100 ms.
         let now = (self.governor.micros() / 100_000) as u32;
         let account = inspection.account.get().copied();
-        let outcome = (event.status, refused);
+        let outcome = (event.status, refused, upstream);
         let counted = self.behavior.observe(seen, node, account, outcome, now);
         let Some((reasons, record)) = counted else {
             return;
@@ -2061,6 +2096,7 @@ mod tests {
                     settings: None,
                     transform: None,
                     cache: None,
+                    answered: &mut ctx.upstream_answer,
                 };
                 let engine = &proxy.live.get().engine;
                 let fetched = proxy

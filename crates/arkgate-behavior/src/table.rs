@@ -72,11 +72,9 @@ const PINNED: u8 = 2;
 const FREE: u8 = 3;
 
 const _: () = assert!(MAX_SHARD < NIL && MIN_CELLS as usize / SHARDS >= MIN_SHARD);
-/// The ADR budgets a cell with its entry at 640 bytes.
-const _: () = assert!(size_of::<Slot>() <= 640);
-
 /// The bytes of one cell with its place in a shard.
-pub const SLOT_BYTES: usize = size_of::<Slot>();
+pub const SLOT_BYTES: usize = 232;
+const _: () = assert!(size_of::<Slot>() == SLOT_BYTES);
 
 /// A cell and its place in the shard. Slot numbers fit a `u16`.
 #[derive(Clone)]

@@ -4,11 +4,13 @@
 
 mod ports;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
     process::{Child, Command},
     thread,
     time::{Duration, Instant},
@@ -139,6 +141,65 @@ route "plain" {
 }
 "#;
 
+/// The policy of the replay fixtures: the defaults of ADR 0051 with the
+/// weights and stages that `crates/arkgate-behavior/src/replay/tests.rs`
+/// uses. The proxy takes the time of the layer from its own monotonic
+/// clock and has no setting to inject a tick, so the fixture times are not
+/// replayed. Every request of one fixture runs within one bucket of each
+/// window, which is what the playback compares against the fixture.
+const REPLAY_POLICY: &str = r#"schema-version 1
+trust {
+    ingress "edge" {
+        peer-cidrs "127.0.0.0/8"
+        client-ip header="X-Client"
+    }
+}
+behavior {
+    signal "auth-failure-burst" window="5m" min-samples=10 weight=60
+    signal "credential-stuffing" window="10m" min-samples=10 distinct=5 weight=80
+    signal "enumeration" window="5m" min-samples=20 distinct=15 weight=50
+    score "auth" half-life="10m" {
+        stage enter=150 leave=50 {
+            action "detect" reason="BHV_AUTH_SEEN"
+        }
+        stage enter=400 leave=150 {
+            action "detect" reason="BHV_AUTH_HIGH"
+        }
+    }
+    score "bot" half-life="10m" {
+        stage enter=100 leave=40 {
+            action "detect" reason="BHV_BOT_SEEN"
+        }
+    }
+    score "recon" half-life="10m" {
+        stage enter=100 leave=40 {
+            action "detect" reason="BHV_RECON_SEEN"
+        }
+    }
+}
+route "login" {
+    match method="POST" path="/login"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 65536
+        max-inspect-time "500ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+    behavior role="login" {
+        account json="/username" lowercase=#true
+        failure-status 401 403
+    }
+}
+route "api" {
+    match path-prefix="/api"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+"#;
+
 struct Process(Child);
 
 impl Drop for Process {
@@ -155,14 +216,14 @@ struct Proxy {
     metrics: SocketAddr,
 }
 
-/// Writes the files of a proxy and starts it. `process` is lines of the
-/// process file.
-fn spawn(process: &str) -> (tempfile::TempDir, Process, SocketAddr, SocketAddr) {
+/// Writes the files of a proxy and starts it. `policy` is the text of the
+/// policy file and `process` is lines of the process file.
+fn spawn_with(policy: &str, process: &str) -> (tempfile::TempDir, Process, SocketAddr, SocketAddr) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let sockets = [ports::bind(), ports::bind()];
     let [addr, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
-    fs::write(root.join("policy.kdl"), POLICY).unwrap();
+    fs::write(root.join("policy.kdl"), policy).unwrap();
     let file = format!(
         "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\n{process}listener bind=\"{addr}\" mode=\"waf+gateway\"\nupstream name=\"app\" address=\"{}\"\n",
         app()
@@ -184,6 +245,11 @@ fn spawn(process: &str) -> (tempfile::TempDir, Process, SocketAddr, SocketAddr) 
         .spawn()
         .unwrap();
     (dir, Process(child), addr, metrics)
+}
+
+/// Writes the files of a proxy with the default policy of these tests.
+fn spawn(process: &str) -> (tempfile::TempDir, Process, SocketAddr, SocketAddr) {
+    spawn_with(POLICY, process)
 }
 
 /// One request on a connection of its own, and everything that comes back.
@@ -211,7 +277,11 @@ fn login(account: &str, password: &str) -> String {
 
 impl Proxy {
     fn start(process: &str) -> Self {
-        let (dir, mut process, addr, metrics) = spawn(process);
+        Self::start_with(POLICY, process)
+    }
+
+    fn start_with(policy: &str, process: &str) -> Self {
+        let (dir, mut process, addr, metrics) = spawn_with(policy, process);
         // A listener that takes a connection does not serve it yet, so the
         // proxy is ready when each listener has answered. The path is the
         // one of no route: nothing counts it.
@@ -530,6 +600,381 @@ fn a_burst_of_failed_logins_is_recorded_and_changes_no_answer() {
     }
 }
 
+fn fixture_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../arkgate-behavior/tests/fixtures")
+        .join(name)
+}
+
+fn expand_label(label: &str, index: u32) -> String {
+    match label.strip_suffix('*') {
+        Some(stem) => format!("{stem}{index}"),
+        None => label.to_owned(),
+    }
+}
+
+/// One expanded observation of a fixture, as the replay driver reads it.
+struct ObsRow {
+    ip: String,
+    role: Option<String>,
+    status: u16,
+    account: Option<String>,
+    path: String,
+}
+
+fn parse_obs(text: &str) -> Vec<ObsRow> {
+    let mut out = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fail = |what: &str| -> ! { panic!("line {}: {what}", number + 1) };
+        let mut fields = HashMap::new();
+        for word in line.split_whitespace() {
+            let (key, value) = word.split_once('=').unwrap_or_else(|| fail(word));
+            fields.insert(key, value);
+        }
+        let number_of = |key: &str| -> u32 {
+            fields
+                .get(key)
+                .unwrap_or_else(|| fail(key))
+                .parse()
+                .unwrap_or_else(|_| fail(key))
+        };
+        let _ = number_of("t");
+        let ip = (*fields.get("ip").unwrap_or_else(|| fail("ip"))).to_owned();
+        let status = u16::try_from(number_of("status")).unwrap_or_else(|_| fail("status"));
+        let role = fields.get("role").map(|role| (*role).to_owned());
+        let times = fields
+            .get("times")
+            .map(|value| value.parse::<u32>().unwrap_or_else(|_| fail("times")))
+            .unwrap_or(1);
+        for index in 0..times {
+            let account = fields.get("account").map(|a| expand_label(a, index));
+            let path = fields
+                .get("path")
+                .map_or_else(|| "/".to_owned(), |p| expand_label(p, index));
+            out.push(ObsRow {
+                ip: ip.clone(),
+                role: role.clone(),
+                status,
+                account,
+                path,
+            });
+        }
+    }
+    out
+}
+
+/// One firing as the fixture expects it.
+struct FiredLine {
+    id: String,
+    contribution: u64,
+    confidence: u64,
+    samples: u64,
+}
+
+/// One line of a fixture's `.expect` file.
+struct ExpectLine {
+    ip: String,
+    fired: Vec<FiredLine>,
+    scores: [u64; 3],
+}
+
+fn parse_expect(text: &str) -> Vec<ExpectLine> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let mut fields = HashMap::new();
+            for word in line.split_whitespace() {
+                if let Some((key, value)) = word.split_once('=') {
+                    fields.insert(key, value);
+                }
+            }
+            let fired = match fields["fired"] {
+                "-" => Vec::new(),
+                list => list
+                    .split(',')
+                    .map(|item| {
+                        let (id, rest) = item.split_once(':').unwrap();
+                        let (contribution, rest) = rest.split_once('@').unwrap();
+                        let (confidence, samples) = rest.split_once('/').unwrap();
+                        FiredLine {
+                            id: id.to_owned(),
+                            contribution: contribution.parse().unwrap(),
+                            confidence: confidence.parse().unwrap(),
+                            samples: samples.parse().unwrap(),
+                        }
+                    })
+                    .collect(),
+            };
+            let score =
+                |name: &str| -> u64 { fields[name].split_once('/').unwrap().0.parse().unwrap() };
+            ExpectLine {
+                ip: fields["ip"].to_owned(),
+                fired,
+                scores: [score("auth"), score("bot"), score("recon")],
+            }
+        })
+        .collect()
+}
+
+/// Plays recorded fixtures from `crates/arkgate-behavior/tests/fixtures` as
+/// real requests on loopback and compares what the proxy records with the
+/// fixture's expected lines.
+///
+/// The proxy has no way to inject a tick into the behavior layer: it reads
+/// its monotonic clock in steps of 100 ms. The time of a fixture is
+/// therefore not replayed. All requests of one fixture run within one
+/// bucket of each window, so each signal can fire once, at the first line
+/// where the fixture expects it; the test compares that first firing, its
+/// contribution, confidence, samples and scores, the silence of every other
+/// line and the metrics. A fixture whose result depends on elapsed ticks,
+/// such as `burst-too-slow`, stays in the replay driver.
+#[test]
+fn recorded_fixtures_play_through_the_proxy() {
+    for name in [
+        "stuffing",
+        "burst-fast",
+        "office-typos",
+        "office",
+        "two-entities",
+    ] {
+        let obs = fs::read_to_string(fixture_path(&format!("{name}.obs"))).unwrap();
+        let expect = fs::read_to_string(fixture_path(&format!("{name}.expect"))).unwrap();
+        let observed = parse_obs(&obs);
+        let expected = parse_expect(&expect);
+        assert_eq!(observed.len(), expected.len(), "{name}");
+        for (row, line) in observed.iter().zip(&expected) {
+            assert_eq!(row.ip, line.ip, "{name}");
+        }
+        let mut clients = BTreeMap::new();
+        for row in &observed {
+            let next = clients.len() + 1;
+            clients
+                .entry(row.ip.clone())
+                .or_insert_with(|| format!("198.51.100.{next}"));
+        }
+        let proxy = Proxy::start_with(REPLAY_POLICY, "");
+        let socket = TcpStream::connect_timeout(&proxy.addr, LIMIT).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        let mut writer = socket.try_clone().unwrap();
+        let mut reader = BufReader::new(socket);
+        for (index, row) in observed.iter().enumerate() {
+            let client = &clients[&row.ip];
+            let (method, path, body) = match row.role.as_deref() {
+                Some("login") => {
+                    let account = row.account.as_deref().unwrap_or_default();
+                    let password = if row.status < 400 { "right" } else { "wrong" };
+                    ("POST", "/login".to_owned(), login(account, password))
+                }
+                Some("api") => {
+                    let path = if row.path.starts_with("/api") {
+                        row.path.clone()
+                    } else {
+                        format!("/api{}", row.path)
+                    };
+                    ("GET", path, String::new())
+                }
+                other => panic!("{name} line {}: role {other:?}", index + 1),
+            };
+            writer
+                .write_all(request(client, method, &path, &body, false).as_bytes())
+                .unwrap();
+            let (head, _) = message(&mut reader)
+                .unwrap_or_else(|| panic!("{name} line {}: no answer", index + 1));
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split(' ')
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(status, row.status, "{name} line {}", index + 1);
+        }
+        let wanted: HashSet<String> = clients.values().cloned().collect();
+        let mut records = Vec::new();
+        eventually(|| {
+            records = proxy
+                .audit()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|record| {
+                    record["client"]
+                        .as_str()
+                        .is_some_and(|client| wanted.contains(client))
+                })
+                .collect();
+            records.sort_by_key(|record| record["request_id"].as_u64());
+            records.len() == observed.len()
+        });
+        // Inside one bucket only the first firing of a signal can happen.
+        let mut first = HashMap::new();
+        for (index, line) in expected.iter().enumerate() {
+            for fired in &line.fired {
+                first.entry(fired.id.clone()).or_insert(index);
+            }
+        }
+        for (index, (record, line)) in records.iter().zip(&expected).enumerate() {
+            let new: Vec<&FiredLine> = line
+                .fired
+                .iter()
+                .filter(|fired| first.get(&fired.id) == Some(&index))
+                .collect();
+            let behavior = &record["behavior"];
+            if new.is_empty() {
+                assert!(behavior.is_null(), "{name} line {}: {record}", index + 1);
+                assert_eq!(
+                    record["shadow_reasons"],
+                    json!([]),
+                    "{name} line {}",
+                    index + 1
+                );
+                continue;
+            }
+            assert_eq!(behavior["mode"], "shadow", "{name} line {}", index + 1);
+            assert_eq!(behavior["entity"], "ip", "{name} line {}", index + 1);
+            assert!(
+                behavior["stage"].is_null(),
+                "{name} line {}: {record}",
+                index + 1
+            );
+            let signals = behavior["signals"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name} line {}: no signals: {record}", index + 1));
+            assert_eq!(signals.len(), new.len(), "{name} line {}", index + 1);
+            for fired in new {
+                let window_s = match fired.id.as_str() {
+                    "auth-failure-burst" => 300,
+                    "credential-stuffing" => 600,
+                    "enumeration" => 300,
+                    other => panic!("{other}"),
+                };
+                let signal = signals
+                    .iter()
+                    .find(|signal| signal["id"] == fired.id.as_str())
+                    .unwrap_or_else(|| panic!("{name}: no signal {} in {record}", fired.id));
+                assert_eq!(
+                    signal["contribution"], fired.contribution,
+                    "{name}: {}",
+                    fired.id
+                );
+                assert_eq!(
+                    signal["confidence"], fired.confidence,
+                    "{name}: {}",
+                    fired.id
+                );
+                assert_eq!(
+                    signal["evidence"]["samples"], fired.samples,
+                    "{name}: {}",
+                    fired.id
+                );
+                assert_eq!(signal["window_s"], window_s, "{name}: {}", fired.id);
+            }
+            let mut scores = serde_json::Map::new();
+            for (score, value) in ["auth", "bot", "recon"].into_iter().zip(line.scores) {
+                if value > 0 {
+                    scores.insert(score.to_owned(), json!(value));
+                }
+            }
+            assert_eq!(
+                behavior["scores"],
+                Value::Object(scores),
+                "{name} line {}",
+                index + 1
+            );
+        }
+        for signal in ["auth-failure-burst", "credential-stuffing", "enumeration"] {
+            let series =
+                format!(r#"arkgate_behavior_signals_total{{mode="shadow",signal="{signal}"}}"#);
+            let want = u64::from(first.contains_key(signal));
+            assert_eq!(proxy.metric(&series), want, "{name}: {series}");
+        }
+        for score in ["auth", "bot", "recon"] {
+            let series = format!(
+                r#"arkgate_behavior_stages_total{{action="detect",mode="shadow",score="{score}"}}"#
+            );
+            assert_eq!(proxy.metric(&series), 0, "{name}: {series}");
+        }
+        for cause in ["panic", "lock", "refused", "account"] {
+            let series = format!(r#"arkgate_behavior_errors_total{{cause="{cause}"}}"#);
+            assert_eq!(proxy.metric(&series), 0, "{name}: {series}");
+        }
+        eventually(|| proxy.metric(r#"arkgate_behavior_cells{kind="ip"}"#) == clients.len() as u64);
+        assert_eq!(
+            proxy.metric("arkgate_behavior_seconds_count"),
+            observed.len() as u64,
+            "{name}"
+        );
+    }
+}
+
+/// A request that the WAF itself blocks is no failed sign-in. Upstream
+/// answers with a failure status still are.
+#[test]
+fn a_blocked_login_is_not_a_failed_sign_in() {
+    let blocked = POLICY.replacen(
+        "schema-version 1\n",
+        "schema-version 1\nrule \"block-login\" {\n    when { path exact=\"/login\" }\n    action \"block\" status=403 reason=\"SYNTHETIC_BLOCK\"\n}\n",
+        1,
+    );
+    let proxy = Proxy::start_with(&blocked, "");
+    let victim = "198.51.100.9";
+    for n in 0..40 {
+        let body = login(&format!("blocked-{n}"), "wrong");
+        let answer = proxy.send(victim, "POST", "/login", &body);
+        assert_eq!((answer.0, answer.2.as_str()), (403, ""));
+    }
+    eventually(|| proxy.records(victim).len() == 40);
+    for record in proxy.records(victim) {
+        assert_eq!(record["decision"], "block", "{record}");
+        assert_eq!(record["status"], 403, "{record}");
+        assert!(record["behavior"].is_null(), "{record}");
+        assert_eq!(record["shadow_reasons"], json!([]), "{record}");
+    }
+    assert_eq!(
+        proxy
+            .metric(r#"arkgate_behavior_signals_total{mode="shadow",signal="auth-failure-burst"}"#),
+        0
+    );
+    assert_eq!(
+        proxy.metric(r#"arkgate_behavior_errors_total{cause="refused"}"#),
+        0
+    );
+
+    // Upstream 401 answers on the same login route still count.
+    let proxy = Proxy::start("");
+    let attacker = "198.51.100.10";
+    for n in 0..40 {
+        let body = login(&format!("upstream-{}", n % 5), "wrong");
+        assert_eq!(proxy.send(attacker, "POST", "/login", &body).0, 401);
+    }
+    eventually(|| proxy.records(attacker).len() == 40);
+    let records = proxy.records(attacker);
+    assert!(
+        records[..9]
+            .iter()
+            .all(|record| record["behavior"].is_null())
+    );
+    assert_eq!(
+        records[9]["behavior"]["signals"][0]["id"],
+        "auth-failure-burst"
+    );
+    assert_eq!(
+        records[9]["behavior"]["signals"][0]["evidence"]["samples"],
+        10
+    );
+    assert_eq!(records[39]["shadow_reasons"], json!(["BHV_AUTH_SEEN"]));
+    assert_eq!(
+        proxy
+            .metric(r#"arkgate_behavior_signals_total{mode="shadow",signal="auth-failure-burst"}"#),
+        1
+    );
+}
+
 /// Every request comes from another address. The table holds what the
 /// process file allows, no request fails, and a login whose account cannot
 /// be read is a login all the same.
@@ -558,6 +1003,11 @@ fn a_flood_of_clients_stays_within_the_table_and_fails_no_request() {
     }
     eventually(|| proxy.metric(r#"arkgate_behavior_errors_total{cause="account"}"#) == 2_000);
     eventually(|| proxy.metric(r#"arkgate_behavior_seconds_count"#) == 3_000);
+    // The cells gauge is read once a second by the reload thread.
+    eventually(|| {
+        let cells = proxy.metric(r#"arkgate_behavior_cells{kind="ip"}"#);
+        (1..=1_024).contains(&cells)
+    });
     let cells = proxy.metric(r#"arkgate_behavior_cells{kind="ip"}"#);
     assert!((1..=1_024).contains(&cells), "{cells}");
     assert!(proxy.metric(r#"arkgate_behavior_evictions_total{cause="capacity",kind="ip"}"#) > 0);

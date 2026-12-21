@@ -70,7 +70,10 @@ pub struct Observation {
 impl Observation {
     /// Derives the classes as section 5 of the ADR does. `route` is the
     /// `behavior` node of the matched route, and `token_refused` says that
-    /// the proxy answered `JWT_INVALID` itself.
+    /// the proxy answered `JWT_INVALID` itself. `upstream` says that the
+    /// answer came from the upstream of the route: a local answer of the
+    /// proxy is no sign-in success or failure, while a refused token is a
+    /// failure on any route.
     pub fn of(
         now: Tick,
         route: Option<&ir::RouteBehavior>,
@@ -78,16 +81,17 @@ impl Observation {
         token_refused: bool,
         account: Option<Hashed>,
         path: Hashed,
+        upstream: bool,
     ) -> Self {
         let on_login = route.filter(|node| node.role == ir::BehaviorRole::Login);
         // On a route that names the account, only a request that carried
         // one is a sign-in attempt. A page view on the same path is neither
         // a success nor a failure.
         let on_login = on_login.filter(|node| node.account.is_none() || account.is_some());
-        let failed = on_login.is_some_and(|node| node.failure_status.contains(&status));
+        let failed = upstream && on_login.is_some_and(|node| node.failure_status.contains(&status));
         let login = match on_login {
-            _ if failed || token_refused => Some(Login::Failure),
-            Some(_) if status < 400 => Some(Login::Success),
+            _ if token_refused || failed => Some(Login::Failure),
+            Some(_) if upstream && status < 400 => Some(Login::Success),
             _ => None,
         };
         Self {
