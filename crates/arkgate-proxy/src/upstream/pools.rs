@@ -1,12 +1,13 @@
-//! The pools that a proxy serves, see ADR 0052, stage 2: which endpoint of
-//! a pool gets a request, and how many requests each endpoint has in
-//! progress.
+//! The pools that a proxy serves, see ADR 0052, stages 2 and 3: which
+//! endpoint of a pool gets a request, how many requests each endpoint and
+//! the pool have in progress, and when one is refused.
 //!
 //! A pool is of the process file only, so this state is built once at the
 //! start and no reload of a policy touches it. A request for a pool reads
 //! the counters of its endpoints, draws from the generator of its thread
-//! and adds one to a counter. It takes no lock and allocates nothing. A
-//! request for a single upstream finds no pool and goes on as before.
+//! and claims a place with an atomic update. It takes no lock and
+//! allocates nothing. A request for a single upstream finds no pool and
+//! goes on as before.
 use super::{
     model::MAX_ENDPOINTS,
     select::{self, Rng, Slot},
@@ -18,7 +19,6 @@ use crate::{
     snapshot::Result,
 };
 use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
-use pingora::prelude::{Error, ErrorType};
 use std::{
     cell::RefCell,
     io::Read,
@@ -34,10 +34,24 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name(Arc<str>);
 
+impl Name {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl serde::Serialize for Name {
     fn serialize<S: serde::Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
         to.serialize_str(&self.0)
     }
+}
+
+/// Why a request got no endpoint of its pool. Overload is an answer the
+/// proxy gives: 503 with `Retry-After: 1` and the reason `UPSTREAM_OVERLOAD`.
+#[derive(Debug)]
+pub enum Refusal {
+    Overload(Name),
+    Internal(&'static str),
 }
 
 /// What an audit record calls an endpoint: 8 hexadecimal characters of a
@@ -132,6 +146,12 @@ pub struct Served {
     /// The place of its `tls` block for `Trust::peer`. It is the one of the
     /// pool for every endpoint.
     tls: Option<usize>,
+    /// Most requests in progress on one endpoint. The default is 1024.
+    endpoint_limit: u32,
+    /// Most requests in progress on the pool, when the file names it.
+    pool_limit: Option<u32>,
+    /// Requests in progress on all endpoints together.
+    busy_total: AtomicU32,
     places: Box<[Place]>,
 }
 
@@ -149,6 +169,7 @@ impl Drop for Lease {
         if let Some(place) = self.pool.places.get(self.at) {
             place.busy.fetch_sub(1, Ordering::Relaxed);
         }
+        self.pool.busy_total.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -167,31 +188,33 @@ pub struct Chosen {
 }
 
 impl Served {
-    fn choose(self: &Arc<Self>, rng: &mut Rng) -> pingora::Result<Chosen> {
-        // A pool of one has nothing to draw.
-        let at = if self.places.len() == 1 {
-            Some(0)
-        } else {
-            let idle = Slot {
-                weight: 0,
-                busy: 0,
-                usable: false,
-            };
-            let mut slots = [idle; MAX_ENDPOINTS];
-            // There is no health yet: every endpoint may be used.
-            for (slot, place) in slots.iter_mut().zip(self.places.iter()) {
-                *slot = Slot {
-                    weight: place.weight,
-                    busy: place.busy.load(Ordering::Relaxed),
-                    usable: true,
-                };
+    fn choose(self: &Arc<Self>, rng: &mut Rng) -> std::result::Result<Chosen, Refusal> {
+        match self.pool_limit {
+            Some(limit) => {
+                let taken =
+                    self.busy_total
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |busy| {
+                            (busy < limit).then_some(busy + 1)
+                        });
+                if taken.is_err() {
+                    return Err(Refusal::Overload(self.name.clone()));
+                }
             }
-            select::choose(&slots, rng)
+            None => {
+                self.busy_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let at = match self.choose_endpoint(rng) {
+            Ok(at) => at,
+            Err(why) => {
+                self.busy_total.fetch_sub(1, Ordering::Relaxed);
+                return Err(why);
+            }
         };
-        let Some((at, place)) = at.and_then(|at| Some((at, self.places.get(at)?))) else {
-            return Error::e_explain(ErrorType::InternalError, "no endpoint of the pool");
+        let Some(place) = self.places.get(at) else {
+            self.busy_total.fetch_sub(1, Ordering::Relaxed);
+            return Err(Refusal::Internal("no endpoint of the pool"));
         };
-        place.busy.fetch_add(1, Ordering::Relaxed);
         let lease = Lease {
             pool: self.clone(),
             at,
@@ -204,6 +227,46 @@ impl Served {
             target,
             lease: Some(lease),
         })
+    }
+
+    /// Claims one endpoint that is below its limit. An endpoint at its
+    /// limit is not drawn. A draw that loses a race to another request is
+    /// made again; after one round over every endpoint without a place the
+    /// pool is full.
+    fn choose_endpoint(&self, rng: &mut Rng) -> std::result::Result<usize, Refusal> {
+        let idle = Slot {
+            weight: 0,
+            busy: 0,
+            usable: false,
+        };
+        for _ in 0..=self.places.len().min(MAX_ENDPOINTS) {
+            let mut slots = [idle; MAX_ENDPOINTS];
+            // There is no health yet: an endpoint is usable while it is
+            // below its limit.
+            for (slot, place) in slots.iter_mut().zip(self.places.iter()) {
+                let busy = place.busy.load(Ordering::Relaxed);
+                *slot = Slot {
+                    weight: place.weight,
+                    busy,
+                    usable: busy < self.endpoint_limit,
+                };
+            }
+            let Some(at) = select::choose(&slots, rng) else {
+                return Err(Refusal::Overload(self.name.clone()));
+            };
+            let Some(place) = self.places.get(at) else {
+                return Err(Refusal::Internal("no endpoint of the pool"));
+            };
+            let taken = place
+                .busy
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |busy| {
+                    (busy < self.endpoint_limit).then_some(busy + 1)
+                });
+            if taken.is_ok() {
+                return Ok(at);
+            }
+        }
+        Err(Refusal::Overload(self.name.clone()))
     }
 
     pub fn name(&self) -> &str {
@@ -259,9 +322,13 @@ impl Pools {
                 })
             };
             let places = pool.endpoints.iter().map(place).collect::<Result<_>>()?;
+            let limit = pool.limit.clone().unwrap_or_default();
             let served = Served {
                 name: Name(pool.name.as_str().into()),
                 tls: target.tls,
+                endpoint_limit: limit.endpoint_requests,
+                pool_limit: limit.requests,
+                busy_total: AtomicU32::new(0),
                 places,
             };
             by_first.push((target.address, Arc::new(served)));
@@ -272,7 +339,7 @@ impl Pools {
 
     /// The endpoint that a request for `target` goes to. A target that is
     /// no pool is given back as it is.
-    pub fn resolve(&self, target: Target) -> pingora::Result<Chosen> {
+    pub fn resolve(&self, target: Target) -> std::result::Result<Chosen, Refusal> {
         match self.find(target)? {
             // The generator of the thread is touched for a pool only.
             Some(pool) => RNG.with(|rng| pool.choose(&mut rng.borrow_mut())),
@@ -286,14 +353,14 @@ impl Pools {
     /// As `resolve` for a target that is a pool, with the generator
     /// passed in.
     #[cfg(test)]
-    fn resolve_with(&self, target: Target, rng: &mut Rng) -> pingora::Result<Chosen> {
+    fn resolve_with(&self, target: Target, rng: &mut Rng) -> std::result::Result<Chosen, Refusal> {
         let pool = self.find(target)?;
         pool.map(|pool| pool.choose(rng))
-            .unwrap_or_else(|| Error::e_explain(ErrorType::InternalError, "not a pool"))
+            .unwrap_or(Err(Refusal::Internal("not a pool")))
     }
 
     /// The pool that a target stands for, when it is one.
-    fn find(&self, target: Target) -> pingora::Result<Option<&Arc<Served>>> {
+    fn find(&self, target: Target) -> std::result::Result<Option<&Arc<Served>>, Refusal> {
         let found = self
             .by_first
             .binary_search_by_key(&target.address, |(address, _)| *address);
@@ -301,7 +368,7 @@ impl Pools {
             return Ok(None);
         };
         if pool.tls != target.tls {
-            return Error::e_explain(ErrorType::InternalError, "upstream pool settings");
+            return Err(Refusal::Internal("upstream pool settings"));
         }
         Ok(Some(pool))
     }
@@ -376,10 +443,10 @@ mod tests {
         drop(held);
         assert_eq!(busy(&trust, "app"), [0, 0, 0]);
         // An error after the endpoint was chosen.
-        let failing = |trust: &Trust| -> pingora::Result<()> {
+        let failing = |trust: &Trust| -> std::result::Result<(), Refusal> {
             let _chosen = trust.resolve(app)?;
             assert_eq!(in_flight(trust), 1);
-            Error::e_explain(ErrorType::ConnectRefused, "test")
+            Err(Refusal::Internal("test"))
         };
         assert!(failing(&trust).is_err());
         assert_eq!(in_flight(&trust), 0);
@@ -526,6 +593,73 @@ mod tests {
             assert!(trust.resolve(wrong).is_err());
         }
         assert_eq!(busy(&trust, "a"), [0, 0]);
+    }
+
+    #[test]
+    fn an_endpoint_at_its_limit_is_not_drawn_and_a_full_pool_refuses() {
+        let text = "upstream name=\"app\" { endpoint \"10.20.0.1:80\"; \
+                    endpoint \"10.20.0.2:80\"; limit endpoint-requests=1 }";
+        let cfg = parse(text).unwrap();
+        assert_eq!(cfg.unserved(), None);
+        let trust = Trust::of(&cfg).unwrap();
+        let app = target(&cfg, "app");
+        // One place on each endpoint: the second request must take the
+        // endpoint that is still free.
+        let first = trust.resolve(app).unwrap();
+        let second = trust.resolve(app).unwrap();
+        assert_ne!(first.target.address, second.target.address);
+        assert_eq!(in_flight(&trust), 2);
+        match trust.resolve(app) {
+            Err(Refusal::Overload(name)) => assert_eq!(name.as_str(), "app"),
+            Err(Refusal::Internal(why)) => panic!("internal: {why}"),
+            Ok(_) => panic!("a full pool gave a place"),
+        }
+        // The place comes back when its lease drops.
+        drop(first);
+        let again = trust.resolve(app).unwrap();
+        assert_eq!(in_flight(&trust), 2);
+        drop((second, again));
+        assert_eq!(in_flight(&trust), 0);
+    }
+
+    #[test]
+    fn a_pool_limit_refuses_before_an_endpoint_is_drawn() {
+        let text = "upstream name=\"app\" { endpoint \"10.20.0.1:80\"; \
+                    endpoint \"10.20.0.2:80\"; limit requests=1 endpoint-requests=10 }";
+        let cfg = parse(text).unwrap();
+        assert_eq!(cfg.unserved(), None);
+        let trust = Trust::of(&cfg).unwrap();
+        let app = target(&cfg, "app");
+        let first = trust.resolve(app).unwrap();
+        match trust.resolve(app) {
+            Err(Refusal::Overload(name)) => assert_eq!(name.as_str(), "app"),
+            Err(Refusal::Internal(why)) => panic!("internal: {why}"),
+            Ok(_) => panic!("the pool limit gave a second place"),
+        }
+        assert_eq!(in_flight(&trust), 1);
+        drop(first);
+        let again = trust.resolve(app).unwrap();
+        assert_eq!(in_flight(&trust), 1);
+        drop(again);
+        assert_eq!(in_flight(&trust), 0);
+    }
+
+    #[test]
+    fn the_default_endpoint_limit_is_1024() {
+        let cfg = parse(&pool("app", 0, 1)).unwrap();
+        assert_eq!(cfg.unserved(), None);
+        let trust = Trust::of(&cfg).unwrap();
+        let app = target(&cfg, "app");
+        let held: Vec<_> = (0..1024).map(|_| trust.resolve(app).unwrap()).collect();
+        assert_eq!(in_flight(&trust), 1024);
+        match trust.resolve(app) {
+            Err(Refusal::Overload(name)) => assert_eq!(name.as_str(), "app"),
+            Err(Refusal::Internal(why)) => panic!("internal: {why}"),
+            Ok(_) => panic!("the default endpoint limit is not 1024"),
+        }
+        drop(held);
+        assert_eq!(in_flight(&trust), 0);
+        assert!(trust.resolve(app).is_ok());
     }
 
     #[test]

@@ -564,21 +564,21 @@ JSON and TOML use an object `tls` with `server-name` and `ca`.
 ## Upstream pools
 
 Experimental. A pool of 1 to 32 `endpoint` lines is served: each request
-for it goes to one of its endpoints. Everything else that
-[ADR 0052](adr/0052-upstream-pools.md) plans is still **read and checked
-only**, and a proxy does not start with a file that asks for it: the lines
-`dns`, `health`, `outlier`, `breaker`, `retry` and `limit`, and a `split`.
-The command line then prints one line on standard error with the name of
-the pool or the split and the sentence `which this release reads and does
-not act on yet`, and nothing else from the file. An `upstream` with an
-`address` is unchanged in every way.
+for it goes to one of its endpoints, within the limits of its `limit` line
+or the default limit. Everything else that [ADR 0052](adr/0052-upstream-pools.md)
+plans is still **read and checked only**, and a proxy does not start with
+a file that asks for it: the lines `dns`, `health`, `outlier`, `breaker`
+and `retry`, and a `split`. The command line then prints one line on
+standard error with the name of the pool or the split and the sentence
+`which this release reads and does not act on yet`, and nothing else from
+the file. An `upstream` with an `address` is unchanged in every way.
 
 **A pool has no health checks, no retries to another endpoint and no
 outlier detection in this release. A dead endpoint keeps receiving its
-share of the requests, and each of them fails with `502`.** Nothing takes
-an endpoint out and nothing limits the requests on one. Use a pool only
-where something else removes a dead endpoint from the file, or where its
-share of failures is acceptable.
+share of the requests, and each of them fails with `502`.** Limits bound
+the requests in progress on each endpoint and on the pool as a whole. Use
+a pool only where something else removes a dead endpoint from the file, or
+where its share of failures is acceptable.
 
 - **Which endpoint.** Two different endpoints are drawn at random by
   `weight`, and the one with fewer requests in progress per weight gets the
@@ -596,6 +596,17 @@ share of failures is acceptable.
   sent to another endpoint. What Pingora tries again on its own, an
   idempotent request on a kept connection that turned out to be closed, is
   tried again as before, and that try chooses an endpoint anew.
+- **Limits and shedding.** `limit endpoint-requests=N` is the most requests
+  in progress on one endpoint, 1024 by default and 1 to 65536 in the file.
+  `limit requests=N` is the same for the pool as a whole, 1 to 2097152;
+  without it the pool is bounded only by the sum of its endpoints. An
+  endpoint at its limit is not drawn. When no endpoint has a place, or the
+  pool is at its limit, the request gets `503` with `Retry-After: 1` and
+  the reason `UPSTREAM_OVERLOAD`, and no byte reaches an upstream. The
+  client connection stays open when the request was read to its end, as
+  for `INSPECT_OVERLOAD`. A tunnel of another protocol holds its place for
+  as long as it lives. An aggregate backend that finds its pool at its
+  limit counts as a failed backend.
 - **Connections** are kept and reused for each endpoint apart. `tls` holds
   for every endpoint of the pool: one server name and one set of
   authorities, verified on each of them.
@@ -611,9 +622,11 @@ share of failures is acceptable.
 - **Metrics.** `arkgate_upstream_in_flight{upstream="app"}` is the number of
   requests in progress on the endpoints of a pool, and
   `arkgate_upstream_endpoints{upstream="app",state="usable"}` the number of
-  its endpoints. The states `unhealthy`, `ejected` and `half_open` are 0 in
-  this release. The only label besides the state is the name of the pool.
-  A file without a pool has neither series.
+  its endpoints. `arkgate_upstream_refused_total{upstream="app",reason="overload"}`
+  counts requests that found no place in the pool. The states `unhealthy`,
+  `ejected` and `half_open` are 0 in this release, and `overload` is the
+  only refusal reason. The only label besides the state or reason is the
+  name of the pool. A file without a pool has none of these series.
 - **A reload of the policy** does not touch a pool. Pools are of the process
   file only, so the requests in progress and their counts stay as they are.
   A snapshot still cannot bring a pool or take the name of one.
@@ -669,7 +682,7 @@ is read and written as before.
 | `breaker` | `window` 10, 1 to 300 seconds. `min-requests` 20, 1 to 65536. `failures` 50, 1 to 100 percent. `open` 5, 1 to 300 seconds. `max-open` 60, `open` to 3600 | Read only |
 | `retry` | `attempts` 2, 2 or 3. `budget` 10, 1 to 50. `within` 5, 1 to 60 seconds. `timeouts` `#false` | Read only |
 | `retry-method`, `retry-status` | `PUT` and `DELETE`, and 502, 503 and 504, each once. Need `retry` | Read only |
-| `limit` | `endpoint-requests` 1024, 1 to 65536. `requests` without a default, 1 to 2097152 | Read only |
+| `limit` | `endpoint-requests` 1024, 1 to 65536. `requests` without a default, 1 to 2097152 | Served |
 
 - Each line except `endpoint` appears at most once. An unknown line or
   setting is refused, and so is a value outside its range.

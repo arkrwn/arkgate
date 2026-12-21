@@ -1,5 +1,5 @@
 //! Pingora transport for the file-backed data plane.
-use crate::upstream::IDLE as UPSTREAM_IDLE;
+use crate::upstream::{IDLE as UPSTREAM_IDLE, pools::Refusal};
 use crate::{
     Adapter, AuditRecord,
     audit::Audit,
@@ -38,6 +38,8 @@ const MAX_INTERIM: usize = 16;
 
 /// The audit reason of a request that failed at the TLS of its upstream.
 const REASON_UPSTREAM_TLS: &str = "UPSTREAM_TLS_ERROR";
+/// The audit reason of a request whose pool had no place left.
+const REASON_UPSTREAM_OVERLOAD: &str = "UPSTREAM_OVERLOAD";
 
 struct Proxy {
     config: Arc<Config>,
@@ -124,6 +126,11 @@ struct Context {
     /// The place of this request on an endpoint of a pool. It is given
     /// back when the context is dropped, however the request ends.
     lease: Option<crate::upstream::pools::Lease>,
+    /// The endpoint chosen in `request_filter`, before Pingora asks for
+    /// its peer. One call of `upstream_peer` uses it; a retry chooses anew.
+    chosen: Option<Target>,
+    /// The pool that had no place when `upstream_peer` asked for its peer.
+    overload: Option<crate::upstream::pools::Name>,
     /// The final answer came from the upstream of the route.
     upstream_answer: bool,
     _open: Request,
@@ -593,7 +600,14 @@ impl Proxy {
             let chosen = self
                 .config
                 .peer_with(upstreams, &backend.upstream, false)
-                .and_then(|target| self.trust.resolve(target).ok())
+                .and_then(|target| match self.trust.resolve(target) {
+                    Ok(chosen) => Some(chosen),
+                    Err(Refusal::Overload(pool)) => {
+                        self.metrics.upstream_refused(pool.as_str(), "overload");
+                        None
+                    }
+                    Err(Refusal::Internal(_)) => None,
+                })
                 .and_then(|chosen| Some((self.trust.peer(chosen.target).ok()?, chosen.lease)));
             let Some((peer, lease)) = chosen else {
                 // No future was polled yet, so no backend was contacted.
@@ -778,6 +792,23 @@ const AGGREGATE_ONLY_GET: &str = r#"{"error":"aggregation takes only GET"}"#;
 const AGGREGATE_NO_BODY: &str = r#"{"error":"aggregation takes no request body"}"#;
 const AGGREGATE_BUSY: &str = r#"{"error":"aggregation is busy"}"#;
 const AGGREGATE_LONG_HEADER: &str = r#"{"error":"aggregation header too long"}"#;
+
+/// A request whose pool has no place left. No backend was asked and the
+/// answer has the reason `UPSTREAM_OVERLOAD`. The client connection stays
+/// open when the request was read to its end, as for `INSPECT_OVERLOAD`.
+async fn upstream_overload(s: &mut Session) -> Result<()> {
+    let mut resp = ResponseHeader::build(503, Some(2))?;
+    resp.insert_header("content-length", "0")?;
+    resp.insert_header("retry-after", "1")?;
+    crate::trace::stamp(s, &mut resp);
+    if s.is_body_done() {
+        s.write_response_header(Box::new(resp), false).await?;
+        s.write_response_body(Some(bytes::Bytes::new()), true).await
+    } else {
+        s.set_keepalive(None);
+        s.write_response_header(Box::new(resp), true).await
+    }
+}
 
 /// The most bytes of one client header that a backend gets, all lines of
 /// the header together. See ADR 0049.
@@ -1162,6 +1193,8 @@ impl ProxyHttp for Proxy {
             response: None,
             cors_route: None,
             lease: None,
+            chosen: None,
+            overload: None,
             upstream_answer: false,
             _open: self.open.enter(),
         }
@@ -1311,20 +1344,36 @@ impl ProxyHttp for Proxy {
                 return Ok(true);
             }
             let tunnel = settings.is_none() && s.is_upgrade_req();
-            if (settings.is_some() || transform.is_some() || store.is_some())
-                && !tunnel
-                && (s.is_body_done() || s.is_body_empty())
-            {
-                // The place on an endpoint of a pool is held until the
-                // answer is with the client, or the fetch ends another way.
-                let chosen = self.trust.resolve(peer)?;
-                if let Some(lease) = &chosen.lease {
-                    lease.record(a);
+            let whole = s.is_body_done() || s.is_body_empty();
+            // The place on an endpoint of a pool is taken here, before
+            // Pingora chooses the upstream, so that a pool at its limit
+            // answers 503 and keeps the connection when the request was
+            // read to its end. It is held until the answer is with the
+            // client, the fetch ends another way, or the context drops.
+            let chosen = match self.trust.resolve(peer) {
+                Ok(chosen) => chosen,
+                Err(Refusal::Overload(pool)) => {
+                    self.metrics.upstream_refused(pool.as_str(), "overload");
+                    a.reasons.push(REASON_UPSTREAM_OVERLOAD.into());
+                    a.status = 503;
+                    upstream_overload(s).await?;
+                    return Ok(true);
                 }
+                Err(Refusal::Internal(why)) => {
+                    return Error::e_explain(ErrorType::InternalError, why);
+                }
+            };
+            if let Some(lease) = &chosen.lease {
+                lease.record(a);
+            }
+            let target = chosen.target;
+            ctx.lease = chosen.lease;
+            ctx.chosen = Some(target);
+            if (settings.is_some() || transform.is_some() || store.is_some()) && !tunnel && whole {
                 self.fetch(
                     s,
                     a,
-                    chosen.target,
+                    target,
                     ResponseRules {
                         settings: settings.as_ref(),
                         transform: transform.as_ref(),
@@ -1580,15 +1629,34 @@ impl ProxyHttp for Proxy {
         let Some(target) = ctx.authorized else {
             return Error::e_explain(ErrorType::HTTPStatus(403), "no forwarding decision");
         };
-        // Pingora asks again when it tries a request again. The place of
-        // the try before is given back first, and a new one is chosen.
-        ctx.lease = None;
-        let chosen = self.trust.resolve(target)?;
-        if let (Some(lease), Some(audit)) = (&chosen.lease, ctx.audit.as_mut()) {
-            lease.record(audit);
-        }
-        ctx.lease = chosen.lease;
-        Ok(Box::new(self.trust.peer(chosen.target)?))
+        // The first try uses the endpoint that `request_filter` chose. A
+        // call for a retry gives the place of the try before back and
+        // chooses a new endpoint.
+        let target = if let Some(target) = ctx.chosen.take() {
+            target
+        } else {
+            ctx.lease = None;
+            match self.trust.resolve(target) {
+                Ok(chosen) => {
+                    if let (Some(lease), Some(audit)) = (&chosen.lease, ctx.audit.as_mut()) {
+                        lease.record(audit);
+                    }
+                    ctx.lease = chosen.lease;
+                    chosen.target
+                }
+                Err(Refusal::Overload(pool)) => {
+                    ctx.overload = Some(pool);
+                    return Error::e_explain(
+                        ErrorType::Custom(REASON_UPSTREAM_OVERLOAD),
+                        "upstream pool is at its limit",
+                    );
+                }
+                Err(Refusal::Internal(why)) => {
+                    return Error::e_explain(ErrorType::InternalError, why);
+                }
+            }
+        };
+        Ok(Box::new(self.trust.peer(target)?))
     }
 
     async fn connected_to_upstream(
@@ -1613,6 +1681,20 @@ impl ProxyHttp for Proxy {
             ErrorType::InvalidCert | ErrorType::TLSHandshakeFailure
         );
         ctx.upstream_answer = false;
+        if let Some(pool) = ctx.overload.take() {
+            self.metrics.upstream_refused(pool.as_str(), "overload");
+            if let Some(a) = ctx.audit.as_mut() {
+                if !a.reasons.iter().any(|r| r == REASON_UPSTREAM_OVERLOAD) {
+                    a.reasons.push(REASON_UPSTREAM_OVERLOAD.into());
+                }
+                a.status = 503;
+            }
+            let _ = upstream_overload(s).await;
+            return FailToProxy {
+                error_code: 503,
+                can_reuse_downstream: false,
+            };
+        }
         let mut status = 502;
         if let Some(a) = ctx.audit.as_mut() {
             if a.decision == "divert" {
