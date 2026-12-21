@@ -146,6 +146,8 @@ struct ResponseRules<'a> {
     /// The request looked into the cache and found nothing: its answer is
     /// stored under this key when the rules of the cache allow it.
     cache: Option<(&'a arkgate_engine::ir::CacheRoute, crate::cache::Key)>,
+    /// The final answer came from the upstream of the route.
+    answered: &'a mut bool,
 }
 
 fn stop(reason: &'static str) -> Box<Error> {
@@ -159,7 +161,6 @@ impl Proxy {
         &self,
         s: &mut Session,
         audit: &mut AuditRecord,
-        upstream_answer: &mut bool,
         target: Target,
         rules: ResponseRules<'_>,
         engine: &arkgate_engine::Engine,
@@ -167,8 +168,12 @@ impl Proxy {
     ) -> Result<()> {
         use arkgate_engine::eval::{REASON_CRS_RESPONSE_INCOMPLETE, REASON_CRS_RESPONSE_SCORE};
         use arkgate_engine::{Mode, ir::BodyFailure};
-        let (settings, transform) = (rules.settings, rules.transform);
-        let mut cache = rules.cache;
+        let ResponseRules {
+            settings,
+            transform,
+            mut cache,
+            answered: upstream_answer,
+        } = rules;
         let peer = self.trust.peer(target)?;
         let (mut upstream, _) = self.connector.get_http_session(&peer).await?;
         // Before the first byte of the request, as in `connected_to_upstream`.
@@ -1301,12 +1306,12 @@ impl ProxyHttp for Proxy {
                 self.fetch(
                     s,
                     a,
-                    &mut ctx.upstream_answer,
                     peer,
                     ResponseRules {
                         settings: settings.as_ref(),
                         transform: transform.as_ref(),
                         cache: store,
+                        answered: &mut ctx.upstream_answer,
                     },
                     &inspection.snapshot.engine,
                     cors,
@@ -2064,18 +2069,11 @@ mod tests {
                     settings: None,
                     transform: None,
                     cache: None,
+                    answered: &mut ctx.upstream_answer,
                 };
                 let engine = &proxy.live.get().engine;
                 let fetched = proxy
-                    .fetch(
-                        &mut session,
-                        &mut audit,
-                        &mut ctx.upstream_answer,
-                        target,
-                        rules,
-                        engine,
-                        None,
-                    )
+                    .fetch(&mut session, &mut audit, target, rules, engine, None)
                     .await;
                 assert_eq!(fetched.is_ok(), ok, "{floor:?}");
                 for refused in [flow.err(), fetched.err()].into_iter().flatten() {
