@@ -3,6 +3,7 @@
 
 use arkgate_config::{Format, formats};
 use arkgate_engine::ir::Behavior as Limits;
+use arkgate_policy::compile::compile_with_warnings;
 
 use super::*;
 
@@ -499,6 +500,36 @@ fn signals_and_scores_are_counted_and_named_once() {
         "not available yet",
     );
     accepts(|p| block(p).mode = Some(Mode::Shadow));
+}
+
+#[test]
+fn a_login_route_without_an_account_warns_and_one_with_it_is_quiet() {
+    let (_, warnings) = compile_with_warnings(&base(), &fixtures()).unwrap();
+    assert!(warnings.is_empty(), "{warnings:#?}");
+    let policy = with(|p| node(p).account = None);
+    let (compiled, warnings) = compile_with_warnings(&policy, &fixtures()).unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert_eq!(warnings[0].location, "routes[auth-login].behavior");
+    assert!(
+        warnings[0].message.contains("credential-stuffing"),
+        "{:?}",
+        warnings[0]
+    );
+    // A warning does not change the compiled policy or its hash.
+    let plain = compile(&policy, &fixtures()).unwrap();
+    assert_eq!(compiled, plain);
+    assert_eq!(
+        policy_hash(&compiled).unwrap(),
+        policy_hash(&plain).unwrap()
+    );
+    // An api route without an account is quiet.
+    let mut other = policy.clone();
+    other.routes[0].behavior = Some(RouteBehavior {
+        role: BehaviorRole::Api,
+        ..RouteBehavior::default()
+    });
+    let (_, warnings) = compile_with_warnings(&other, &fixtures()).unwrap();
+    assert!(warnings.is_empty(), "{warnings:#?}");
 }
 
 #[test]

@@ -33,8 +33,12 @@ fn an_observation_is_classified_as_the_adr_says() {
     };
     let (login, api) = (node(ir::BehaviorRole::Login), node(ir::BehaviorRole::Api));
     let (account, path) = (hashed(TAG_ACCOUNT, 1), hashed(TAG_PATH, 2));
-    let of =
-        |route, status, refused| Observation::of(7, route, status, refused, Some(account), path);
+    let of = |route, status, refused| {
+        Observation::of(7, route, status, refused, Some(account), path, true)
+    };
+    let local = |route, status, refused| {
+        Observation::of(7, route, status, refused, Some(account), path, false)
+    };
     let plain = Observation {
         now: 7,
         login: None,
@@ -63,11 +67,22 @@ fn an_observation_is_classified_as_the_adr_says() {
     // No other route has failed logins, and an account is never taken from one.
     assert_eq!(of(Some(&api), 401, false), plain);
     assert_eq!(of(None, 401, false), plain);
+    // A local answer of the proxy is no sign-in success or failure.
+    for route in [Some(&login), Some(&api), None] {
+        for status in [200, 401, 403, 404] {
+            let expected = Observation {
+                not_found: matches!(status, 404 | 405).then_some(path),
+                ..plain
+            };
+            assert_eq!(local(route, status, false), expected, "{route:?} {status}");
+        }
+    }
     // A token that the proxy refused fails on any route, without an account.
     let refused = Observation {
         login: Some(Login::Failure),
         ..plain
     };
+    assert_eq!(local(Some(&login), 403, true), refused);
     assert_eq!(of(None, 401, true), refused);
     assert_eq!(of(Some(&api), 200, true), refused);
     for status in [404, 405] {
@@ -90,20 +105,20 @@ fn an_observation_is_classified_as_the_adr_says() {
     };
     for status in [200, 401] {
         assert_eq!(
-            Observation::of(7, Some(&named), status, false, None, path),
+            Observation::of(7, Some(&named), status, false, None, path, true),
             plain
         );
     }
     assert_eq!(
-        Observation::of(7, Some(&named), 401, false, Some(account), path),
+        Observation::of(7, Some(&named), 401, false, Some(account), path, true),
         failed
     );
     assert_eq!(
-        Observation::of(7, Some(&named), 200, false, Some(account), path).login,
+        Observation::of(7, Some(&named), 200, false, Some(account), path, true).login,
         success
     );
     assert_eq!(
-        Observation::of(7, Some(&named), 401, true, None, path),
+        Observation::of(7, Some(&named), 401, true, None, path, true),
         refused
     );
 }
@@ -504,8 +519,9 @@ fn the_same_observations_give_the_same_cells() {
                     false,
                     None,
                     hashed(TAG_PATH, rng.below(90)),
+                    true,
                 ),
-                _ => Observation::of(step * 7, None, 200, false, None, hashed(TAG_PATH, 0)),
+                _ => Observation::of(step * 7, None, 200, false, None, hashed(TAG_PATH, 0), true),
             };
             verdicts.push(analyzer.observe(&mut shard, key, &seen));
         }

@@ -121,7 +121,15 @@ pub fn replay(policy: &ir::Behavior, capacity: usize, input: &str) -> Result<Str
             };
             let now: Tick = tick.saturating_add(index.saturating_mul(step));
             let account = account.map(|label| hash(TAG_ACCOUNT, label));
-            let seen = Observation::of(now, route, status, refused, account, hash(TAG_PATH, path));
+            let seen = Observation::of(
+                now,
+                route,
+                status,
+                refused,
+                account,
+                hash(TAG_PATH, path),
+                true,
+            );
             let verdict = analyzer.observe(&mut shard, hash(TAG_IP, ip), &seen);
 
             let _ = write!(out, "t={now} ip={ip} fired=");

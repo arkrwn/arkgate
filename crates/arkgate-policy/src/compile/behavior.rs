@@ -273,6 +273,12 @@ impl Compiler<'_> {
                 lowercase: account.lowercase,
             }
         });
+        if login && account.is_none() {
+            self.warning(
+                at,
+                "a login route without an account node cannot fire credential-stuffing",
+            );
+        }
         let at = format!("{at}.failure-status");
         if !login && !node.failure_status.is_empty() {
             self.error(
