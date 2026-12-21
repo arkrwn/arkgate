@@ -412,6 +412,7 @@ No production traffic has run through any of it yet.
 | [Response aggregation](docs/config-kdl.md#response-aggregation) | One JSON answer from 2 to 8 backends for one `GET`, with a timeout and a byte limit for each and a byte budget for all. On a `gateway` listener nothing but that budget limits the fan-outs, off by default | | Yes | Yes | |
 | [KrakenD translation](docs/krakend.md) | Offline command that turns a KrakenD version 3 file into routes and a report of what is supported, translated, emulated, unsupported, unsafe or needs manual action. Not compared with a running KrakenD yet | No | Yes | Yes | |
 | [TLS to an upstream](docs/config-kdl.md#tls-to-an-upstream) | TLS 1.2 or 1.3 to an upstream, always verified against the configured name and authorities, a failure is a 502 and never a request in plain. No HTTP/2 and no client certificate to an upstream, off by default | | Yes | Yes | |
+| [Upstream pools](docs/config-kdl.md#upstream-pools) | An upstream with 2 to 32 endpoints and weights, chosen by power of two choices. No health checks, no retries to another endpoint and no outlier detection yet: a dead endpoint keeps its share of requests | No | Yes | Yes | |
 | [Trace ID](docs/config-kdl.md#trace-id) | 16 random hex digits per request, for the client, the upstream and the audit record | Yes | Yes | | |
 | **Detection** | | | | | |
 | Own rules | Conditions on address, method, host, path, query, headers and JSON fields | Yes | Yes | | |

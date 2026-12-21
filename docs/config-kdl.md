@@ -563,18 +563,62 @@ JSON and TOML use an object `tls` with `server-name` and `ca`.
 
 ## Upstream pools
 
-Experimental, and **read but not served yet**. The process file can describe
-an upstream with several endpoints and a split between upstreams, as
-[ADR 0052](adr/0052-upstream-pools.md) plans them. This release reads and
-checks these blocks and does nothing else with them: **there are no health
-checks, no outlier detection, no circuit breaker, no retries, no limits, no
-DNS lookups and no traffic split.** A proxy does not start with a file that
-asks for one of them. The command line prints its general start error for
-that, without the name of the pool or the split. The one pool that is
-served is a pool of one `endpoint` with no other line than `tls`, which
-behaves exactly as a single upstream with that address. A `weight` on that
-endpoint and a `split-key` without a split are read and have no effect. An
-`upstream` with an `address` is unchanged in every way.
+Experimental. A pool of 1 to 32 `endpoint` lines is served: each request
+for it goes to one of its endpoints. Everything else that
+[ADR 0052](adr/0052-upstream-pools.md) plans is still **read and checked
+only**, and a proxy does not start with a file that asks for it: the lines
+`dns`, `health`, `outlier`, `breaker`, `retry` and `limit`, and a `split`.
+The command line prints its general start error for that, without the name
+of the pool or the split. An `upstream` with an `address` is unchanged in
+every way.
+
+**A pool has no health checks, no retries to another endpoint and no
+outlier detection in this release. A dead endpoint keeps receiving its
+share of the requests, and each of them fails with `502`.** Nothing takes
+an endpoint out and nothing limits the requests on one. Use a pool only
+where something else removes a dead endpoint from the file, or where its
+share of failures is acceptable.
+
+- **Which endpoint.** Two different endpoints are drawn at random by
+  `weight`, and the one with fewer requests in progress per weight gets the
+  request. Without load the shares are those of the weights. An endpoint
+  that answers slowly has more requests in progress and gets fewer new
+  ones, but it is never left out. Nothing of a request enters the choice:
+  no address, header, cookie or path, so a client cannot pick its endpoint
+  and is not kept on one.
+- **Every way to an upstream uses it:** a request that is passed on, one
+  whose answer is held for the response rules, a transformation or the
+  cache, and each backend of an aggregate route.
+- **A failure.** A request whose endpoint refuses the connection, does not
+  answer in time or fails the TLS check gets the `502` that a single
+  upstream gives, with `PROXY_ERROR` or `UPSTREAM_TLS_ERROR`. It is not
+  sent to another endpoint. What Pingora tries again on its own, an
+  idempotent request on a kept connection that turned out to be closed, is
+  tried again as before, and that try chooses an endpoint anew.
+- **Connections** are kept and reused for each endpoint apart. `tls` holds
+  for every endpoint of the pool: one server name and one set of
+  authorities, verified on each of them.
+- **The audit record** of a request that was sent to a pool has two more
+  fields: `upstream`, the name of the pool, and `endpoint`, 8 hexadecimal
+  characters that tell its endpoints apart. They are a keyed hash of the
+  pool name and the address, never the address. The key is the `split-key`
+  file when the process file names one, so that proxies with the same file
+  give an endpoint the same name, and a random key of the process
+  otherwise, which changes at each start. A request to a single upstream
+  has neither field, and neither has a request of an aggregate route. The
+  [ClickHouse table](admin.md#clickhouse) has no column for them and leaves them out.
+- **Metrics.** `arkgate_upstream_in_flight{upstream="app"}` is the number of
+  requests in progress on the endpoints of a pool, and
+  `arkgate_upstream_endpoints{upstream="app",state="usable"}` the number of
+  its endpoints. The states `unhealthy`, `ejected` and `half_open` are 0 in
+  this release. The only label besides the state is the name of the pool.
+  A file without a pool has neither series.
+- **A reload of the policy** does not touch a pool. Pools are of the process
+  file only, so the requests in progress and their counts stay as they are.
+  A snapshot still cannot bring a pool or take the name of one.
+- A pool of one endpoint connects exactly as a single upstream with that
+  address. A `split-key` without a split only names the endpoints in the
+  audit record.
 
 ```kdl
 upstream_network "10.20.0.0/16"
@@ -614,8 +658,8 @@ is read and written as before.
 
 | Line of a pool | Settings, with default and range | State |
 | --- | --- | --- |
-| `endpoint "address:port"` | `weight` 1, 1 to 100. 1 to 32 lines | Served for a pool of one endpoint |
-| `tls { }` | As for [a single upstream](#tls-to-an-upstream): one `server-name` and one optional `ca` for every endpoint of the pool | Served for a pool of one endpoint |
+| `endpoint "address:port"` | `weight` 1, 1 to 100. 1 to 32 lines | Served |
+| `tls { }` | As for [a single upstream](#tls-to-an-upstream): one `server-name` and one optional `ca` for every endpoint of the pool | Served |
 | `dns "name" port=N` | `refresh` 30, 5 to 300 seconds. `keep` 600, 0 to 3600 seconds. `max` 16, 1 to 32 addresses. The name is a host name of at most 253 bytes, with or without a dot at its end, and never an address. In place of `endpoint` lines, never beside them | Read only |
 | `health path="/p" host="h"` | `interval` 10, 1 to 300 seconds. `timeout` 2, 1 second to `interval`. `fail` 3 and `pass` 2, 1 to 10. `path` starts with `/` and has at most 256 visible ASCII bytes without `#`. `host` has 1 to 253 visible ASCII bytes | Read only |
 | `on-no-healthy "refuse"` | `refuse` or `use-all`. Needs `health` | Read only |
@@ -654,7 +698,8 @@ is read and written as before.
   character.
 - `split-key` names a file relative to the process file. It must be a
   regular file of 32 to 4096 bytes that only its owner can read, mode 600.
-  The proxy checks this at start and does not read the key in this release.
+  The proxy checks this at start. With a pool it reads the key once, for
+  the names of the endpoints in the audit record, and does not keep it.
 - At most 64 pools, 32 endpoints in one pool, 512 endpoints in all pools
   together, 16 pools with a `dns` line and 32 splits. A `dns` line counts
   with its `max`.
