@@ -119,6 +119,19 @@ pub(crate) fn line(node: &kdl::KdlNode) -> Result<(Vec<Value>, Map<String, Value
     Ok((values, fields))
 }
 
+/// The words for a pool or a split in an error. A name is shown only when
+/// the file may keep it, since an error can come before the check of the
+/// name and the name would then be untrusted text.
+pub(crate) fn named(kind: &str, fields: &Map<String, Value>) -> String {
+    let name = fields.get("name").and_then(Value::as_str).unwrap_or("");
+    let plain = !name.trim().is_empty() && !name.chars().any(char::is_control);
+    if plain && name.len() <= MAX_NAME {
+        format!("the {kind} {name}")
+    } else {
+        format!("a {kind}")
+    }
+}
+
 /// `upstream name="app" { ... }`, as the object that serde reads.
 pub(crate) fn kdl_pool(node: &kdl::KdlNode) -> Result<Value> {
     let (values, mut pool) = line(node)?;
@@ -127,6 +140,14 @@ pub(crate) fn kdl_pool(node: &kdl::KdlNode) -> Result<Value> {
     }
     if pool.contains_key("honeypot") {
         return Err("a honeypot is a single upstream and never a pool".into());
+    }
+    // The other settings are lines of the block. A property with one of
+    // their names would be taken for the line and lost.
+    if pool
+        .keys()
+        .any(|key| !matches!(key.as_str(), "name" | "honeypot"))
+    {
+        return Err(format!("{} takes no such property", named("pool", &pool)).into());
     }
     let mut endpoints = Vec::new();
     for child in node.children().map_or(&[][..], |c| c.nodes()) {
@@ -142,7 +163,8 @@ pub(crate) fn kdl_pool(node: &kdl::KdlNode) -> Result<Value> {
         }
         let (mut values, mut fields) = line(child)?;
         if child.children().is_some() {
-            return Err(format!("{name} of a pool takes no block").into());
+            let text = format!("{} takes no block on a line", named("pool", &pool));
+            return Err(text.into());
         }
         let value = match name {
             "endpoint" if values.len() == 1 => {
@@ -170,7 +192,10 @@ pub(crate) fn kdl_pool(node: &kdl::KdlNode) -> Result<Value> {
                     format!("the line {name} of a pool has values that it does not take").into(),
                 );
             }
-            _ => return Err(format!("a pool has no line {name:?}").into()),
+            _ => {
+                let text = format!("{} has a line that it does not take", named("pool", &pool));
+                return Err(text.into());
+            }
         };
         if pool.insert(name.into(), value).is_some() {
             return Err(format!("a pool has {name} at most once").into());
@@ -640,6 +665,52 @@ upstream name="old" address="192.0.2.1:80"
         assert!(parse(&pool(&"n".repeat(64), 0, 1)).is_ok());
         assert!(parse(&format!("{}{}", pool("app", 0, 1), pool("app", 1, 1))).is_err());
         assert!(parse("upstream \"app\" { endpoint \"10.20.0.1:80\" }").is_err());
+    }
+
+    #[test]
+    fn a_line_error_of_a_pool_names_only_the_pool() {
+        // A child name is text of the file: it never lands in the error,
+        // whatever its length or characters.
+        let names = [
+            "\"a\\nb\"".to_owned(),
+            "\"a\\u{1}b\"".to_owned(),
+            format!("\"{}\"", "n".repeat(100_000)),
+        ];
+        for name in names {
+            for line in [format!("{name} \"10.20.0.1:80\""), format!("{name} {{ }}")] {
+                let error = refusal(&format!("upstream name=\"app\" {{ {line} }}"));
+                assert!(error.starts_with("the pool app "), "{error}");
+                assert!(!error.chars().any(char::is_control), "{error:?}");
+                assert!(error.len() < 100, "{}", error.len());
+            }
+        }
+        // And the name of the pool is shown only when the file may keep it.
+        for name in ["a\\nb", "a\\u{1}b", " ", ""] {
+            let error = refusal(&format!(
+                "upstream name=\"{name}\" {{ \"x\" \"10.20.0.1:80\" }}"
+            ));
+            assert!(error.starts_with("a pool "), "{error:?}");
+            assert!(!error.chars().any(char::is_control), "{error:?}");
+        }
+        // A property is not a line of the block, and one with the name of a
+        // line is not taken for it.
+        for text in [
+            "upstream name=\"app\" endpoints=1 { endpoint \"10.20.0.1:80\" }",
+            "upstream name=\"app\" health=1 { }",
+            "upstream name=\"app\" dns=\"app.internal\" { }",
+            "upstream name=\"app\" tls=\"x\" { }",
+            "upstream name=\"app\" \"a\\u{1}b\"=1 { }",
+        ] {
+            let error = refusal(text);
+            assert!(error.starts_with("the pool app ") || error.starts_with("a pool "));
+            assert!(
+                !error.contains("endpoints") && !error.contains("health"),
+                "{error}"
+            );
+            assert!(!error.chars().any(char::is_control), "{error:?}");
+        }
+        // A line that the block does take still works.
+        assert!(parse("upstream name=\"app\" { endpoint \"10.20.0.1:80\" }").is_ok());
     }
 
     #[test]

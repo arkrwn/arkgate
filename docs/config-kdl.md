@@ -568,9 +568,10 @@ for it goes to one of its endpoints. Everything else that
 [ADR 0052](adr/0052-upstream-pools.md) plans is still **read and checked
 only**, and a proxy does not start with a file that asks for it: the lines
 `dns`, `health`, `outlier`, `breaker`, `retry` and `limit`, and a `split`.
-The command line prints its general start error for that, without the name
-of the pool or the split. An `upstream` with an `address` is unchanged in
-every way.
+The command line then prints one line on standard error with the name of
+the pool or the split and the sentence `which this release reads and does
+not act on yet`, and nothing else from the file. An `upstream` with an
+`address` is unchanged in every way.
 
 **A pool has no health checks, no retries to another endpoint and no
 outlier detection in this release. A dead endpoint keeps receiving its
@@ -617,8 +618,8 @@ share of failures is acceptable.
   file only, so the requests in progress and their counts stay as they are.
   A snapshot still cannot bring a pool or take the name of one.
 - A pool of one endpoint connects exactly as a single upstream with that
-  address. A `split-key` without a split only names the endpoints in the
-  audit record.
+  address. A `split-key` with a pool and no split names the endpoints in
+  the audit record. Without a split or a pool, `split-key` stops the start.
 
 ```kdl
 upstream_network "10.20.0.0/16"
@@ -697,9 +698,12 @@ is read and written as before.
   The name of a pool or a split has at most 64 bytes and no control
   character.
 - `split-key` names a file relative to the process file. It must be a
-  regular file of 32 to 4096 bytes that only its owner can read, mode 600.
-  The proxy checks this at start. With a pool it reads the key once, for
-  the names of the endpoints in the audit record, and does not keep it.
+  regular file, not a symlink, of 32 to 4096 bytes, owned by the user that
+  runs the proxy, readable by that owner and by nobody else, mode 600, with
+  no set-id or sticky bit. A split-key needs a split or a pool. The proxy
+  checks this at start. With a pool it reads the key once, for the names of
+  the endpoints in the audit record, and keeps it only in memory as the
+  HMAC key, never written or logged.
 - At most 64 pools, 32 endpoints in one pool, 512 endpoints in all pools
   together, 16 pools with a `dns` line and 32 splits. A `dns` line counts
   with its `max`.

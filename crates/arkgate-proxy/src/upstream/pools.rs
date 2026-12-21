@@ -76,8 +76,8 @@ impl serde::Serialize for Id {
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// The key of the endpoint names: the `split-key` of the file, so that
-/// proxies with one file agree, or a random one for this process. It is
-/// used here and not kept.
+/// proxies with one file agree, or a random one for this process. The raw
+/// bytes are dropped once the HMAC key is built.
 fn key(config: &Config) -> Result<PKey<openssl::pkey::Private>> {
     let mut bytes = Vec::new();
     match &config.split_key {
@@ -90,12 +90,18 @@ fn key(config: &Config) -> Result<PKey<openssl::pkey::Private>> {
             // A swap to a symlink or another file changes the inode and stops
             // the start here.
             let found = file.metadata().map_err(unread)?;
+            let mode = found.permissions().mode();
             if !found.is_file()
                 || found.dev() != before.dev()
                 || found.ino() != before.ino()
-                || found.permissions().mode() & 0o077 != 0
+                || found.uid() != nix::unistd::geteuid().as_raw()
+                || mode & 0o7000 != 0
+                || mode & 0o077 != 0
+                || mode & 0o400 == 0
             {
-                return Err("the split-key file must be readable by its owner only".into());
+                return Err(
+                    "the split-key file must be a private regular file of its owner".into(),
+                );
             }
             file.take(4097).read_to_end(&mut bytes).map_err(unread)?;
             if !(32..=4096).contains(&bytes.len()) {
@@ -546,6 +552,8 @@ mod tests {
         std::fs::write(&file, [7; 32]).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         cfg.split_key = Some(file.clone());
+        // A pool gives the key a use, even without a split.
+        assert_eq!(cfg.unserved(), None);
         let keyed = names(&cfg);
         assert_eq!(names(&cfg), keyed);
         use sha2::{Digest, Sha256};
