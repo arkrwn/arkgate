@@ -569,11 +569,13 @@ an upstream with several endpoints and a split between upstreams, as
 checks these blocks and does nothing else with them: **there are no health
 checks, no outlier detection, no circuit breaker, no retries, no limits, no
 DNS lookups and no traffic split.** A proxy does not start with a file that
-asks for one of them. The command line prints its general start error for
-that, without the name of the pool or the split. The one pool that is
-served is a pool of one `endpoint` with no other line than `tls`, which
-behaves exactly as a single upstream with that address. A `weight` on that
-endpoint and a `split-key` without a split are read and have no effect. An
+asks for one of them. The command line then prints one line on standard
+error with the name of the pool or the split and the sentence `which this
+release reads and does not act on yet`, and nothing else from the file. The
+one pool that is served is a pool of one `endpoint` with no other line than
+`tls`, which behaves exactly as a single upstream with that address. A
+`weight` on that endpoint is read and has no effect, and a `split-key`
+without a split also stops the proxy, with the same kind of line. An
 `upstream` with an `address` is unchanged in every way.
 
 ```kdl
@@ -653,8 +655,10 @@ is read and written as before.
   The name of a pool or a split has at most 64 bytes and no control
   character.
 - `split-key` names a file relative to the process file. It must be a
-  regular file of 32 to 4096 bytes that only its owner can read, mode 600.
-  The proxy checks this at start and does not read the key in this release.
+  regular file, not a symlink, of 32 to 4096 bytes, owned by the user that
+  runs the proxy, readable by that owner and by nobody else, mode 600, with
+  no set-id or sticky bit. A split-key needs a split. The proxy checks this
+  at start and does not read the key in this release.
 - At most 64 pools, 32 endpoints in one pool, 512 endpoints in all pools
   together, 16 pools with a `dns` line and 32 splits. A `dns` line counts
   with its `max`.

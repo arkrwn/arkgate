@@ -1712,7 +1712,7 @@ fn over_budget<'a>(
 
 pub fn serve(config: Config) -> Startup<()> {
     if let Some(reason) = config.unserved() {
-        return Err(reason.into());
+        return Err(Box::new(crate::config::Unserved::new(reason)));
     }
     let cfg = Arc::new(config);
     let check = cfg.clone();

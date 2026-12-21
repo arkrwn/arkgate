@@ -2,11 +2,15 @@
 //! stands for 2 to 4 pools or single upstreams with weights, for a canary.
 //! This module reads and checks it. Nothing assigns a request yet, and
 //! `Config::unserved` keeps a proxy from starting with a split.
-use super::model::line;
+use super::model::{line, named};
 use crate::{config::Config, snapshot::Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashSet, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    collections::HashSet,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
 
 /// Most splits of one process.
 pub const MAX_SPLITS: usize = 32;
@@ -61,10 +65,20 @@ pub(crate) fn kdl_split(node: &kdl::KdlNode) -> Result<Value> {
     if !values.is_empty() {
         return Err("a split takes a name and a block".into());
     }
+    // As for a pool: the targets come from the block, never from a
+    // property, which would be lost when the block is read.
+    if split
+        .keys()
+        .any(|key| !matches!(key.as_str(), "name" | "key" | "epoch"))
+    {
+        return Err(format!("{} takes no such property", named("split", &split)).into());
+    }
     let mut targets = Vec::new();
     for child in node.children().map_or(&[][..], |c| c.nodes()) {
         let (mut values, mut to) = line(child)?;
-        if child.name().value() != "to" || child.children().is_some() || values.len() != 1 {
+        let known = to.keys().all(|key| key == "weight");
+        if child.name().value() != "to" || child.children().is_some() || values.len() != 1 || !known
+        {
             return Err("a split has lines of the form: to \"name\" weight=1".into());
         }
         to.insert("upstream".into(), values.remove(0));
@@ -126,21 +140,53 @@ pub(crate) fn check(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Checks the file that `split-key` names, without keeping a byte of it:
-/// a regular file that only its owner can read, with a key of at least 32
-/// bytes. The error names the setting and never the content.
+/// Checks the file that `split-key` names, without keeping a byte of it and
+/// without opening it: a regular file, not a symlink, that the user this
+/// process runs as owns and can read, readable by nobody else, with a key of
+/// at least 32 bytes. The error names the setting and never the content.
 pub(crate) fn key_file(path: &Path) -> Result<()> {
-    let found = std::fs::metadata(path).map_err(|_| "the split-key file cannot be read")?;
+    // The link itself, so that a FIFO is a FIFO and a symlink is no file:
+    // nothing is opened, and a FIFO does not wait for a writer.
+    let found = std::fs::symlink_metadata(path).map_err(|_| "the split-key file cannot be read")?;
+    if found.file_type().is_symlink() {
+        return Err("the split-key is a symlink and not a file".into());
+    }
     if !found.is_file() {
         return Err("the split-key is not a regular file".into());
     }
-    if found.permissions().mode() & 0o077 != 0 {
+    let mode = found.permissions().mode();
+    if mode & 0o7000 != 0 {
+        return Err("the split-key file must have no set-id or sticky bit".into());
+    }
+    if mode & 0o077 != 0 {
         return Err("the split-key file must be readable by its owner only, mode 600".into());
+    }
+    if mode & 0o400 == 0 {
+        return Err("the split-key file must be readable by its owner".into());
+    }
+    match running_uid() {
+        Some(uid) if uid == found.uid() => {}
+        Some(_) => {
+            return Err("the split-key file must be owned by the user that runs the proxy".into());
+        }
+        None => return Err("the owner of the split-key file cannot be checked".into()),
     }
     if !KEY_BYTES.contains(&found.len()) {
         return Err("the split-key file holds 32 to 4096 bytes".into());
     }
     Ok(())
+}
+
+/// The user that this process runs as. std has no call for the effective
+/// user and the workspace takes no dependency for one, so it is read from
+/// what the system keeps for the process: its own entry in `/proc` on
+/// Linux, and the temporary directory that the system makes for each user
+/// elsewhere.
+fn running_uid() -> Option<u32> {
+    let own = [PathBuf::from("/proc/self"), std::env::temp_dir()];
+    own.iter()
+        .find_map(|path| std::fs::metadata(path).ok())
+        .map(|found| found.uid())
 }
 
 #[cfg(test)]
@@ -311,6 +357,46 @@ upstream name="trap" address="10.20.0.9:80" honeypot=#true
     }
 
     #[test]
+    fn a_property_of_a_split_is_one_that_it_knows() {
+        for head in [
+            "name=\"app\" targets=1",
+            "name=\"app\" to=1",
+            "name=\"app\" \"a\\u{1}b\"=1",
+            "name=\"app\" \"k\\ny\"=\"client\"",
+        ] {
+            let error = why(head, TWO);
+            assert!(error.starts_with("the split app "), "{head}: {error}");
+            assert!(!error.chars().any(char::is_control), "{head}: {error:?}");
+            assert!(error.len() < 100, "{head}: {}", error.len());
+        }
+        // A target takes its weight as a property and nothing else.
+        for lines in [
+            "to \"stable\" weight=1 header=\"x\"; to \"canary\" weight=1",
+            "to \"stable\" weight=1 \"a\\u{1}b\"=1; to \"canary\" weight=1",
+        ] {
+            assert_eq!(
+                why("name=\"app\"", lines),
+                "a split has lines of the form: to \"name\" weight=1",
+                "{lines}"
+            );
+        }
+        // The properties that it knows still work.
+        assert!(split("name=\"app\" key=\"subject\" epoch=1", TWO).is_ok());
+    }
+
+    #[test]
+    fn a_split_key_needs_a_split() {
+        let cfg = parse("split-key \"split.key\"").unwrap();
+        let reason = "the file has a split-key and no split";
+        assert_eq!(cfg.unserved().unwrap(), reason);
+        let error = crate::service::serve(cfg).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::config::Unserved>(),
+            Some(&crate::config::Unserved::new(reason.to_owned()))
+        );
+    }
+
+    #[test]
     fn names_are_one_namespace_and_splits_are_bounded() {
         for name in ["old", "stable", "trap"] {
             let error = why(&format!("name=\"{name}\""), TWO);
@@ -390,6 +476,33 @@ upstream name="trap" address="10.20.0.9:80" honeypot=#true
             );
             assert!(!error.contains(&secret));
         }
+        // The owner must be able to read it, and it is no program: a
+        // set-id or sticky bit is refused too.
+        for mode in [0o000, 0o200, 0o100, 0o300] {
+            assert_eq!(
+                put(secret.as_bytes(), mode).unwrap_err(),
+                "the split-key file must be readable by its owner",
+                "{mode:o}"
+            );
+        }
+        for mode in [0o4600, 0o2600, 0o1600, 0o7400] {
+            assert_eq!(
+                put(secret.as_bytes(), mode).unwrap_err(),
+                "the split-key file must have no set-id or sticky bit",
+                "{mode:o}"
+            );
+        }
+        // A symlink is refused, also to a file that would pass.
+        let target = dir.path().join("target.key");
+        std::fs::write(&target, secret.as_bytes()).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = std::fs::remove_file(&key);
+        std::os::unix::fs::symlink(&target, &key).unwrap();
+        assert_eq!(
+            Config::load(&file).unwrap_err().to_string(),
+            "the split-key is a symlink and not a file"
+        );
+        std::fs::remove_file(&key).unwrap();
         for size in [0, 1, 31, 4097] {
             let error = put(&vec![b'k'; size], 0o600).unwrap_err();
             assert_eq!(error, "the split-key file holds 32 to 4096 bytes", "{size}");

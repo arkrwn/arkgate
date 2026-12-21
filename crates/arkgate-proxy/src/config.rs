@@ -42,6 +42,27 @@ impl std::fmt::Display for OverBudget {
 
 impl std::error::Error for OverBudget {}
 
+/// A file that asks for a part of pools or splits that this release reads
+/// and does not serve. Its words are fixed ones and the name of a pool or a
+/// split, which the file has checked, so unlike other reasons of a start it
+/// has nothing else of the file in it and is shown to the operator.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unserved(String);
+
+impl Unserved {
+    pub(crate) fn new(reason: String) -> Self {
+        Self(reason)
+    }
+}
+
+impl std::fmt::Display for Unserved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unserved {}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -673,6 +694,9 @@ impl Config {
         let later = "which this release reads and does not act on yet";
         if let Some(split) = self.splits.first() {
             return Some(format!("the file has the split {}, {later}", split.name));
+        }
+        if self.split_key.is_some() {
+            return Some("the file has a split-key and no split".to_owned());
         }
         let (name, part) = self
             .pools
