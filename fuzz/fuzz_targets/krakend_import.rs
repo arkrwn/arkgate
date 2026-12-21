@@ -276,8 +276,12 @@ fn build(data: &[u8]) -> Value {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // The kinds that this run allows, one bit each.
-    let bits = data.first().copied().unwrap_or(0);
+    // The kinds that this run allows, one bit each. Two bytes cover the 11
+    // kinds of UNSAFE_KINDS without shifting past a u8.
+    const _: () = assert!(UNSAFE_KINDS.len() <= u16::BITS as usize);
+    let bits = data
+        .first_chunk::<2>()
+        .map_or(0, |bytes| u16::from_le_bytes(*bytes));
     let kinds = UNSAFE_KINDS.into_iter().enumerate();
     let allow: Vec<&str> = kinds
         .filter(|(index, _)| bits >> index & 1 == 1)
@@ -288,7 +292,7 @@ fuzz_target!(|data: &[u8]| {
     check(data, &allow, false);
 
     // A value nested up to 47 levels: read at the bound, refused above it.
-    let depth = usize::from(data.get(1).copied().unwrap_or(0) % 48);
+    let depth = usize::from(data.get(2).copied().unwrap_or(0) % 48);
     let probe = format!(
         "{{\"version\":3,\"x\":{}0{}}}",
         "[".repeat(depth),
@@ -304,7 +308,7 @@ fuzz_target!(|data: &[u8]| {
         );
     }
 
-    let built = build(data.get(2..).unwrap_or_default()).to_string();
+    let built = build(data.get(3..).unwrap_or_default()).to_string();
     check(built.as_bytes(), &[], true);
     check(built.as_bytes(), &allow, true);
     check(built.as_bytes(), &UNSAFE_KINDS, true);
