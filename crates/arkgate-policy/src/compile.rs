@@ -96,9 +96,21 @@ fn forbidden_header(name: &str) -> bool {
 /// `base_dir` is the directory that relative schema paths resolve against.
 /// All problems are collected and returned together.
 pub fn compile(policy: &m::Policy, base_dir: &Path) -> Result<CompiledPolicy, PolicyError> {
+    compile_with_warnings(policy, base_dir).map(|(compiled, _)| compiled)
+}
+
+/// Validates and compiles a policy, and returns the warnings beside it.
+///
+/// A warning is a policy that compiles and keeps its hash, but that is
+/// likely a mistake of its author. An error still fails the compile.
+pub fn compile_with_warnings(
+    policy: &m::Policy,
+    base_dir: &Path,
+) -> Result<(CompiledPolicy, Vec<Diagnostic>), PolicyError> {
     let mut c = Compiler {
         base_dir,
         diagnostics: Vec::new(),
+        warnings: Vec::new(),
         crs_default: None,
         crs_levels: Vec::new(),
         has_behavior: policy.behavior.is_some(),
@@ -128,7 +140,7 @@ pub fn compile(policy: &m::Policy, base_dir: &Path) -> Result<CompiledPolicy, Po
     };
     let compiled = c.policy(policy);
     if c.diagnostics.is_empty() {
-        Ok(compiled)
+        Ok((compiled, c.warnings))
     } else {
         Err(PolicyError::Invalid(c.diagnostics))
     }
@@ -204,6 +216,7 @@ pub fn parse_expiry(text: &str) -> Result<u64, String> {
 struct Compiler<'a> {
     base_dir: &'a Path,
     diagnostics: Vec<Diagnostic>,
+    warnings: Vec<Diagnostic>,
     /// The CRS setting of routes that do not set their own.
     crs_default: Option<ir::CrsRoute>,
     /// Where each CRS setting names its detection level, and the level.
@@ -227,6 +240,13 @@ enum BodyAccess {
 impl Compiler<'_> {
     fn error(&mut self, location: &str, message: impl Into<String>) {
         self.diagnostics.push(Diagnostic {
+            location: location.to_string(),
+            message: message.into(),
+        });
+    }
+
+    fn warning(&mut self, location: &str, message: impl Into<String>) {
+        self.warnings.push(Diagnostic {
             location: location.to_string(),
             message: message.into(),
         });
