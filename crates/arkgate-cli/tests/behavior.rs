@@ -420,9 +420,11 @@ fn a_burst_of_failed_logins_is_recorded_and_changes_no_answer() {
         "198.51.100.3",
         "198.51.100.4",
     );
-    // Ten failed logins of five accounts: both login signals fire at the
+    // Ten failed logins of ten accounts: both login signals fire at the
     // tenth, and the answers before and after are what the backend sent.
-    let bad = |n: usize| login(&format!("Synthetic-Victim-{}", n % 5), "wrong");
+    // Ten accounts leave room for the seven hash bits of the distinct set;
+    // with the five that credential-stuffing needs two could collide.
+    let bad = |n: usize| login(&format!("Synthetic-Victim-{}", n % 10), "wrong");
     let first = proxy.send(attacker, "POST", "/login", &bad(0));
     assert_eq!((first.0, first.2.as_str()), (401, "denied"));
     for n in 1..12 {

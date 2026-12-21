@@ -217,6 +217,7 @@ dependencies = [
  "kdl",
  "lru",
  "maxminddb",
+ "nix",
  "openssl",
  "pingora",
  "prometheus",

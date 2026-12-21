@@ -289,8 +289,16 @@ fn serve(file: &Path, role: &str) -> Result<(), Failed> {
     if role == "all" {
         eprintln!("development mode: local file policy compiler and proxy enabled");
     }
-    arkgate_proxy::service::serve(config).map_err(|_| {
-        eprintln!("error: proxy startup failed, check policy, state directory and TLS settings");
+    arkgate_proxy::service::serve(config).map_err(|error| {
+        // Only a reason for an unserved part of a pool or split is shown: it
+        // is fixed words and a checked name. Any other start error can hold
+        // parts of the file, so it stays out of the log.
+        match error.downcast_ref::<arkgate_proxy::config::Unserved>() {
+            Some(reason) => eprintln!("error: {reason}"),
+            None => eprintln!(
+                "error: proxy startup failed, check policy, state directory and TLS settings"
+            ),
+        }
         Failed(EXIT_INVALID)
     })
 }
