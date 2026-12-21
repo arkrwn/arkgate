@@ -121,6 +121,9 @@ struct Context {
     authorized: Option<Target>,
     response: Option<Held>,
     cors_route: Option<std::num::NonZeroUsize>,
+    /// The place of this request on an endpoint of a pool. It is given
+    /// back when the context is dropped, however the request ends.
+    lease: Option<crate::upstream::pools::Lease>,
     _open: Request,
 }
 
@@ -572,11 +575,14 @@ impl Proxy {
             // The load check refused an unknown backend already. A policy
             // that reaches this point another way fails closed.
             // A backend with `tls` gets a verified connection or none.
-            let peer = self
+            // A backend that is a pool gets one of its endpoints, and holds
+            // its place there until its answer is read or given up.
+            let chosen = self
                 .config
                 .peer_with(upstreams, &backend.upstream, false)
-                .and_then(|target| self.trust.peer(target).ok());
-            let Some(peer) = peer else {
+                .and_then(|target| self.trust.resolve(target).ok())
+                .and_then(|chosen| Some((self.trust.peer(chosen.target).ok()?, chosen.lease)));
+            let Some((peer, lease)) = chosen else {
                 // No future was polled yet, so no backend was contacted.
                 audit.aggregate = Some("failed:backend".into());
                 audit.aggregate_failed = Some(0);
@@ -591,6 +597,7 @@ impl Proxy {
                 client: client.clone(),
                 backend: backend.clone(),
                 peer,
+                lease,
                 host: host.clone(),
                 trace: trace.clone(),
                 max_bytes: aggregate.max_bytes,
@@ -895,6 +902,9 @@ struct Ask {
     client: Arc<pingora::http::RequestHeader>,
     backend: arkgate_engine::ir::AggregateBackend,
     peer: HttpPeer,
+    /// The place on an endpoint of a pool, for as long as this request
+    /// runs.
+    lease: Option<crate::upstream::pools::Lease>,
     host: Arc<str>,
     trace: Arc<str>,
     max_bytes: u64,
@@ -938,6 +948,7 @@ async fn one(ask: Ask) -> BackendAnswer {
         client,
         backend,
         peer,
+        lease: _lease,
         host,
         trace,
         max_bytes,
@@ -1137,6 +1148,7 @@ impl ProxyHttp for Proxy {
             authorized: None,
             response: None,
             cors_route: None,
+            lease: None,
             _open: self.open.enter(),
         }
     }
@@ -1289,10 +1301,16 @@ impl ProxyHttp for Proxy {
                 && !tunnel
                 && (s.is_body_done() || s.is_body_empty())
             {
+                // The place on an endpoint of a pool is held until the
+                // answer is with the client, or the fetch ends another way.
+                let chosen = self.trust.resolve(peer)?;
+                if let Some(lease) = &chosen.lease {
+                    lease.record(a);
+                }
                 self.fetch(
                     s,
                     a,
-                    peer,
+                    chosen.target,
                     ResponseRules {
                         settings: settings.as_ref(),
                         transform: transform.as_ref(),
@@ -1529,7 +1547,15 @@ impl ProxyHttp for Proxy {
         let Some(target) = ctx.authorized else {
             return Error::e_explain(ErrorType::HTTPStatus(403), "no forwarding decision");
         };
-        Ok(Box::new(self.trust.peer(target)?))
+        // Pingora asks again when it tries a request again. The place of
+        // the try before is given back first, and a new one is chosen.
+        ctx.lease = None;
+        let chosen = self.trust.resolve(target)?;
+        if let (Some(lease), Some(audit)) = (&chosen.lease, ctx.audit.as_mut()) {
+            lease.record(audit);
+        }
+        ctx.lease = chosen.lease;
+        Ok(Box::new(self.trust.peer(chosen.target)?))
     }
 
     async fn connected_to_upstream(
@@ -1789,6 +1815,7 @@ pub fn serve(config: Config) -> Startup<()> {
     warn_cors(live.get().engine.policy());
     governor.retain(live.get().engine.policy());
     let metrics = Metrics::new()?;
+    metrics.upstreams(trust.clone())?;
     // The table is built here, before a listener is open, and again only
     // by a reload that changes the block.
     // The reason has nothing of the file but the name of the setting, so
@@ -1953,7 +1980,7 @@ pub fn serve(config: Config) -> Startup<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::upstream::{Trust, Version, tests::server, tests::upstream};
+    use crate::upstream::{FLOOR, Trust, Version, tests::server, tests::upstream};
     use std::path::Path;
 
     /// A proxy as `run` makes one, for one upstream and a named floor.
@@ -2046,6 +2073,59 @@ mod tests {
                 let sent = requests.load(Ordering::SeqCst) - before;
                 assert_eq!(sent, usize::from(ok), "{floor:?}");
             }
+        });
+    }
+
+    /// The flow of Pingora asks `upstream_peer` once for each try. A pool
+    /// counts the request once, on the endpoint of the last try, until the
+    /// context of the request is dropped.
+    #[test]
+    fn a_request_holds_one_place_in_its_pool_until_its_context_is_dropped() {
+        use crate::upstream::model::tests::{parse, pool};
+        use pingora::upstreams::peer::Peer;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = parse(&pool("pool", 0, 4)).unwrap();
+        let mut proxy = proxy(dir.path(), upstream("app", "app.internal", None), FLOOR);
+        proxy.trust = Arc::new(Trust::of(&cfg).unwrap());
+        let trust = proxy.trust.clone();
+        let busy = || -> u32 { trust.pools().iter().flat_map(|pool| pool.busy()).sum() };
+        let endpoints: Vec<_> = cfg.pools[0].endpoints.iter().map(|e| e.address).collect();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+            let mut session = Session::new_h1(Box::new(std::io::Cursor::new(raw.to_vec())));
+            assert!(session.read_request().await.unwrap());
+            for (name, pooled) in [("pool", true), ("old", false)] {
+                let mut ctx = proxy.new_ctx();
+                ctx.authorized = cfg.peer(name, false);
+                let ip = "192.0.2.7".parse().unwrap();
+                let mode = crate::ListenerMode::Gateway;
+                ctx.audit = Some(AuditRecord::start(mode, ip, "test".into()));
+                let mut tried = std::collections::HashSet::new();
+                for _ in 0..40 {
+                    let peer = proxy.upstream_peer(&mut session, &mut ctx).await.unwrap();
+                    let address = *peer.address().as_inet().unwrap();
+                    assert_eq!(endpoints.contains(&address), pooled);
+                    tried.insert(address);
+                    assert_eq!(busy(), u32::from(pooled));
+                    let audit = ctx.audit.as_ref().unwrap();
+                    assert_eq!(audit.upstream.is_some(), pooled);
+                    assert_eq!(audit.endpoint.is_some(), pooled);
+                }
+                // A try can go to another endpoint: nothing pins it.
+                assert_eq!(tried.len() > 1, pooled);
+                proxy.logging(&mut session, None, &mut ctx).await;
+                assert_eq!(busy(), u32::from(pooled));
+                drop(ctx);
+                assert_eq!(busy(), 0);
+            }
+            // A request that is refused before it has an upstream.
+            let mut ctx = proxy.new_ctx();
+            assert!(proxy.upstream_peer(&mut session, &mut ctx).await.is_err());
+            assert_eq!(busy(), 0);
         });
     }
 }

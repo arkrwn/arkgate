@@ -381,15 +381,14 @@ upstream name="old" address="192.0.2.1:80"
     }
 
     #[test]
-    fn a_pool_with_more_than_one_endpoint_is_read_and_not_served_yet() {
-        let cfg = parse(&pool("app", 0, 2)).unwrap();
-        let reason = cfg.unserved().unwrap();
-        assert!(
-            reason.contains("the pool app has more than one endpoint"),
-            "{reason}"
-        );
-        let error = crate::service::serve(cfg).unwrap_err().to_string();
-        assert!(error.contains("the pool app"), "{error}");
+    fn a_pool_with_more_than_one_endpoint_is_served() {
+        for count in [2, MAX_ENDPOINTS] {
+            let cfg = parse(&pool("app", 0, count)).unwrap();
+            assert_eq!(cfg.unserved(), None);
+            // The first endpoint stands for the pool until one is chosen.
+            let first = cfg.peer("app", false).unwrap();
+            assert_eq!(first.address, cfg.pools[0].endpoints[0].address);
+        }
     }
 
     #[test]

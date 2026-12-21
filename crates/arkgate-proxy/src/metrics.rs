@@ -44,7 +44,69 @@ pub struct Metrics {
     total: Histogram,
 }
 
+/// The gauges of the pools, see ADR 0052. They are read from the counters
+/// of the endpoints when somebody asks for the metrics, so a request does
+/// nothing for them. The only label besides a fixed list is the name of a
+/// pool, which the operator wrote and of which a file has at most 64.
+struct Upstreams {
+    trust: Arc<crate::upstream::Trust>,
+    in_flight: IntGaugeVec,
+    endpoints: IntGaugeVec,
+}
+
+/// The states of an endpoint. Nothing takes one out of `usable` yet.
+const ENDPOINT_STATES: [&str; 4] = ["usable", "unhealthy", "ejected", "half_open"];
+
+impl prometheus::core::Collector for Upstreams {
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        let mut all = self.in_flight.desc();
+        all.extend(self.endpoints.desc());
+        all
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        for pool in self.trust.pools().iter() {
+            let busy: i64 = pool.busy().map(i64::from).sum();
+            self.in_flight.with_label_values(&[pool.name()]).set(busy);
+            for state in ENDPOINT_STATES {
+                let count = if state == "usable" {
+                    pool.endpoints()
+                } else {
+                    0
+                };
+                self.endpoints
+                    .with_label_values(&[pool.name(), state])
+                    .set(count as i64);
+            }
+        }
+        let mut all = self.in_flight.collect();
+        all.extend(self.endpoints.collect());
+        all
+    }
+}
+
 impl Metrics {
+    /// Shows the pools of a process file. A file without a pool gets no
+    /// series from this.
+    pub fn upstreams(&self, trust: Arc<crate::upstream::Trust>) -> prometheus::Result<()> {
+        let in_flight = IntGaugeVec::new(
+            Opts::new(
+                "arkgate_upstream_in_flight",
+                "Requests in progress on the endpoints of a pool",
+            ),
+            &["upstream"],
+        )?;
+        let endpoints = IntGaugeVec::new(
+            Opts::new("arkgate_upstream_endpoints", "Endpoints of a pool by state"),
+            &["upstream", "state"],
+        )?;
+        self.registry.register(Box::new(Upstreams {
+            trust,
+            in_flight,
+            endpoints,
+        }))
+    }
+
     pub fn new() -> prometheus::Result<Self> {
         let registry = Registry::new();
         let decisions = IntCounterVec::new(

@@ -645,8 +645,8 @@ impl Config {
                 tls: upstream.tls.as_ref().map(|_| index),
             });
         }
-        // A pool is never a honeypot. Nothing chooses among its endpoints
-        // yet: `unserved` keeps a file with more than one from being served.
+        // A pool is never a honeypot. Its first endpoint stands for the pool
+        // here, and `Trust::resolve` chooses the one of each request.
         let pooled = |(_, p): &(usize, &model::Pool)| !honeypot && p.name == name;
         let (index, pool) = self.pools.iter().enumerate().find(pooled)?;
         Some(Target {
