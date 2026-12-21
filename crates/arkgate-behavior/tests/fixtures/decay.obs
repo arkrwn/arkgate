@@ -1,5 +1,5 @@
 # The failures of `burst-slow` for 12 minutes, enough for the first stage.
-t=0 ip=slow role=login status=401 account=alice times=36 step=200
+t=0 ip=slow role=login status=401 account=acct-227ecd22 times=36 step=200
 # Then ordinary requests every 2 minutes. The score halves every 10 minutes
 # and the stage ends when it is at most 50.
 t=8400 ip=slow role=api status=200 times=20 step=1200

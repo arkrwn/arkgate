@@ -37,6 +37,7 @@ names the report entry or explains the missing coverage.
 | Total outage | shadow switches the client directly to Coraza after the first missed reply and verifies its rule still blocks. |
 | Response transformation refused | transform runs a `waf+gateway` listener with the experimental [transformation](config-kdl.md) and a JSON upstream on loopback. A body over `max-bytes`, a body that is not JSON, an encoded body and a body that ends before its length each get 502 without a byte of the upstream body. The audit log names the cause. A route without a transformation answers 200 unchanged meanwhile. A stopped upstream gives 502 or 503, and the transformation works again when it is back. |
 | Response cache | cache keeps a public answer and gives it again until its ttl, also after the upstream is gone; past the ttl the client gets the upstream error, not the old answer. An answer with `Set-Cookie`, `Cache-Control: private` or a `Vary` beyond the route is never a hit for another client, and a request with `Authorization` or `Cookie` is a bypass that leaves nothing. With `cache-memory 1` and answers of 600 KB only the newest entry can be a hit, so the older one is evicted and the proxy keeps answering. A reload that takes the cache off the route stops hits at once. |
+| Behavior table full | Not a case of `drill.py` yet. The end to end test `a_flood_of_clients_stays_within_the_table_and_fails_no_request` sends 3000 distinct documentation clients through a table of 1024 cells. Every request gets the answer of its route, cells stay within the cap, `arkgate_behavior_evictions_total{cause="capacity"}` rises and `arkgate_behavior_errors_total{cause="refused"}` stays zero. The procedure is below. |
 
 The keys case uses an unknown key ID and a fresh empty JWKS. It expects
 401 while cached, 503 with JWKS_STALE after expiry, continued refusal on
@@ -54,6 +55,33 @@ a failed reload. Existing process tests `real_listeners_and_file_lifecycle`,
 `a_change_in_the_admin_role_reaches_two_proxies_that_outlive_it` and
 `a_proxy_without_the_store_fetches_snapshots_over_tls` also cover file
 recovery, admin loss and remote distribution respectively.
+
+## Full behavior table
+
+Start a proxy with a policy that has a `behavior` block and the process
+file line `behavior-cells 1024`, the smallest table. Send a flood of
+distinct clients from documentation addresses, for example `203.0.113.x`
+and `203.0.114.x`, through a trusted loopback ingress, each with a failed
+login on a route that has a `behavior` node. The operator checks:
+
+- every request gets the answer of the route, here `401`, and none fails
+  with a 5xx or a dropped connection,
+- `arkgate_behavior_cells{kind="ip"}` stays at or below 1024,
+- `arkgate_behavior_evictions_total{cause="capacity",kind="ip"}` grows,
+  while the causes `idle` and `pinned` stay at zero for this short run,
+- `arkgate_behavior_errors_total{cause="refused"}` stays at zero, and so do
+  the causes `panic` and `lock`,
+- the other clients that were seen less than eight times leave first, as
+  the probation list explains, and the table keeps the clients it saw most
+  recently.
+
+The end to end test in `crates/arkgate-cli/tests/behavior.rs` covers the
+same steps with 3000 clients. To go back, remove the `behavior` block and
+publish, which drops the table and ends every stage at once, or raise
+`behavior-cells` in the process file and restart the proxy. The table size
+is read at start and a new policy cannot change it. A changed block builds
+a new table before the old one is dropped, so allow twice the memory for a
+moment.
 
 ## Shadow and rollback
 
