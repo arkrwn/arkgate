@@ -964,7 +964,7 @@ route "auth-login" {
 | `signal` | Turns one signal on. A signal that is not named is off, and at least one is needed |
 | `score` | Sets the half-life and the stages of `"auth"`, `"bot"` or `"recon"`. A score that a named signal feeds exists also without this node |
 | `stage` | Up to 4 per score, each entering and leaving above the one before. `action` is `"detect"` with a reason code |
-| `behavior` in a route | `role` is `"api"` (default) or `"login"`. At most 64 routes carry the node, and the policy must have the block. A `login` route needs a `method` in its `match`, so that a view of the login page is not a sign-in |
+| `behavior` in a route | `role` is `"api"` (default) or `"login"`. At most 64 routes carry the node, and the policy must have the block. A `login` route needs a `method` in its `match`, so that a view of the login page is not a sign-in. A `login` route without an `account` node compiles with a warning, because `credential-stuffing` can never fire there |
 | `account` | On a `login` route with a `body` section: the JSON Pointer of the account name, 1 to 256 bytes. `lowercase` defaults to `#false`. Only a string of 1 to 256 bytes counts as an account |
 | `failure-status` | On a `login` route: up to 8 statuses from 400 to 599 that mean a failed login. Defaults to `401 403` |
 
