@@ -334,6 +334,97 @@ def answers(p, handler=Answers):
     return stop
 
 
+BEHAVIOR = BASE.replace('route "app" {', '''trust {
+    ingress "loopback" {
+        peer-cidrs "127.0.0.0/8"
+        client-ip header="X-Client"
+    }
+}
+behavior {
+    signal "auth-failure-burst" window="5m" min-samples=10 weight=60
+    signal "credential-stuffing" window="10m" min-samples=10 distinct=5 weight=80
+    signal "enumeration" window="5m" min-samples=20 distinct=15 weight=50
+    score "auth" half-life="10m" {
+        stage enter=150 leave=50 {
+            action "detect" reason="BHV_AUTH_SEEN"
+        }
+    }
+    score "bot" half-life="10m" {
+        stage enter=100 leave=40 {
+            action "detect" reason="BHV_BOT_SEEN"
+        }
+    }
+    score "recon" half-life="10m" {
+        stage enter=100 leave=40 {
+            action "detect" reason="BHV_RECON_SEEN"
+        }
+    }
+}
+route "login" {
+    match method="POST" path="/login"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 65536
+        max-inspect-time "500ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+    behavior role="login" {
+        account json="/username" lowercase=#true
+        failure-status 401 403
+    }
+}
+route "app" {''')
+
+
+class Login(BaseHTTPRequestHandler):
+    """A login that refuses every password."""
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        body = b"denied"
+        self.send_response(401)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+
+    def log_message(self, *_):
+        pass
+
+
+def behavior():
+    peer = port()
+    stop = answers(peer, Login)
+    try:
+        x = Proxy(peer, BEHAVIOR, "behavior-cells 1024", mode="waf+gateway")
+        for n in range(3000):
+            client = f"203.0.{113 + n // 250}.{n % 250}"
+            body = json.dumps({"username": f"synthetic-{n}", "password": "wrong"})
+            code, answer = request(x.p, "/login", body, {
+                "Content-Type": "application/json", "X-Client": client})
+            check(code == 401 and answer == b"denied",
+                  f"client {n} got {code} {answer[:20]!r}")
+        wait(lambda: x.metric("behavior_seconds_count") == 3000,
+             "behavior observations", seconds=30)
+        wait(lambda: 1 <= x.metric("behavior_cells", 'kind="ip"') <= 1024,
+             "behavior cells within the table")
+        cells = x.metric("behavior_cells", 'kind="ip"')
+        evicted = x.metric("behavior_evictions_total", 'cause="capacity"')
+        check(evicted > 0, "no capacity evictions")
+        for cause in ["panic", "lock", "refused", "account"]:
+            check(x.metric("behavior_errors_total", f'cause="{cause}"') == 0,
+                  f"behavior errors {cause}")
+        for cause in ["idle", "pinned"]:
+            check(x.metric("behavior_evictions_total", f'cause="{cause}"') == 0,
+                  f"behavior evictions {cause}")
+        notes.append(f"cells {cells:g}, capacity evictions {evicted:g}")
+    finally:
+        stop()
+
+
 def transform():
     peer = port()
     stop = answers(peer)
@@ -811,7 +902,7 @@ def main():
     with REPORT.open("w") as report:
         print("# Synthetic drills\n\nOne paced loopback client per drill. Status 0 means no complete reply.\n",
               file=report)
-        for case in [snapshots, inspection, limits, geo, keys, audit, upstream, transform, cache, shadow, admin]:
+        for case in [snapshots, inspection, behavior, limits, geo, keys, audit, upstream, transform, cache, shadow, admin]:
             notes = []
             result = "PASS"
             root = Path.cwd()

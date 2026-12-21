@@ -37,7 +37,7 @@ names the report entry or explains the missing coverage.
 | Total outage | shadow switches the client directly to Coraza after the first missed reply and verifies its rule still blocks. |
 | Response transformation refused | transform runs a `waf+gateway` listener with the experimental [transformation](config-kdl.md) and a JSON upstream on loopback. A body over `max-bytes`, a body that is not JSON, an encoded body and a body that ends before its length each get 502 without a byte of the upstream body. The audit log names the cause. A route without a transformation answers 200 unchanged meanwhile. A stopped upstream gives 502 or 503, and the transformation works again when it is back. |
 | Response cache | cache keeps a public answer and gives it again until its ttl, also after the upstream is gone; past the ttl the client gets the upstream error, not the old answer. An answer with `Set-Cookie`, `Cache-Control: private` or a `Vary` beyond the route is never a hit for another client, and a request with `Authorization` or `Cookie` is a bypass that leaves nothing. With `cache-memory 1` and answers of 600 KB only the newest entry can be a hit, so the older one is evicted and the proxy keeps answering. A reload that takes the cache off the route stops hits at once. |
-| Behavior table full | Not a case of `drill.py` yet. The end to end test `a_flood_of_clients_stays_within_the_table_and_fails_no_request` sends 3000 distinct documentation clients through a table of 1024 cells. Every request gets the answer of its route, cells stay within the cap, `arkgate_behavior_evictions_total{cause="capacity"}` rises and `arkgate_behavior_errors_total{cause="refused"}` stays zero. The procedure is below. |
+| Behavior table full | behavior sends 3000 distinct clients through a table of 1024 cells on a route with a `behavior` node. Every request gets `401` with the answer of its route, cells stay within the cap, `arkgate_behavior_evictions_total{cause="capacity"}` rises, and the error causes `panic`, `lock`, `refused` and `account` stay zero. The procedure is below. |
 
 The keys case uses an unknown key ID and a fresh empty JWKS. It expects
 401 while cached, 503 with JWKS_STALE after expiry, continued refusal on
@@ -75,8 +75,9 @@ login on a route that has a `behavior` node. The operator checks:
   the probation list explains, and the table keeps the clients it saw most
   recently.
 
-The end to end test in `crates/arkgate-cli/tests/behavior.rs` covers the
-same steps with 3000 clients. To go back, remove the `behavior` block and
+The behavior drill in `scripts/drill.py` and the end to end test in
+`crates/arkgate-cli/tests/behavior.rs` cover the same steps with 3000
+clients. To go back, remove the `behavior` block and
 publish, which drops the table and ends every stage at once, or raise
 `behavior-cells` in the process file and restart the proxy. The table size
 is read at start and a new policy cannot change it. A changed block builds
