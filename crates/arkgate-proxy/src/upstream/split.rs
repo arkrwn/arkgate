@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::{
     collections::HashSet,
     os::unix::fs::{MetadataExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 /// Most splits of one process.
@@ -164,29 +164,13 @@ pub(crate) fn key_file(path: &Path) -> Result<()> {
     if mode & 0o400 == 0 {
         return Err("the split-key file must be readable by its owner".into());
     }
-    match running_uid() {
-        Some(uid) if uid == found.uid() => {}
-        Some(_) => {
-            return Err("the split-key file must be owned by the user that runs the proxy".into());
-        }
-        None => return Err("the owner of the split-key file cannot be checked".into()),
+    if nix::unistd::geteuid().as_raw() != found.uid() {
+        return Err("the split-key file must be owned by the user that runs the proxy".into());
     }
     if !KEY_BYTES.contains(&found.len()) {
         return Err("the split-key file holds 32 to 4096 bytes".into());
     }
     Ok(())
-}
-
-/// The user that this process runs as. std has no call for the effective
-/// user and the workspace takes no dependency for one, so it is read from
-/// what the system keeps for the process: its own entry in `/proc` on
-/// Linux, and the temporary directory that the system makes for each user
-/// elsewhere.
-fn running_uid() -> Option<u32> {
-    let own = [PathBuf::from("/proc/self"), std::env::temp_dir()];
-    own.iter()
-        .find_map(|path| std::fs::metadata(path).ok())
-        .map(|found| found.uid())
 }
 
 #[cfg(test)]
@@ -464,6 +448,13 @@ upstream name="trap" address="10.20.0.9:80" honeypot=#true
         );
         let cfg = put(secret.as_bytes(), 0o600).unwrap();
         assert_eq!(cfg.split_key.as_deref(), Some(key.as_path()));
+        // The file is owned by the user that runs this test, which is the
+        // owner check. A file of another user needs root, so it is not made
+        // here.
+        assert_eq!(
+            std::fs::metadata(&key).unwrap().uid(),
+            nix::unistd::geteuid().as_raw()
+        );
         // The key is in no form of the configuration, only its place.
         assert!(!format!("{cfg:?}{}", serde_json::to_string(&cfg).unwrap()).contains(&secret));
         assert!(put(secret.as_bytes(), 0o400).is_ok());
