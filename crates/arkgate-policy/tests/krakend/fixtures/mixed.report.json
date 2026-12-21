@@ -7,8 +7,8 @@
     "supported": 44,
     "translated": 8,
     "emulated": 7,
-    "unsupported": 15,
-    "manual-action": 5,
+    "unsupported": 14,
+    "manual-action": 6,
     "unsafe": 15,
     "endpoints": 9,
     "routes": 1
@@ -825,9 +825,9 @@
       "pointer": "/endpoints/6/backend/0/host",
       "setting": "host",
       "implied": false,
-      "class": "unsupported",
-      "code": "host-tls",
-      "detail": "This command does not translate a TLS host yet. Arkgate has TLS to an upstream, see ADR 0053: write the `upstream` with its `tls` block by hand.",
+      "class": "manual-action",
+      "code": "tls-server-name",
+      "detail": "An IP address is no name for the certificate. Complete the `server-name` of the commented `upstream` in `upstreams.kdl` with a name that the certificate carries.",
       "blocking": true,
       "unverified": false
     },

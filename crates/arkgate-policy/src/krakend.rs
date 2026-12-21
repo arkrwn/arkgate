@@ -31,7 +31,7 @@ const MAX_BECAUSE: usize = 8;
 const MAX_BECAUSE_BYTES: usize = 256;
 
 /// The codes of the `unsafe` entries. A caller allows them one by one.
-pub const UNSAFE_KINDS: [&str; 8] = [
+pub const UNSAFE_KINDS: [&str; 11] = [
     "answer-not-rewritten",
     "body-filter-not-translated",
     "header-allow-list",
@@ -39,6 +39,9 @@ pub const UNSAFE_KINDS: [&str; 8] = [
     "path-variable",
     "query-allow-list",
     "restriction-not-translated",
+    "tls-host-check-off",
+    "tls-setting-not-translated",
+    "tls-verification-off",
     "unknown-namespace",
 ];
 
@@ -305,8 +308,15 @@ verdicts! {
     BACKEND_KIND: Unsupported BLOCKS ASSUMED "backend-kind" "Changes how the backend is called. Arkgate speaks plain HTTP/1.1 to one address.";
     PROXY: Unsupported BLOCKS ASSUMED "proxy-behavior" "Changes how the backends of an endpoint are called or combined.";
     NO_HOST: Unsupported BLOCKS KNOWN "no-host" "The backend has no host.";
-    HOST_TLS: Unsupported BLOCKS KNOWN "host-tls" "This command does not translate a TLS host yet. Arkgate has TLS to an upstream, see ADR 0053: write the `upstream` with its `tls` block by hand.";
-    HOST_SCHEME: Unsupported BLOCKS KNOWN "host-scheme" "Only `http://` with an address is read.";
+    TLS_NAME: ManualAction BLOCKS KNOWN "tls-host-name" "A TLS host by name has no address here and is never resolved. Complete the commented `upstream` in `upstreams.kdl`: its `tls` block carries the server name of the host, and its `address` is left to you.";
+    TLS_SERVER_NAME: ManualAction BLOCKS KNOWN "tls-server-name" "An IP address is no name for the certificate. Complete the `server-name` of the commented `upstream` in `upstreams.kdl` with a name that the certificate carries.";
+    TLS_CA: Translated PASSES ASSUMED "tls-ca-file" "Written as the `ca` of each `tls` block in `upstreams.kdl`. Arkgate trusts only that file, not the system roots.";
+    TLS_CA_NONE: Supported PASSES KNOWN "tls-ca-default" "No private authority is named; the system roots are used.";
+    TLS_CA_MANUAL: ManualAction PASSES ASSUMED "tls-ca-manual" "The private authorities need one PEM file per `tls` block. Put their certificates in one file and add its `ca` path to `upstreams.kdl`.";
+    TLS_INSECURE: Unsafe PASSES ASSUMED "tls-verification-off" "KrakenD can skip certificate verification here. Arkgate always verifies the chain and the name, also when this kind is allowed, and no `tls` block without verification is written.";
+    TLS_HOST_CHECK: Unsafe PASSES ASSUMED "tls-host-check-off" "KrakenD can skip the name check of the certificate here. Arkgate always verifies the name, also when this kind is allowed, and no `tls` block without the name check is written.";
+    TLS_OTHER: Unsafe PASSES ASSUMED "tls-setting-not-translated" "This client TLS setting is not carried over in this version. Arkgate keeps verification on with TLS 1.2 or 1.3 and its own cipher settings.";
+    HOST_SCHEME: Unsupported BLOCKS KNOWN "host-scheme" "Only `http://` and `https://` are read.";
     HOST_ADDRESS: Unsupported BLOCKS KNOWN "host-address" "Not an address that a request can be sent to.";
     HOST_NAME: ManualAction BLOCKS KNOWN "host-name" "An upstream is an address today, and a name is never resolved here. Give the address, or wait for the DNS source of ADR 0052.";
     HOST_SECRET: ManualAction BLOCKS KNOWN "host-credentials" "A host with credentials is not read. Give the upstream an address and keep the secret out of the policy.";
@@ -441,27 +451,107 @@ fn prefix_swap<'a>(
     (!variable && (to.is_empty() || !from.is_empty())).then(|| [join(strip), join(prepend)])
 }
 
-/// The socket address of a host such as `http://10.0.0.5:8080`. A name is
-/// never resolved, and a host with credentials is not looked at further.
-fn address(host: &str) -> Result<SocketAddr, Verdict> {
+/// One address and how a backend reaches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    Plain(SocketAddr),
+    /// An `https://` address with an IP literal. Its certificate needs a
+    /// server name that the config does not give.
+    TlsAddress(SocketAddr),
+    /// An `https://` host name. The server name is the host; the address
+    /// is left to the operator because no name is resolved here.
+    TlsName {
+        name: String,
+        port: u16,
+    },
+}
+
+/// A TLS server name as ADR 0053 accepts it: lower case, DNS labels,
+/// 1 to 253 characters, no trailing dot and no IP address.
+fn server_name(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let numeric = lower.bytes().all(|b| b.is_ascii_digit());
+    let valid = (1..=253).contains(&lower.len())
+        && lower.split('.').all(label)
+        && !lower
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.bytes().all(|b| b.is_ascii_digit()) && numeric);
+    (valid && lower.parse::<IpAddr>().is_err()).then_some(lower)
+}
+
+/// A CA path this translator writes into a KDL string and the operator
+/// moves beside the process file. Only a simple visible path is copied.
+fn ca_path(path: &str) -> bool {
+    (1..=256).contains(&path.len())
+        && !path.contains("..")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-:@+".contains(&b))
+}
+
+/// The target of a host such as `http://10.0.0.5:8080` or
+/// `https://name:8443`. No name is resolved and no socket is opened.
+fn target(host: &str) -> Result<Target, Verdict> {
     if host.contains('@') {
         return Err(HOST_SECRET);
     }
-    let Some(rest) = host.strip_prefix("http://") else {
-        let tls = host.starts_with("https://");
-        return Err(if tls { HOST_TLS } else { HOST_SCHEME });
+    let (rest, tls) = if let Some(rest) = host.strip_prefix("http://") {
+        (rest, false)
+    } else if let Some(rest) = host.strip_prefix("https://") {
+        (rest, true)
+    } else {
+        return Err(HOST_SCHEME);
     };
     let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let default_port = if tls { 443 } else { 80 };
     let bare = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']'));
     let ip = || bare.unwrap_or(rest).parse::<IpAddr>();
-    match rest
-        .parse()
-        .or_else(|_| ip().map(|ip| SocketAddr::new(ip, 80)))
-    {
-        Ok(address) if address.port() != 0 && !address.ip().is_unspecified() => Ok(address),
-        Ok(_) => Err(HOST_ADDRESS),
-        Err(_) => Err(HOST_NAME),
+    if let Ok(address) = rest.parse::<SocketAddr>() {
+        if address.port() == 0 || address.ip().is_unspecified() {
+            return Err(HOST_ADDRESS);
+        }
+        return Ok(if tls {
+            Target::TlsAddress(address)
+        } else {
+            Target::Plain(address)
+        });
     }
+    if let Ok(ip) = ip() {
+        if ip.is_unspecified() {
+            return Err(HOST_ADDRESS);
+        }
+        let address = SocketAddr::new(ip, default_port);
+        return Ok(if tls {
+            Target::TlsAddress(address)
+        } else {
+            Target::Plain(address)
+        });
+    }
+    if !tls {
+        return Err(HOST_NAME);
+    }
+    let (name, port) = match rest.rsplit_once(':') {
+        Some((name, port)) if !name.contains(':') && !name.contains(']') => {
+            let port = port.parse::<u16>().map_err(|_| HOST_NAME)?;
+            (name, port)
+        }
+        Some(_) => return Err(HOST_NAME),
+        None => (rest, default_port),
+    };
+    if port == 0 {
+        return Err(HOST_ADDRESS);
+    }
+    let name = server_name(name).ok_or(HOST_NAME)?;
+    Ok(Target::TlsName { name, port })
 }
 
 /// The pointer, below this node, of its first string with a template
@@ -494,10 +584,68 @@ struct Candidate {
     prefix: bool,
 }
 
+/// Where a private CA came from in `client_tls`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CaState {
+    None,
+    Path(String),
+    Manual,
+}
+
+/// One upstream line or a commented template for the operator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UpstreamDef {
+    Plain(SocketAddr),
+    TlsTemplate {
+        address: Option<SocketAddr>,
+        server_name: Option<String>,
+        port: u16,
+        ca: CaState,
+    },
+}
+
+impl UpstreamDef {
+    fn report_address(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Plain(address) => Some(*address),
+            Self::TlsTemplate { .. } => None,
+        }
+    }
+
+    fn line(&self, name: &str) -> String {
+        match self {
+            Self::Plain(address) => {
+                format!("upstream name=\"{name}\" address=\"{address}\"\n")
+            }
+            Self::TlsTemplate {
+                address,
+                server_name,
+                port,
+                ca,
+            } => {
+                let server = server_name.as_deref().unwrap_or("<server-name>");
+                let place = address.map_or_else(
+                    || format!("<address>:{port}"),
+                    |address| address.to_string(),
+                );
+                let ca = match ca {
+                    CaState::None => String::new(),
+                    CaState::Path(path) => format!("; ca \"{path}\""),
+                    CaState::Manual => "; ca \"<ca-file>\"".to_owned(),
+                };
+                format!(
+                    "// upstream name=\"{name}\" address=\"{place}\" {{ tls {{ server-name \"{server}\"{ca} }} }}\n"
+                )
+            }
+        }
+    }
+}
+
 struct Translator<'a> {
     root: &'a BTreeMap<String, Node>,
     entries: Vec<Entry>,
-    upstreams: Vec<SocketAddr>,
+    upstreams: Vec<UpstreamDef>,
+    ca: CaState,
 }
 
 impl Translator<'_> {
@@ -522,6 +670,51 @@ impl Translator<'_> {
             base.to_owned()
         };
         self.note(pointer, name, !present, verdict);
+    }
+
+    /// Reads `client_tls`, whose known settings are the CA paths and the
+    /// switches that weaken TLS. Verification is never turned off.
+    fn client_tls(&mut self, node: &Node) {
+        let Node::Object(members) = node else {
+            return self.note("/client_tls".to_owned(), "client_tls", false, WRONG_TYPE);
+        };
+        for (name, value) in members {
+            match name.as_str() {
+                "allow_insecure_connections" | "disable_host_checking" => {
+                    self.weak_tls("/client_tls", name, value);
+                }
+                "ca_certs" => self.ca_certs(value),
+                _ => self.member("/client_tls", name, true, TLS_OTHER),
+            }
+        }
+    }
+
+    /// A root or `client_tls` switch that weakens TLS is unsafe, and no
+    /// translation ever turns verification off, also with its kind allowed.
+    fn weak_tls(&mut self, base: &str, name: &str, value: &Node) {
+        let weak = match name {
+            "allow_insecure_connections" => TLS_INSECURE,
+            _ => TLS_HOST_CHECK,
+        };
+        let verdict = match value {
+            Node::Bool(true) => weak,
+            Node::Bool(false) => READ,
+            _ => WRONG_TYPE,
+        };
+        self.member(base, name, true, verdict);
+    }
+
+    fn ca_certs(&mut self, value: &Node) {
+        let (verdict, state) = match value {
+            Node::List(items) if items.is_empty() => (TLS_CA_NONE, CaState::None),
+            Node::List(items) => match items.as_slice() {
+                [Node::Text(path)] if ca_path(path) => (TLS_CA, CaState::Path(path.clone())),
+                _ => (TLS_CA_MANUAL, CaState::Manual),
+            },
+            _ => (TLS_CA_MANUAL, CaState::Manual),
+        };
+        self.ca = state;
+        self.member("/client_tls", "ca_certs", true, verdict);
     }
 
     fn namespaces(&mut self, base: &str, node: &Node) {
@@ -587,34 +780,55 @@ impl Translator<'_> {
         (!all).then_some(names)
     }
 
-    /// The upstream for the one address of a backend.
+    /// The upstream for the one host of a backend. A host name is never
+    /// resolved and an IP address is no certificate name: each yields a
+    /// commented `tls` block for the operator, and no route.
     fn upstream(&mut self, base: &str, own: Option<&Node>) -> Option<String> {
         let parsed = match own.or(self.root.get("host")) {
             None => Err(NO_HOST),
             Some(Node::List(hosts)) => match hosts.as_slice() {
-                [Node::Text(host)] => address(host),
+                [Node::Text(host)] => target(host),
                 [_] | [] => Err(WRONG_TYPE),
                 _ => Err(POOL),
             },
             Some(_) => Err(WRONG_TYPE),
         };
-        let name = parsed.as_ref().ok().map(|address| {
-            let known = self.upstreams.iter().position(|a| a == address);
+        let (verdict, def, usable) = match parsed {
+            Ok(Target::Plain(address)) => (UPSTREAM, Some(UpstreamDef::Plain(address)), true),
+            Ok(Target::TlsAddress(address)) => (
+                TLS_SERVER_NAME,
+                Some(UpstreamDef::TlsTemplate {
+                    address: Some(address),
+                    server_name: None,
+                    port: address.port(),
+                    ca: self.ca.clone(),
+                }),
+                false,
+            ),
+            Ok(Target::TlsName { name, port }) => (
+                TLS_NAME,
+                Some(UpstreamDef::TlsTemplate {
+                    address: None,
+                    server_name: Some(name),
+                    port,
+                    ca: self.ca.clone(),
+                }),
+                false,
+            ),
+            Err(verdict) => (verdict, None, false),
+        };
+        let name = def.map(|def| {
+            let known = self.upstreams.iter().position(|other| other == &def);
             let index = known.unwrap_or_else(|| {
-                self.upstreams.push(*address);
+                self.upstreams.push(def);
                 self.upstreams.len() - 1
             });
             format!("kd-u{index}")
         });
         // The host of the file is one setting, noted once at the root. What
         // it means for this backend is noted here.
-        self.member(
-            base,
-            "host",
-            own.is_some(),
-            parsed.err().unwrap_or(UPSTREAM),
-        );
-        name
+        self.member(base, "host", own.is_some(), verdict);
+        name.filter(|_| usable)
     }
 
     /// Reads one endpoint, notes every setting and builds its route when
@@ -836,11 +1050,14 @@ pub fn translate(source: &[u8], allow: &[&str]) -> Result<Output, Error> {
         root,
         entries: Vec::new(),
         upstreams: Vec::new(),
+        ca: CaState::None,
     };
     for (name, value) in root {
         match name.as_str() {
             "endpoints" => continue,
             "extra_config" => t.namespaces("/extra_config", value),
+            "client_tls" => t.client_tls(value),
+            "allow_insecure_connections" | "disable_host_checking" => t.weak_tls("", name, value),
             _ => t.member("", name, true, find(ROOT, name, UNKNOWN_MEMBER)),
         }
         t.template("", name, value);
@@ -936,12 +1153,17 @@ pub fn translate(source: &[u8], allow: &[&str]) -> Result<Output, Error> {
         endpoints: endpoints.len(),
         routes: candidates.len(),
     };
-    let named = |(index, address): (usize, &SocketAddr)| Upstream {
-        name: format!("kd-u{index}"),
-        address: *address,
-    };
-    let upstreams: Vec<Upstream> = t.upstreams.iter().enumerate().map(named).collect();
-    let line = |u: &Upstream| format!("upstream name=\"{}\" address=\"{}\"\n", u.name, u.address);
+    let upstreams: Vec<Upstream> = (t.upstreams.iter().enumerate())
+        .filter_map(|(index, def)| {
+            Some(Upstream {
+                name: format!("kd-u{index}"),
+                address: def.report_address()?,
+            })
+        })
+        .collect();
+    let lines: String = (t.upstreams.iter().enumerate())
+        .map(|(index, def)| def.line(&format!("kd-u{index}")))
+        .collect();
     let digest = Sha256::digest(source);
     Ok(Output {
         policy: m::Policy {
@@ -949,7 +1171,7 @@ pub fn translate(source: &[u8], allow: &[&str]) -> Result<Output, Error> {
             routes: candidates.into_iter().map(|c| c.route).collect(),
             ..m::Policy::default()
         },
-        upstreams: upstreams.iter().map(line).collect(),
+        upstreams: lines,
         report: Report {
             format: "arkgate-krakend-report",
             schema: 1,
