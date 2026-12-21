@@ -33,6 +33,9 @@ redis = { version = "1.8", default-features = false, features = ["script"] }
 maxminddb = "0.34"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 prometheus = { version = "0.14", default-features = false }
+# The effective user of the process for the split-key file. It is in the
+# lock file already, through Pingora.
+nix = { version = "0.31.4", default-features = false, features = ["user"] }
 
 [dev-dependencies]
 tempfile = "3"
