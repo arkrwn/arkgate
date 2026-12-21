@@ -565,20 +565,22 @@ JSON and TOML use an object `tls` with `server-name` and `ca`.
 
 Experimental. A pool of 1 to 32 `endpoint` lines is served: each request
 for it goes to one of its endpoints, within the limits of its `limit` line
-or the default limit. Everything else that [ADR 0052](adr/0052-upstream-pools.md)
-plans is still **read and checked only**, and a proxy does not start with
-a file that asks for it: the lines `dns`, `health`, `outlier`, `breaker`
-and `retry`, and a `split`. The command line then prints one line on
-standard error with the name of the pool or the split and the sentence
-`which this release reads and does not act on yet`, and nothing else from
-the file. An `upstream` with an `address` is unchanged in every way.
+or the default limit and the outlier state. Everything else that
+[ADR 0052](adr/0052-upstream-pools.md) plans is still **read and checked
+only**, and a proxy does not start with a file that asks for it: the lines
+`dns`, `health`, `breaker` and `retry`, and a `split`. The command line
+then prints one line on standard error with the name of the pool or the
+split and the sentence `which this release reads and does not act on yet`,
+and nothing else from the file. An `upstream` with an `address` is
+unchanged in every way.
 
 **A pool has no health checks, no retries to another endpoint and no
-outlier detection in this release. A dead endpoint keeps receiving its
-share of the requests, and each of them fails with `502`.** Limits bound
-the requests in progress on each endpoint and on the pool as a whole. Use
-a pool only where something else removes a dead endpoint from the file, or
-where its share of failures is acceptable.
+circuit breaker in this release. With an `outlier` line, an endpoint that
+keeps failing is ejected for a time; without one, a dead endpoint keeps
+receiving its share of the requests, and each of them fails with `502`.**
+Limits bound the requests in progress on each endpoint and on the pool as
+a whole. Use a pool only where something else removes a dead endpoint from
+the file, or where its share of failures is acceptable.
 
 - **Which endpoint.** Two different endpoints are drawn at random by
   `weight`, and the one with fewer requests in progress per weight gets the
@@ -607,6 +609,17 @@ where its share of failures is acceptable.
   for `INSPECT_OVERLOAD`. A tunnel of another protocol holds its place for
   as long as it lives. An aggregate backend that finds its pool at its
   limit counts as a failed backend.
+- **Outlier detection.** With an `outlier` line an endpoint with
+  `failures` (default 5) failures in a row is ejected for `eject` seconds
+  (default 30) times the number of ejections in a row, at most `max-eject`
+  (default 300). At most `max-share` percent of the pool is ejected,
+  rounded down, and never the last endpoint. Failures by default are a
+  failed connect, a connect timeout and a connection closed before a byte
+  of an answer on a new connection. `timeouts=#true` adds read timeouts
+  and `outlier-status` adds the named 502, 503 or 504 answers. An ejected
+  endpoint is not drawn. After the time it is half open: one request at a
+  time may try it, a success closes the ejection and a failure ejects it
+  again for longer. A pool remembers at most 32 ejected addresses.
 - **Connections** are kept and reused for each endpoint apart. `tls` holds
   for every endpoint of the pool: one server name and one set of
   authorities, verified on each of them.
@@ -622,11 +635,14 @@ where its share of failures is acceptable.
 - **Metrics.** `arkgate_upstream_in_flight{upstream="app"}` is the number of
   requests in progress on the endpoints of a pool, and
   `arkgate_upstream_endpoints{upstream="app",state="usable"}` the number of
-  its endpoints. `arkgate_upstream_refused_total{upstream="app",reason="overload"}`
-  counts requests that found no place in the pool. The states `unhealthy`,
-  `ejected` and `half_open` are 0 in this release, and `overload` is the
-  only refusal reason. The only label besides the state or reason is the
-  name of the pool. A file without a pool has none of these series.
+  its endpoints by state. `arkgate_upstream_refused_total{upstream="app",reason="overload"}`
+  counts requests that found no place in the pool, and
+  `arkgate_upstream_ejections_total{upstream="app",cause="outlier"}` and
+  `cause="capped"` count ejections and ejections refused by the share cap.
+  The state `unhealthy` is 0 until health checks exist, `ejected` and
+  `half_open` follow outlier detection, and `overload` is the only refusal
+  reason. The only label besides the state, cause or reason is the name of
+  the pool. A file without a pool has none of these series.
 - **A reload of the policy** does not touch a pool. Pools are of the process
   file only, so the requests in progress and their counts stay as they are.
   A snapshot still cannot bring a pool or take the name of one.
@@ -677,8 +693,8 @@ is read and written as before.
 | `dns "name" port=N` | `refresh` 30, 5 to 300 seconds. `keep` 600, 0 to 3600 seconds. `max` 16, 1 to 32 addresses. The name is a host name of at most 253 bytes, with or without a dot at its end, and never an address. In place of `endpoint` lines, never beside them | Read only |
 | `health path="/p" host="h"` | `interval` 10, 1 to 300 seconds. `timeout` 2, 1 second to `interval`. `fail` 3 and `pass` 2, 1 to 10. `path` starts with `/` and has at most 256 visible ASCII bytes without `#`. `host` has 1 to 253 visible ASCII bytes | Read only |
 | `on-no-healthy "refuse"` | `refuse` or `use-all`. Needs `health` | Read only |
-| `outlier` | `failures` 5, 1 to 100. `eject` 30, 1 to 3600 seconds. `max-eject` 300, `eject` to 3600. `max-share` 50, 1 to 100 percent. `timeouts` `#false` | Read only |
-| `outlier-status` | Any of 502, 503 and 504, each once. Needs `outlier` | Read only |
+| `outlier` | `failures` 5, 1 to 100. `eject` 30, 1 to 3600 seconds. `max-eject` 300, `eject` to 3600. `max-share` 50, 1 to 100 percent. `timeouts` `#false` | Served |
+| `outlier-status` | Any of 502, 503 and 504, each once. Needs `outlier` | Served |
 | `breaker` | `window` 10, 1 to 300 seconds. `min-requests` 20, 1 to 65536. `failures` 50, 1 to 100 percent. `open` 5, 1 to 300 seconds. `max-open` 60, `open` to 3600 | Read only |
 | `retry` | `attempts` 2, 2 or 3. `budget` 10, 1 to 50. `within` 5, 1 to 60 seconds. `timeouts` `#false` | Read only |
 | `retry-method`, `retry-status` | `PUT` and `DELETE`, and 502, 503 and 504, each once. Need `retry` | Read only |

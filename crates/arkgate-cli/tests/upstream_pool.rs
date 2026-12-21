@@ -107,13 +107,26 @@ impl Mock {
     }
 
     fn with(delay: Duration, leaf: Option<&Authority>) -> Self {
+        Self::on(ports::bind(), delay, leaf)
+    }
+
+    /// Starts on one address, so that a test can stop an endpoint and bring
+    /// it back at the same place.
+    fn at(addr: SocketAddr) -> Self {
+        Self::on(
+            std::net::TcpListener::bind(addr).unwrap(),
+            Duration::ZERO,
+            None,
+        )
+    }
+
+    fn on(listener: std::net::TcpListener, delay: Duration, leaf: Option<&Authority>) -> Self {
         let tls = leaf.map(|leaf| {
             let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
             tls.set_certificate(&leaf.cert).unwrap();
             tls.set_private_key(&leaf.key).unwrap();
             Arc::new(tls.build())
         });
-        let listener = ports::bind();
         let mock = Self {
             addr: listener.local_addr().unwrap(),
             count: Arc::default(),
@@ -879,4 +892,51 @@ fn an_aggregate_backend_obeys_the_limit_of_its_pool() {
     }
     assert_eq!(waiting.join().unwrap(), 200);
     eventually(|| proxy.in_flight("users", 0));
+}
+
+#[test]
+fn an_endpoint_that_refuses_connections_is_ejected_and_comes_back() {
+    let live = Mock::start();
+    let gone = dead();
+    let upstreams = pool(
+        "app",
+        &[(gone, 5), (live.addr, 1)],
+        " outlier failures=2 eject=1 max-eject=2 max-share=50 timeouts=#false\n",
+    );
+    let proxy = Proxy::start(&upstreams, &route("app", ""), |_| {});
+    let addr = proxy.addr;
+    let mut refused = 0;
+    for _ in 0..20 {
+        if status(addr, "/app") == 502 {
+            refused += 1;
+        }
+    }
+    assert!(refused >= 2, "the refused endpoint got {refused} failures");
+    eventually(|| {
+        proxy.metric("arkgate_upstream_endpoints{state=\"ejected\",upstream=\"app\"} 1")
+            && proxy.metric("arkgate_upstream_endpoints{state=\"usable\",upstream=\"app\"} 1")
+            && proxy
+                .metric("arkgate_upstream_ejections_total{cause=\"outlier\",upstream=\"app\"} 1")
+    });
+    // While it is ejected, every request goes to the other endpoint.
+    for _ in 0..10 {
+        assert_eq!(status(addr, "/app"), 200);
+    }
+    assert!(live.requests() >= 10);
+    // Bring the endpoint back at the same address, wait for the ejection
+    // to end and let the one half-open trial close it.
+    let back = Mock::at(gone);
+    thread::sleep(Duration::from_millis(1_100));
+    for _ in 0..60 {
+        if proxy.metric("arkgate_upstream_endpoints{state=\"usable\",upstream=\"app\"} 2") {
+            break;
+        }
+        assert_eq!(status(addr, "/app"), 200);
+    }
+    eventually(|| {
+        proxy.metric("arkgate_upstream_endpoints{state=\"usable\",upstream=\"app\"} 2")
+            && proxy.metric("arkgate_upstream_endpoints{state=\"ejected\",upstream=\"app\"} 0")
+    });
+    assert!(back.requests() > 0, "the recovered endpoint got no trial");
+    eventually(|| proxy.in_flight("app", 0));
 }

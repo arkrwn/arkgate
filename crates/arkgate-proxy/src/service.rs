@@ -1,5 +1,5 @@
 //! Pingora transport for the file-backed data plane.
-use crate::upstream::{IDLE as UPSTREAM_IDLE, pools::Refusal};
+use crate::upstream::{IDLE as UPSTREAM_IDLE, outlier::Change, pools::Refusal};
 use crate::{
     Adapter, AuditRecord,
     audit::Audit,
@@ -158,6 +158,8 @@ struct ResponseRules<'a> {
     cache: Option<(&'a arkgate_engine::ir::CacheRoute, crate::cache::Key)>,
     /// The final answer came from the upstream of the route.
     answered: &'a mut bool,
+    /// The place on an endpoint of a pool, when the target is one.
+    lease: Option<&'a crate::upstream::pools::Lease>,
 }
 
 fn stop(reason: &'static str) -> Box<Error> {
@@ -183,9 +185,19 @@ impl Proxy {
             transform,
             mut cache,
             answered: upstream_answer,
+            lease,
         } = rules;
         let peer = self.trust.peer(target)?;
-        let (mut upstream, _) = self.connector.get_http_session(&peer).await?;
+        let (mut upstream, reused) = match self.connector.get_http_session(&peer).await {
+            Ok(session) => session,
+            Err(e) => {
+                if let Some(lease) = lease {
+                    let change = lease.outcome_connect_failed(self.trust.now_ms());
+                    note_outlier(&self.metrics, lease, change);
+                }
+                return Err(e);
+            }
+        };
         // Before the first byte of the request, as in `connected_to_upstream`.
         self.trust.admit(&peer, upstream.digest())?;
         let mut request = s.req_header().clone();
@@ -238,21 +250,51 @@ impl Proxy {
         let late = || Error::explain(ErrorType::ReadTimedout, "the upstream answer took too long");
         // An interim answer such as 103 is not the answer. 101 is final.
         let mut interim = 0;
+        let mut status;
         loop {
-            tokio::time::timeout_at(until, upstream.read_response_header())
-                .await
-                .map_err(|_| late())??;
+            let now_ms = self.trust.now_ms();
+            match tokio::time::timeout_at(until, upstream.read_response_header()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if let Some(lease) = lease {
+                        let change = if matches!(
+                            e.etype(),
+                            ErrorType::ConnectionClosed | ErrorType::ReadError
+                        ) && !reused
+                        {
+                            lease.outcome_closed(now_ms)
+                        } else if matches!(e.etype(), ErrorType::ReadTimedout) {
+                            lease.outcome_timed_out(now_ms)
+                        } else {
+                            None
+                        };
+                        note_outlier(&self.metrics, lease, change);
+                    }
+                    return Err(e);
+                }
+                Err(_) => {
+                    if let Some(lease) = lease {
+                        let change = lease.outcome_timed_out(now_ms);
+                        note_outlier(&self.metrics, lease, change);
+                    }
+                    return Err(late());
+                }
+            }
             interim += 1;
             if interim > MAX_INTERIM {
                 return Error::e_explain(ErrorType::ReadError, "too many interim answers");
             }
-            let status = upstream
+            status = upstream
                 .response_header()
                 .map(|header| header.status.as_u16())
                 .unwrap_or(0);
             if !(100..200).contains(&status) || status == 101 {
                 break;
             }
+        }
+        if let Some(lease) = lease {
+            let change = lease.outcome_response(status, self.trust.now_ms());
+            note_outlier(&self.metrics, lease, change);
         }
         let mut header = upstream
             .response_header()
@@ -380,10 +422,18 @@ impl Proxy {
         .max()
         .unwrap_or(0);
         let mut held = Vec::new();
-        while let Some(chunk) = tokio::time::timeout_at(until, upstream.read_response_body())
-            .await
-            .map_err(|_| late())??
-        {
+        loop {
+            let chunk = match tokio::time::timeout_at(until, upstream.read_response_body()).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    if let Some(lease) = lease {
+                        let change = lease.outcome_timed_out(self.trust.now_ms());
+                        note_outlier(&self.metrics, lease, change);
+                    }
+                    return Err(late());
+                }
+            };
+            let Some(chunk) = chunk else { break };
             held.extend_from_slice(&chunk);
             if held.len() as u64 > limit {
                 break;
@@ -628,6 +678,8 @@ impl Proxy {
                 host: host.clone(),
                 trace: trace.clone(),
                 max_bytes: aggregate.max_bytes,
+                now_ms: self.trust.now_ms(),
+                metrics: self.metrics.clone(),
             };
             pending.push(Box::pin(async move {
                 // All backends start together, and the load check keeps
@@ -810,6 +862,22 @@ async fn upstream_overload(s: &mut Session) -> Result<()> {
     }
 }
 
+/// Counts an outlier change and writes the line of a state change. Only
+/// the pool and the address are logged, and only when an endpoint changes
+/// between usable and ejected.
+fn note_outlier(metrics: &Metrics, lease: &crate::upstream::pools::Lease, change: Option<Change>) {
+    let Some(change) = change else { return };
+    if let Some(cause) = change.metric_cause() {
+        metrics.upstream_ejected(lease.pool_name(), cause);
+    }
+    if let (Some(state), Some(address)) = (change.log_state(), lease.address()) {
+        eprintln!(
+            "upstream {} endpoint {address} is {state}",
+            lease.pool_name()
+        );
+    }
+}
+
 /// The most bytes of one client header that a backend gets, all lines of
 /// the header together. See ADR 0049.
 const MAX_FORWARDED_VALUE: usize = 8192;
@@ -952,6 +1020,9 @@ struct Ask {
     host: Arc<str>,
     trace: Arc<str>,
     max_bytes: u64,
+    /// The clock of the request, for the outlier state of the pool.
+    now_ms: u64,
+    metrics: Metrics,
 }
 
 /// One backend answer, before it is checked and combined.
@@ -992,15 +1063,23 @@ async fn one(ask: Ask) -> BackendAnswer {
         client,
         backend,
         peer,
-        lease: _lease,
+        lease,
         host,
         trace,
         max_bytes,
+        now_ms,
+        metrics,
     } = ask;
-    let (mut upstream, _) = connector
-        .get_http_session(&peer)
-        .await
-        .map_err(|_| "backend")?;
+    let (mut upstream, _) = match connector.get_http_session(&peer).await {
+        Ok(session) => session,
+        Err(_) => {
+            if let Some(lease) = lease.as_ref() {
+                let change = lease.outcome_connect_failed(now_ms);
+                note_outlier(&metrics, lease, change);
+            }
+            return Err("backend");
+        }
+    };
     // No byte goes to a TLS upstream over less than TLS 1.2.
     trust
         .admit(&peer, upstream.digest())
@@ -1059,14 +1138,20 @@ async fn one(ask: Ask) -> BackendAnswer {
         // client refuses on its own a connection whose body is not whole
         // or that has bytes after it. So no test tells this check from its
         // absence. It stays, because the pool must not depend on that.
-        Ok(body) if upstream.response_done() => Ok(Fetched {
-            body,
-            back: Back {
-                connector,
-                upstream,
-                peer,
-            },
-        }),
+        Ok(body) if upstream.response_done() => {
+            if let Some(lease) = lease.as_ref() {
+                let change = lease.outcome_response(200, now_ms);
+                note_outlier(&metrics, lease, change);
+            }
+            Ok(Fetched {
+                body,
+                back: Back {
+                    connector,
+                    upstream,
+                    peer,
+                },
+            })
+        }
         answer => {
             // A half read answer must not go back into the pool.
             upstream.shutdown().await;
@@ -1375,6 +1460,7 @@ impl ProxyHttp for Proxy {
                         transform: transform.as_ref(),
                         cache: store,
                         answered: &mut ctx.upstream_answer,
+                        lease: ctx.lease.as_ref(),
                     },
                     &inspection.snapshot.engine,
                     cors,
@@ -1441,6 +1527,10 @@ impl ProxyHttp for Proxy {
                 .is_some_and(|audit| audit.decision == "divert");
             if !diverted {
                 ctx.upstream_answer = true;
+            }
+            if let Some(lease) = ctx.lease.as_ref() {
+                let change = lease.outcome_response(response.status.as_u16(), self.trust.now_ms());
+                note_outlier(&self.metrics, lease, change);
             }
         }
         Ok(())
@@ -1667,6 +1757,55 @@ impl ProxyHttp for Proxy {
     ) -> Result<()> {
         // Before the first byte of the request, as in `fetch`.
         self.trust.admit(peer, digest)
+    }
+
+    fn fail_to_connect(
+        &self,
+        _: &mut Session,
+        _: &HttpPeer,
+        ctx: &mut Context,
+        e: Box<Error>,
+    ) -> Box<Error> {
+        if let Some(lease) = ctx.lease.as_ref() {
+            let change = lease.outcome_connect_failed(self.trust.now_ms());
+            note_outlier(&self.metrics, lease, change);
+        }
+        e
+    }
+
+    fn error_while_proxy(
+        &self,
+        peer: &HttpPeer,
+        session: &mut Session,
+        e: Box<Error>,
+        ctx: &mut Context,
+        client_reused: bool,
+    ) -> Box<Error> {
+        if let Some(lease) = ctx.lease.as_ref() {
+            let now = self.trust.now_ms();
+            let change = if matches!(e.etype(), ErrorType::ReadTimedout) {
+                lease.outcome_timed_out(now)
+            } else if !ctx.upstream_answer
+                && !client_reused
+                && matches!(
+                    e.etype(),
+                    ErrorType::ConnectionClosed | ErrorType::ReadError
+                )
+            {
+                lease.outcome_closed(now)
+            } else {
+                None
+            };
+            note_outlier(&self.metrics, lease, change);
+        }
+        let mut e = e.more_context(format!("Peer: {}", peer));
+        if !session.req_header().method.is_idempotent() || session.as_ref().retry_buffer_truncated()
+        {
+            e.set_retry(false);
+        } else {
+            e.retry.decide_reuse(client_reused);
+        }
+        e
     }
 
     async fn fail_to_proxy(&self, s: &mut Session, e: &Error, ctx: &mut Context) -> FailToProxy {
@@ -2211,6 +2350,7 @@ mod tests {
                     transform: None,
                     cache: None,
                     answered: &mut ctx.upstream_answer,
+                    lease: None,
                 };
                 let engine = &proxy.live.get().engine;
                 let fetched = proxy

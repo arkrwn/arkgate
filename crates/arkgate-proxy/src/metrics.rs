@@ -41,6 +41,7 @@ pub struct Metrics {
     head_timeouts: IntCounterVec,
     upstream_ca: IntGaugeVec,
     upstream_refused: IntCounterVec,
+    upstream_ejections: IntCounterVec,
     engine: Histogram,
     total: Histogram,
 }
@@ -55,7 +56,8 @@ struct Upstreams {
     endpoints: IntGaugeVec,
 }
 
-/// The states of an endpoint. Nothing takes one out of `usable` yet.
+/// The states of an endpoint. `unhealthy` belongs to health checks in a
+/// later stage and stays zero here.
 const ENDPOINT_STATES: [&str; 4] = ["usable", "unhealthy", "ejected", "half_open"];
 
 impl prometheus::core::Collector for Upstreams {
@@ -66,14 +68,17 @@ impl prometheus::core::Collector for Upstreams {
     }
 
     fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        let now = self.trust.now_ms();
         for pool in self.trust.pools().iter() {
             let busy: i64 = pool.busy().map(i64::from).sum();
             self.in_flight.with_label_values(&[pool.name()]).set(busy);
+            let counts = pool.counts(now);
             for state in ENDPOINT_STATES {
-                let count = if state == "usable" {
-                    pool.endpoints()
-                } else {
-                    0
+                let count = match state {
+                    "usable" => counts.usable,
+                    "ejected" => counts.ejected,
+                    "half_open" => counts.half_open,
+                    _ => 0,
                 };
                 self.endpoints
                     .with_label_values(&[pool.name(), state])
@@ -246,6 +251,13 @@ impl Metrics {
             ),
             &["upstream", "reason"],
         )?;
+        let upstream_ejections = IntCounterVec::new(
+            Opts::new(
+                "arkgate_upstream_ejections_total",
+                "Pool endpoint ejections and attempts refused by the share cap",
+            ),
+            &["upstream", "cause"],
+        )?;
         let engine = Histogram::with_opts(
             HistogramOpts::new("arkgate_engine_seconds", "Evaluation time")
                 .buckets(vec![0.00001, 0.0001, 0.001, 0.005, 0.05, 0.5]),
@@ -262,6 +274,7 @@ impl Metrics {
             &aggregate,
             &aggregate_backends,
             &upstream_refused,
+            &upstream_ejections,
         ] {
             registry.register(Box::new(metric.clone()))?
         }
@@ -305,6 +318,7 @@ impl Metrics {
             head_timeouts,
             upstream_ca,
             upstream_refused,
+            upstream_ejections,
             engine,
             total,
         })
@@ -331,6 +345,12 @@ impl Metrics {
     pub fn upstream_refused(&self, upstream: &str, reason: &'static str) {
         self.upstream_refused
             .with_label_values(&[upstream, reason])
+            .inc();
+    }
+    /// An endpoint ejection with its cause, `outlier` or `capped`.
+    pub fn upstream_ejected(&self, upstream: &str, cause: &'static str) {
+        self.upstream_ejections
+            .with_label_values(&[upstream, cause])
             .inc();
     }
     /// Keeps an audit line for `/events`. It holds no more than the log does.
