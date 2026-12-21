@@ -189,6 +189,51 @@ fn a_reload_keeps_the_cells_of_an_unchanged_block_and_drops_the_others() {
 }
 
 #[test]
+fn a_change_of_a_recorded_only_field_keeps_the_cells() {
+    let tracked = tracker(1_024);
+    let first = policy("1m");
+    tracked.retain(&first);
+    for now in 0..10 {
+        fails(&tracked, &first, "192.0.2.1", now);
+    }
+    assert_eq!(tracked.stats().cells(), 1);
+    let mut changed = first.clone();
+    {
+        let block = changed.behavior.as_mut().unwrap();
+        block.mode = arkgate_engine::Mode::Enforce;
+        block.on_error = ir::BehaviorError::Route;
+        block.on_store_error = ir::BehaviorStoreError::Detect;
+        block.scores[0].stages[0].reason = arkgate_engine::ReasonCode::new("BHV_OTHER").unwrap();
+    }
+    tracked.retain(&changed);
+    assert_eq!(tracked.stats().cells(), 1);
+    // The stage survived, and its record carries the new reason code.
+    let seen = tracked.seen("192.0.2.1".parse().unwrap(), "/api", 1);
+    let said = tracked.observe(&seen, node(&changed, 1), None, (200, false, true), 10);
+    assert_eq!(said.unwrap().0, ["BHV_OTHER"]);
+
+    // A change of a window, a weight or a stage threshold starts empty.
+    for change in [
+        |p: &mut CompiledPolicy| p.behavior.as_mut().unwrap().signals[0].weight = 99,
+        |p: &mut CompiledPolicy| p.behavior.as_mut().unwrap().signals[0].window_ticks = 1_200,
+        |p: &mut CompiledPolicy| p.behavior.as_mut().unwrap().scores[0].half_life_ticks = 12_000,
+        |p: &mut CompiledPolicy| p.behavior.as_mut().unwrap().scores[0].stages[0].enter = 60,
+    ] {
+        let tracked = tracker(1_024);
+        let first = policy("1m");
+        tracked.retain(&first);
+        for now in 0..10 {
+            fails(&tracked, &first, "192.0.2.1", now);
+        }
+        assert_eq!(tracked.stats().cells(), 1);
+        let mut changed = first;
+        change(&mut changed);
+        tracked.retain(&changed);
+        assert_eq!(tracked.stats().cells(), 0);
+    }
+}
+
+#[test]
 fn a_flood_of_keys_stays_within_the_table() {
     let (tracker, policy) = (tracker(1_024), policy("1m"));
     tracker.retain(&policy);

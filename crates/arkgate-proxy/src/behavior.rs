@@ -27,7 +27,7 @@
 use crate::{
     BehaviorEvidence, BehaviorRecord, BehaviorSignalRecord, BehaviorStageRecord, metrics::Metrics,
 };
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use arkgate_behavior::{
     Analyzer, HashKey, Hashed, Observation, Tick, Verdict,
     signal::{TAG_ACCOUNT, TAG_IP, TAG_PATH},
@@ -59,8 +59,31 @@ pub fn cells(setting: Option<u32>) -> Result<u32, String> {
 
 /// The table and the block that its cells were filled under.
 struct Cells {
-    block: ir::Behavior,
+    block: ArcSwap<ir::Behavior>,
     shards: Vec<Mutex<Shard>>,
+}
+
+/// Whether two compiled blocks give the cells the same meaning.
+///
+/// A cell depends on the windows, thresholds, signal definitions, weights,
+/// score half-lives, stage thresholds and the idle time. It does not depend
+/// on the mode, the error policy, the store policy or a reason code.
+fn same_cells(one: &ir::Behavior, other: &ir::Behavior) -> bool {
+    if one.idle_ticks != other.idle_ticks || one.signals != other.signals {
+        return false;
+    }
+    if one.scores.len() != other.scores.len() {
+        return false;
+    }
+    one.scores.iter().zip(&other.scores).all(|(a, b)| {
+        a.id == b.id
+            && a.half_life_ticks == b.half_life_ticks
+            && a.stages.len() == b.stages.len()
+            && a.stages
+                .iter()
+                .zip(&b.stages)
+                .all(|(a, b)| a.enter == b.enter && a.leave == b.leave && a.action == b.action)
+    })
 }
 
 /// What a request gave before its answer: keyed hashes and an index.
@@ -97,25 +120,38 @@ impl Tracker {
     }
 
     /// Follows a policy that became active. Without a block there is no
-    /// table. A block that differs from the one before starts with an empty
-    /// table, since a cell is only right for the windows it was filled
-    /// under. Any other change of the policy keeps every cell. The size is
-    /// the one of the process file in every case.
+    /// table. A block whose cell meaning changed starts with an empty table,
+    /// since a cell is only right for the windows and thresholds it was
+    /// filled under. A block that differs only in the mode, the error
+    /// policies or a reason code keeps every cell and records the new block.
+    /// The size is the one of the process file in every case.
     pub fn retain(&self, policy: &CompiledPolicy) {
         let old = self.table.load();
         match (&policy.behavior, old.as_ref()) {
             (None, None) => {}
             (None, Some(_)) => self.table.store(None),
-            (Some(block), Some(old)) if old.block == *block => {}
-            (Some(block), _) => {
-                let idle = NonZeroU32::new(block.idle_ticks).unwrap_or(NonZeroU32::MAX);
-                let shards = Table::new(self.cells, idle).into_shards();
-                self.table.store(Some(Arc::new(Cells {
-                    block: block.clone(),
-                    shards: shards.into_iter().map(Mutex::new).collect(),
-                })));
+            (Some(block), Some(old)) => {
+                let previous = old.block.load();
+                if same_cells(&previous, block) {
+                    if **previous != *block {
+                        old.block.store(Arc::new(block.clone()));
+                    }
+                    return;
+                }
+                self.replace(block);
             }
+            (Some(block), None) => self.replace(block),
         }
+    }
+
+    /// Starts a new empty table for `block`.
+    fn replace(&self, block: &ir::Behavior) {
+        let idle = NonZeroU32::new(block.idle_ticks).unwrap_or(NonZeroU32::MAX);
+        let shards = Table::new(self.cells, idle).into_shards();
+        self.table.store(Some(Arc::new(Cells {
+            block: ArcSwap::from_pointee(block.clone()),
+            shards: shards.into_iter().map(Mutex::new).collect(),
+        })));
     }
 
     /// Whether a table exists, which is whether the policy has the block.
@@ -170,6 +206,7 @@ impl Tracker {
         now: Tick,
     ) -> Option<(Vec<String>, Option<BehaviorRecord>)> {
         let cells = self.table.load_full()?;
+        let block = cells.block.load_full();
         let began = std::time::Instant::now();
         let seen_now = Observation::of(
             now,
@@ -183,7 +220,7 @@ impl Tracker {
         let run = || {
             #[cfg(test)]
             assert!(!self.fail.load(std::sync::atomic::Ordering::Relaxed));
-            let analyzer = Analyzer::new(&cells.block);
+            let analyzer = Analyzer::new(&block);
             let shard = cells.shards.get(Table::shard_of(&seen.entity))?;
             let mut shard = shard.lock().ok()?;
             // The stages before, to see which one is new, and what the
@@ -214,7 +251,7 @@ impl Tracker {
             let reasons = reasons(&analyzer, &verdict);
             Some((
                 reasons,
-                record(&cells.block, &analyzer, &verdict),
+                record(&block, &analyzer, &verdict),
                 verdict.refused,
             ))
         };
