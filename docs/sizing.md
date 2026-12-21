@@ -34,6 +34,7 @@ carry the load alone.
   gains nothing, so the chart sets 2. Raise it together with the CPU request
 - **Admin role.** An idle one needs about 80 MiB. Each sign-in with a password
   takes 64 MiB for a moment, at most four at one time
+- **Behavior table.** A policy with a `behavior` block allocates 14.7 MiB for the default `behavior-cells` of 65,536 and 234.5 MiB at the largest value of 1,048,576, from the constants of `Table::bytes`. A policy without the block allocates no table, and a changed block holds the old and the new table for a moment
 - **Compose `dev`.** Most of it is for the build, which took 1.6 GB of memory
   and 5 GB of disk. Running, all five containers together used about 220 MiB when idle
 

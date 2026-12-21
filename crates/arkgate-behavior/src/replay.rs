@@ -156,4 +156,6 @@ pub fn replay(policy: &ir::Behavior, capacity: usize, input: &str) -> Result<Str
 }
 
 #[cfg(test)]
+pub(crate) mod generate;
+#[cfg(test)]
 pub(crate) mod tests;

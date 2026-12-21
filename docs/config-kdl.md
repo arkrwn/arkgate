@@ -1027,6 +1027,35 @@ The metrics. No label is an address, an account or a path:
 | `arkgate_behavior_errors_total` | `cause` | `panic`, `lock`, `account` for a parsed body without a readable account, and `refused` for a table that had no place for a client |
 | `arkgate_behavior_seconds` | none | Time to count one request, after its answer |
 
+Alert recipes for a Prometheus rule with an Alertmanager:
+
+```yaml
+groups:
+  - name: arkgate-behavior
+    rules:
+      - alert: ArkgateBehaviorTableFull
+        expr: increase(arkgate_behavior_evictions_total{cause="capacity"}[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: The behavior table is full and is evicting clients.
+      - alert: ArkgateBehaviorLayerError
+        expr: increase(arkgate_behavior_errors_total[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: The behavior layer failed or had no place for a client.
+```
+
+A full table is not an outage, since no request fails, but a sustained
+rate means that new clients are pushing older ones out. Raise
+`behavior-cells` on a restart, as the [drill](drills.md#full-behavior-table)
+shows. A layer error names its `cause` label: `panic` and `lock` mean a
+fault of the layer, `refused` means the table had no place for a key, and
+`account` means the `account` pointer of a `login` route matches no string
+of 1 to 256 bytes.
+
 What is fixed and cannot be set in the policy:
 
 - The size of the table of clients is `behavior-cells` in the process file, from 1024 to 1048576 with a default of 65536. A value outside is refused at the start. A new policy cannot change it. A cell with its entry takes 232 bytes and its share of the index, so the table is 14.7 MiB by default and 234.5 MiB at the most. It is allocated when a policy with the block becomes active: at the start, or at a reload that adds or changes the block. No request allocates. A process whose policy has no block has no table.
@@ -1057,8 +1086,8 @@ What this stage does not have yet, against the plan of [ADR 0051](adr/0051-behav
 - `on-error "route"` has no effect yet: a failure of the layer is counted and the request goes on.
 - The `behavior` field has no `until_s`, no `baseline`, no `more` and no reason per signal, and `evidence` has only `samples`.
 - The account is read from the body that the engine parsed. A rate limit with a key from a JSON body still parses that body a second time, as before.
-- The end to end test sends its own requests and does not play the recorded fixtures. The seeded generators of synthetic traffic are not there.
-- There is no drill for a full table in `docs/drills.md`, no alert recipe, and no line in `docs/sizing.md`.
+- The end to end playback of recorded fixtures compares only what does not depend on time. The proxy takes the tick of the layer from its monotonic clock and has no way to inject the ticks of a fixture, so the playback of one fixture runs all its requests within one bucket. Timed fixtures still run through the replay driver.
+- `docs/drills.md` describes the full table drill and the end to end test covers it, but `scripts/drill.py` does not run that case yet.
 
 A policy without the block compiles to the same bytes and the same hash as
 before.

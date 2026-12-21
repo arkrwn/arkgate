@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use arkgate_engine::{Mode, ReasonCode, ir};
 
+use super::generate::FIXTURES;
 use super::*;
 
 pub(crate) fn signal(
@@ -213,6 +214,51 @@ fn every_fixture_has_a_test() {
     let mut expected = expected;
     expected.sort();
     assert_eq!(names, expected);
+}
+
+/// Every `.obs` file in the fixture directory is the output of its seeded
+/// generator, byte for byte. No clock and no OS randomness are involved.
+#[test]
+fn every_fixture_is_the_generated_traffic() {
+    let mut names: Vec<String> = std::fs::read_dir(fixture(""))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".obs"))
+        .map(|name| name.trim_end_matches(".obs").to_owned())
+        .collect();
+    names.sort();
+    let mut expected: Vec<String> = FIXTURES.iter().map(|f| f.name.to_owned()).collect();
+    expected.sort();
+    assert_eq!(names, expected, "every fixture has a generator");
+    for item in FIXTURES {
+        let generated = (item.generate)(item.seed);
+        let committed = std::fs::read_to_string(fixture(&format!("{}.obs", item.name))).unwrap();
+        assert!(
+            committed == generated,
+            "{}.obs differs from its generator",
+            item.name
+        );
+    }
+}
+
+/// Rewrites every generated fixture from its seed, and the `.expect` file
+/// that the policy of that fixture gives it. Run it on purpose after a
+/// change of a generator, then read the diff before committing:
+/// `cargo test -p arkgate-behavior --lib rewrite_generated_fixtures -- --ignored`.
+#[test]
+#[ignore = "rewrites the generated fixtures on purpose"]
+fn rewrite_generated_fixtures() {
+    for item in FIXTURES {
+        let input = (item.generate)(item.seed);
+        std::fs::write(fixture(&format!("{}.obs", item.name)), &input).unwrap();
+        let policy = if item.name == "hysteresis" {
+            exact(125, 62)
+        } else {
+            policy()
+        };
+        let output = replay(&policy, 64, &input).unwrap();
+        std::fs::write(fixture(&format!("{}.expect", item.name)), output).unwrap();
+    }
 }
 
 #[test]
