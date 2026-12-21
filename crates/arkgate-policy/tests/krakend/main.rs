@@ -60,6 +60,15 @@ fn codes(output: &Output) -> Vec<&str> {
     output.report.entries.iter().map(|e| e.code).collect()
 }
 
+fn entry<'a>(output: &'a Output, pointer: &str) -> &'a arkgate_policy::krakend::Entry {
+    output
+        .report
+        .entries
+        .iter()
+        .find(|e| e.pointer == pointer)
+        .unwrap_or_else(|| panic!("no entry {pointer}: {:?}", codes(output)))
+}
+
 fn golden(name: &str, allow: &[&str], expected: &str) {
     let output = translate(&fixture(name), allow).unwrap();
     compile(&output.policy, Path::new(".")).expect("the emitted policy compiles");
@@ -111,6 +120,28 @@ fn the_same_input_gives_the_same_bytes() {
             let second = rendered(&translate(&fixture(name), allow).unwrap());
             assert_eq!(first, second);
         }
+    }
+    let mut tls = file(vec![
+        exact("", Value::Null),
+        json!({
+            "endpoint": "/secure",
+            "input_headers": ["*"],
+            "input_query_strings": ["*"],
+            "backend": [{ "host": ["https://API.Example.com:8443"], "url_pattern": "/secure", "encoding": "no-op" }]
+        }),
+        json!({
+            "endpoint": "/ip",
+            "input_headers": ["*"],
+            "input_query_strings": ["*"],
+            "backend": [{ "host": ["https://10.0.0.9:8443"], "url_pattern": "/ip", "encoding": "no-op" }]
+        }),
+    ]);
+    tls["client_tls"] = json!({ "ca_certs": ["ca.pem"] });
+    for allow in [NONE, ALL] {
+        let first = translate(tls.to_string().as_bytes(), allow).unwrap();
+        let second = translate(tls.to_string().as_bytes(), allow).unwrap();
+        assert_eq!(rendered(&first), rendered(&second));
+        assert_eq!(first.upstreams, second.upstreams);
     }
     // The order of the members in the source makes no difference either.
     let a = br#"{"version":3,"name":"n","port":1,"endpoints":[]}"#;
@@ -472,7 +503,7 @@ fn hosts_are_addresses_and_never_names_or_secrets() {
     let cases = [
         ("http://user:hunter2secret@10.0.0.1:80", "host-credentials"),
         ("https://hunter2secret@10.0.0.1", "host-credentials"),
-        ("https://10.0.0.1:8443", "host-tls"),
+        ("https://10.0.0.1:8443", "tls-server-name"),
         ("file:///etc/passwd", "host-scheme"),
         ("amqp://10.0.0.1:5672", "host-scheme"),
         ("10.0.0.1:80", "host-scheme"),
@@ -489,7 +520,7 @@ fn hosts_are_addresses_and_never_names_or_secrets() {
         endpoint["backend"][0]["host"] = json!([host]);
         let output = run(&file(vec![endpoint]), ALL);
         assert!(output.policy.routes.is_empty(), "{host}");
-        assert!(output.upstreams.is_empty(), "{host}");
+        assert!(output.report.upstreams.is_empty(), "{host}");
         assert!(
             codes(&output).contains(&code),
             "{host} {:?}",
@@ -777,4 +808,238 @@ fn the_endpoints_are_bounded_at_the_bound_and_one_above() {
         .collect();
     source["extra_config"] = Value::Object(namespaces);
     assert_eq!(run(&source, NONE).report.endpoints[0].because.len(), 8);
+}
+
+#[test]
+fn https_hosts_become_tls_templates_for_the_operator() {
+    let cases = [
+        (
+            "https://10.0.0.1:8443",
+            "tls-server-name",
+            "// upstream name=\"kd-u0\" address=\"10.0.0.1:8443\" { tls { server-name \"<server-name>\" } }\n",
+        ),
+        (
+            "https://10.0.0.1",
+            "tls-server-name",
+            "// upstream name=\"kd-u0\" address=\"10.0.0.1:443\" { tls { server-name \"<server-name>\" } }\n",
+        ),
+        (
+            "https://[fd00::7]:8443",
+            "tls-server-name",
+            "// upstream name=\"kd-u0\" address=\"[fd00::7]:8443\" { tls { server-name \"<server-name>\" } }\n",
+        ),
+        (
+            "https://API.Example.COM:8443/",
+            "tls-host-name",
+            "// upstream name=\"kd-u0\" address=\"<address>:8443\" { tls { server-name \"api.example.com\" } }\n",
+        ),
+        (
+            "https://api.example.com",
+            "tls-host-name",
+            "// upstream name=\"kd-u0\" address=\"<address>:443\" { tls { server-name \"api.example.com\" } }\n",
+        ),
+    ];
+    for (host, code, line) in cases {
+        let mut endpoint = exact("", Value::Null);
+        endpoint["backend"][0]["host"] = json!([host]);
+        let output = run(&file(vec![endpoint]), ALL);
+        assert!(output.policy.routes.is_empty(), "{host}");
+        assert!(output.report.upstreams.is_empty(), "{host}");
+        assert_eq!(output.upstreams, line, "{host}");
+        let entry = output
+            .report
+            .entries
+            .iter()
+            .find(|e| e.pointer == "/endpoints/0/backend/0/host")
+            .unwrap();
+        assert_eq!(entry.class, Class::ManualAction, "{host}");
+        assert_eq!(entry.code, code, "{host}");
+        assert!(entry.blocking, "{host}");
+        assert_eq!(output.report.endpoints[0].status, Status::NotTranslatable);
+        let text = serde_json::to_string(&output.report).unwrap();
+        if host.contains("api") {
+            assert!(!text.contains("api.example.com"), "{host}");
+        }
+        if host.contains("10.0.0.1") {
+            assert!(!text.contains("10.0.0.1"), "{host}");
+        }
+    }
+    // An invalid host or one of several hosts stays as the first slice says.
+    for host in [
+        "https://",
+        "https://10.0.0.1:0",
+        "https://0.0.0.0:443",
+        "https://api_example.com:443",
+        "https://api.example.com:99999",
+        "https://api.example.com:0",
+        "https://api.example.com:443/base",
+    ] {
+        let mut endpoint = exact("", Value::Null);
+        endpoint["backend"][0]["host"] = json!([host]);
+        let output = run(&file(vec![endpoint]), ALL);
+        assert!(
+            output.policy.routes.is_empty() && output.upstreams.is_empty(),
+            "{host}"
+        );
+        assert!(
+            output.report.endpoints[0].status == Status::NotTranslatable,
+            "{host}"
+        );
+    }
+    let mut mixed = exact("", Value::Null);
+    mixed["backend"][0]["host"] = json!(["http://10.0.0.1:80", "https://10.0.0.2:443"]);
+    let output = run(&file(vec![mixed]), ALL);
+    assert!(output.policy.routes.is_empty() && codes(&output).contains(&"pool-planned"));
+    assert!(output.upstreams.is_empty());
+    let mut both = exact("", Value::Null);
+    both["backend"][0]["host"] = json!(["https://10.0.0.2:443", "https://10.0.0.3:443"]);
+    let output = run(&file(vec![both]), ALL);
+    assert!(codes(&output).contains(&"pool-planned") && output.upstreams.is_empty());
+    // A name that does not exist is never resolved: no socket is opened.
+    let mut endpoint = exact("", Value::Null);
+    endpoint["backend"][0]["host"] = json!(["https://no-such-host.invalid:443"]);
+    let output = run(&file(vec![endpoint]), ALL);
+    assert_eq!(
+        output.upstreams,
+        "// upstream name=\"kd-u0\" address=\"<address>:443\" { tls { server-name \"no-such-host.invalid\" } }\n"
+    );
+}
+
+#[test]
+fn client_tls_ca_paths_and_unsafe_switches_are_read() {
+    let with_root = |root: Value, endpoint: Value, allow: &[&str]| {
+        let mut source = file(vec![endpoint]);
+        if !root.is_null() {
+            source["client_tls"] = root;
+        }
+        run(&source, allow)
+    };
+    // One supported CA path maps to the tls block of a host template.
+    let mut secure = exact("", Value::Null);
+    secure["backend"][0]["host"] = json!(["https://api.example.com:8443"]);
+    let output = with_root(json!({ "ca_certs": ["ca.pem"] }), secure.clone(), NONE);
+    let ca = entry(&output, "/client_tls/ca_certs");
+    assert_eq!(
+        (ca.class, ca.code, ca.blocking),
+        (Class::Translated, "tls-ca-file", false)
+    );
+    assert_eq!(
+        output.upstreams,
+        "// upstream name=\"kd-u0\" address=\"<address>:8443\" { tls { server-name \"api.example.com\"; ca \"ca.pem\" } }\n"
+    );
+    assert_eq!(output.report.endpoints[0].status, Status::NotTranslatable);
+    // An empty list leaves the system roots.
+    let output = with_root(json!({ "ca_certs": [] }), exact("", Value::Null), NONE);
+    assert_eq!(
+        entry(&output, "/client_tls/ca_certs").code,
+        "tls-ca-default"
+    );
+    assert_eq!(
+        output.upstreams,
+        "upstream name=\"kd-u0\" address=\"10.0.0.1:80\"\n"
+    );
+    // Anything else is manual action and writes no guessed CA path.
+    for ca in [
+        json!([]),
+        json!(["a.pem", "b.pem"]),
+        json!(["../ca.pem"]),
+        json!(["/etc/my ca.pem"]),
+        json!(["ca\"x.pem"]),
+        json!([""]),
+        json!(1),
+        json!("ca.pem"),
+    ] {
+        if ca == json!([]) {
+            continue;
+        }
+        let mut endpoint = exact("", Value::Null);
+        endpoint["backend"][0]["host"] = json!(["https://10.0.0.9:8443"]);
+        let output = with_root(json!({ "ca_certs": ca }), endpoint, NONE);
+        let found = entry(&output, "/client_tls/ca_certs");
+        assert_eq!(found.class, Class::ManualAction, "{ca}");
+        assert_eq!(found.code, "tls-ca-manual", "{ca}");
+        assert_eq!(
+            output.upstreams,
+            "// upstream name=\"kd-u0\" address=\"10.0.0.9:8443\" { tls { server-name \"<server-name>\"; ca \"<ca-file>\" } }\n",
+            "{ca}"
+        );
+        assert!(
+            !serde_json::to_string(&output.report)
+                .unwrap()
+                .contains("ca.pem"),
+            "{ca}"
+        );
+    }
+    // Each switch that weakens TLS is unsafe and never written, also when
+    // its kind is allowed.
+    for (name, code) in [
+        ("allow_insecure_connections", "tls-verification-off"),
+        ("disable_host_checking", "tls-host-check-off"),
+    ] {
+        let root = json!({ name: true });
+        let closed = with_root(root.clone(), exact("", Value::Null), NONE);
+        let found = entry(&closed, &format!("/client_tls/{name}"));
+        assert_eq!((found.class, found.code), (Class::Unsafe, code), "{name}");
+        assert!(
+            found.detail.contains("also when this kind is allowed"),
+            "{name}"
+        );
+        assert!(UNSAFE_KINDS.contains(&code));
+        assert!(closed.policy.routes.is_empty(), "{name}");
+        assert!(!closed.upstreams.contains("insecure"), "{name}");
+        let open = with_root(root, exact("", Value::Null), &[code]);
+        assert_eq!(
+            open.report.endpoints[0].status,
+            Status::EmittedUnsafe,
+            "{name}"
+        );
+        assert_eq!(open.report.endpoints[0].allowed, [code]);
+        assert_eq!(
+            open.upstreams,
+            "upstream name=\"kd-u0\" address=\"10.0.0.1:80\"\n"
+        );
+        assert!(!open.upstreams.contains("insecure") && !open.upstreams.contains("host_checking"));
+        // A false value is read and no unsafe kind is raised.
+        let off = with_root(json!({ name: false }), exact("", Value::Null), NONE);
+        assert_eq!(
+            entry(&off, &format!("/client_tls/{name}")).class,
+            Class::Supported
+        );
+        assert_eq!(off.report.endpoints[0].status, Status::Emitted);
+    }
+    // The old root spelling is also unsafe and also never written.
+    let mut old = file(vec![exact("", Value::Null)]);
+    old["disable_host_checking"] = json!(true);
+    let output = run(&old, NONE);
+    let found = entry(&output, "/disable_host_checking");
+    assert_eq!(
+        (found.class, found.code),
+        (Class::Unsafe, "tls-host-check-off")
+    );
+    assert!(output.policy.routes.is_empty());
+    // A client TLS setting this version does not know is unsafe.
+    let output = with_root(
+        json!({ "min_version": "TLS10" }),
+        exact("", Value::Null),
+        NONE,
+    );
+    let found = entry(&output, "/client_tls/min_version");
+    assert_eq!(
+        (found.class, found.code),
+        (Class::Unsafe, "tls-setting-not-translated")
+    );
+    // An https route stays without a route whatever kinds are allowed.
+    let output = with_root(
+        json!({ "allow_insecure_connections": true, "disable_host_checking": true }),
+        secure,
+        ALL,
+    );
+    assert!(output.policy.routes.is_empty());
+    assert_eq!(output.report.endpoints[0].status, Status::NotTranslatable);
+    // A bad client_tls shape is a wrong type and blocks.
+    let mut source = file(vec![exact("", Value::Null)]);
+    source["client_tls"] = json!([]);
+    let output = run(&source, ALL);
+    assert_eq!(entry(&output, "/client_tls").code, "wrong-type");
+    assert!(output.policy.routes.is_empty());
 }

@@ -213,3 +213,59 @@ fn the_flag_alone_is_refused_and_names_the_kinds_of_the_file() {
         assert!(!dir.path().join("out").exists());
     }
 }
+
+#[test]
+fn tls_templates_parse_after_the_operator_completes_them() {
+    let source = r#"{
+  "version": 3,
+  "client_tls": { "ca_certs": ["ca.pem"] },
+  "endpoints": [
+    { "endpoint": "/plain", "output_encoding": "no-op", "input_headers": ["*"],
+      "input_query_strings": ["*"],
+      "backend": [{ "host": ["http://10.20.0.5:8080"], "url_pattern": "/plain", "encoding": "no-op" }] },
+    { "endpoint": "/named", "output_encoding": "no-op", "input_headers": ["*"],
+      "input_query_strings": ["*"],
+      "backend": [{ "host": ["https://api.example.com:8443"], "url_pattern": "/named", "encoding": "no-op" }] },
+    { "endpoint": "/ip", "output_encoding": "no-op", "input_headers": ["*"],
+      "input_query_strings": ["*"],
+      "backend": [{ "host": ["https://10.20.0.9:8443"], "url_pattern": "/ip", "encoding": "no-op" }] }
+  ]
+}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let output = import(dir.path(), source.as_bytes(), &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let lines = std::fs::read_to_string(dir.path().join("out/upstreams.kdl")).unwrap();
+    let wanted = [
+        "upstream name=\"kd-u0\" address=\"10.20.0.5:8080\"\n",
+        "// upstream name=\"kd-u1\" address=\"<address>:8443\" { tls { server-name \"api.example.com\"; ca \"ca.pem\" } }\n",
+        "// upstream name=\"kd-u2\" address=\"10.20.0.9:8443\" { tls { server-name \"<server-name>\"; ca \"ca.pem\" } }\n",
+    ]
+    .concat();
+    assert_eq!(lines, wanted);
+    // The process file reader accepts the active line and the comments.
+    let config = arkgate_proxy::config::Config::parse(Format::Kdl, &format!("{HEAD}{lines}"))
+        .expect("the upstream lines are read");
+    let policy = dir.path().join("out/policy.json");
+    let text = std::fs::read_to_string(&policy).unwrap();
+    let parsed = arkgate_config::formats::parse(Format::Json, &text).unwrap();
+    let compiled = arkgate_policy::compile::compile(&parsed, dir.path()).unwrap();
+    config
+        .check_policy(&compiled, &[])
+        .expect("every upstream of a route is declared");
+    // The exact tls blocks parse once the operator fills the placeholders.
+    for (template, replacement, value) in [
+        ("kd-u1", "<address>:8443", "10.20.0.11:8443"),
+        ("kd-u2", "<server-name>", "secure.internal"),
+    ] {
+        let line = lines
+            .lines()
+            .find(|line| line.contains(&format!("name=\"{template}\"")))
+            .unwrap();
+        let completed = line
+            .strip_prefix("// ")
+            .unwrap()
+            .replace(replacement, value);
+        arkgate_proxy::config::Config::parse(Format::Kdl, &format!("{HEAD}{completed}\n"))
+            .expect("the completed tls block is a valid upstream");
+    }
+}
