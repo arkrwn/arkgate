@@ -10,6 +10,7 @@
 //! goes on as before.
 use super::{
     model::MAX_ENDPOINTS,
+    outlier::{Availability, Change, Counts, Tracker},
     select::{self, Rng, Slot},
     split,
 };
@@ -26,7 +27,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -152,6 +153,8 @@ pub struct Served {
     pool_limit: Option<u32>,
     /// Requests in progress on all endpoints together.
     busy_total: AtomicU32,
+    /// The outlier state of this pool, when the file has an `outlier` line.
+    outlier: Option<Tracker>,
     places: Box<[Place]>,
 }
 
@@ -162,6 +165,8 @@ pub struct Served {
 pub struct Lease {
     pool: Arc<Served>,
     at: usize,
+    /// Whether this request holds the one half-open trial of its endpoint.
+    trial: AtomicBool,
 }
 
 impl Drop for Lease {
@@ -170,6 +175,11 @@ impl Drop for Lease {
             place.busy.fetch_sub(1, Ordering::Relaxed);
         }
         self.pool.busy_total.fetch_sub(1, Ordering::Relaxed);
+        if self.trial.swap(false, Ordering::AcqRel)
+            && let Some(outlier) = &self.pool.outlier
+        {
+            outlier.release_trial(self.at);
+        }
     }
 }
 
@@ -178,6 +188,43 @@ impl Lease {
     pub fn record(&self, audit: &mut AuditRecord) {
         audit.upstream = Some(self.pool.name.clone());
         audit.endpoint = self.pool.places.get(self.at).map(|place| place.id);
+    }
+
+    pub fn pool_name(&self) -> &str {
+        self.pool.name()
+    }
+
+    pub fn address(&self) -> Option<SocketAddr> {
+        self.pool.places.get(self.at).map(|place| place.address)
+    }
+
+    fn outcome(&self, change: impl FnOnce(&Tracker, bool) -> Option<Change>) -> Option<Change> {
+        let outlier = self.pool.outlier.as_ref()?;
+        let trial = self.trial.swap(false, Ordering::AcqRel);
+        change(outlier, trial)
+    }
+
+    /// Records a response from the endpoint. A named status is a failure;
+    /// any other response closes a half-open trial or resets its failures.
+    pub fn outcome_response(&self, status: u16, now_ms: u64) -> Option<Change> {
+        self.outcome(|outlier, trial| outlier.response(self.at, now_ms, status, trial))
+    }
+
+    pub fn outcome_connect_failed(&self, now_ms: u64) -> Option<Change> {
+        self.outcome(|outlier, trial| outlier.connect_failed(self.at, now_ms, trial))
+    }
+
+    pub fn outcome_closed(&self, now_ms: u64) -> Option<Change> {
+        self.outcome(|outlier, trial| outlier.closed(self.at, now_ms, trial))
+    }
+
+    pub fn outcome_timed_out(&self, now_ms: u64) -> Option<Change> {
+        let outlier = self.pool.outlier.as_ref()?;
+        if !outlier.timeouts() {
+            return None;
+        }
+        let trial = self.trial.swap(false, Ordering::AcqRel);
+        outlier.timed_out(self.at, now_ms, trial)
     }
 }
 
@@ -188,7 +235,11 @@ pub struct Chosen {
 }
 
 impl Served {
-    fn choose(self: &Arc<Self>, rng: &mut Rng) -> std::result::Result<Chosen, Refusal> {
+    fn choose(
+        self: &Arc<Self>,
+        rng: &mut Rng,
+        now_ms: u64,
+    ) -> std::result::Result<Chosen, Refusal> {
         match self.pool_limit {
             Some(limit) => {
                 let taken =
@@ -204,8 +255,8 @@ impl Served {
                 self.busy_total.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let at = match self.choose_endpoint(rng) {
-            Ok(at) => at,
+        let (at, trial) = match self.choose_endpoint(rng, now_ms) {
+            Ok(found) => found,
             Err(why) => {
                 self.busy_total.fetch_sub(1, Ordering::Relaxed);
                 return Err(why);
@@ -213,11 +264,15 @@ impl Served {
         };
         let Some(place) = self.places.get(at) else {
             self.busy_total.fetch_sub(1, Ordering::Relaxed);
+            if trial && let Some(outlier) = &self.outlier {
+                outlier.release_trial(at);
+            }
             return Err(Refusal::Internal("no endpoint of the pool"));
         };
         let lease = Lease {
             pool: self.clone(),
             at,
+            trial: AtomicBool::new(trial),
         };
         let target = Target {
             address: place.address,
@@ -233,7 +288,11 @@ impl Served {
     /// limit is not drawn. A draw that loses a race to another request is
     /// made again; after one round over every endpoint without a place the
     /// pool is full.
-    fn choose_endpoint(&self, rng: &mut Rng) -> std::result::Result<usize, Refusal> {
+    fn choose_endpoint(
+        &self,
+        rng: &mut Rng,
+        now_ms: u64,
+    ) -> std::result::Result<(usize, bool), Refusal> {
         let idle = Slot {
             weight: 0,
             busy: 0,
@@ -241,14 +300,21 @@ impl Served {
         };
         for _ in 0..=self.places.len().min(MAX_ENDPOINTS) {
             let mut slots = [idle; MAX_ENDPOINTS];
-            // There is no health yet: an endpoint is usable while it is
-            // below its limit.
-            for (slot, place) in slots.iter_mut().zip(self.places.iter()) {
+            // An endpoint is usable while it is below its limit and no
+            // outlier state or health check takes it out.
+            let outlier = self.outlier.as_ref().map(Tracker::lock);
+            for (index, (slot, place)) in slots.iter_mut().zip(self.places.iter()).enumerate() {
                 let busy = place.busy.load(Ordering::Relaxed);
+                let available = outlier.as_ref().is_none_or(|state| {
+                    matches!(
+                        state.availability(index, now_ms),
+                        Availability::Usable | Availability::HalfOpen
+                    )
+                });
                 *slot = Slot {
                     weight: place.weight,
                     busy,
-                    usable: busy < self.endpoint_limit,
+                    usable: busy < self.endpoint_limit && available,
                 };
             }
             let Some(at) = select::choose(&slots, rng) else {
@@ -262,11 +328,35 @@ impl Served {
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |busy| {
                     (busy < self.endpoint_limit).then_some(busy + 1)
                 });
-            if taken.is_ok() {
-                return Ok(at);
+            if taken.is_err() {
+                continue;
             }
+            let trial = match outlier {
+                None => false,
+                Some(mut state) => match state.acquire(at, now_ms) {
+                    Some(trial) => trial,
+                    None => {
+                        place.busy.fetch_sub(1, Ordering::Relaxed);
+                        continue;
+                    }
+                },
+            };
+            return Ok((at, trial));
         }
         Err(Refusal::Overload(self.name.clone()))
+    }
+
+    /// The endpoints of the pool by state at `now_ms`. A pool without an
+    /// outlier line has every endpoint usable.
+    pub fn counts(&self, now_ms: u64) -> Counts {
+        match &self.outlier {
+            Some(outlier) => outlier.counts(now_ms),
+            None => Counts {
+                usable: self.places.len(),
+                ejected: 0,
+                half_open: 0,
+            },
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -329,6 +419,7 @@ impl Pools {
                 endpoint_limit: limit.endpoint_requests,
                 pool_limit: limit.requests,
                 busy_total: AtomicU32::new(0),
+                outlier: Tracker::of(pool),
                 places,
             };
             by_first.push((target.address, Arc::new(served)));
@@ -337,12 +428,12 @@ impl Pools {
         Ok(Self { by_first })
     }
 
-    /// The endpoint that a request for `target` goes to. A target that is
-    /// no pool is given back as it is.
-    pub fn resolve(&self, target: Target) -> std::result::Result<Chosen, Refusal> {
+    /// The endpoint that a request for `target` goes to at `now_ms`. A
+    /// target that is no pool is given back as it is.
+    pub fn resolve_at(&self, target: Target, now_ms: u64) -> std::result::Result<Chosen, Refusal> {
         match self.find(target)? {
             // The generator of the thread is touched for a pool only.
-            Some(pool) => RNG.with(|rng| pool.choose(&mut rng.borrow_mut())),
+            Some(pool) => RNG.with(|rng| pool.choose(&mut rng.borrow_mut(), now_ms)),
             None => Ok(Chosen {
                 target,
                 lease: None,
@@ -350,12 +441,22 @@ impl Pools {
         }
     }
 
-    /// As `resolve` for a target that is a pool, with the generator
+    /// As `resolve_at` for a target that is a pool, with the generator
     /// passed in.
     #[cfg(test)]
     fn resolve_with(&self, target: Target, rng: &mut Rng) -> std::result::Result<Chosen, Refusal> {
+        self.resolve_with_at(target, rng, 0)
+    }
+
+    #[cfg(test)]
+    fn resolve_with_at(
+        &self,
+        target: Target,
+        rng: &mut Rng,
+        now_ms: u64,
+    ) -> std::result::Result<Chosen, Refusal> {
         let pool = self.find(target)?;
-        pool.map(|pool| pool.choose(rng))
+        pool.map(|pool| pool.choose(rng, now_ms))
             .unwrap_or(Err(Refusal::Internal("not a pool")))
     }
 
@@ -663,6 +764,42 @@ mod tests {
     }
 
     #[test]
+    fn an_ejected_endpoint_is_not_drawn_until_its_half_open_trial() {
+        let text = "upstream name=\"app\" { endpoint \"10.20.0.1:80\"; \
+                    endpoint \"10.20.0.2:80\"; \
+                    outlier failures=1 eject=1 max-eject=2 max-share=50 }";
+        let cfg = parse(text).unwrap();
+        assert_eq!(cfg.unserved(), None);
+        let trust = Trust::of(&cfg).unwrap();
+        let app = target(&cfg, "app");
+        let first = trust.resolve_at(app, 0).unwrap();
+        let ejected = first.target.address;
+        let lease = first.lease.as_ref().unwrap();
+        assert_eq!(lease.outcome_connect_failed(0), Some(Change::Ejected));
+        assert_eq!(trust.pools().iter().next().unwrap().counts(0).ejected, 1);
+        // The first request is over, so its place is free again.
+        drop(first);
+        // While ejected it is never drawn.
+        for _ in 0..40 {
+            let chosen = trust.resolve_at(app, 0).unwrap();
+            assert_ne!(chosen.target.address, ejected);
+        }
+        // After the ejection time it may be drawn once as a trial.
+        let trial = loop {
+            let chosen = trust.resolve_at(app, 1000).unwrap();
+            if chosen.target.address == ejected {
+                break chosen;
+            }
+        };
+        let trial_lease = trial.lease.as_ref().unwrap();
+        assert_eq!(
+            trial_lease.outcome_response(200, 1000),
+            Some(Change::Closed)
+        );
+        assert_eq!(trust.pools().iter().next().unwrap().counts(1000).usable, 2);
+    }
+
+    #[test]
     fn an_endpoint_is_named_by_a_keyed_hash_and_never_by_its_address() {
         let mut cfg = parse(&pool("app", 0, 2)).unwrap();
         let app = target(&cfg, "app");
@@ -719,7 +856,7 @@ mod tests {
         // The record has the name of the pool and of the endpoint, and no
         // address of an upstream. Without a pool it has neither field.
         cfg.split_key = None;
-        let chosen = Pools::of(&cfg).unwrap().resolve(app).unwrap();
+        let chosen = Pools::of(&cfg).unwrap().resolve_at(app, 0).unwrap();
         let mut audit = AuditRecord::start(crate::ListenerMode::Gateway, [0; 4].into(), "p".into());
         let single = serde_json::to_string(&audit).unwrap();
         assert!(!single.contains("\"upstream\"") && !single.contains("\"endpoint\""));

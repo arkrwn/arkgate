@@ -18,7 +18,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// A connection that nobody uses is closed after this time. Firewalls and load
@@ -34,6 +34,7 @@ const MAX_CA_CERTS: usize = 32;
 const BEGIN: &str = "-----BEGIN ";
 
 pub mod model;
+pub mod outlier;
 pub mod pools;
 pub mod select;
 pub mod split;
@@ -85,6 +86,9 @@ pub struct Trust {
     /// The pools of the file, with the requests in progress on each
     /// endpoint. Empty for a file without a pool.
     pools: pools::Pools,
+    /// The clock of the outlier ejections, shared by the pools and their
+    /// metrics.
+    epoch: Instant,
 }
 
 /// At most `MAX_CA_BYTES` of a regular file. To open a pipe waits for its
@@ -180,7 +184,24 @@ impl Trust {
     /// first and builds its peer from the answer. A pool with no place
     /// left answers `Refusal::Overload`.
     pub fn resolve(&self, target: Target) -> std::result::Result<pools::Chosen, pools::Refusal> {
-        self.pools.resolve(target)
+        self.pools.resolve_at(target, self.now_ms())
+    }
+
+    /// As `resolve`, with the clock passed in. Tests of the outlier state
+    /// use this so that they can drive time.
+    #[cfg(test)]
+    pub(crate) fn resolve_at(
+        &self,
+        target: Target,
+        now_ms: u64,
+    ) -> std::result::Result<pools::Chosen, pools::Refusal> {
+        self.pools.resolve_at(target, now_ms)
+    }
+
+    /// Milliseconds since the clock of this process started. Monotonic and
+    /// shared by every pool and every ejection.
+    pub fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
     }
 
     /// The pools that are served, for the metrics.
@@ -215,6 +236,7 @@ impl Trust {
             entries,
             floor,
             pools,
+            epoch: Instant::now(),
         })
     }
 

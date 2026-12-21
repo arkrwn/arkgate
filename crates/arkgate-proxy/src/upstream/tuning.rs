@@ -1,7 +1,7 @@
 //! The lines of a pool that tune it, see ADR 0052: where its endpoints
 //! come from, probes, outliers, the breaker, retries and limits. This
-//! module holds their values, defaults and ranges. `limit` is served since
-//! stage 3. Nothing acts on the other lines yet, and `Config::unserved`
+//! module holds their values, defaults and ranges. `limit` and `outlier`
+//! are served. Nothing acts on the other lines yet, and `Config::unserved`
 //! keeps a proxy from starting with one. A pool with `endpoint` lines and no
 //! unserved line is served.
 use super::model::Pool;
@@ -292,7 +292,6 @@ impl Pool {
         let lines = [
             (self.dns.is_some(), "a dns line"),
             (self.health.is_some(), "a health line"),
-            (self.outlier.is_some(), "an outlier line"),
             (self.breaker.is_some(), "a breaker line"),
             (self.retry.is_some(), "a retry line"),
         ];
@@ -714,13 +713,16 @@ upstream name="app-canary" {
         // A limit is served, also with several endpoints.
         let limited = with("endpoint \"10.20.0.2:80\"; limit requests=8 endpoint-requests=2");
         assert_eq!(parse(&limited).unwrap().unserved(), None);
+        // Outlier detection is served too, with and without named statuses.
+        for outlier in ["outlier", "outlier; outlier-status 502 503"] {
+            assert_eq!(parse(&with(outlier)).unwrap().unserved(), None);
+        }
         for (lines, part) in [
             (HEALTH.to_owned(), "a health line"),
             (
                 format!("{HEALTH}; on-no-healthy \"use-all\""),
                 "a health line",
             ),
-            ("outlier".to_owned(), "an outlier line"),
             ("breaker".to_owned(), "a breaker line"),
             ("retry".to_owned(), "a retry line"),
         ] {
