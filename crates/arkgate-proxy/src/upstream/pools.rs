@@ -23,7 +23,7 @@ use std::{
     cell::RefCell,
     io::Read,
     net::SocketAddr,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     sync::{
         Arc,
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -84,11 +84,17 @@ fn key(config: &Config) -> Result<PKey<openssl::pkey::Private>> {
         Some(path) => {
             split::key_file(path)?;
             let unread = |_| "the split-key file cannot be read";
+            let before = std::fs::symlink_metadata(path).map_err(unread)?;
             let file = std::fs::File::open(path).map_err(unread)?;
-            // The file that was checked by its path is the one that is
-            // read, or the start stops here.
+            // The file that was checked by its path is the one that is read.
+            // A swap to a symlink or another file changes the inode and stops
+            // the start here.
             let found = file.metadata().map_err(unread)?;
-            if !found.is_file() || found.permissions().mode() & 0o077 != 0 {
+            if !found.is_file()
+                || found.dev() != before.dev()
+                || found.ino() != before.ino()
+                || found.permissions().mode() & 0o077 != 0
+            {
                 return Err("the split-key file must be readable by its owner only".into());
             }
             file.take(4097).read_to_end(&mut bytes).map_err(unread)?;
@@ -560,6 +566,14 @@ mod tests {
         assert!(Trust::of(&cfg).is_err());
         std::fs::remove_file(&file).unwrap();
         assert!(Trust::of(&cfg).is_err());
+        // A link is not a key file either.
+        std::fs::write(&file, [7; 32]).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        cfg.split_key = Some(link);
+        assert!(Trust::of(&cfg).is_err());
+        cfg.split_key = Some(file);
         // The record has the name of the pool and of the endpoint, and no
         // address of an upstream. Without a pool it has neither field.
         cfg.split_key = None;
