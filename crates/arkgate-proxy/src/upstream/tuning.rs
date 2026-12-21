@@ -1,8 +1,9 @@
 //! The lines of a pool that tune it, see ADR 0052: where its endpoints
 //! come from, probes, outliers, the breaker, retries and limits. This
-//! module holds their values, defaults and ranges. Nothing acts on them
-//! yet, and `Config::unserved` keeps a proxy from starting with one. A pool
-//! with several `endpoint` lines and none of these is served.
+//! module holds their values, defaults and ranges. `limit` is served since
+//! stage 3. Nothing acts on the other lines yet, and `Config::unserved`
+//! keeps a proxy from starting with one. A pool with `endpoint` lines and no
+//! unserved line is served.
 use super::model::Pool;
 use crate::snapshot::Result;
 use serde::{Deserialize, Serialize};
@@ -294,7 +295,6 @@ impl Pool {
             (self.outlier.is_some(), "an outlier line"),
             (self.breaker.is_some(), "a breaker line"),
             (self.retry.is_some(), "a retry line"),
-            (self.limit.is_some(), "a limit line"),
         ];
         lines.iter().find(|(set, _)| *set).map(|(_, line)| *line)
     }
@@ -711,8 +711,9 @@ upstream name="app-canary" {
         // Several endpoints are served. With one more line they are not.
         let two = with("endpoint \"10.20.0.2:80\"");
         assert_eq!(parse(&two).unwrap().unserved(), None);
-        let limited = with("endpoint \"10.20.0.2:80\"; limit");
-        assert!(parse(&limited).unwrap().unserved().is_some());
+        // A limit is served, also with several endpoints.
+        let limited = with("endpoint \"10.20.0.2:80\"; limit requests=8 endpoint-requests=2");
+        assert_eq!(parse(&limited).unwrap().unserved(), None);
         for (lines, part) in [
             (HEALTH.to_owned(), "a health line"),
             (
@@ -722,7 +723,6 @@ upstream name="app-canary" {
             ("outlier".to_owned(), "an outlier line"),
             ("breaker".to_owned(), "a breaker line"),
             ("retry".to_owned(), "a retry line"),
-            ("limit".to_owned(), "a limit line"),
         ] {
             let cfg = parse(&with(&lines)).unwrap();
             let reason = cfg.unserved().unwrap();

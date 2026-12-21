@@ -40,6 +40,7 @@ pub struct Metrics {
     refused: IntCounterVec,
     head_timeouts: IntCounterVec,
     upstream_ca: IntGaugeVec,
+    upstream_refused: IntCounterVec,
     engine: Histogram,
     total: Histogram,
 }
@@ -238,6 +239,13 @@ impl Metrics {
             &["upstream"],
         )?;
         registry.register(Box::new(upstream_ca.clone()))?;
+        let upstream_refused = IntCounterVec::new(
+            Opts::new(
+                "arkgate_upstream_refused_total",
+                "Requests refused before a pool endpoint was chosen",
+            ),
+            &["upstream", "reason"],
+        )?;
         let engine = Histogram::with_opts(
             HistogramOpts::new("arkgate_engine_seconds", "Evaluation time")
                 .buckets(vec![0.00001, 0.0001, 0.001, 0.005, 0.05, 0.5]),
@@ -253,6 +261,7 @@ impl Metrics {
             &cache,
             &aggregate,
             &aggregate_backends,
+            &upstream_refused,
         ] {
             registry.register(Box::new(metric.clone()))?
         }
@@ -295,6 +304,7 @@ impl Metrics {
             refused,
             head_timeouts,
             upstream_ca,
+            upstream_refused,
             engine,
             total,
         })
@@ -315,6 +325,13 @@ impl Metrics {
     pub fn upstream_ca(&self, upstream: &str, refused: bool) {
         let gauge = self.upstream_ca.with_label_values(&[upstream]);
         gauge.set(i64::from(refused));
+    }
+    /// A request that a pool refused before choosing an endpoint. The only
+    /// reason in this release is `overload`.
+    pub fn upstream_refused(&self, upstream: &str, reason: &'static str) {
+        self.upstream_refused
+            .with_label_values(&[upstream, reason])
+            .inc();
     }
     /// Keeps an audit line for `/events`. It holds no more than the log does.
     pub fn remember(&self, line: &str, allowed: bool) {

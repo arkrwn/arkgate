@@ -150,6 +150,87 @@ impl Mock {
     }
 }
 
+/// An endpoint that switches `/ws` to a tunnel and answers other paths with
+/// an empty JSON object. The tunnel stays open until the client closes it.
+struct Upgrade {
+    addr: SocketAddr,
+    done: Arc<AtomicBool>,
+    task: Option<thread::JoinHandle<()>>,
+}
+
+impl Upgrade {
+    fn start() -> Self {
+        let listener = ports::bind();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let mut mock = Self {
+            addr,
+            done,
+            task: None,
+        };
+        mock.task = Some(thread::spawn(move || {
+            for conn in listener.incoming() {
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(socket) = conn else { continue };
+                thread::spawn(move || {
+                    let _ = socket.set_read_timeout(Some(LIMIT));
+                    let mut writer = socket.try_clone().unwrap();
+                    let mut reader = BufReader::new(socket);
+                    let mut raw = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if !reader.read_line(&mut line).is_ok_and(|count| count > 0) {
+                            return;
+                        }
+                        raw.push_str(&line);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let path = raw.split_whitespace().nth(1).unwrap_or("");
+                    if path != "/ws" {
+                        let body = b"{}";
+                        let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n";
+                        let _ = writer.write_all(head);
+                        let _ = writer.write_all(body);
+                        return;
+                    }
+                    // Pingora 0.9.1 ends an upgraded request when the 101 is
+                    // there before it handled the end of the empty body.
+                    thread::sleep(Duration::from_millis(100));
+                    let switch = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                    if writer.write_all(switch).is_err() {
+                        return;
+                    }
+                    let mut buffer = [0u8; 64];
+                    loop {
+                        match reader.read(&mut buffer) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                if writer.write_all(&buffer[..n]).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }));
+        mock
+    }
+}
+
+impl Drop for Upgrade {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.addr);
+        let _ = self.task.take().unwrap().join();
+    }
+}
+
 trait Stream {
     fn head(&mut self) -> bool;
     fn send(&mut self, bytes: &[u8]) -> bool;
@@ -208,6 +289,20 @@ fn status(addr: SocketAddr, path: &str) -> u16 {
     let response = send(addr, path);
     let status = response.split_whitespace().nth(1);
     status.and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+/// Reads one response head from a kept-alive connection.
+fn read_head(reader: &mut BufReader<TcpStream>) -> String {
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap_or(0);
+        assert!(read > 0, "the connection closed before the answer");
+        head.push_str(&line);
+        if line == "\r\n" {
+            return head;
+        }
+    }
 }
 
 /// The block of a pool with these endpoints and weights.
@@ -587,4 +682,201 @@ fn a_policy_reload_keeps_the_requests_in_progress_of_a_pool() {
         assert_eq!(client.join().unwrap(), 200);
     }
     eventually(|| proxy.in_flight("app", 0));
+}
+
+#[test]
+fn an_endpoint_at_its_limit_is_not_drawn_and_the_proxy_answers_503() {
+    let mocks = [Mock::start(), Mock::start()];
+    for mock in &mocks {
+        mock.hold.store(true, Ordering::SeqCst);
+    }
+    let upstreams = pool(
+        "app",
+        &[(mocks[0].addr, 1), (mocks[1].addr, 1)],
+        " limit endpoint-requests=1\n",
+    );
+    let policy =
+        route("app", "") + &route("held", CACHED).replace("upstream \"held\"", "upstream \"app\"");
+    let proxy = Proxy::start(&upstreams, &policy, |_| {});
+    let addr = proxy.addr;
+    let waiting: Vec<_> = (0..2)
+        .map(|_| thread::spawn(move || status(addr, "/app")))
+        .collect();
+    eventually(|| {
+        proxy.in_flight("app", 2) && mocks.iter().map(Mock::requests).sum::<usize>() == 2
+    });
+    // Both endpoints are at their limit. A request on a route that holds
+    // its answer gets 503 before any endpoint is drawn, and its connection
+    // stays open.
+    let mut socket = TcpStream::connect_timeout(&addr, LIMIT).unwrap();
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    socket
+        .write_all(b"GET /held HTTP/1.1\r\nHost: client.example\r\n\r\n")
+        .unwrap();
+    let mut reader = BufReader::new(socket.try_clone().unwrap());
+    let head = read_head(&mut reader);
+    assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
+    assert!(
+        head.to_ascii_lowercase().contains("retry-after: 1"),
+        "{head}"
+    );
+    assert!(
+        head.to_ascii_lowercase().contains("content-length: 0"),
+        "{head}"
+    );
+    assert_eq!(mocks.iter().map(Mock::requests).sum::<usize>(), 2);
+    eventually(|| proxy.audit("held").len() == 1);
+    let refused = &proxy.audit("held")[0];
+    assert_eq!(refused["status"], 503);
+    assert!(
+        refused["reasons"].to_string().contains("UPSTREAM_OVERLOAD"),
+        "{refused}"
+    );
+    assert!(
+        refused.get("upstream").is_none() && refused.get("endpoint").is_none(),
+        "{refused}"
+    );
+    assert!(proxy.metric("arkgate_upstream_refused_total{reason=\"overload\",upstream=\"app\"} 1"));
+    // Let the held requests finish, then reuse the kept connection.
+    for mock in &mocks {
+        mock.hold.store(false, Ordering::SeqCst);
+    }
+    for client in waiting {
+        assert_eq!(client.join().unwrap(), 200);
+    }
+    eventually(|| proxy.in_flight("app", 0));
+    socket
+        .write_all(b"GET /app HTTP/1.1\r\nHost: client.example\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut answer = String::new();
+    reader.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+}
+
+#[test]
+fn a_pool_limit_refuses_even_when_an_endpoint_is_free() {
+    let mocks = [Mock::start(), Mock::start()];
+    for mock in &mocks {
+        mock.hold.store(true, Ordering::SeqCst);
+    }
+    let upstreams = pool(
+        "app",
+        &[(mocks[0].addr, 1), (mocks[1].addr, 1)],
+        " limit requests=1 endpoint-requests=10\n",
+    );
+    let proxy = Proxy::start(&upstreams, &route("app", ""), |_| {});
+    let addr = proxy.addr;
+    let waiting = thread::spawn(move || status(addr, "/app"));
+    eventually(|| {
+        proxy.in_flight("app", 1) && mocks.iter().map(Mock::requests).sum::<usize>() == 1
+    });
+    let answer = send(addr, "/app");
+    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    assert!(
+        answer.to_ascii_lowercase().contains("retry-after: 1"),
+        "{answer}"
+    );
+    assert_eq!(mocks.iter().map(Mock::requests).sum::<usize>(), 1);
+    eventually(|| {
+        proxy
+            .audit("app")
+            .iter()
+            .any(|r| r["status"] == 503 && r["reasons"].to_string().contains("UPSTREAM_OVERLOAD"))
+    });
+    for mock in &mocks {
+        mock.hold.store(false, Ordering::SeqCst);
+    }
+    assert_eq!(waiting.join().unwrap(), 200);
+    eventually(|| proxy.in_flight("app", 0));
+    assert_eq!(proxy.status("/app"), 200);
+}
+
+#[test]
+fn a_tunnel_holds_its_place_until_it_closes() {
+    let mock = Upgrade::start();
+    let upstreams = pool("app", &[(mock.addr, 1)], " limit endpoint-requests=1\n");
+    let policy = r#"route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+"#;
+    let proxy = Proxy::start(&upstreams, policy, |_| {});
+    let addr = proxy.addr;
+    let mut tunnel = TcpStream::connect_timeout(&addr, LIMIT).unwrap();
+    tunnel.set_read_timeout(Some(LIMIT)).unwrap();
+    tunnel
+        .write_all(b"GET /ws HTTP/1.1\r\nHost: client.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        .unwrap();
+    let mut reader = BufReader::new(tunnel.try_clone().unwrap());
+    let head = read_head(&mut reader);
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    eventually(|| proxy.in_flight("app", 1));
+    let refused = send(addr, "/app");
+    assert!(refused.starts_with("HTTP/1.1 503 "), "{refused}");
+    assert!(proxy.metric("arkgate_upstream_refused_total{reason=\"overload\",upstream=\"app\"} 1"));
+    // The tunnel is still alive in both directions.
+    tunnel.write_all(b"ping").unwrap();
+    let mut echoed = [0u8; 4];
+    reader.read_exact(&mut echoed).unwrap();
+    assert_eq!(&echoed, b"ping");
+    drop(tunnel);
+    drop(reader);
+    eventually(|| proxy.in_flight("app", 0));
+    assert_eq!(proxy.status("/app"), 200);
+}
+
+#[test]
+fn an_aggregate_backend_obeys_the_limit_of_its_pool() {
+    let users = [Mock::start(), Mock::start()];
+    let single = Mock::start();
+    for mock in &users {
+        mock.hold.store(true, Ordering::SeqCst);
+    }
+    let upstreams = pool(
+        "users",
+        &[(users[0].addr, 1), (users[1].addr, 1)],
+        " limit requests=1 endpoint-requests=10\n",
+    ) + &format!("upstream name=\"single\" address=\"{}\"\n", single.addr);
+    let policy = route("users", "")
+        + r#"route "both" {
+    match path="/both"
+    upstream "users"
+    on-engine-error "fail-closed"
+    aggregate-response {
+        timeout "5s"
+        backend "users" path="/u" key="users"
+        backend "single" path="/s" key="single"
+    }
+}
+"#;
+    let proxy = Proxy::start(&upstreams, &policy, |_| {});
+    let addr = proxy.addr;
+    let waiting = thread::spawn(move || status(addr, "/users"));
+    eventually(|| {
+        proxy.in_flight("users", 1) && users.iter().map(Mock::requests).sum::<usize>() == 1
+    });
+    let answer = send(addr, "/both");
+    assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+    assert_eq!(users.iter().map(Mock::requests).sum::<usize>(), 1);
+    assert_eq!(single.requests(), 0);
+    eventually(|| proxy.audit("both").len() == 1);
+    let record = &proxy.audit("both")[0];
+    assert_eq!(record["aggregate"], "failed:backend", "{record}");
+    assert_eq!(
+        proxy
+            .audit("both")
+            .iter()
+            .filter(|r| r["status"] == 502)
+            .count(),
+        1
+    );
+    assert!(
+        proxy.metric("arkgate_upstream_refused_total{reason=\"overload\",upstream=\"users\"} 1")
+    );
+    for mock in &users {
+        mock.hold.store(false, Ordering::SeqCst);
+    }
+    assert_eq!(waiting.join().unwrap(), 200);
+    eventually(|| proxy.in_flight("users", 0));
 }

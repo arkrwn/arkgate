@@ -177,8 +177,9 @@ impl Trust {
     /// Where a request for `target` goes: an endpoint of its pool, chosen
     /// now and counted until the `Lease` is dropped, or the target itself
     /// when it is a single upstream. Every way to an upstream asks here
-    /// first and builds its peer from the answer.
-    pub fn resolve(&self, target: Target) -> pingora::Result<pools::Chosen> {
+    /// first and builds its peer from the answer. A pool with no place
+    /// left answers `Refusal::Overload`.
+    pub fn resolve(&self, target: Target) -> std::result::Result<pools::Chosen, pools::Refusal> {
         self.pools.resolve(target)
     }
 
