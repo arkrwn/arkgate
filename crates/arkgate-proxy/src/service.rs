@@ -1259,6 +1259,15 @@ impl ProxyHttp for Proxy {
                 .enumerate()
                 .find(|(_, r)| Some(&r.id) == a.route.as_ref())
             else {
+                // A fixed listener can reach an upstream on a path that the
+                // policy has no route for. It still takes a place in a pool.
+                if self
+                    .reserve_pool(s, a, &mut ctx.lease, &mut ctx.chosen, peer)
+                    .await?
+                    .is_none()
+                {
+                    return Ok(true);
+                }
                 return Ok(false);
             };
             // Retain only an index into this request's immutable snapshot.
@@ -1350,25 +1359,12 @@ impl ProxyHttp for Proxy {
             // answers 503 and keeps the connection when the request was
             // read to its end. It is held until the answer is with the
             // client, the fetch ends another way, or the context drops.
-            let chosen = match self.trust.resolve(peer) {
-                Ok(chosen) => chosen,
-                Err(Refusal::Overload(pool)) => {
-                    self.metrics.upstream_refused(pool.as_str(), "overload");
-                    a.reasons.push(REASON_UPSTREAM_OVERLOAD.into());
-                    a.status = 503;
-                    upstream_overload(s).await?;
-                    return Ok(true);
-                }
-                Err(Refusal::Internal(why)) => {
-                    return Error::e_explain(ErrorType::InternalError, why);
-                }
+            let Some(target) = self
+                .reserve_pool(s, a, &mut ctx.lease, &mut ctx.chosen, peer)
+                .await?
+            else {
+                return Ok(true);
             };
-            if let Some(lease) = &chosen.lease {
-                lease.record(a);
-            }
-            let target = chosen.target;
-            ctx.lease = chosen.lease;
-            ctx.chosen = Some(target);
             if (settings.is_some() || transform.is_some() || store.is_some()) && !tunnel && whole {
                 self.fetch(
                     s,
@@ -1752,6 +1748,42 @@ impl ProxyHttp for Proxy {
 }
 
 impl Proxy {
+    /// Takes a place on an endpoint of the pool that `target` stands for,
+    /// or answers 503 when no place is free. The place is stored in
+    /// `lease`; the endpoint is returned and stored in `chosen` for the
+    /// first call of `upstream_peer`. A target that is no pool is returned
+    /// as it is with no lease.
+    async fn reserve_pool(
+        &self,
+        s: &mut Session,
+        a: &mut AuditRecord,
+        lease: &mut Option<crate::upstream::pools::Lease>,
+        chosen: &mut Option<Target>,
+        target: Target,
+    ) -> Result<Option<Target>> {
+        match self.trust.resolve(target) {
+            Ok(choice) => {
+                if let Some(held) = &choice.lease {
+                    held.record(a);
+                }
+                let endpoint = choice.target;
+                *lease = choice.lease;
+                *chosen = Some(endpoint);
+                Ok(Some(endpoint))
+            }
+            Err(Refusal::Overload(pool)) => {
+                self.metrics.upstream_refused(pool.as_str(), "overload");
+                if !a.reasons.iter().any(|r| r == REASON_UPSTREAM_OVERLOAD) {
+                    a.reasons.push(REASON_UPSTREAM_OVERLOAD.into());
+                }
+                a.status = 503;
+                upstream_overload(s).await?;
+                Ok(None)
+            }
+            Err(Refusal::Internal(why)) => Error::e_explain(ErrorType::InternalError, why),
+        }
+    }
+
     /// Gives a finished request to the behavior layer. The answer is with
     /// the client by now. A stage of the client is recorded as a reason in
     /// shadow mode and changes nothing else.
