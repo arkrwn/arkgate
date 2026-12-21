@@ -100,6 +100,8 @@ impl AuditRecord {
             cache: None,
             aggregate: None,
             aggregate_failed: None,
+            upstream: None,
+            endpoint: None,
             headers: Default::default(),
             country: None,
             asn: None,

@@ -102,6 +102,13 @@ pub struct AuditRecord {
     /// How many backends of an aggregate route failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregate_failed: Option<u8>,
+    /// The pool that served the request. A single upstream has no such
+    /// field, see ADR 0052.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<upstream::pools::Name>,
+    /// The endpoint of that pool, as a keyed hash and never as an address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<upstream::pools::Id>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub headers: std::collections::BTreeMap<String, String>,
     /// From the operator's databases, when the process file names them.
