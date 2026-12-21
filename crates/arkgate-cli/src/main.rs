@@ -367,8 +367,20 @@ fn load(file: &Path) -> Result<(Policy, CompiledPolicy, String), Failed> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let compiled =
-        compile::compile(&policy, base_dir).map_err(|error| report_policy_error(file, error))?;
+    let (compiled, warnings) = compile::compile_with_warnings(&policy, base_dir)
+        .map_err(|error| report_policy_error(file, error))?;
+    for warning in warnings {
+        if warning.location.is_empty() {
+            eprintln!("warning: {}: {}", file.display(), warning.message);
+        } else {
+            eprintln!(
+                "warning: {}: {}: {}",
+                file.display(),
+                warning.location,
+                warning.message
+            );
+        }
+    }
     let hash = hash::policy_hash(&compiled).map_err(|error| report_policy_error(file, error))?;
     Ok((policy, compiled, hash))
 }

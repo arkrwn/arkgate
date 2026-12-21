@@ -2,8 +2,8 @@
 
 use crate::{DistinctSet, Hashed, Score, Tick, Window};
 
-/// The most bytes an entity cell may ever have, with every signal in it.
-pub const CELL_BYTES: usize = 576;
+/// The bytes of one entity cell, with every signal of this stage in it.
+pub const CELL_BYTES: usize = 216;
 
 /// The number of scores that the signals of this stage feed.
 pub const SCORES: usize = 3;
@@ -67,7 +67,7 @@ pub struct Cell {
 }
 
 const _: () = assert!(size_of::<Level>() == 12);
-const _: () = assert!(size_of::<Cell>() == 216 && size_of::<Cell>() <= CELL_BYTES);
+const _: () = assert!(size_of::<Cell>() == CELL_BYTES);
 
 impl Cell {
     /// An empty cell for `key` that is touched at `now`.

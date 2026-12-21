@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 
 /// The 32 secret bytes that keep a client from choosing values that collide.
 ///
-/// The caller draws them from the operating system or reads them from the key
-/// file. The type cannot be printed.
+/// The caller draws them from the operating system at the start of the
+/// process and never writes them anywhere. The type cannot be printed.
 #[derive(Clone)]
 pub struct HashKey([u8; 32]);
 
