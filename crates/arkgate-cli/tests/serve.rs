@@ -33,10 +33,6 @@ upstream_network "10.20.0.0/16"
                  split name=\"app\" { to \"one\" weight=1; to \"two\" weight=1 }";
     for (rest, named) in [
         (
-            "upstream name=\"app\" { endpoint \"10.20.0.1:80\"; endpoint \"10.20.0.2:80\" }",
-            "the pool app has more than one endpoint",
-        ),
-        (
             "upstream name=\"app\" { endpoint \"10.20.0.1:80\"; health path=\"/healthz\" host=\"app.internal\" }",
             "the pool app has a health line",
         ),

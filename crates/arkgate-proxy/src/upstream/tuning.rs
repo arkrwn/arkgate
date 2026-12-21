@@ -1,7 +1,8 @@
 //! The lines of a pool that tune it, see ADR 0052: where its endpoints
 //! come from, probes, outliers, the breaker, retries and limits. This
 //! module holds their values, defaults and ranges. Nothing acts on them
-//! yet, and `Config::unserved` keeps a proxy from starting with one.
+//! yet, and `Config::unserved` keeps a proxy from starting with one. A pool
+//! with several `endpoint` lines and none of these is served.
 use super::model::Pool;
 use crate::snapshot::Result;
 use serde::{Deserialize, Serialize};
@@ -288,7 +289,6 @@ impl Pool {
     /// The first thing that this pool asks for and that nothing does yet.
     pub(crate) fn unserved(&self) -> Option<&'static str> {
         let lines = [
-            (self.endpoints.len() > 1, "more than one endpoint"),
             (self.dns.is_some(), "a dns line"),
             (self.health.is_some(), "a health line"),
             (self.outlier.is_some(), "an outlier line"),
@@ -708,6 +708,11 @@ upstream name="app-canary" {
         assert_eq!(parse(&with("")).unwrap().unserved(), None);
         let tls = with("tls { server-name \"app.internal\" }");
         assert_eq!(parse(&tls).unwrap().unserved(), None);
+        // Several endpoints are served. With one more line they are not.
+        let two = with("endpoint \"10.20.0.2:80\"");
+        assert_eq!(parse(&two).unwrap().unserved(), None);
+        let limited = with("endpoint \"10.20.0.2:80\"; limit");
+        assert!(parse(&limited).unwrap().unserved().is_some());
         for (lines, part) in [
             (HEALTH.to_owned(), "a health line"),
             (
@@ -718,10 +723,6 @@ upstream name="app-canary" {
             ("breaker".to_owned(), "a breaker line"),
             ("retry".to_owned(), "a retry line"),
             ("limit".to_owned(), "a limit line"),
-            (
-                "endpoint \"10.20.0.2:80\"".to_owned(),
-                "more than one endpoint",
-            ),
         ] {
             let cfg = parse(&with(&lines)).unwrap();
             let reason = cfg.unserved().unwrap();

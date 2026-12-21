@@ -1,0 +1,590 @@
+//! A pool of several endpoints, stage 2 of ADR 0052. Loopback sockets and
+//! certificates that the tests make themselves.
+//!
+//! The generator of a proxy is seeded from OpenSSL and no setting reaches
+//! it, so the shares are checked as counts: each is within 5 standard
+//! deviations of a binomial count around the share of its weight.
+mod ports;
+
+use openssl::{
+    asn1::Asn1Time,
+    bn::BigNum,
+    hash::MessageDigest,
+    pkey::{PKey, Private},
+    rsa::Rsa,
+    ssl::{NameType, SslAcceptor, SslMethod},
+    x509::{
+        X509, X509Name,
+        extension::{BasicConstraints, SubjectAlternativeName},
+    },
+};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::Path,
+    process::{Child, Command},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const LIMIT: Duration = Duration::from_secs(10);
+
+fn eventually(mut ok: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ok() {
+        assert!(
+            start.elapsed() < LIMIT,
+            "the expected state was not reached"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+struct Authority {
+    cert: X509,
+    key: PKey<Private>,
+}
+
+/// A certificate for `name`, signed by `issuer` or by itself as an authority.
+fn certificate(name: &str, issuer: Option<&Authority>) -> Authority {
+    let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+    let mut subject = X509Name::builder().unwrap();
+    subject.append_entry_by_text("CN", name).unwrap();
+    let subject = subject.build();
+    let mut serial = BigNum::new().unwrap();
+    serial
+        .rand(64, openssl::bn::MsbOption::MAYBE_ZERO, false)
+        .unwrap();
+    let mut cert = X509::builder().unwrap();
+    cert.set_version(2).unwrap();
+    cert.set_serial_number(&serial.to_asn1_integer().unwrap())
+        .unwrap();
+    cert.set_subject_name(&subject).unwrap();
+    cert.set_issuer_name(issuer.map_or(&subject, |i| i.cert.subject_name()))
+        .unwrap();
+    cert.set_pubkey(&key).unwrap();
+    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+        .unwrap();
+    if issuer.is_none() {
+        let ca = BasicConstraints::new().critical().ca().build().unwrap();
+        cert.append_extension(ca).unwrap();
+    } else {
+        let mut san = SubjectAlternativeName::new();
+        san.dns(name);
+        let san = san.build(&cert.x509v3_context(None, None)).unwrap();
+        cert.append_extension(san).unwrap();
+    }
+    cert.sign(issuer.map_or(&key, |i| &i.key), MessageDigest::sha256())
+        .unwrap();
+    Authority {
+        cert: cert.build(),
+        key,
+    }
+}
+
+/// An endpoint that keeps its connections open, counts its requests and
+/// answers each one with JSON: after `delay`, and not while `hold` is set.
+struct Mock {
+    addr: SocketAddr,
+    count: Arc<AtomicUsize>,
+    hold: Arc<AtomicBool>,
+    /// The names of the TLS handshakes that were completed.
+    names: Arc<Mutex<Vec<String>>>,
+}
+
+impl Mock {
+    fn start() -> Self {
+        Self::with(Duration::ZERO, None)
+    }
+
+    fn with(delay: Duration, leaf: Option<&Authority>) -> Self {
+        let tls = leaf.map(|leaf| {
+            let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+            tls.set_certificate(&leaf.cert).unwrap();
+            tls.set_private_key(&leaf.key).unwrap();
+            Arc::new(tls.build())
+        });
+        let listener = ports::bind();
+        let mock = Self {
+            addr: listener.local_addr().unwrap(),
+            count: Arc::default(),
+            hold: Arc::default(),
+            names: Arc::default(),
+        };
+        let (count, hold, names) = (mock.count.clone(), mock.hold.clone(), mock.names.clone());
+        thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                let (count, hold, names) = (count.clone(), hold.clone(), names.clone());
+                let tls = tls.clone();
+                thread::spawn(move || {
+                    socket.set_read_timeout(Some(LIMIT * 3)).unwrap();
+                    let answer = |stream: &mut dyn Stream| answer(stream, &count, &hold, delay);
+                    match tls {
+                        None => answer(&mut BufReader::new(socket)),
+                        Some(tls) => {
+                            let Ok(stream) = tls.accept(socket) else {
+                                return;
+                            };
+                            let name = stream.ssl().servername(NameType::HOST_NAME);
+                            names.lock().unwrap().push(name.unwrap_or("").to_owned());
+                            answer(&mut BufReader::new(stream))
+                        }
+                    }
+                });
+            }
+        });
+        mock
+    }
+
+    fn requests(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+}
+
+trait Stream {
+    fn head(&mut self) -> bool;
+    fn send(&mut self, bytes: &[u8]) -> bool;
+}
+
+impl<S: Read + Write> Stream for BufReader<S> {
+    /// Reads one request head. Says whether there was one.
+    fn head(&mut self) -> bool {
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            if !self.read_line(&mut head).is_ok_and(|count| count > 0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn send(&mut self, bytes: &[u8]) -> bool {
+        self.get_mut().write_all(bytes).is_ok()
+    }
+}
+
+fn answer(stream: &mut dyn Stream, count: &AtomicUsize, hold: &AtomicBool, delay: Duration) {
+    while stream.head() {
+        count.fetch_add(1, Ordering::SeqCst);
+        let start = Instant::now();
+        while hold.load(Ordering::SeqCst) && start.elapsed() < LIMIT * 2 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(delay);
+        let ok =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        if !stream.send(ok) {
+            return;
+        }
+    }
+}
+
+/// An address on loopback that nothing listens on.
+fn dead() -> SocketAddr {
+    ports::bind().local_addr().unwrap()
+}
+
+fn send(addr: SocketAddr, path: &str) -> String {
+    let mut socket = TcpStream::connect_timeout(&addr, LIMIT).unwrap();
+    socket.set_read_timeout(Some(LIMIT * 3)).unwrap();
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: client.example\r\nConnection: close\r\n\r\n");
+    socket.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    let _ = socket.read_to_string(&mut response);
+    response
+}
+
+fn status(addr: SocketAddr, path: &str) -> u16 {
+    let response = send(addr, path);
+    let status = response.split_whitespace().nth(1);
+    status.and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+/// The block of a pool with these endpoints and weights.
+fn pool(name: &str, endpoints: &[(SocketAddr, u32)], more: &str) -> String {
+    let line =
+        |(addr, weight): &(SocketAddr, u32)| format!(" endpoint \"{addr}\" weight={weight}\n");
+    let lines: String = endpoints.iter().map(line).collect();
+    format!("upstream name=\"{name}\" {{\n{lines}{more}}}\n")
+}
+
+/// A route `/name` to the upstream `name`, with more lines in its block.
+fn route(name: &str, more: &str) -> String {
+    format!(
+        "route \"{name}\" {{\n match path-prefix=\"/{name}\"\n upstream \"{name}\"\n \
+         on-engine-error \"fail-closed\"\n{more}}}\n"
+    )
+}
+
+const CACHED: &str =
+    "cache-response {\n ttl 60\n max-bytes 200\n content-type \"application/json\"\n}\n";
+
+struct Proxy {
+    process: Child,
+    addr: SocketAddr,
+    metrics: SocketAddr,
+    dir: tempfile::TempDir,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Proxy {
+    /// A proxy with these upstream lines and this policy. `files` writes
+    /// what the lines name.
+    fn start(upstreams: &str, routes: &str, files: impl Fn(&Path)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        files(base);
+        let sockets = [ports::bind(), ports::bind()];
+        let [addr, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+        let config = format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\n\
+             listener bind=\"{addr}\" mode=\"waf+gateway\"\n\
+             upstream_network \"127.0.0.0/8\"\n{upstreams}"
+        );
+        fs::write(
+            base.join("policy.kdl"),
+            format!("schema-version 1\n{routes}"),
+        )
+        .unwrap();
+        fs::write(base.join("arkgate.kdl"), config).unwrap();
+        drop(sockets);
+        let mut process = Command::new(env!("CARGO_BIN_EXE_arkgate"))
+            .args(["serve", "arkgate.kdl"])
+            .current_dir(base)
+            .stdout(File::create(base.join("audit.log")).unwrap())
+            .stderr(File::create(base.join("error.log")).unwrap())
+            .spawn()
+            .unwrap();
+        eventually(|| {
+            let error = || fs::read_to_string(base.join("error.log")).unwrap();
+            assert!(process.try_wait().unwrap().is_none(), "{}", error());
+            // The listener itself has to answer before the first request
+            // of a test: it can open after the metrics. No route has `/`.
+            TcpStream::connect(metrics).is_ok()
+                && TcpStream::connect(addr).is_ok()
+                && send(addr, "/").starts_with("HTTP/1.1 ")
+        });
+        Self {
+            process,
+            addr,
+            metrics,
+            dir,
+        }
+    }
+
+    fn status(&self, path: &str) -> u16 {
+        status(self.addr, path)
+    }
+
+    /// The audit records of the route `route`.
+    fn audit(&self, route: &str) -> Vec<Value> {
+        let log = fs::read_to_string(self.dir.path().join("audit.log")).unwrap();
+        let records = log
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok());
+        records.filter(|r: &Value| r["route"] == route).collect()
+    }
+
+    /// How many records of a route each endpoint has, by its name in the
+    /// record. Every record has the name of the pool.
+    fn endpoints(&self, route: &str, pool: &str) -> BTreeMap<String, Vec<Value>> {
+        let mut seen: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for record in self.audit(route) {
+            assert_eq!(record["upstream"], pool, "{record}");
+            let name = record["endpoint"].as_str().unwrap().to_owned();
+            assert!(name.len() == 8 && name.bytes().all(|b| b.is_ascii_hexdigit()));
+            seen.entry(name).or_default().push(record);
+        }
+        seen
+    }
+
+    fn metric(&self, line: &str) -> bool {
+        send(self.metrics, "/metrics").lines().any(|l| l == line)
+    }
+
+    fn in_flight(&self, pool: &str, count: usize) -> bool {
+        self.metric(&format!(
+            "arkgate_upstream_in_flight{{upstream=\"{pool}\"}} {count}"
+        ))
+    }
+
+    fn usable(&self, pool: &str, count: usize) -> bool {
+        self.metric(&format!(
+            "arkgate_upstream_endpoints{{state=\"usable\",upstream=\"{pool}\"}} {count}"
+        ))
+    }
+}
+
+/// Whether a count is within 5 standard deviations of its share of `total`.
+fn near(count: usize, total: usize, share: f64) -> bool {
+    let expected = total as f64 * share;
+    let deviation = (expected * (1.0 - share)).sqrt();
+    (count as f64 - expected).abs() <= 5.0 * deviation
+}
+
+#[test]
+fn two_and_three_endpoints_share_the_requests_by_their_weights() {
+    let single = Mock::start();
+    for weights in [&[1, 1][..], &[1, 2, 3]] {
+        let mocks: Vec<Mock> = weights.iter().map(|_| Mock::start()).collect();
+        let endpoints: Vec<_> = mocks
+            .iter()
+            .map(|m| m.addr)
+            .zip(weights.iter().copied())
+            .collect();
+        let upstreams = format!(
+            "{}upstream name=\"single\" address=\"{}\"\n",
+            pool("app", &endpoints, ""),
+            single.addr
+        );
+        let policy = route("app", "") + &route("single", "");
+        let proxy = Proxy::start(&upstreams, &policy, |_| {});
+        assert!(proxy.usable("app", weights.len()) && proxy.in_flight("app", 0));
+        // One request at a time: nothing is in progress when an endpoint
+        // is chosen, so the weights alone decide.
+        let requests = 200 * weights.len();
+        for _ in 0..requests {
+            assert_eq!(proxy.status("/app"), 200);
+        }
+        let counts: Vec<usize> = mocks.iter().map(Mock::requests).collect();
+        assert_eq!(counts.iter().sum::<usize>(), requests);
+        let total: u32 = weights.iter().sum();
+        for (count, weight) in counts.iter().zip(weights) {
+            let share = f64::from(*weight) / f64::from(total);
+            assert!(near(*count, requests, share), "{weights:?}: {counts:?}");
+        }
+        // The audit record names the pool and tells the endpoints apart
+        // as the endpoints saw the requests, without an address.
+        eventually(|| proxy.audit("app").len() == requests);
+        let mut named: Vec<usize> = proxy
+            .endpoints("app", "app")
+            .values()
+            .map(Vec::len)
+            .collect();
+        let mut counted = counts.clone();
+        named.sort_unstable();
+        counted.sort_unstable();
+        assert_eq!(named, counted);
+        let before = single.requests();
+        assert_eq!(proxy.status("/single"), 200);
+        assert_eq!(single.requests(), before + 1);
+        eventually(|| proxy.audit("single").len() == 1);
+        let record = &proxy.audit("single")[0];
+        assert!(record.get("upstream").is_none() && record.get("endpoint").is_none());
+        let log = fs::read_to_string(proxy.dir.path().join("audit.log")).unwrap();
+        for mock in mocks.iter().chain([&single]) {
+            assert!(!log.contains(&mock.addr.to_string()));
+        }
+        eventually(|| proxy.in_flight("app", 0));
+        // A single upstream has no series of a pool.
+        assert!(!send(proxy.metrics, "/metrics").contains("upstream=\"single\""));
+    }
+}
+
+#[test]
+fn a_slow_endpoint_gets_fewer_requests_than_a_fast_one_under_load() {
+    let slow = Mock::with(Duration::from_millis(150), None);
+    let fast = Mock::start();
+    let upstreams = pool("app", &[(slow.addr, 1), (fast.addr, 1)], "");
+    let proxy = Proxy::start(&upstreams, &route("app", ""), |_| {});
+    let addr = proxy.addr;
+    let clients: Vec<_> = (0..16)
+        .map(|_| thread::spawn(move || (0..25).filter(|_| status(addr, "/app") == 200).count()))
+        .collect();
+    let served: usize = clients.into_iter().map(|c| c.join().unwrap()).sum();
+    assert_eq!(served, 400);
+    let (slow, fast) = (slow.requests(), fast.requests());
+    assert_eq!(slow + fast, 400);
+    // With the same weight, the endpoint with requests in progress loses
+    // against the one without. It still gets some: it is not taken out.
+    assert!(slow > 0 && slow * 3 < fast, "slow {slow}, fast {fast}");
+    eventually(|| proxy.in_flight("app", 0));
+}
+
+#[test]
+fn a_dead_endpoint_fails_only_the_requests_that_are_sent_to_it() {
+    let live = Mock::start();
+    let upstreams = pool("app", &[(dead(), 1), (live.addr, 1)], "");
+    let policy =
+        route("app", "") + &route("held", CACHED).replace("upstream \"held\"", "upstream \"app\"");
+    let proxy = Proxy::start(&upstreams, &policy, |_| {});
+    // The flow of Pingora, and the fetch that holds an answer for the cache.
+    for path in ["app", "held"] {
+        let (requests, before) = (200, live.requests());
+        let statuses: Vec<u16> = (0..requests)
+            .map(|i| proxy.status(&format!("/{path}/{i}")))
+            .collect();
+        let ok = statuses.iter().filter(|s| **s == 200).count();
+        let failed = statuses.iter().filter(|s| **s == 502).count();
+        assert_eq!(ok + failed, requests, "{statuses:?}");
+        // No health check takes the dead endpoint out and no request is
+        // tried again: it keeps its share, and each of those fails.
+        assert!(near(failed, requests, 0.5), "{failed} of {requests} failed");
+        assert_eq!(live.requests() - before, ok);
+        eventually(|| proxy.audit(path).len() == requests);
+        let seen = proxy.endpoints(path, "app");
+        assert_eq!(seen.len(), 2);
+        for records in seen.values() {
+            let status = records[0]["status"].as_u64().unwrap();
+            assert!(records.iter().all(|r| r["status"] == status));
+            let error = |r: &Value| r["reasons"].to_string().contains("PROXY_ERROR");
+            assert!(records.iter().all(|r| error(r) == (status == 502)));
+            let expected = if status == 502 { failed } else { ok };
+            assert_eq!(records.len(), expected);
+        }
+        eventually(|| proxy.in_flight("app", 0));
+    }
+}
+
+#[test]
+fn a_pool_with_tls_verifies_each_endpoint_against_its_own_authority() {
+    let (trusted, other) = (certificate("authority", None), certificate("other", None));
+    let leaf = |ca: &Authority| certificate("app.internal", Some(ca));
+    let good = [
+        Mock::with(Duration::ZERO, Some(&leaf(&trusted))),
+        Mock::with(Duration::ZERO, Some(&leaf(&trusted))),
+    ];
+    let bad = [
+        Mock::with(Duration::ZERO, Some(&leaf(&other))),
+        Mock::with(Duration::ZERO, Some(&leaf(&trusted))),
+    ];
+    let plain = Mock::start();
+    let tls = " tls { server-name \"app.internal\"; ca \"ca.pem\" }\n";
+    // A plain upstream comes first, so the place of a pool in the file is
+    // not the place of its trust settings.
+    let upstreams = format!(
+        "upstream name=\"plain\" address=\"{}\"\n{}{}",
+        plain.addr,
+        pool("app", &[(good[0].addr, 1), (good[1].addr, 1)], tls),
+        pool("mixed", &[(bad[0].addr, 1), (bad[1].addr, 1)], tls),
+    );
+    let policy = route("plain", "") + &route("app", "") + &route("mixed", "");
+    let ca = trusted.cert.to_pem().unwrap();
+    let proxy = Proxy::start(&upstreams, &policy, |dir| {
+        fs::write(dir.join("ca.pem"), &ca).unwrap()
+    });
+    for _ in 0..60 {
+        assert_eq!(proxy.status("/app"), 200);
+    }
+    for mock in &good {
+        assert!(mock.requests() > 0);
+        let names = mock.names.lock().unwrap().clone();
+        assert!(
+            !names.is_empty() && names.iter().all(|n| n == "app.internal"),
+            "{names:?}"
+        );
+    }
+    assert_eq!(good.iter().map(Mock::requests).sum::<usize>(), 60);
+    // One endpoint of the other pool shows a certificate of an authority
+    // that the pool does not trust. It gets no request, and its share fails.
+    let statuses: Vec<u16> = (0..60).map(|_| proxy.status("/mixed")).collect();
+    let ok = statuses.iter().filter(|s| **s == 200).count();
+    assert!(
+        statuses.iter().all(|s| [200, 502].contains(s)),
+        "{statuses:?}"
+    );
+    assert!(ok > 0 && ok < 60, "{statuses:?}");
+    assert_eq!((bad[0].requests(), bad[1].requests()), (0, ok));
+    eventually(|| proxy.audit("mixed").len() == 60);
+    let refused = |r: &&Value| r["reasons"].to_string().contains("UPSTREAM_TLS_ERROR");
+    assert_eq!(proxy.audit("mixed").iter().filter(refused).count(), 60 - ok);
+    assert_eq!(proxy.status("/plain"), 200);
+    eventually(|| proxy.in_flight("app", 0) && proxy.in_flight("mixed", 0));
+}
+
+#[test]
+fn the_backends_of_an_aggregate_route_can_be_pools() {
+    let users = [Mock::start(), Mock::start()];
+    let orders = [Mock::start(), Mock::start(), Mock::start()];
+    let of =
+        |mocks: &[Mock]| -> Vec<(SocketAddr, u32)> { mocks.iter().map(|m| (m.addr, 1)).collect() };
+    let upstreams = pool("users", &of(&users), "") + &pool("orders", &of(&orders), "");
+    let policy = "route \"both\" {\n match path=\"/both\"\n upstream \"users\"\n \
+                  on-engine-error \"fail-closed\"\n aggregate-response {\n  timeout \"5s\"\n  \
+                  backend \"users\" path=\"/u\" key=\"users\"\n  \
+                  backend \"orders\" path=\"/o\" key=\"orders\"\n }\n}\n";
+    let proxy = Proxy::start(&upstreams, policy, |_| {});
+    let requests = 90;
+    for _ in 0..requests {
+        let answer = send(proxy.addr, "/both");
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        let complete = "x-arkgate-aggregate: complete";
+        assert!(head.to_ascii_lowercase().contains(complete), "{answer}");
+        let body: Value = serde_json::from_str(body).unwrap();
+        let empty = serde_json::json!({});
+        assert!(body["users"] == empty && body["orders"] == empty, "{body}");
+    }
+    for (mocks, share) in [(&users[..], 0.5), (&orders[..], 1.0 / 3.0)] {
+        let counts: Vec<usize> = mocks.iter().map(Mock::requests).collect();
+        assert_eq!(counts.iter().sum::<usize>(), requests);
+        assert!(
+            counts.iter().all(|c| near(*c, requests, share)),
+            "{counts:?}"
+        );
+    }
+    eventually(|| proxy.in_flight("users", 0) && proxy.in_flight("orders", 0));
+}
+
+#[test]
+fn a_policy_reload_keeps_the_requests_in_progress_of_a_pool() {
+    let mocks = [Mock::start(), Mock::start()];
+    let single = Mock::start();
+    for mock in &mocks {
+        mock.hold.store(true, Ordering::SeqCst);
+    }
+    let upstreams = format!(
+        "{}upstream name=\"single\" address=\"{}\"\n",
+        pool("app", &[(mocks[0].addr, 1), (mocks[1].addr, 1)], ""),
+        single.addr
+    );
+    let proxy = Proxy::start(&upstreams, &route("app", ""), |_| {});
+    let addr = proxy.addr;
+    let waiting: Vec<_> = (0..3)
+        .map(|_| thread::spawn(move || status(addr, "/app")))
+        .collect();
+    // A fourth client asks and leaves without its answer.
+    let mut gone = TcpStream::connect_timeout(&addr, LIMIT).unwrap();
+    gone.write_all(b"GET /app HTTP/1.1\r\nHost: client.example\r\n\r\n")
+        .unwrap();
+    eventually(|| proxy.in_flight("app", 4));
+    drop(gone);
+    // Each waiting request is on one endpoint, and both have some.
+    eventually(|| mocks.iter().map(Mock::requests).sum::<usize>() == 4);
+    assert!(mocks.iter().all(|m| (1..=3).contains(&m.requests())));
+    // A new policy is active: the route `single` exists now.
+    assert_eq!(proxy.status("/single"), 404);
+    let policy = format!(
+        "schema-version 1\n{}{}",
+        route("app", ""),
+        route("single", "")
+    );
+    fs::write(proxy.dir.path().join("policy.kdl"), policy).unwrap();
+    eventually(|| proxy.status("/single") == 200);
+    // The pool is of the process file. Its counters are the same ones.
+    let held = (3..=4).any(|count| proxy.in_flight("app", count));
+    assert!(held && proxy.usable("app", 2));
+    for mock in &mocks {
+        mock.hold.store(false, Ordering::SeqCst);
+    }
+    for client in waiting {
+        assert_eq!(client.join().unwrap(), 200);
+    }
+    eventually(|| proxy.in_flight("app", 0));
+}

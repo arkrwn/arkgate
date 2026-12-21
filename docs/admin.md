@@ -796,8 +796,9 @@ clickhouse url="https://clickhouse.internal:8443/" user="arkgate" password-file=
   [behavior block](config-kdl.md#behavior-analysis) has no column and is
   not stored in ClickHouse. The reason code of a stage is in
   `shadow_reasons`, which the table has, so Analytics counts and filters
-  such requests as any other reason. The whole field is in the audit log
-  of the proxy
+  such requests as any other reason. The `upstream` and `endpoint` fields
+  of a request to a pool also have no column and are left out. The whole
+  fields are in the audit log of the proxy
 - `history-days` changed on the Settings page does not change the TTL of
   the table. Alter the table yourself
 - An answer of Analytics says where it comes from: `storage` is
