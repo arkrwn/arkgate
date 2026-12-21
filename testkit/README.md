@@ -21,6 +21,7 @@ use them only against an Arkgate that you run yourself.
 | `case-json-body.json` | Limits on a JSON body |
 | `case-rate-limit.json` | Slowing down repeated sign-ins |
 | `case-strict-http.json` | Requests that two servers could read differently |
+| `case-pool-limit.json` | Two parallel requests on a pool with one place: one is answered, one gets 503 |
 | `case-my-change.json` | A rule that you add yourself in the web UI, see the [README](../README.md#change-the-policy-and-test-it) |
 
 ## Write a case
@@ -43,6 +44,7 @@ use them only against an Arkgate that you run yourself.
 | `request` | `method`, `path`, `headers`, and one of `body`, `json` or `body-size` |
 | `raw` | In place of `request`: the lines of a request, sent as they are |
 | `repeat` | Send it this many times |
+| `parallel` | Send it this many times at once, at least 2, instead of the sequential `repeat` |
 | `expect` | `status` as a number or a list, `body`, `body-contains`, `headers` with a value or `*`, and `seen` with how often a status must appear |
 
 More options: `-host` for the Host header, `-tls` and `-ca` for HTTPS.

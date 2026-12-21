@@ -6,5 +6,9 @@ metrics "172.28.194.2:9090"
 listener bind="172.28.190.2:8080" mode="waf" fixed="app"
 listener bind="172.28.190.2:8081" mode="waf+gateway"
 listener bind="172.28.190.2:8082" mode="gateway"
-upstream name="app" address="172.28.191.3:8000"
+upstream_network "172.28.191.0/24"
+upstream name="app" {
+    endpoint "172.28.191.3:8000"
+    limit endpoint-requests=1
+}
 upstream name="decoy" address="172.28.192.3:8000" honeypot=#true

@@ -10,6 +10,7 @@ the cases contain requests that look like attacks.
 """
 import argparse
 import collections
+import concurrent.futures
 import http.client
 import json
 import pathlib
@@ -18,7 +19,7 @@ import ssl
 import sys
 
 CASES = pathlib.Path(__file__).resolve().parent / "cases"
-FIELDS = {"name", "request", "raw", "repeat", "expect"}
+FIELDS = {"name", "request", "raw", "repeat", "parallel", "expect"}
 EXPECTED = {"status", "body", "body-contains", "headers", "seen"}
 
 
@@ -83,10 +84,21 @@ def differences(expect, result):
 def run(step, options):
     """The problems of one step, and what was seen."""
     expect, found, seen = step["expect"], [], collections.Counter()
-    for _ in range(step.get("repeat", 1)):
+    parallel = step.get("parallel", 1)
+
+    def one(_):
         try:
-            result = send(step, options)
+            return send(step, options), None
         except (OSError, http.client.HTTPException) as error:
+            return None, error
+
+    if parallel > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
+            results = list(pool.map(one, range(parallel)))
+    else:
+        results = [one(0) for _ in range(step.get("repeat", 1))]
+    for result, error in results:
+        if error is not None:
             return [f"no answer: {error or type(error).__name__}"], seen
         seen[result[0]] += 1
         found += [text for text in differences(expect, result) if text not in found]
@@ -104,6 +116,9 @@ def load(path):
                 raise Invalid("a step needs a name, an expect, and either a request or raw")
             if unknown := (set(step) - FIELDS) | (set(step["expect"]) - EXPECTED):
                 raise Invalid(f"unknown field {sorted(unknown)[0]!r}")
+            if "parallel" in step:
+                if not isinstance(step["parallel"], int) or step["parallel"] < 2 or step.get("repeat", 1) != 1:
+                    raise Invalid("parallel is a number of at least 2 and cannot be combined with repeat")
         return case
     except (OSError, ValueError, KeyError, TypeError, Invalid) as error:
         sys.exit(f"{path}: {error if not isinstance(error, KeyError) else f'missing field {error}'}")
