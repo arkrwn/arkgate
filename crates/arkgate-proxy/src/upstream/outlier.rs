@@ -342,6 +342,9 @@ impl Tracker {
 
     fn success(&self, at: usize, now: u64, trial: bool) -> Option<Change> {
         let mut inner = self.lock();
+        if trial && let Some(place) = inner.places.get_mut(at) {
+            place.trial = false;
+        }
         let address;
         let changed;
         {
@@ -376,6 +379,9 @@ impl Tracker {
 
     fn failure(&self, at: usize, now: u64, trial: bool) -> Option<Change> {
         let mut inner = self.lock();
+        if trial && let Some(place) = inner.places.get_mut(at) {
+            place.trial = false;
+        }
         let places = inner.places.len();
         let cap = self.policy.cap(places);
         let (address, candidate, already_ejected, expired, current_rounds, before) = {
