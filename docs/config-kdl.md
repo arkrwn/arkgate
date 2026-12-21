@@ -1145,7 +1145,6 @@ What this stage does not have yet, against the plan of [ADR 0051](adr/0051-behav
 - The `behavior` field has no `until_s`, no `baseline`, no `more` and no reason per signal, and `evidence` has only `samples`.
 - The account is read from the body that the engine parsed. A rate limit with a key from a JSON body still parses that body a second time, as before.
 - The end to end playback of recorded fixtures compares only what does not depend on time. The proxy takes the tick of the layer from its monotonic clock and has no way to inject the ticks of a fixture, so the playback of one fixture runs all its requests within one bucket. Timed fixtures still run through the replay driver.
-- `docs/drills.md` describes the full table drill and the end to end test covers it, but `scripts/drill.py` does not run that case yet.
 
 A policy without the block compiles to the same bytes and the same hash as
 before.
