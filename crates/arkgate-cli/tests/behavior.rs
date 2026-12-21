@@ -912,6 +912,69 @@ fn recorded_fixtures_play_through_the_proxy() {
     }
 }
 
+/// A request that the WAF itself blocks is no failed sign-in. Upstream
+/// answers with a failure status still are.
+#[test]
+fn a_blocked_login_is_not_a_failed_sign_in() {
+    let blocked = POLICY.replacen(
+        "schema-version 1\n",
+        "schema-version 1\nrule \"block-login\" {\n    when { path exact=\"/login\" }\n    action \"block\" status=403 reason=\"SYNTHETIC_BLOCK\"\n}\n",
+        1,
+    );
+    let proxy = Proxy::start_with(&blocked, "");
+    let victim = "198.51.100.9";
+    for n in 0..40 {
+        let body = login(&format!("blocked-{n}"), "wrong");
+        let answer = proxy.send(victim, "POST", "/login", &body);
+        assert_eq!((answer.0, answer.2.as_str()), (403, ""));
+    }
+    eventually(|| proxy.records(victim).len() == 40);
+    for record in proxy.records(victim) {
+        assert_eq!(record["decision"], "block", "{record}");
+        assert_eq!(record["status"], 403, "{record}");
+        assert!(record["behavior"].is_null(), "{record}");
+        assert_eq!(record["shadow_reasons"], json!([]), "{record}");
+    }
+    assert_eq!(
+        proxy
+            .metric(r#"arkgate_behavior_signals_total{mode="shadow",signal="auth-failure-burst"}"#),
+        0
+    );
+    assert_eq!(
+        proxy.metric(r#"arkgate_behavior_errors_total{cause="refused"}"#),
+        0
+    );
+
+    // Upstream 401 answers on the same login route still count.
+    let proxy = Proxy::start("");
+    let attacker = "198.51.100.10";
+    for n in 0..40 {
+        let body = login(&format!("upstream-{}", n % 5), "wrong");
+        assert_eq!(proxy.send(attacker, "POST", "/login", &body).0, 401);
+    }
+    eventually(|| proxy.records(attacker).len() == 40);
+    let records = proxy.records(attacker);
+    assert!(
+        records[..9]
+            .iter()
+            .all(|record| record["behavior"].is_null())
+    );
+    assert_eq!(
+        records[9]["behavior"]["signals"][0]["id"],
+        "auth-failure-burst"
+    );
+    assert_eq!(
+        records[9]["behavior"]["signals"][0]["evidence"]["samples"],
+        10
+    );
+    assert_eq!(records[39]["shadow_reasons"], json!(["BHV_AUTH_SEEN"]));
+    assert_eq!(
+        proxy
+            .metric(r#"arkgate_behavior_signals_total{mode="shadow",signal="auth-failure-burst"}"#),
+        1
+    );
+}
+
 /// Every request comes from another address. The table holds what the
 /// process file allows, no request fails, and a login whose account cannot
 /// be read is a login all the same.

@@ -166,12 +166,20 @@ impl Tracker {
         seen: &Seen,
         node: &ir::RouteBehavior,
         account: Option<Hashed>,
-        (status, token_refused): (u16, bool),
+        (status, token_refused, upstream): (u16, bool, bool),
         now: Tick,
     ) -> Option<(Vec<String>, Option<BehaviorRecord>)> {
         let cells = self.table.load_full()?;
         let began = std::time::Instant::now();
-        let seen_now = Observation::of(now, Some(node), status, token_refused, account, seen.path);
+        let seen_now = Observation::of(
+            now,
+            Some(node),
+            status,
+            token_refused,
+            account,
+            seen.path,
+            upstream,
+        );
         let run = || {
             #[cfg(test)]
             assert!(!self.fail.load(std::sync::atomic::Ordering::Relaxed));

@@ -66,7 +66,13 @@ fn node(policy: &CompiledPolicy, route: usize) -> &ir::RouteBehavior {
 fn fails(tracker: &Tracker, policy: &CompiledPolicy, client: &str, now: Tick) -> Vec<String> {
     let seen = tracker.seen(client.parse().unwrap(), "/login", 0);
     let account = tracker.key.hash(TAG_ACCOUNT, &[b"synthetic-account"]);
-    let said = tracker.observe(&seen, node(policy, 0), Some(account), (401, false), now);
+    let said = tracker.observe(
+        &seen,
+        node(policy, 0),
+        Some(account),
+        (401, false, true),
+        now,
+    );
     said.unwrap().0
 }
 
@@ -97,7 +103,7 @@ fn a_policy_without_the_block_has_no_table_and_observes_nothing() {
     // Even a caller that asks anyway gets nothing and counts nothing.
     let with = policy("1m");
     let seen = tracker.seen("192.0.2.1".parse().unwrap(), "/login", 0);
-    let said = tracker.observe(&seen, node(&with, 0), None, (401, false), 0);
+    let said = tracker.observe(&seen, node(&with, 0), None, (401, false, true), 0);
     assert_eq!(said, None);
     assert_eq!(tracker.stats(), table::Stats::default());
 }
@@ -112,7 +118,7 @@ fn a_burst_enters_a_stage_and_another_client_is_not_touched() {
     assert_eq!(fails(&tracker, &policy, "192.0.2.1", 9), ["BHV_AUTH_SEEN"]);
     // The stage shows on a later request of that client, whatever it is.
     let seen = tracker.seen("192.0.2.1".parse().unwrap(), "/api", 1);
-    let said = tracker.observe(&seen, node(&policy, 1), None, (200, false), 10);
+    let said = tracker.observe(&seen, node(&policy, 1), None, (200, false, true), 10);
     assert_eq!(said.unwrap().0, ["BHV_AUTH_SEEN"]);
     assert!(fails(&tracker, &policy, "192.0.2.2", 10).is_empty());
     // An IPv6 client is its /64.
@@ -125,6 +131,31 @@ fn a_burst_enters_a_stage_and_another_client_is_not_touched() {
         ["BHV_AUTH_SEEN"]
     );
     assert_eq!(tracker.stats().cells(), 4);
+}
+
+/// A local answer of the proxy, such as a WAF block with 403, is no failed
+/// sign-in. Only an answer from the upstream counts.
+#[test]
+fn a_local_answer_is_no_failed_sign_in() {
+    let (tracker, policy) = (tracker(1_024), policy("1m"));
+    tracker.retain(&policy);
+    let seen = tracker.seen("192.0.2.9".parse().unwrap(), "/login", 0);
+    let route = node(&policy, 0);
+    let account = tracker.key.hash(TAG_ACCOUNT, &[b"synthetic-account"]);
+    for now in 0..40 {
+        let said = tracker.observe(&seen, route, Some(account), (403, false, false), now);
+        assert_eq!(said, Some((vec![], None)));
+    }
+    let metrics = String::from_utf8(tracker.metrics.render().unwrap()).unwrap();
+    assert!(!metrics.contains("arkgate_behavior_signals_total"));
+    assert!(!metrics.contains("arkgate_behavior_stages_total"));
+    // The same client with ten upstream 403 answers does fire.
+    for now in 40..49 {
+        let said = tracker.observe(&seen, route, Some(account), (403, false, true), now);
+        assert_eq!(said, Some((vec![], None)));
+    }
+    let said = tracker.observe(&seen, route, Some(account), (403, false, true), 49);
+    assert_eq!(said.unwrap().0, ["BHV_AUTH_SEEN"]);
 }
 
 #[test]
@@ -178,7 +209,8 @@ fn a_panic_and_a_poisoned_lock_are_counted_and_nothing_else_happens() {
         .fail
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let seen = tracker.seen("192.0.2.1".parse().unwrap(), "/login", 0);
-    let observe = |seen: &Seen| tracker.observe(seen, node(&policy, 0), None, (401, false), 0);
+    let observe =
+        |seen: &Seen| tracker.observe(seen, node(&policy, 0), None, (401, false, true), 0);
     assert_eq!(observe(&seen), None);
     assert!(errors(&tracker, "panic"));
     tracker
@@ -261,7 +293,15 @@ fn the_record_names_the_signal_and_the_stage_and_nothing_of_the_client() {
     tracker.retain(&policy);
     let seen = tracker.seen("192.0.2.77".parse().unwrap(), "/login", 0);
     let account = tracker.key.hash(TAG_ACCOUNT, &[b"synthetic-account"]);
-    let observe = |now| tracker.observe(&seen, node(&policy, 0), Some(account), (401, false), now);
+    let observe = |now| {
+        tracker.observe(
+            &seen,
+            node(&policy, 0),
+            Some(account),
+            (401, false, true),
+            now,
+        )
+    };
     for now in 0..9 {
         assert_eq!(observe(now), Some((vec![], None)));
     }
@@ -421,7 +461,7 @@ fn a_page_view_between_failed_logins_hides_nothing() {
     for attempt in 0..40u32 {
         let said = fails(&tracker, &policy, "192.0.2.1", attempt);
         staged = staged.or((!said.is_empty()).then_some(attempt));
-        let view = tracker.observe(&seen, node(&policy, 0), None, (200, false), attempt);
+        let view = tracker.observe(&seen, node(&policy, 0), None, (200, false, true), attempt);
         assert_eq!(view.unwrap().0, said);
     }
     assert_eq!(staged, Some(9));
@@ -431,7 +471,7 @@ fn a_page_view_between_failed_logins_hides_nothing() {
     for now in 0..40 {
         let seen = tracker.seen("192.0.2.2".parse().unwrap(), "/login", 0);
         for status in [200, 401] {
-            let said = tracker.observe(&seen, node(&policy, 0), None, (status, false), now);
+            let said = tracker.observe(&seen, node(&policy, 0), None, (status, false, true), now);
             assert_eq!(said, Some((vec![], None)));
         }
     }

@@ -121,6 +121,8 @@ struct Context {
     authorized: Option<Target>,
     response: Option<Held>,
     cors_route: Option<std::num::NonZeroUsize>,
+    /// The final answer came from the upstream of the route.
+    upstream_answer: bool,
     _open: Request,
 }
 
@@ -157,6 +159,7 @@ impl Proxy {
         &self,
         s: &mut Session,
         audit: &mut AuditRecord,
+        upstream_answer: &mut bool,
         target: Target,
         rules: ResponseRules<'_>,
         engine: &arkgate_engine::Engine,
@@ -291,6 +294,7 @@ impl Proxy {
                     header.remove_header(name);
                 }
                 crate::trace::stamp(s, &mut header);
+                *upstream_answer = true;
                 s.write_response_header(Box::new(header), false).await?;
                 // No limit on the whole: this answer is not held, and a
                 // route without a cache has none either. Each read has
@@ -333,6 +337,7 @@ impl Proxy {
                 header.remove_header(name);
             }
             crate::trace::stamp(s, &mut header);
+            *upstream_answer = true;
             s.write_response_header(Box::new(header), true).await?;
             return Ok(());
         }
@@ -377,6 +382,7 @@ impl Proxy {
         {
             cache = None;
             if settings.is_none() && transform.is_none() {
+                *upstream_answer = true;
                 return pass_on(s, header, held, upstream).await;
             }
         }
@@ -403,6 +409,7 @@ impl Proxy {
             }
             if transform.is_none() {
                 // Pass the held part and the rest without inspection.
+                *upstream_answer = true;
                 return pass_on(s, header, held, upstream).await;
             }
         }
@@ -491,6 +498,7 @@ impl Proxy {
             }
         }
         crate::trace::stamp(s, &mut header);
+        *upstream_answer = true;
         s.write_response_header(Box::new(header), false).await?;
         s.write_response_body(Some(body), true).await
     }
@@ -1137,6 +1145,7 @@ impl ProxyHttp for Proxy {
             authorized: None,
             response: None,
             cors_route: None,
+            upstream_answer: false,
             _open: self.open.enter(),
         }
     }
@@ -1292,6 +1301,7 @@ impl ProxyHttp for Proxy {
                 self.fetch(
                     s,
                     a,
+                    &mut ctx.upstream_answer,
                     peer,
                     ResponseRules {
                         settings: settings.as_ref(),
@@ -1346,6 +1356,24 @@ impl ProxyHttp for Proxy {
             upstream_request.remove_header("range");
             upstream_request.remove_header("if-range");
             upstream_request.insert_header("accept-encoding", "identity")?;
+        }
+        Ok(())
+    }
+
+    async fn upstream_response_filter(
+        &self,
+        _: &mut Session,
+        response: &mut ResponseHeader,
+        ctx: &mut Context,
+    ) -> Result<()> {
+        if !response.status.is_informational() || response.status == 101 {
+            let diverted = ctx
+                .audit
+                .as_ref()
+                .is_some_and(|audit| audit.decision == "divert");
+            if !diverted {
+                ctx.upstream_answer = true;
+            }
         }
         Ok(())
     }
@@ -1553,6 +1581,7 @@ impl ProxyHttp for Proxy {
             e.etype(),
             ErrorType::InvalidCert | ErrorType::TLSHandshakeFailure
         );
+        ctx.upstream_answer = false;
         let mut status = 502;
         if let Some(a) = ctx.audit.as_mut() {
             if a.decision == "divert" {
@@ -1602,7 +1631,8 @@ impl ProxyHttp for Proxy {
                 event.status = resp.status.as_u16();
             }
             event.total_us = ctx.start.elapsed().as_micros() as u64;
-            self.observe(ctx.inspection.as_ref(), &mut event);
+            let upstream = ctx.upstream_answer && matches!(event.decision, "allow" | "shadow");
+            self.observe(ctx.inspection.as_ref(), upstream, &mut event);
             self.audit.submit(event);
         }
     }
@@ -1612,7 +1642,7 @@ impl Proxy {
     /// Gives a finished request to the behavior layer. The answer is with
     /// the client by now. A stage of the client is recorded as a reason in
     /// shadow mode and changes nothing else.
-    fn observe(&self, inspection: Option<&Inspection>, event: &mut AuditRecord) {
+    fn observe(&self, inspection: Option<&Inspection>, upstream: bool, event: &mut AuditRecord) {
         let Some((inspection, seen)) = inspection.and_then(|i| Some((i, i.seen.get()?))) else {
             return;
         };
@@ -1624,7 +1654,7 @@ impl Proxy {
         // The clock of the limiter, in ticks of 100 ms.
         let now = (self.governor.micros() / 100_000) as u32;
         let account = inspection.account.get().copied();
-        let outcome = (event.status, refused);
+        let outcome = (event.status, refused, upstream);
         let counted = self.behavior.observe(seen, node, account, outcome, now);
         let Some((reasons, record)) = counted else {
             return;
@@ -2037,7 +2067,15 @@ mod tests {
                 };
                 let engine = &proxy.live.get().engine;
                 let fetched = proxy
-                    .fetch(&mut session, &mut audit, target, rules, engine, None)
+                    .fetch(
+                        &mut session,
+                        &mut audit,
+                        &mut ctx.upstream_answer,
+                        target,
+                        rules,
+                        engine,
+                        None,
+                    )
                     .await;
                 assert_eq!(fetched.is_ok(), ok, "{floor:?}");
                 for refused in [flow.err(), fetched.err()].into_iter().flatten() {
