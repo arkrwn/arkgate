@@ -33,8 +33,11 @@ passwords on the first start and prints them. Nobody can approve their own
 change, so you need two of them to change the policy. The
 [README](../../README.md#change-the-policy-and-test-it) has the steps.
 
-`dev/policy.kdl` becomes part of the image and is published as version 1 on
-the first start. Later changes go through the web UI. To start again from the
+The dev process file puts `app` in a pool of one endpoint with
+`limit endpoint-requests=1`, so a second simultaneous request gets `503`
+and the testkit case `case-pool-limit.json` covers it. `dev/policy.kdl`
+becomes part of the image and is published as version 1 on the first
+start. Later changes go through the web UI. To start again from the
 file, run `down -v` and `up --build`.
 
 Both mocks answer with their own name. The store is there for shared rate
