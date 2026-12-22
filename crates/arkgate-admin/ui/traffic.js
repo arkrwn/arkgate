@@ -29,7 +29,7 @@ const REASONS = {
   NO_ROUTE: "No route of the policy matches this host, method and path.",
   DIVERT_FALLBACK_BLOCK: "A rule wanted to send the request to the decoy. That was not possible, so it was blocked.",
 };
-const explain = (reason) => REASONS[reason] ?? "A rule or limit of your policy. The name comes from the policy text.";
+const explain = (reason) => REASONS[reason] ?? (reason.startsWith("BHV_") ? "A behavior stage of this policy was reached. While behavior analysis is in shadow mode it only records and changes no answer." : "A rule or limit of your policy. The name comes from the policy text.");
 
 // Families of the OWASP Core Rule Set, by the first three digits of a rule.
 const FAMILIES = {
@@ -361,6 +361,63 @@ function story(e) {
   return `Inspected and passed to the application ${route}, answered${status}. ${e.matched?.length ? "Single rules matched, but not enough to block it." : "No rule matched."}`;
 }
 
+const BEHAVIOR_SCORES = { auth: "Authentication", bot: "Automation", recon: "Reconnaissance" };
+const asText = (value, limit = 256) => (typeof value === "string" ? value.slice(0, limit) : "");
+const asNumber = (value) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+
+/** The behavior analysis record of an event, when it has one.
+ *
+ * Every name and number is written as text: nothing from the record becomes
+ * markup or an attribute. Unknown fields are ignored and lists are capped so
+ * a stored record cannot grow the page without bound.
+ */
+function behaviorDetails(e, cell) {
+  const b = e.behavior;
+  if (!b || typeof b !== "object" || Array.isArray(b)) return null;
+  const scoreNames = Object.entries(b.scores && typeof b.scores === "object" && !Array.isArray(b.scores) ? b.scores : {})
+    .filter(([name, value]) => typeof name === "string" && asNumber(value) !== null)
+    .slice(0, 16)
+    .map(([name, value]) => `${BEHAVIOR_SCORES[name] ?? asText(name, 64)}: ${value}`);
+  const stage = b.stage && typeof b.stage === "object" && !Array.isArray(b.stage) ? b.stage : null;
+  const signals = (Array.isArray(b.signals) ? b.signals : [])
+    .filter((one) => one && typeof one === "object" && !Array.isArray(one))
+    .slice(0, 8)
+    .map((s) => {
+      const parts = [asText(s.id, 64) || "Unknown signal"];
+      const contribution = asNumber(s.contribution);
+      const confidence = asNumber(s.confidence);
+      const window = asNumber(s.window_s);
+      const samples = s.evidence && typeof s.evidence === "object" && !Array.isArray(s.evidence) ? asNumber(s.evidence.samples) : null;
+      if (contribution !== null) parts.push(`+${contribution}`);
+      if (confidence !== null) parts.push(`${confidence}% confidence`);
+      if (window !== null) parts.push(`window ${window} s`);
+      if (samples !== null) parts.push(`${samples} samples`);
+      return parts.join(", ");
+    });
+  const none = (text) => el("span", { class: "soft" }, text);
+  let stageValue = none("No stage");
+  if (stage) {
+    const score = asText(stage.score, 64);
+    const level = asNumber(stage.level);
+    const action = asText(stage.action, 64) || "detect";
+    const reason = asText(stage.reason, 128);
+    const label = `${BEHAVIOR_SCORES[score] ?? (score || "Score")} level ${level ?? "?"}, ${action}`;
+    stageValue = reason ? el("span", {}, `${label} `, cell("reason", reason, mono(reason))) : label;
+  }
+  return el(
+    "div",
+    { class: "behavior" },
+    el("h3", {}, "Behavior analysis"),
+    facts([
+      ["Mode", b.mode === "shadow" ? "Shadow only: it records what a later stage would do and changes no answer." : asText(b.mode, 64) || "Recorded"],
+      ["Entity", b.entity === "ip" ? "Client address, with IPv6 counted by /64" : asText(b.entity, 64) || "Recorded"],
+      ["Stage", stageValue],
+      ["Scores", scoreNames.length ? scoreNames.join(", ") : none("No score yet")],
+      ["Signals fired", signals.length ? el("ul", { class: "meanings" }, signals.map((line) => el("li", {}, mono(line)))) : none("No signal fired at this request")],
+    ]),
+  );
+}
+
 function details(e, cell) {
   const reasons = [...new Set([...(e.reasons ?? []), ...(e.shadow_reasons ?? [])])];
   const list = (field, names, meaning) => el("ul", { class: "meanings" }, names.map((name) => el("li", {}, cell(field, name, mono(name)), el("span", {}, meaning(name)))));
@@ -371,6 +428,7 @@ function details(e, cell) {
     "div",
     { class: "event" },
     el("p", { class: "story" }, story(e)),
+    behaviorDetails(e, cell),
     el("div", {}, el("h3", {}, "Decision"), facts([
       ["Why", reasons.length ? list("reason", reasons, explain) : none("No rule acted")],
       ["Rules that matched", e.matched?.length ? list("rule", e.matched, ruleMeaning) : none("None")],

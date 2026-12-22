@@ -62,8 +62,10 @@ small sample application, and the web UI. Everything listens on loopback only.
   in front of `docker compose` and open that port. If port 18080 is in use,
   set `ARKGATE_PORT=18088` and pass `-port 18088` to `testkit/test.py`.
 - **In the web UI:** Events shows each request of the test cases with the
-  reason why it was blocked or allowed. Analytics counts them. Both refresh by
-  themselves and filter by period, path, client, header and more.
+  reason why it was blocked or allowed. When a request has a behavior
+  analysis record, its details show the mode, stage, scores and fired
+  signals. Analytics counts them. Both refresh by themselves and filter by
+  period, path, client, header and more.
 - **Test cases:** the last command sends harmless requests and requests that
   look like attacks, and compares the answers. The steps are below.
 

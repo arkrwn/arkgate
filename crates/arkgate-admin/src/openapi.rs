@@ -81,6 +81,27 @@ fn schemas() -> Value {
     let optional = json!({"type":["string","null"]});
     let nullable = json!({"type":["integer","null"]});
     let strings = json!({"type":"array","items":s});
+    let behavior_stage = json!({
+        "type":["object","null"],
+        "properties":{"score":s,"level":n,"action":s,"reason":s}
+    });
+    let behavior_evidence = json!({"type":"object","properties":{"samples":n}});
+    let behavior_signal = json!({
+        "type":"object",
+        "properties":{
+            "id":s,"contribution":n,"confidence":n,"window_s":n,"evidence":behavior_evidence
+        }
+    });
+    let behavior = json!({
+        "type":["object","null"],
+        "description":"Behavior analysis record of a request on a route with a behavior node, absent when no signal fired and no stage holds or when the store has no column for it",
+        "properties":{
+            "mode":s,"entity":s,
+            "scores":{"type":"object","additionalProperties":n},
+            "stage":behavior_stage,
+            "signals":{"type":"array","items":behavior_signal}
+        }
+    });
     let event = object(
         json!({
             "timestamp":n,"request_id":n,"trace":optional,"trace_context":optional,"replica":s,"weight":{"type":"number","exclusiveMinimum":0},
@@ -89,6 +110,7 @@ fn schemas() -> Value {
             "headers":{"type":"object","additionalProperties":s},"country":optional,"asn":nullable,
             "route":optional,"peer":s,"ingress":optional,"client":s,"identity_discarded":{"type":"boolean"},
             "decision":s,"reasons":strings,"shadow_reasons":strings,"matched":strings,"score":nullable,
+            "behavior":behavior,
             "engine_us":n,"total_us":n,"status":n
         }),
         &["timestamp", "request_id", "replica", "decision"],
