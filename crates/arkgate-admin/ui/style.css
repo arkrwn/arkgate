@@ -410,7 +410,7 @@ td.num, th.num { text-align: right; }
 .clip.path { max-width: 24rem; }
 tr.more > td { padding: 0; background: var(--sunken); }
 .event { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 1.25rem 2.5rem; padding: 1.2rem 1.4rem 1.4rem; animation: open 0.28s var(--ease); }
-.event .story, .event > .row { grid-column: 1 / -1; }
+.event .story, .event > .behavior, .event > .row { grid-column: 1 / -1; }
 .story { font-size: 1.02rem; font-weight: 560; max-width: 90ch; }
 .event h3 { margin-bottom: 0.6rem; padding-bottom: 0.4rem; border-bottom: 1px solid var(--line); }
 .meanings li + li { margin-top: 0.4rem; }

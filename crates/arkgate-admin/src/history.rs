@@ -1078,6 +1078,14 @@ mod tests {
         let found = ask(&history, json!({"last": 86400, "filters": filters}));
         assert_eq!(found.total, 1);
         assert_eq!(ask(&history, json!({"last": 86400})).total, 2);
+        let rows = ask(&history, json!({"last": 86400, "rows": 10}));
+        assert_eq!(rows.rows.len(), 2);
+        assert_eq!(rows.rows[0]["behavior"]["mode"], "shadow");
+        assert_eq!(rows.rows[0]["behavior"]["stage"]["reason"], "BHV_AUTH_SEEN");
+        assert_eq!(
+            rows.rows[0]["behavior"]["signals"][0]["id"],
+            "auth-failure-burst"
+        );
     }
 
     #[test]

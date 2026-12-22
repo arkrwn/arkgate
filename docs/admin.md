@@ -38,7 +38,10 @@ A walk through:
   Attacks leaves out what was allowed
 - **Events:** the single requests behind those numbers, allowed and blocked. A
   row opens and says what happened, which rules matched and what they look
-  for
+  for. When a request has a [behavior analysis](config-kdl.md#behavior-analysis)
+  record, the detail adds its mode, entity, stage, scores and the signals
+  that fired, with a plain note that shadow mode changes no answer. The
+  values are shown as text only
 - **Policy:** the routes, and each rule with the requests that it acted on in
   the last day
 - **Change the policy:** next to the text there is a form for one rule:
@@ -145,7 +148,9 @@ credential and cookie headers and names containing `token`, `secret`,
 
 The country and the network of a client appear when the proxy has the
 [databases](config-kdl.md) for them. The reasons are in
-[ADR 0030](adr/0030-request-details-in-the-audit-log.md).
+[ADR 0030](adr/0030-request-details-in-the-audit-log.md). A behavior
+analysis record is shown as text when the stored event has it. It has no
+ClickHouse column today, so rows that come from ClickHouse do not show it.
 
 ## Browser test
 

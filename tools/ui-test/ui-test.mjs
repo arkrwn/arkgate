@@ -38,6 +38,31 @@ const FLEET_WAIT = 90_000;
 
 const POLICY = `schema-version 1
 
+behavior {
+    signal "auth-failure-burst" window="1m" min-samples=10 weight=100
+    score "auth" {
+        stage enter=50 leave=20 {
+            action "detect" reason="BHV_AUTH_SEEN"
+        }
+    }
+}
+
+route "login" {
+    match method="POST" path="/login"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 4096
+        max-inspect-time "100ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+    behavior role="login" {
+        account json="/username" lowercase=#true
+        failure-status 401 403
+    }
+}
+
 route "app" {
     match path-prefix="/"
     upstream "app"
@@ -104,6 +129,33 @@ function get(port, path, ca, headers = {}) {
     request.on("timeout", () => request.destroy(new Error(`no answer from 127.0.0.1:${port}${path}`)));
     request.on("error", reject);
     request.end();
+  });
+}
+
+// A POST with a JSON body, for the behavior route.
+function post(port, path, body, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const options = {
+      host: "127.0.0.1",
+      port,
+      path,
+      method: "POST",
+      timeout: 3000,
+      headers: {
+        "content-type": "application/json",
+        "content-length": Buffer.byteLength(body),
+        ...headers,
+      },
+    };
+    const request = http.request(options, (response) => {
+      let answer = "";
+      response.setEncoding("utf8");
+      response.on("data", (part) => (answer += part));
+      response.on("end", () => resolve({ status: response.statusCode, body: answer }));
+    });
+    request.on("timeout", () => request.destroy(new Error(`no answer from 127.0.0.1:${port}${path}`)));
+    request.on("error", reject);
+    request.end(body);
   });
 }
 
@@ -419,8 +471,16 @@ async function main() {
 
   try {
     upstream = createServer((request, response) => {
-      response.writeHead(200, { "content-type": "text/plain" });
-      response.end("upstream\n");
+      request.resume();
+      request.on("end", () => {
+        if (request.method === "POST" && request.url === "/login") {
+          response.writeHead(401, { "content-type": "text/plain" });
+          response.end("denied\n");
+          return;
+        }
+        response.writeHead(200, { "content-type": "text/plain" });
+        response.end("upstream\n");
+      });
     });
     await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
     const app = upstream.address().port;
@@ -707,6 +767,40 @@ async function main() {
       await page.js(`document.querySelector(".sheet form").requestSubmit()`);
       await page.waitFor("the same filter", rows(`(seen) => seen.length > 1 && !document.querySelector(".sheet") && document.querySelector(".pill").innerText.includes("is not one, two")`));
       await press("main .pill button", "Remove the filter Header");
+    });
+
+    await step("the behavior record is clear in the event details", async () => {
+      // Ten failed logins of one client: the tenth crosses the stage threshold.
+      for (let n = 0; n < 10; n += 1) {
+        const answer = await post(aPort, "/login", JSON.stringify({ username: "synthetic-user", password: "wrong" }));
+        assert(answer.status === 401, `login ${n} answered ${answer.status}`);
+      }
+      await page.js(`location.hash = "#/events?last=3600&f=" + encodeURIComponent(JSON.stringify(["path", "is", "/login"]))`);
+      await page.waitFor("the failed logins", rows(`(seen) => seen.filter((one) => one === "Allowed /login").length === 10`), FLEET_WAIT);
+      await page.waitFor(
+        "the behavior row",
+        `[...document.querySelectorAll("main tr.event-row")].some((one) => one.innerText.includes("BHV_AUTH_SEEN"))`,
+        FLEET_WAIT,
+      );
+      await page.js(`(() => {
+        const row = [...document.querySelectorAll("main tr.event-row")].find((one) => one.innerText.includes("BHV_AUTH_SEEN"));
+        row.querySelector(".toggle").click();
+        return true;
+      })()`);
+      const details = await page.js(`document.querySelector("main tr.more").innerText`);
+      for (const part of [
+        "Behavior analysis",
+        "Shadow only",
+        "Authentication level 1, detect",
+        "BHV_AUTH_SEEN",
+        "Authentication: 50",
+        "auth-failure-burst",
+        "10 samples",
+      ]) {
+        assert(details.includes(part), `the behavior details do not say "${part}": ${details}`);
+      }
+      await page.js(`location.hash = "#/events?last=3600"`);
+      await page.waitFor("the requests again", rows(`(seen) => seen.length > 1 && !document.querySelector(".pill")`));
     });
 
     await step("the analytics count, group and filter the requests", async () => {
