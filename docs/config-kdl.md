@@ -998,7 +998,8 @@ this is the first of its stages.
 The layer looks at many requests of one client: failed logins, many
 account names from one address, many paths that do not exist. Every test is
 a fixed comparison of counters. There is no model and nothing is learned
-from other parties.
+from other parties. The seeded synthetic datasets and how to replay them
+in milliseconds are in [Behavior datasets](behavior-dataset.md).
 
 ```kdl
 behavior {
@@ -1132,11 +1133,11 @@ of 1 to 256 bytes.
 
 What is fixed and cannot be set in the policy:
 
-- The size of the table of clients is `behavior-cells` in the process file, from 1024 to 1048576 with a default of 65536. A value outside is refused at the start. A new policy cannot change it. A cell with its entry takes 232 bytes and its share of the index, so the table is 14.7 MiB by default and 234.5 MiB at the most. It is allocated when a policy with the block becomes active: at the start, or at a reload that adds the block or changes a value that a cell depends on. No request allocates. A process whose policy has no block has no table.
+- The size of the table of clients is `behavior-cells` in the process file, from 1024 to 1048576 with a default of 65536. A value outside is refused at the start. A new policy cannot change it. A cell with its entry takes 232 bytes and its share of the index, so the table is 14.7 MiB by default and 234.5 MiB at the most. It is allocated when a policy with the block becomes active: at the start, or at a reload that adds the block or changes a value that a cell depends on. No request allocates a cell. An ASCII account name that a route lowercases hashes from a fixed stack buffer; a non-ASCII name makes one lower-case copy of at most 256 bytes. A process whose policy has no block has no table.
 - A full table never fails a request: the client that was seen longest ago leaves. A client that is seen once can only push out other clients that were seen fewer than 8 times.
 - State is dropped after twice the longest window without a request of that client, so after 48 hours at the most, and it does not outlive a restart.
 - An address and an account name are only counted as a keyed hash of 16 bytes. The key is drawn at the start of the process and is never written anywhere. No setting keeps or logs one as text.
-- Before the answer, a request on a route with the node costs two SHA-256 over the address and the path, and with an `account` node one lookup in the body that the engine parsed and a third SHA-256 over at most 256 bytes. After the answer was written it costs one lock of one of 64 parts of the table. The lock is held for one update of fixed size, without I/O and without an allocation.
+- Before the answer, a request on a route with the node costs two SHA-256 over the address and the path, and with an `account` node one lookup in the body that the engine parsed and a third SHA-256 over at most 256 bytes. After the answer was written it costs one lock of one of 64 parts of the table. The lock is held for one update of fixed size, without I/O and without an allocation; the compiled signals and stages are read once when the table is built, not on each request.
 
 Known limits of the signals of this stage. Read them before a later
 version lets a stage do more than record:
