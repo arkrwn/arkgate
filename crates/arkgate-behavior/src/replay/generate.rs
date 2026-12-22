@@ -27,7 +27,7 @@ pub struct Fixture {
 }
 
 /// Every fixture of the replay tests, in the order of the directory.
-pub const FIXTURES: [Fixture; 11] = [
+pub const FIXTURES: [Fixture; 12] = [
     Fixture {
         name: "burst-fast",
         seed: 0x51_01,
@@ -82,6 +82,11 @@ pub const FIXTURES: [Fixture; 11] = [
         name: "two-entities",
         seed: 0x51_0b,
         generate: two_entities,
+    },
+    Fixture {
+        name: "mixed-campaign",
+        seed: 0x51_0c,
+        generate: mixed_campaign,
     },
 ];
 
@@ -374,6 +379,65 @@ pub fn two_entities(seed: u64) -> String {
                 t + 5
             );
         }
+    }
+    out
+}
+
+/// A mixed campaign in one timeline: a quiet office with a few typing
+/// errors, a stuffer and a scanner. It is the dataset shape of a small
+/// evaluation set: several clients of different kinds at the same time.
+pub fn mixed_campaign(seed: u64) -> String {
+    let mut rng = TestRng(seed);
+    let prefix = tag(&mut rng);
+    let mut events: Vec<(u32, String)> = Vec::new();
+    let mut at = |tick: u32, line: String| events.push((tick, line));
+
+    // The office: 8 failures of 8 accounts and 42 successful sign-ins. This
+    // stays below both login signals and is the benign part of the set.
+    for n in 0..8u32 {
+        at(
+            n * 10,
+            format!(
+                "t={} ip=office role=login status=401 account=office{prefix}-{n}",
+                n * 10
+            ),
+        );
+    }
+    for n in 0..42u32 {
+        let t = 100 + n * 10;
+        at(
+            t,
+            format!("t={t} ip=office role=login status=200 account=person{prefix}-{n}"),
+        );
+    }
+    // A stuffer: 20 different accounts, one try every 2 seconds.
+    for n in 0..20u32 {
+        let t = n * 20;
+        at(
+            t,
+            format!("t={t} ip=stuffer role=login status=401 account=victim{prefix}-{n}"),
+        );
+    }
+    // A scanner: 25 paths that do not exist, one every 2 seconds.
+    for n in 0..25u32 {
+        let t = n * 20;
+        at(
+            t,
+            format!("t={t} ip=scanner role=api status=404 path=/missing{prefix}-{n}"),
+        );
+    }
+    events.sort_by_key(|(tick, _)| *tick);
+
+    let mut out = String::new();
+    out.push_str(
+        "# A mixed campaign in one timeline: a quiet office with 8 typing errors,\n\
+         # a stuffer with 20 accounts and a scanner with 25 missing paths. The\n\
+         # office stays silent, the stuffer fires both login signals at its tenth\n\
+         # failure, and the scanner fires enumeration at its twentieth answer.\n",
+    );
+    for (_, line) in events {
+        out.push_str(&line);
+        out.push('\n');
     }
     out
 }

@@ -108,6 +108,7 @@ case-sqli.json: SQL injection, blocked by the OWASP rules
 | `case-json-body.json` | Limits on a JSON body |
 | `case-rate-limit.json` | Slowing down repeated sign-ins |
 | `case-strict-http.json` | Requests that two servers could read differently |
+| `case-pool-limit.json` | Two parallel requests on a pool with one place: one gets 503 |
 | `case-my-change.json` | The rule of the next section |
 
 The page Events of the web UI shows the decision and the reason for each
@@ -401,7 +402,7 @@ No production traffic has run through any of it yet.
 | Listener modes | `waf` in front of one upstream, `waf+gateway` and `gateway` that route by path, method or host | Yes | Yes | | |
 | [Route CORS](docs/config-kdl.md#experimental-cors) | Local preflight and browser response headers on gateway listeners, off by default | | Yes | Yes | |
 | Strict HTTP validation | Refuses requests that two servers could read differently | Yes | Yes | | |
-| [Behavior analysis](docs/config-kdl.md#behavior-analysis) | Failed logins, credential stuffing and path scans per client across requests. Shadow only: it records and enforces nothing | No | Yes | Yes | |
+| [Behavior analysis](docs/config-kdl.md#behavior-analysis) | Failed logins, credential stuffing and path scans per client across requests, with seeded [datasets](docs/behavior-dataset.md) for fast replay. Shadow only: it records and enforces nothing | No | Yes | Yes | |
 | HTTP/2 to clients | Experimental opt-in ALPN `h2` and `http/1.1` on TLS listeners, with stream, reset, header and idle limits | No | Yes | Yes | |
 | Mutual TLS and trusted ingress | Client certificates, and the client address only from peers you trust | Yes | Yes | | |
 | WebSocket | Inspects the handshake. Messages after it pass without inspection | Yes | Unit tests | | |

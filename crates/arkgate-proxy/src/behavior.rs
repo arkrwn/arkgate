@@ -57,9 +57,24 @@ pub fn cells(setting: Option<u32>) -> Result<u32, String> {
     ))
 }
 
-/// The table and the block that its cells were filled under.
+/// The block that the cells were filled under and the values of its
+/// signals and stages, read once and not on each request.
+struct Compiled {
+    block: ir::Behavior,
+    analyzer: Analyzer,
+}
+
+impl Compiled {
+    fn new(block: ir::Behavior) -> Self {
+        let analyzer = Analyzer::new(&block);
+        Self { block, analyzer }
+    }
+}
+
+/// The table, the block that its cells were filled under and its compiled
+/// analyzer.
 struct Cells {
-    block: ArcSwap<ir::Behavior>,
+    compiled: ArcSwap<Compiled>,
     shards: Vec<Mutex<Shard>>,
 }
 
@@ -131,10 +146,10 @@ impl Tracker {
             (None, None) => {}
             (None, Some(_)) => self.table.store(None),
             (Some(block), Some(old)) => {
-                let previous = old.block.load();
-                if same_cells(&previous, block) {
-                    if **previous != *block {
-                        old.block.store(Arc::new(block.clone()));
+                let previous = old.compiled.load();
+                if same_cells(&previous.block, block) {
+                    if previous.block != *block {
+                        old.compiled.store(Arc::new(Compiled::new(block.clone())));
                     }
                     return;
                 }
@@ -149,7 +164,7 @@ impl Tracker {
         let idle = NonZeroU32::new(block.idle_ticks).unwrap_or(NonZeroU32::MAX);
         let shards = Table::new(self.cells, idle).into_shards();
         self.table.store(Some(Arc::new(Cells {
-            block: ArcSwap::from_pointee(block.clone()),
+            compiled: ArcSwap::from_pointee(Compiled::new(block.clone())),
             shards: shards.into_iter().map(Mutex::new).collect(),
         })));
     }
@@ -187,8 +202,19 @@ impl Tracker {
             return None;
         };
         Some(if node.lowercase {
-            self.key
-                .hash(TAG_ACCOUNT, &[text.to_lowercase().as_bytes()])
+            if text.is_ascii() {
+                // The common case allocates nothing: a fixed stack buffer
+                // holds the lower-case bytes of an ASCII name.
+                let mut lower = [0u8; MAX_ACCOUNT];
+                let bytes = &mut lower[..text.len()];
+                for (to, from) in bytes.iter_mut().zip(text.as_bytes()) {
+                    *to = from.to_ascii_lowercase();
+                }
+                self.key.hash(TAG_ACCOUNT, &[bytes])
+            } else {
+                self.key
+                    .hash(TAG_ACCOUNT, &[text.to_lowercase().as_bytes()])
+            }
         } else {
             self.key.hash(TAG_ACCOUNT, &[text.as_bytes()])
         })
@@ -206,7 +232,7 @@ impl Tracker {
         now: Tick,
     ) -> Option<(Vec<String>, Option<BehaviorRecord>)> {
         let cells = self.table.load_full()?;
-        let block = cells.block.load_full();
+        let compiled = cells.compiled.load_full();
         let began = std::time::Instant::now();
         let seen_now = Observation::of(
             now,
@@ -220,13 +246,9 @@ impl Tracker {
         let run = || {
             #[cfg(test)]
             assert!(!self.fail.load(std::sync::atomic::Ordering::Relaxed));
-            let analyzer = Analyzer::new(&block);
+            let analyzer = &compiled.analyzer;
             let shard = cells.shards.get(Table::shard_of(&seen.entity))?;
             let mut shard = shard.lock().ok()?;
-            // The stages before, to see which one is new, and what the
-            // shard has dropped so far.
-            let old = shard.get(&seen.entity, now).map(|cell| cell.levels);
-            let old = old.map_or([0; 3], |levels| levels.map(|level| level.level));
             let before = shard.stats();
             let verdict = analyzer.observe(&mut shard, seen.entity, &seen_now);
             let after = shard.stats();
@@ -239,7 +261,7 @@ impl Tracker {
             self.metrics
                 .behavior_evictions("pinned", after.pin_full - before.pin_full);
             for (index, name) in SCORES.into_iter().enumerate() {
-                if verdict.levels[index] > old[index] {
+                if verdict.levels[index] > verdict.previous[index] {
                     self.metrics.behavior_stage(name);
                 }
             }
@@ -248,10 +270,10 @@ impl Tracker {
                     self.metrics.behavior_signal(name);
                 }
             }
-            let reasons = reasons(&analyzer, &verdict);
+            let reasons = reasons(analyzer, &verdict);
             Some((
                 reasons,
-                record(&block, &analyzer, &verdict),
+                record(&compiled.block, analyzer, &verdict),
                 verdict.refused,
             ))
         };
@@ -305,11 +327,7 @@ const _: () = assert!(ir::BehaviorSignalId::Enumeration as usize == 2);
 const _: () = assert!(ir::BehaviorScoreId::Recon as usize == 2);
 
 /// The field of the audit record, when a signal fired or a stage holds.
-fn record(
-    block: &ir::Behavior,
-    analyzer: &Analyzer<'_>,
-    verdict: &Verdict,
-) -> Option<BehaviorRecord> {
+fn record(block: &ir::Behavior, analyzer: &Analyzer, verdict: &Verdict) -> Option<BehaviorRecord> {
     let fired = |(index, fired): (usize, &Option<arkgate_behavior::Fired>)| {
         let fired = fired.as_ref()?;
         let signal = block
@@ -353,7 +371,7 @@ fn record(
 }
 
 /// The reason code of each stage that the verdict holds, lowest score first.
-fn reasons(analyzer: &Analyzer<'_>, verdict: &Verdict) -> Vec<String> {
+fn reasons(analyzer: &Analyzer, verdict: &Verdict) -> Vec<String> {
     let stage = |(score, level): (usize, &u8)| analyzer.reason(score, *level);
     let codes = verdict.levels.iter().enumerate().filter_map(stage);
     codes.map(|code| code.as_str().to_owned()).collect()
