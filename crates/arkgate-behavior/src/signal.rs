@@ -123,6 +123,10 @@ pub struct Verdict {
     pub scores: [u16; SCORES],
     /// The stage of each score. Zero is no stage.
     pub levels: [u8; SCORES],
+    /// The stage of each score before this observation, read under the same
+    /// shard lock. A caller can count a stage entry without looking up the
+    /// cell a second time.
+    pub previous: [u8; SCORES],
     /// The table had no slot for the entity. The verdict is that of a new
     /// cell and nothing was kept. [`crate::Stats::refused`] counts it.
     pub refused: bool,
@@ -138,24 +142,27 @@ struct Signal {
     weight: u32,
 }
 
-/// A compiled `behavior` block, ready to take observations. It borrows the
-/// policy and holds no state: that is in the cells.
-pub struct Analyzer<'a> {
+/// A compiled `behavior` block, ready to take observations. It holds the
+/// values that an observation reads, without borrowing the policy, and no
+/// state of a client: that is in the cells. Build it once per table, not on
+/// each request.
+pub struct Analyzer {
     signals: [Option<Signal>; SIGNALS],
-    scores: [Option<(NonZeroU32, &'a [ir::BehaviorStage])>; SCORES],
+    scores: [Option<(NonZeroU32, Vec<ir::BehaviorStage>)>; SCORES],
 }
 
 fn ticks(value: u32) -> NonZeroU32 {
     NonZeroU32::new(value).unwrap_or(NonZeroU32::MIN)
 }
 
-impl<'a> Analyzer<'a> {
+impl Analyzer {
     /// Reads the block. The compiler has checked every value. One that it
-    /// would refuse is clamped here and cannot panic.
-    pub fn new(policy: &'a ir::Behavior) -> Self {
+    /// would refuse is clamped here and cannot panic. The stages are copied
+    /// here, so the Analyzer can live beside the snapshot that it came from.
+    pub fn new(policy: &ir::Behavior) -> Self {
         let mut out = Self {
             signals: [const { None }; SIGNALS],
-            scores: [None; SCORES],
+            scores: [const { None }; SCORES],
         };
         for signal in &policy.signals {
             if let Some(slot) = out.signals.get_mut(signal.id as usize) {
@@ -171,14 +178,17 @@ impl<'a> Analyzer<'a> {
         for score in &policy.scores {
             if let Some(slot) = out.scores.get_mut(score.id as usize) {
                 let stages = score.stages.len().min(ir::Behavior::MAX_STAGES);
-                *slot = Some((ticks(score.half_life_ticks), &score.stages[..stages]));
+                *slot = Some((
+                    ticks(score.half_life_ticks),
+                    score.stages[..stages].to_vec(),
+                ));
             }
         }
         out
     }
 
     /// The reason code of stage `level` of a score, for a level above zero.
-    pub fn reason(&self, score: usize, level: u8) -> Option<&'a ReasonCode> {
+    pub fn reason(&self, score: usize, level: u8) -> Option<&ReasonCode> {
         let (_, stages) = self.scores.get(score)?.as_ref()?;
         Some(&stages.get(usize::from(level).checked_sub(1)?)?.reason)
     }
@@ -194,6 +204,7 @@ impl<'a> Analyzer<'a> {
 
     fn update(&self, cell: &mut Cell, seen: &Observation) -> Verdict {
         let now = cell.touched();
+        let previous = cell.levels.map(|level| level.level);
         let failed = seen.login == Some(Login::Failure);
         let [burst, stuffing, enumeration] = &self.signals;
 
@@ -256,7 +267,10 @@ impl<'a> Analyzer<'a> {
             }),
         ];
 
-        let mut verdict = Verdict::default();
+        let mut verdict = Verdict {
+            previous,
+            ..Verdict::default()
+        };
         let mut added = [0u16; SCORES];
         for (index, id) in ir::BehaviorSignalId::ALL.into_iter().enumerate() {
             let (Some(signal), Some((samples, true)), true) =

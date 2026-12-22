@@ -310,7 +310,11 @@ impl<'a> Reference<'a> {
         }
         sampled[2] = kind == 2;
 
-        let mut verdict = Verdict::default();
+        let previous = e.levels.map(|(level, _)| level);
+        let mut verdict = Verdict {
+            previous,
+            ..Verdict::default()
+        };
         let mut added = [0u16; SCORES];
         for index in 0..SIGNALS {
             let Some(signal) = self.signal(index) else {
