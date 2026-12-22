@@ -206,6 +206,7 @@ fn every_fixture_has_a_test() {
         "stuffing",
         "time",
         "two-entities",
+        "mixed-campaign",
     ];
     let expected: Vec<String> = (tested.iter())
         .flat_map(|name| [format!("{name}.expect"), format!("{name}.obs")])
@@ -409,6 +410,31 @@ fn two_entities_do_not_see_each_other() {
         let mixed: Vec<Line> = lines.iter().filter(|line| line.ip == ip).cloned().collect();
         assert_eq!(alone, mixed, "{ip}");
     }
+}
+
+#[test]
+fn a_mixed_campaign_keeps_the_office_silent() {
+    let lines = run("mixed-campaign");
+    assert_eq!(count(&lines, "office"), [0, 0, 0]);
+    assert!(
+        lines
+            .iter()
+            .filter(|line| line.ip == "office")
+            .all(|line| line.scores == [(0, 0); 3] && line.reasons.is_empty())
+    );
+    assert_eq!(count(&lines, "stuffer"), [1, 1, 0]);
+    let stuffer = lines
+        .iter()
+        .find(|line| line.ip == "stuffer" && !line.fired.is_empty());
+    assert_eq!(
+        stuffer.unwrap().fired,
+        ["auth-failure-burst", "credential-stuffing"]
+    );
+    assert_eq!(count(&lines, "scanner"), [0, 0, 1]);
+    let scanner = lines
+        .iter()
+        .find(|line| line.ip == "scanner" && !line.fired.is_empty());
+    assert_eq!(scanner.unwrap().fired, ["enumeration"]);
 }
 
 #[test]
