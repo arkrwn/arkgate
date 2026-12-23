@@ -1014,6 +1014,7 @@ impl Translator<'_> {
                 transform_response: None,
                 cache_response: None,
                 aggregate_response: None,
+                ws_message: None,
                 behavior: None,
             },
         })

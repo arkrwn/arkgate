@@ -89,6 +89,30 @@ pub struct Route {
     /// What this route is to the behavior analysis. Left out when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behavior: Option<RouteBehavior>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws: Option<WsRoute>,
+}
+
+/// Inspects the WebSocket messages of a route. See ADR 0050.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsRoute {
+    pub mode: Mode,
+    pub max_frame_bytes: u64,
+    pub max_message_bytes: u64,
+    pub max_fragments: u32,
+    /// From the first fragment to the last, in milliseconds.
+    pub deadline_ms: u64,
+    /// Messages per second on one connection.
+    pub rate: u32,
+    pub on_uninspectable: WsUninspectable,
+}
+
+/// What happens to a message that cannot be inspected within the limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WsUninspectable {
+    Block,
+    Pass,
 }
 
 /// Stores answers of the upstream and serves them again. See ADR 0045.
@@ -714,6 +738,7 @@ mod tests {
                 transform: None,
                 cache: None,
                 aggregate: None,
+                ws: None,
                 behavior: None,
             }],
             rules: Vec::new(),

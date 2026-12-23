@@ -327,6 +327,9 @@ fn write_route(route: &Route) -> KdlNode {
     if let Some(aggregate) = &route.aggregate_response {
         push_child(&mut node, write_aggregate_response(aggregate));
     }
+    if let Some(ws) = &route.ws_message {
+        push_child(&mut node, write_ws_message(ws));
+    }
     if let Some(crs) = &route.crs {
         let mut child = KdlNode::new("crs");
         write_crs(&mut child, crs);
@@ -496,6 +499,35 @@ fn write_aggregate_response(aggregate: &AggregateResponse) -> KdlNode {
             push_child(&mut child, leaf("forward-header", text(header)));
         }
         push_child(&mut node, child);
+    }
+    node
+}
+
+fn write_ws_message(ws: &WsMessage) -> KdlNode {
+    let mut node = KdlNode::new("ws-message");
+    // An empty block is still a block, so that it reads back.
+    node.ensure_children();
+    push_child(&mut node, leaf("mode", text(&variant_name(&ws.mode))));
+    for (name, value) in [
+        ("max-frame-bytes", ws.max_frame_bytes),
+        ("max-message-bytes", ws.max_message_bytes),
+    ] {
+        if let Some(value) = value {
+            push_child(&mut node, leaf(name, int(value)));
+        }
+    }
+    if let Some(fragments) = ws.max_fragments {
+        push_child(&mut node, leaf("max-fragments", int(u64::from(fragments))));
+    }
+    if let Some(deadline) = &ws.deadline {
+        push_child(&mut node, leaf("deadline", text(deadline)));
+    }
+    if let Some(rate) = ws.rate {
+        push_child(&mut node, leaf("rate", int(u64::from(rate))));
+    }
+    if ws.on_uninspectable != WsUninspectable::default() {
+        let name = variant_name(&ws.on_uninspectable);
+        push_child(&mut node, leaf("on-uninspectable", text(&name)));
     }
     node
 }
@@ -1315,6 +1347,7 @@ impl Reader<'_> {
         let mut transform = None;
         let mut cache = None;
         let mut aggregate = None;
+        let mut ws = None;
         let mut behavior = None;
         for child in self.children(node)? {
             match child.name().value() {
@@ -1388,6 +1421,10 @@ impl Reader<'_> {
                     let value = self.aggregate_response(child)?;
                     self.set_once(&mut aggregate, child, value)?;
                 }
+                "ws-message" => {
+                    let value = self.ws_message(child)?;
+                    self.set_once(&mut ws, child, value)?;
+                }
                 _ => return self.unknown(child, "route"),
             }
         }
@@ -1406,6 +1443,7 @@ impl Reader<'_> {
             transform_response: transform,
             cache_response: cache,
             aggregate_response: aggregate,
+            ws_message: ws,
             behavior,
         })
     }
@@ -1500,6 +1538,61 @@ impl Reader<'_> {
             max_total_bytes,
             on_failure: on_failure.unwrap_or_default(),
             backends,
+        })
+    }
+
+    fn ws_message(&self, node: &KdlNode) -> Res<WsMessage> {
+        self.entries(node, 0, 0, &[])?;
+        let (mut mode, mut on_uninspectable) = (None, None);
+        let (mut frame, mut message, mut fragments) = (None, None, None);
+        let (mut deadline, mut rate) = (None, None);
+        for child in self.children(node)? {
+            self.no_children(child)?;
+            match child.name().value() {
+                "mode" => {
+                    let value = self.single_variant(child)?;
+                    self.set_once(&mut mode, child, value)?;
+                }
+                "on-uninspectable" => {
+                    let value = self.single_variant(child)?;
+                    self.set_once(&mut on_uninspectable, child, value)?;
+                }
+                name @ ("max-frame-bytes" | "max-message-bytes") => {
+                    let entries = self.entries(child, 1, 1, &[])?;
+                    let value = self.integer::<u64>(entries.args[0])?;
+                    let slot = if name == "max-frame-bytes" {
+                        &mut frame
+                    } else {
+                        &mut message
+                    };
+                    self.set_once(slot, child, value)?;
+                }
+                "max-fragments" => {
+                    let entries = self.entries(child, 1, 1, &[])?;
+                    let value = self.integer::<u32>(entries.args[0])?;
+                    self.set_once(&mut fragments, child, value)?;
+                }
+                "rate" => {
+                    let entries = self.entries(child, 1, 1, &[])?;
+                    let value = self.integer::<u32>(entries.args[0])?;
+                    self.set_once(&mut rate, child, value)?;
+                }
+                "deadline" => {
+                    let entries = self.entries(child, 1, 1, &[])?;
+                    let value = self.string(entries.args[0])?;
+                    self.set_once(&mut deadline, child, value)?;
+                }
+                _ => return self.unknown(child, "ws-message"),
+            }
+        }
+        Ok(WsMessage {
+            mode: mode.unwrap_or_default(),
+            max_frame_bytes: frame,
+            max_message_bytes: message,
+            max_fragments: fragments,
+            deadline,
+            rate,
+            on_uninspectable: on_uninspectable.unwrap_or_default(),
         })
     }
 
@@ -2433,6 +2526,26 @@ mod tests {
                     backend \"u\" path=\"/x\" key=\"x\" {\n forward-header \"X-Key\"\n }\n \
                     backend \"v\" path=\"/y\" key=\"y\"\n }\n}\n";
         let policy = from_str(text).unwrap();
+        assert_eq!(from_str(&to_string(&policy).unwrap()), Ok(policy));
+    }
+
+    #[test]
+    fn a_ws_message_block_round_trips() {
+        let text = "schema-version 1\nroute \"a\" {\n match path=\"/a\"\n \
+                    upstream \"u\"\n on-engine-error \"fail-closed\"\n \
+                    ws-message {\n mode \"shadow\"\n max-frame-bytes 1024\n \
+                    max-fragments 8\n deadline \"500ms\"\n rate 10\n \
+                    on-uninspectable \"pass\"\n }\n}\n";
+        let policy = from_str(text).unwrap();
+        let ws = policy.routes[0].ws_message.as_ref().unwrap();
+        assert_eq!(ws.mode, Mode::Shadow);
+        assert_eq!(ws.max_frame_bytes, Some(1024));
+        assert_eq!(ws.on_uninspectable, WsUninspectable::Pass);
+        assert_eq!(from_str(&to_string(&policy).unwrap()), Ok(policy));
+        // An empty block is still a block.
+        let empty = text.replace(" mode \"shadow\"\n max-frame-bytes 1024\n \n max-fragments 8\n deadline \"500ms\"\n rate 10\n \n on-uninspectable \"pass\"\n ", "");
+        let policy = from_str(&empty).unwrap();
+        assert!(policy.routes[0].ws_message.is_some());
         assert_eq!(from_str(&to_string(&policy).unwrap()), Ok(policy));
     }
 
