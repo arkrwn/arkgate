@@ -1467,7 +1467,8 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
     let sized = |length: usize| format!("[{}1]", " ".repeat(length - 3));
     let bad = {
         let gate = gate.clone();
-        Backend::start(move |asked, socket| match asked.path {
+        Backend::start(move |asked, socket| {
+            match asked.path {
             "/at" => say(socket, &ok(&sized(64))),
             "/over" => say(socket, &ok(&sized(65))),
             "/over-in-chunks" => say(
@@ -1499,7 +1500,24 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
             "/huge-number" => say(socket, &ok(r#"{"a":1e400}"#)),
             "/dup" => say(socket, &ok(r#"{"a":1,"a":2}"#)),
             "/trailing" => say(socket, &ok(r#"{"a":1}x"#)),
+            // A body that ends before its declared length, door closed.
+            "/short" => {
+                say(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"a\":",
+                );
+                false
+            }
+            // A byte that is no UTF-8 inside a string.
+            "/utf8" => {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{\"a\":\"\xff\"}",
+                    )
+                    .is_ok()
+            }
             _ => say(socket, &ok(&sized(50))),
+        }
         })
     };
     let mut routes = Vec::new();
@@ -1512,6 +1530,8 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
         "huge-number",
         "dup",
         "trailing",
+        "short",
+        "utf8",
     ] {
         routes.push(route(
             case,
@@ -1565,6 +1585,8 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
         "huge-number",
         "dup",
         "trailing",
+        "short",
+        "utf8",
     ] {
         let started = Instant::now();
         let answer = gateway.get(&format!("/{case}"), "");
@@ -1576,7 +1598,7 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
         );
     }
     // Refused each, for the size or for the value, and none by the timeout.
-    eventually(|| gateway.backends("error") == 7);
+    eventually(|| gateway.backends("error") == 9);
     assert_eq!(gateway.backends("timeout"), 0);
 
     let answer = gateway.get("/total-at", "");
