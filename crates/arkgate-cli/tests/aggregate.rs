@@ -1518,6 +1518,10 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
             }
             "/scalar" => say(socket, &ok("42")),
             "/array" => say(socket, &ok("[1,2]")),
+            // 31 levels under the key are level 32 of the combined body,
+            // and 32 levels are one too many. Both fit the size bound.
+            "/depth-ok" => say(socket, &ok(&("[".repeat(31) + &"]".repeat(31)))),
+            "/depth-bad" => say(socket, &ok(&("[".repeat(32) + &"]".repeat(32)))),
             _ => say(socket, &ok(&sized(50))),
         }
         })
@@ -1536,6 +1540,8 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
         "utf8",
         "scalar",
         "array",
+        "depth-ok",
+        "depth-bad",
     ] {
         routes.push(route(
             case,
@@ -1583,7 +1589,11 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
     assert_eq!(answer.json()["bad"], json!([1]));
     // A backend value need not be an object: a scalar and an array go into
     // the combined answer as they came.
-    for (case, value) in [("scalar", "42"), ("array", "[1,2]")] {
+    for (case, value) in [
+        ("scalar", "42".to_owned()),
+        ("array", "[1,2]".to_owned()),
+        ("depth-ok", "[".repeat(31) + &"]".repeat(31)),
+    ] {
         let answer = gateway.get(&format!("/{case}"), "");
         assert_eq!(answer.status, 200, "{case}: {}", answer.raw);
         assert_eq!(answer.all("x-arkgate-aggregate"), ["complete"], "{case}");
@@ -1603,6 +1613,7 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
         "trailing",
         "short",
         "utf8",
+        "depth-bad",
     ] {
         let started = Instant::now();
         let answer = gateway.get(&format!("/{case}"), "");
@@ -1614,7 +1625,7 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
         );
     }
     // Refused each, for the size or for the value, and none by the timeout.
-    eventually(|| gateway.backends("error") == 9);
+    eventually(|| gateway.backends("error") == 10);
     assert_eq!(gateway.backends("timeout"), 0);
 
     let answer = gateway.get("/total-at", "");
