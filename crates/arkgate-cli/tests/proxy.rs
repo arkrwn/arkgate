@@ -2616,6 +2616,129 @@ fn an_aggregate_does_not_multiply_the_memory_of_a_body() {
     assert!(!after.starts_with("HTTP/1.1 503"), "{after}");
 }
 
+/// An upstream that writes a second answer on the same connection after the
+/// one it was asked for, and counts its connections.
+fn poisoning_upstream() -> (SocketAddr, Arc<Mutex<u32>>) {
+    let listener = bind();
+    let addr = listener.local_addr().unwrap();
+    let opened = Arc::new(Mutex::new(0));
+    let count = opened.clone();
+    thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            *count.lock().unwrap() += 1;
+            let mut raw = Vec::new();
+            let mut chunk = [0; 2048];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match socket.read(&mut chunk) {
+                    Ok(n) if n > 0 => raw.extend_from_slice(&chunk[..n]),
+                    _ => return,
+                }
+            }
+            let raw = String::from_utf8_lossy(&raw).into_owned();
+            if raw.starts_with("GET /huge") {
+                // More than max-bytes, then a second answer, and no end.
+                let _ = socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+                );
+                for _ in 0..4 {
+                    let _ = socket.write_all(b"7d0\r\n");
+                    let _ = socket.write_all(&[b'x'; 2000]);
+                    let _ = socket.write_all(b"\r\n");
+                }
+                let _ = socket.write_all(b"1a\r\n{\"left\":\"LEAK-AFTER-SIZE\"}\r\n");
+            } else {
+                let _ = socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"n\":1}",
+                );
+                let _ = socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{\"left\":\"LEAK\"}     ",
+                );
+            }
+            // Hold the connection open, as a slow second answer would.
+            thread::sleep(Duration::from_secs(2));
+        }
+    });
+    (addr, opened)
+}
+
+/// A backend connection that carries a second answer is not used again, so
+/// no client gets the next answer of another one.
+#[test]
+fn a_backend_connection_is_not_reused_after_an_answer() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let (app, opened) = poisoning_upstream();
+    let (clean, _seen) = counting_upstream();
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        r#"schema-version 1
+route "app" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    aggregate-response {
+        timeout "4s"
+        backend-timeout "3s"
+        max-bytes 1024
+        on-failure "partial"
+        backend "app" path="/good" key="good"
+        backend "clean" path="/pub" key="clean"
+    }
+}
+route "huge" {
+    match path="/huge"
+    upstream "app"
+    on-engine-error "fail-closed"
+    aggregate-response {
+        timeout "4s"
+        backend-timeout "3s"
+        max-bytes 1024
+        on-failure "partial"
+        backend "app" path="/huge" key="huge"
+        backend "clean" path="/pub" key="clean"
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"waf+gateway\"\nupstream name=\"app\" address=\"{app}\"\nupstream name=\"clean\" address=\"{clean}\"\n"
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    let get = |path: &str| {
+        send(
+            gateway,
+            &format!("GET {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
+        )
+    };
+    for (n, path) in [(1, "/a"), (2, "/b")] {
+        let answer = get(path);
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(
+            !answer.contains("LEAK"),
+            "answer {n} got the next one: {answer}"
+        );
+        assert_eq!(*opened.lock().unwrap(), n, "connection {n} was reused");
+    }
+    // A body over max-bytes is cut off, and its connection is dropped too.
+    let answer = get("/huge");
+    assert!(!answer.contains("LEAK-AFTER-SIZE"), "{answer}");
+    let after = get("/c");
+    assert!(!after.contains("LEAK"), "{after}");
+    assert_eq!(
+        *opened.lock().unwrap(),
+        4,
+        "the oversize connection was reused"
+    );
+}
+
 /// What a backend says about itself is checked before its answer is used,
 /// and nothing it says in a header reaches the client.
 #[test]
