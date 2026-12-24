@@ -1372,6 +1372,24 @@ fn counting_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
                     format!(r#"{{"n":{number}}}"#),
                 ),
                 "/missing" => ("application/json", String::new(), String::new()),
+                "/leak" => (
+                    "application/json",
+                    "X-Internal: 1\r\n".to_owned(),
+                    r#"{"error":"db password is secret"}"#.to_owned(),
+                ),
+                "/html" => (
+                    "text/html",
+                    String::new(),
+                    "<p>secret page</p>".to_owned(),
+                ),
+                // JSON, but not a type that an aggregate takes.
+                "/html-json" => ("text/html", String::new(), r#"{"page":1}"#.to_owned()),
+                "/headers" => (
+                    "application/json",
+                    "Set-Cookie: sid=secret\r\nX-Secret: 1\r\nLocation: /elsewhere\r\nETag: \"v1\"\r\n"
+                        .to_owned(),
+                    r#"{"ok":1}"#.to_owned(),
+                ),
                 "/variant" => (
                     "application/json",
                     String::new(),
@@ -1390,6 +1408,8 @@ fn counting_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
             };
             let status = if path == "/missing" {
                 "404 Not Found"
+            } else if path == "/leak" {
+                "500 Internal Server Error"
             } else {
                 "200 OK"
             };
@@ -2717,4 +2737,142 @@ route "huge" {
         4,
         "the oversize connection was reused"
     );
+}
+
+/// What a backend says about itself is checked before its answer is used,
+/// and nothing it says in a header reaches the client.
+#[test]
+fn an_aggregate_keeps_no_backend_head() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let (app, _seen) = counting_upstream();
+    // An upstream that takes the request and says nothing for a while.
+    let silent = bind();
+    let hang = silent.local_addr().unwrap();
+    thread::spawn(move || {
+        for mut socket in silent.incoming().flatten() {
+            let mut raw = Vec::new();
+            let mut chunk = [0; 2048];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match socket.read(&mut chunk) {
+                    Ok(n) if n > 0 => raw.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            thread::sleep(Duration::from_secs(5));
+        }
+    });
+    let sockets = [bind(), bind()];
+    let [gateway, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+    fs::write(
+        root.join("policy.kdl"),
+        r#"schema-version 1
+route "late" {
+    match path="/late"
+    upstream "app"
+    on-engine-error "fail-closed"
+    aggregate-response {
+        timeout "2s"
+        backend-timeout "500ms"
+        backend "app" path="/pub" key="ok"
+        backend "silent" path="/x" key="silent"
+    }
+}
+route "mix" {
+    match path="/mix"
+    upstream "app"
+    on-engine-error "fail-closed"
+    aggregate-response {
+        timeout "4s"
+        backend-timeout "2s"
+        on-failure "partial"
+        backend "app" path="/leak" key="leak"
+        backend "app" path="/html" key="html"
+        backend "app" path="/html-json" key="html-json"
+        backend "app" path="/headers" key="headers"
+    }
+}
+route "hopeless" {
+    match path="/hopeless"
+    upstream "app"
+    on-engine-error "fail-closed"
+    aggregate-response {
+        timeout "4s"
+        backend-timeout "2s"
+        backend "app" path="/leak" key="leak"
+        backend "app" path="/html" key="html"
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("arkgate.kdl"),
+        format!(
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\nlistener bind=\"{gateway}\" mode=\"waf+gateway\"\nupstream name=\"app\" address=\"{app}\"\nupstream name=\"silent\" address=\"{hang}\"\n"
+        ),
+    )
+    .unwrap();
+    drop(sockets);
+    let _process = start(root, metrics);
+    let get = |path: &str, extra: &str| {
+        send(
+            gateway,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: example.com\r\n{extra}Connection: close\r\n\r\n"
+            ),
+        )
+    };
+
+    // A 500 and a page of another type fail their backend, so neither body
+    // is in the answer, and the headers of the one that succeeded are gone.
+    let answer = get("/mix", "");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let lower = answer.to_ascii_lowercase();
+    assert!(lower.contains("x-arkgate-aggregate: partial"), "{answer}");
+    for name in ["set-cookie", "x-secret", "location", "etag", "x-internal"] {
+        assert!(
+            !lower.contains(&format!("\r\n{name}:")),
+            "{name} in {answer}"
+        );
+    }
+    let body = answer.split("\r\n\r\n").nth(1).unwrap();
+    assert!(
+        !body.contains("db password") && !body.contains("secret page"),
+        "{body}"
+    );
+    assert_eq!(
+        body,
+        r#"{"_arkgate":{"partial":["html","html-json","leak"]},"headers":{"ok":1}}"#
+    );
+
+    // With no successful backend the fixed error is all that is sent.
+    let answer = get("/hopeless", "");
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    let body = answer.split("\r\n\r\n").nth(1).unwrap();
+    assert_eq!(body, r#"{"error":"aggregation failed"}"#);
+
+    // A silent backend ends the whole answer as a timeout, not as an error.
+    let started = Instant::now();
+    let answer = get("/late", "");
+    assert!(answer.starts_with("HTTP/1.1 504"), "{answer}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    let body = answer.split("\r\n\r\n").nth(1).unwrap();
+    assert_eq!(body, r#"{"error":"aggregation timed out"}"#);
+
+    // A body on a GET and a HEAD are refused before a backend is asked.
+    let before = _seen.lock().unwrap().len();
+    let answer = get("/mix", "Content-Length: 3\r\n\r\nabc");
+    assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+    let head = send(
+        gateway,
+        "HEAD /mix HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 405"), "{head}");
+    assert!(head.to_ascii_lowercase().contains("allow: get"), "{head}");
+    assert_eq!(_seen.lock().unwrap().len(), before);
 }

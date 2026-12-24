@@ -2,7 +2,7 @@
 mod h2wire;
 mod ports;
 
-use h2wire::{Client, Event, RawClient};
+use h2wire::{Client, Event, RawClient, read};
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use std::{
     fs::{self, File},
@@ -163,12 +163,23 @@ impl Mock {
                     if raw.starts_with("GET /slow") {
                         thread::sleep(Duration::from_millis(300));
                     }
+                    if raw.starts_with("GET /agg/slow") {
+                        thread::sleep(Duration::from_millis(200));
+                    }
                     let transformed = raw.starts_with("GET /tiny")
                         || raw.starts_with("POST /tiny")
                         || ((raw.starts_with("GET /transform")
                             || raw.starts_with("POST /transform"))
                             && !raw.contains("/text"));
-                    let body = if transformed {
+                    let aggregate = raw.starts_with("GET /agg/");
+                    let broken = raw.starts_with("GET /agg/broken");
+                    let body = if broken {
+                        r#"{"error":"db password is secret"}"#
+                    } else if raw.starts_with("GET /agg/slow") {
+                        r#"{"who":"slow"}"#
+                    } else if raw.starts_with("GET /agg/fast") {
+                        r#"{"who":"fast"}"#
+                    } else if transformed {
                         r#"{"a":1,"secret":2}"#
                     } else {
                         "ok"
@@ -189,14 +200,19 @@ impl Mock {
                         return;
                     }
                     // Only an answer with a media type can be stored.
-                    let kind = if raw.starts_with("GET /cache") {
+                    let kind = if raw.starts_with("GET /cache") || aggregate {
                         "Content-Type: application/json\r\n"
                     } else {
                         ""
                     };
+                    let status = if broken {
+                        "500 Internal Server Error"
+                    } else {
+                        "200 OK"
+                    };
                     write!(
                         socket,
-                        "HTTP/1.1 200 OK\r\n{kind}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {status}\r\n{kind}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     )
@@ -289,13 +305,19 @@ fn start(settings: &str) -> Fixture {
 }
 
 fn start_mode(settings: &str, mode: &str) -> Fixture {
+    start_policy(settings, mode, "", POLICY)
+}
+
+/// As `start_mode`, with `process` lines added to the process file and
+/// another policy.
+fn start_policy(settings: &str, mode: &str, process: &str, policy: &str) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path();
     let mock = Mock::start();
     let sockets = [bind(), bind()];
     let [addr, metrics] = sockets.each_ref().map(|s| s.local_addr().unwrap());
     drop(sockets);
-    fs::write(base.join("policy.kdl"), POLICY).unwrap();
+    fs::write(base.join("policy.kdl"), policy).unwrap();
     let cert = base.join("cert.pem");
     let key = base.join("key.pem");
     let made = Command::new("openssl")
@@ -328,7 +350,7 @@ fn start_mode(settings: &str, mode: &str) -> Fixture {
     fs::write(
         base.join("arkgate.kdl"),
         format!(
-            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\n\
+            "policy \"policy.kdl\"\nstate \"state\"\nmetrics \"{metrics}\"\n{process}\
              listener bind=\"{addr}\" mode=\"{mode}\"{fixed} cert=\"cert.pem\" key=\"key.pem\" {settings}\n\
              upstream name=\"app\" address=\"{}\"\n",
             mock.addr
@@ -1008,4 +1030,80 @@ async fn a_get_with_a_body_and_no_length_stays_out_of_the_cache() {
     assert_eq!(again.body, b"ok");
     assert_eq!(fixture.seen().len(), 2);
     assert_eq!(last(3)["cache"], "hit");
+}
+
+/// The policy with an aggregate route, before the catch-all one.
+fn aggregate_policy() -> String {
+    POLICY.replace(
+        "route \"all\" {",
+        r#"route "agg" {
+    match path-prefix="/agg"
+    upstream "app"
+    on-engine-error "fail-closed"
+    aggregate-response {
+        timeout "4s"
+        backend-timeout "2s"
+        on-failure "partial"
+        backend "app" path="/agg/slow" key="slow"
+        backend "app" path="/agg/fast" key="fast"
+        backend "app" path="/agg/broken" key="broken"
+    }
+}
+route "all" {"#,
+    )
+}
+
+/// A key belongs to its backend also over one HTTP/2 connection, where the
+/// streams finish in any order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aggregate_keeps_a_key_with_its_backend_over_http2() {
+    let fixture = start_policy("http2=#true", "waf+gateway", "", &aggregate_policy());
+    let mut client = Client::connect(fixture.addr).await;
+    for _ in 0..5 {
+        let waiting: Vec<_> = (0..3).map(|_| client.start_get("/agg").unwrap()).collect();
+        for response in waiting {
+            let answer = read(response).await;
+            assert_eq!(answer.status, 200, "{:?}", answer.body);
+            let body: serde_json::Value = serde_json::from_slice(&answer.body.unwrap()).unwrap();
+            assert_eq!(body["slow"]["who"], "slow", "{body}");
+            assert_eq!(body["fast"]["who"], "fast", "{body}");
+            assert!(body.get("broken").is_none(), "{body}");
+            assert_eq!(body["_arkgate"]["partial"], serde_json::json!(["broken"]));
+        }
+    }
+}
+
+/// Many streams of one HTTP/2 connection share the budget of the process:
+/// what cannot be reserved is refused before a backend is contacted, and the
+/// budget is back when the streams end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aggregate_budget_bounds_many_http2_streams() {
+    // One fan out reserves about 1 MiB here, so the budget holds one.
+    let fixture = start_policy(
+        "http2=#true",
+        "waf+gateway",
+        "aggregate-memory 1\n",
+        &aggregate_policy(),
+    );
+    let mut client = Client::connect(fixture.addr).await;
+    let held = client.start_get("/agg").unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let refused = client.get_with_body("/agg", &[], b"").await;
+    assert_eq!(refused.status, 503);
+    assert_eq!(refused.headers["retry-after"], "1");
+    let storm: Vec<_> = (0..6).map(|_| client.start_get("/agg").unwrap()).collect();
+    let mut refused = 0;
+    for response in storm {
+        let answer = read(response).await;
+        if answer.status == 503 {
+            refused += 1;
+        } else {
+            assert_eq!(answer.status, 200);
+        }
+    }
+    assert!(refused >= 1, "no stream was refused");
+    assert_eq!(read(held).await.status, 200);
+    // The budget is back.
+    let after = client.get_answer("/agg").await;
+    assert_eq!(after.status, 200);
 }
