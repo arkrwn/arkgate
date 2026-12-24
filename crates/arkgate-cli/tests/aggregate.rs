@@ -1522,6 +1522,13 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
             // and 32 levels are one too many. Both fit the size bound.
             "/depth-ok" => say(socket, &ok(&("[".repeat(31) + &"]".repeat(31)))),
             "/depth-bad" => say(socket, &ok(&("[".repeat(32) + &"]".repeat(32)))),
+            // One chunk and then nothing: no end, and the door stays open.
+            "/chunkless" => {
+                say(socket, CHUNKED);
+                say(socket, "5\r\nhello\r\n");
+                gate.wait();
+                false
+            }
             _ => say(socket, &ok(&sized(50))),
         }
         })
@@ -1558,6 +1565,21 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
             ],
         ));
     }
+    // A chunked body without its last chunk stops at the backend timeout,
+    // not at the route timeout. Its route says so with a short one.
+    routes.push(route(
+        "chunkless",
+        "/chunkless",
+        "good",
+        &[
+            "timeout \"9s\"",
+            "backend-timeout \"400ms\"",
+            "max-bytes 64",
+            "on-failure \"partial\"",
+            "backend \"good\" path=\"/ok\" key=\"good\"",
+            "backend \"bad\" path=\"/chunkless\" key=\"bad\"",
+        ],
+    ));
     // `{"a":` and `,"b":` and `}` are 11 bytes around two bodies of 50.
     for (id, total) in [("total-at", 111), ("total-over", 110)] {
         routes.push(route(
@@ -1624,9 +1646,18 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
             "{case}"
         );
     }
-    // Refused each, for the size or for the value, and none by the timeout.
-    eventually(|| gateway.backends("error") == 10);
-    assert_eq!(gateway.backends("timeout"), 0);
+    // The chunked body without its last chunk ends at the backend timeout.
+    let started = Instant::now();
+    let answer = gateway.get("/chunkless", "");
+    assert!(started.elapsed() < Duration::from_secs(9));
+    assert_eq!(answer.status, 200, "{}", answer.raw);
+    assert_eq!(
+        answer.body,
+        r#"{"_arkgate":{"partial":["bad"]},"good":{"n":1}}"#
+    );
+    // Refused each, for the size or for the value, and one by the timeout.
+    eventually(|| gateway.backends("timeout") == 1);
+    assert_eq!(gateway.backends("error"), 10);
 
     let answer = gateway.get("/total-at", "");
     assert_eq!(answer.status, 200, "{}", answer.raw);
