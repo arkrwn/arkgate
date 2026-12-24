@@ -1625,6 +1625,15 @@ fn an_aggregate_does_not_use_a_connection_again_after_a_failure() {
             "/refused" => say(socket, &ok(r#"{"n":2,"n":3}"#)),
             // Longer than `max-bytes`, and its body is a whole answer.
             "/long" => say(socket, &ok(&format!("{rest}{}", " ".repeat(200)))),
+            // A body longer than the length it declared, held open after.
+            "/declared-long" => {
+                let _ = say(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"n\":1}{\"n\":2}",
+                );
+                thread::sleep(Duration::from_secs(2));
+                false
+            }
             // After the timeout of the backend, a whole answer.
             _ => {
                 thread::sleep(Duration::from_millis(900));
@@ -1635,7 +1644,15 @@ fn an_aggregate_does_not_use_a_connection_again_after_a_failure() {
         })
     };
     let mut routes = Vec::new();
-    for case in ["ok", "500", "html", "refused", "long", "late"] {
+    for case in [
+        "ok",
+        "500",
+        "html",
+        "refused",
+        "long",
+        "declared-long",
+        "late",
+    ] {
         routes.push(route(
             case,
             &format!("/{case}"),
@@ -1670,13 +1687,17 @@ fn an_aggregate_does_not_use_a_connection_again_after_a_failure() {
     let first = bad.conns("/ok");
     assert_eq!(first[0], first[1], "an idle connection was not used again");
 
-    for case in ["500", "html", "refused", "long", "late"] {
+    for case in ["500", "html", "refused", "long", "declared-long", "late"] {
         let path = format!("/{case}");
-        assert_eq!(
-            asks(&path),
-            r#"{"_arkgate":{"partial":["bad"]},"good":{"n":1}}"#,
-            "{case}"
-        );
+        // A body longer than its declared length is read at the declared
+        // length: the first value is the answer, and the rest must not
+        // poison the connection for the next client.
+        let expected = if case == "declared-long" {
+            r#"{"bad":{"n":1},"good":{"n":1}}"#
+        } else {
+            r#"{"_arkgate":{"partial":["bad"]},"good":{"n":1}}"#
+        };
+        assert_eq!(asks(&path), expected, "{case}");
         if case == "late" {
             eventually(|| late.load(Ordering::SeqCst) == 1);
         }
