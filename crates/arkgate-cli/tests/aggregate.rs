@@ -1529,6 +1529,12 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
                 gate.wait();
                 false
             }
+            // A head that never ends, and the door stays open.
+            "/half-head" => {
+                say(socket, "HTTP/1.1 200 OK\r\nContent-Ty");
+                gate.wait();
+                false
+            }
             _ => say(socket, &ok(&sized(50))),
         }
         })
@@ -1578,6 +1584,20 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
             "on-failure \"partial\"",
             "backend \"good\" path=\"/ok\" key=\"good\"",
             "backend \"bad\" path=\"/chunkless\" key=\"bad\"",
+        ],
+    ));
+    // A head that never ends stops at the same short backend timeout.
+    routes.push(route(
+        "half-head",
+        "/half-head",
+        "good",
+        &[
+            "timeout \"9s\"",
+            "backend-timeout \"400ms\"",
+            "max-bytes 64",
+            "on-failure \"partial\"",
+            "backend \"good\" path=\"/ok\" key=\"good\"",
+            "backend \"bad\" path=\"/half-head\" key=\"bad\"",
         ],
     ));
     // `{"a":` and `,"b":` and `}` are 11 bytes around two bodies of 50.
@@ -1655,8 +1675,17 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
         answer.body,
         r#"{"_arkgate":{"partial":["bad"]},"good":{"n":1}}"#
     );
-    // Refused each, for the size or for the value, and one by the timeout.
-    eventually(|| gateway.backends("timeout") == 1);
+    // A head that never ends stops there too.
+    let started = Instant::now();
+    let answer = gateway.get("/half-head", "");
+    assert!(started.elapsed() < Duration::from_secs(9));
+    assert_eq!(answer.status, 200, "{}", answer.raw);
+    assert_eq!(
+        answer.body,
+        r#"{"_arkgate":{"partial":["bad"]},"good":{"n":1}}"#
+    );
+    // Refused each, for the size or for the value, and two by the timeout.
+    eventually(|| gateway.backends("timeout") == 2);
     assert_eq!(gateway.backends("error"), 10);
 
     let answer = gateway.get("/total-at", "");
