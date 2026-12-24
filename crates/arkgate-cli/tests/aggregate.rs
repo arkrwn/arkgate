@@ -1516,6 +1516,8 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
                     )
                     .is_ok()
             }
+            "/scalar" => say(socket, &ok("42")),
+            "/array" => say(socket, &ok("[1,2]")),
             _ => say(socket, &ok(&sized(50))),
         }
         })
@@ -1532,6 +1534,8 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
         "trailing",
         "short",
         "utf8",
+        "scalar",
+        "array",
     ] {
         routes.push(route(
             case,
@@ -1577,6 +1581,18 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
         answer.raw
     );
     assert_eq!(answer.json()["bad"], json!([1]));
+    // A backend value need not be an object: a scalar and an array go into
+    // the combined answer as they came.
+    for (case, value) in [("scalar", "42"), ("array", "[1,2]")] {
+        let answer = gateway.get(&format!("/{case}"), "");
+        assert_eq!(answer.status, 200, "{case}: {}", answer.raw);
+        assert_eq!(answer.all("x-arkgate-aggregate"), ["complete"], "{case}");
+        assert_eq!(
+            answer.body,
+            format!(r#"{{"bad":{value},"good":{{"n":1}}}}"#),
+            "{case}"
+        );
+    }
     for case in [
         "over",
         "over-in-chunks",
