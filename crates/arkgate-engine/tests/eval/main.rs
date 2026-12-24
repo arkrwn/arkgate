@@ -149,6 +149,7 @@ fn route(id: &str, method: &str, path: PathMatch) -> Route {
         transform: None,
         cache: None,
         aggregate: None,
+        ws: None,
         behavior: None,
     }
 }

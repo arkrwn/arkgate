@@ -871,6 +871,11 @@ impl Config {
                 .into());
             }
         }
+        if p.routes.iter().any(|r| r.ws.is_some()) {
+            // ADR 0050 keeps the feature off until the upgraded connection is
+            // safe. A block that would be ignored is refused instead.
+            return Err("websocket message inspection is not served yet".into());
+        }
         for rule in p.rules.iter().chain(p.routes.iter().flat_map(|r| &r.rules)) {
             if let Action::Divert { upstream, .. } = &rule.action
                 && self.peer_with(added, upstream, true).is_none()
@@ -1424,6 +1429,32 @@ route "orders" {{
                 .check_policy(&policy(524_289), &[added()])
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_policy_that_asks_for_ws_inspection_is_refused() {
+        const POLICY: &str = r#"schema-version 1
+route "orders" {
+    match path="/socket"
+    upstream "app"
+    on-engine-error "fail-closed"
+    ws-message {
+        mode "shadow"
+    }
+}
+"#;
+        let compiled = arkgate_policy::compile::compile(
+            &arkgate_config::kdl::from_str(POLICY).unwrap(),
+            Path::new("."),
+        )
+        .unwrap();
+        let config = Config::parse(
+            Format::Kdl,
+            &KDL.replace("mode=\"waf\" fixed=\"app\"", "mode=\"waf+gateway\""),
+        )
+        .unwrap();
+        let error = config.check_policy(&compiled, &[]).unwrap_err();
+        assert!(error.to_string().contains("not served yet"), "{error}");
     }
 
     #[test]

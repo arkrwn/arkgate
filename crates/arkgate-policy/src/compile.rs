@@ -815,6 +815,10 @@ impl Compiler<'_> {
                 }
             }),
             aggregate: self.aggregate(route, &format!("{location}.aggregate-response")),
+            ws: route
+                .ws_message
+                .as_ref()
+                .map(|ws| self.ws_message(ws, &format!("{location}.ws-message"))),
             behavior: self.route_behavior(route, &format!("{location}.behavior")),
             cache: route.cache_response.as_ref().map(|c| {
                 let field = format!("{location}.cache-response");
@@ -1038,6 +1042,62 @@ impl Compiler<'_> {
             },
             backends,
         })
+    }
+
+    /// Validates the `ws-message` block of a route. See ADR 0050.
+    fn ws_message(&mut self, ws: &m::WsMessage, location: &str) -> ir::WsRoute {
+        let frame = ws.max_frame_bytes.unwrap_or(65536);
+        if !(1..=65536).contains(&frame) {
+            self.error(
+                &format!("{location}.max-frame-bytes"),
+                "must be between 1 and 65536",
+            );
+        }
+        let message = ws.max_message_bytes.unwrap_or(1 << 20);
+        if !(1..=(1 << 20)).contains(&message) {
+            self.error(
+                &format!("{location}.max-message-bytes"),
+                "must be between 1 and 1048576",
+            );
+        }
+        if frame > message {
+            self.error(location, "a frame is at most a message");
+        }
+        let fragments = ws.max_fragments.unwrap_or(128);
+        if !(1..=128).contains(&fragments) {
+            self.error(
+                &format!("{location}.max-fragments"),
+                "must be between 1 and 128",
+            );
+        }
+        let deadline = ws.deadline.as_ref().map_or(10_000, |text| {
+            self.duration(text, &format!("{location}.deadline"))
+        });
+        if !(10..=10_000).contains(&deadline) {
+            self.error(
+                &format!("{location}.deadline"),
+                "must be between 10ms and 10s",
+            );
+        }
+        let rate = ws.rate.unwrap_or(100);
+        if !(1..=100).contains(&rate) {
+            self.error(&format!("{location}.rate"), "must be between 1 and 100");
+        }
+        ir::WsRoute {
+            mode: match ws.mode {
+                m::Mode::Enforce => Mode::Enforce,
+                m::Mode::Shadow => Mode::Shadow,
+            },
+            max_frame_bytes: frame,
+            max_message_bytes: message,
+            max_fragments: fragments,
+            deadline_ms: deadline,
+            rate,
+            on_uninspectable: match ws.on_uninspectable {
+                m::WsUninspectable::Block => ir::WsUninspectable::Block,
+                m::WsUninspectable::Pass => ir::WsUninspectable::Pass,
+            },
+        }
     }
 
     fn json_pointer(&mut self, value: &str, location: &str) -> String {

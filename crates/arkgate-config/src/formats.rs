@@ -249,6 +249,7 @@ pub(crate) mod tests {
                     vary: vec!["accept-language".into()],
                 }),
                 aggregate_response: None,
+                ws_message: None,
                 behavior: Some(RouteBehavior {
                     role: BehaviorRole::Login,
                     account: Some(BehaviorAccount {

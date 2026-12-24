@@ -73,6 +73,7 @@ fn route(id: &str) -> Route {
         transform_response: None,
         cache_response: None,
         aggregate_response: None,
+        ws_message: None,
         behavior: None,
     }
 }
@@ -1544,4 +1545,123 @@ fn crs_levels_are_checked_and_a_route_overrides_the_default() {
         };
         assert!(found.iter().any(refused), "{bad}: {found:?}");
     }
+}
+
+fn ws() -> WsMessage {
+    WsMessage {
+        mode: Mode::Shadow,
+        max_frame_bytes: None,
+        max_message_bytes: None,
+        max_fragments: None,
+        deadline: None,
+        rate: None,
+        on_uninspectable: WsUninspectable::Block,
+    }
+}
+
+fn with_ws(change: impl FnOnce(&mut WsMessage)) -> Policy {
+    let mut p = policy();
+    let mut block = ws();
+    change(&mut block);
+    p.routes[0].ws_message = Some(block);
+    p
+}
+
+#[test]
+fn a_ws_message_block_compiles_to_its_limits() {
+    let compiled = compile(&with_ws(|_| {}), &fixtures()).unwrap();
+    let ws = compiled.routes[0].ws.as_ref().unwrap();
+    assert_eq!(
+        (
+            ws.mode,
+            ws.max_frame_bytes,
+            ws.max_message_bytes,
+            ws.max_fragments,
+            ws.deadline_ms,
+            ws.rate,
+            ws.on_uninspectable
+        ),
+        (
+            arkgate_engine::decision::Mode::Shadow,
+            65536,
+            1 << 20,
+            128,
+            10_000,
+            100,
+            ir::WsUninspectable::Block
+        )
+    );
+    let compiled = compile(
+        &with_ws(|w| {
+            w.mode = Mode::Enforce;
+            w.max_frame_bytes = Some(1024);
+            w.max_message_bytes = Some(4096);
+            w.max_fragments = Some(8);
+            w.deadline = Some("500ms".into());
+            w.rate = Some(10);
+            w.on_uninspectable = WsUninspectable::Pass;
+        }),
+        &fixtures(),
+    )
+    .unwrap();
+    let ws = compiled.routes[0].ws.as_ref().unwrap();
+    assert_eq!(
+        (
+            ws.max_frame_bytes,
+            ws.max_message_bytes,
+            ws.max_fragments,
+            ws.deadline_ms,
+            ws.rate
+        ),
+        (1024, 4096, 8, 500, 10)
+    );
+    assert_eq!(ws.on_uninspectable, ir::WsUninspectable::Pass);
+}
+
+#[test]
+fn a_bad_ws_message_block_is_refused() {
+    macro_rules! refuses_ws {
+        ($change:expr, $fragment:expr) => {
+            assert_problem(&with_ws($change), "routes[search].ws-message", $fragment)
+        };
+    }
+    refuses_ws!(
+        |w: &mut WsMessage| w.max_frame_bytes = Some(0),
+        "1 and 65536"
+    );
+    refuses_ws!(
+        |w: &mut WsMessage| w.max_frame_bytes = Some(65537),
+        "1 and 65536"
+    );
+    refuses_ws!(
+        |w: &mut WsMessage| w.max_message_bytes = Some(0),
+        "1 and 1048576"
+    );
+    refuses_ws!(
+        |w: &mut WsMessage| w.max_message_bytes = Some((1 << 20) + 1),
+        "1 and 1048576"
+    );
+    refuses_ws!(|w: &mut WsMessage| w.max_fragments = Some(0), "1 and 128");
+    refuses_ws!(|w: &mut WsMessage| w.max_fragments = Some(129), "1 and 128");
+    refuses_ws!(|w: &mut WsMessage| w.rate = Some(0), "1 and 100");
+    refuses_ws!(|w: &mut WsMessage| w.rate = Some(101), "1 and 100");
+    refuses_ws!(
+        |w: &mut WsMessage| w.deadline = Some("1ms".into()),
+        "10ms and 10s"
+    );
+    refuses_ws!(
+        |w: &mut WsMessage| w.deadline = Some("11s".into()),
+        "10ms and 10s"
+    );
+    refuses_ws!(
+        |w: &mut WsMessage| w.deadline = Some("soon".into()),
+        "invalid duration"
+    );
+    refuses_ws!(
+        |w: &mut WsMessage| {
+            w.max_frame_bytes = Some(4096);
+            w.max_message_bytes = Some(1024);
+        },
+        "at most a message"
+    );
 }

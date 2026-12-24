@@ -123,6 +123,45 @@ pub struct Route {
     /// What this route is to the behavior analysis of the policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behavior: Option<RouteBehavior>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_message: Option<WsMessage>,
+}
+
+/// Inspects the WebSocket messages of a route. See ADR 0050.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct WsMessage {
+    #[serde(default)]
+    pub mode: Mode,
+    /// Largest frame payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_frame_bytes: Option<u64>,
+    /// Largest assembled message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_message_bytes: Option<u64>,
+    /// Fragments in one message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fragments: Option<u32>,
+    /// From the first fragment to the last, as `"10s"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<String>,
+    /// Messages per second on one connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<u32>,
+    /// What a message outside the limits does.
+    #[serde(default)]
+    pub on_uninspectable: WsUninspectable,
+}
+
+/// What happens to a message that cannot be inspected within the limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WsUninspectable {
+    /// The message is not forwarded, and the connection is closed.
+    #[default]
+    Block,
+    /// The message goes on, and the audit says it was not inspected.
+    Pass,
 }
 
 /// Behavior analysis across requests: signals over counters of one client,
@@ -756,6 +795,7 @@ mod tests {
                 transform_response: None,
                 cache_response: None,
                 aggregate_response: None,
+                ws_message: None,
                 behavior: None,
             }],
             ..Policy::default()
