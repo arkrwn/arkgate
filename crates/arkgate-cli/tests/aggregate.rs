@@ -1493,11 +1493,26 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
                 }
                 false
             }
+            // Bodies that fit the size and are no checked JSON value: a
+            // number no double holds, a repeated key, and text after the
+            // value. The parser of one backend answer refuses each.
+            "/huge-number" => say(socket, &ok(r#"{"a":1e400}"#)),
+            "/dup" => say(socket, &ok(r#"{"a":1,"a":2}"#)),
+            "/trailing" => say(socket, &ok(r#"{"a":1}x"#)),
             _ => say(socket, &ok(&sized(50))),
         })
     };
     let mut routes = Vec::new();
-    for case in ["at", "over", "over-in-chunks", "declared", "endless"] {
+    for case in [
+        "at",
+        "over",
+        "over-in-chunks",
+        "declared",
+        "endless",
+        "huge-number",
+        "dup",
+        "trailing",
+    ] {
         routes.push(route(
             case,
             &format!("/{case}"),
@@ -1542,7 +1557,15 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
         answer.raw
     );
     assert_eq!(answer.json()["bad"], json!([1]));
-    for case in ["over", "over-in-chunks", "declared", "endless"] {
+    for case in [
+        "over",
+        "over-in-chunks",
+        "declared",
+        "endless",
+        "huge-number",
+        "dup",
+        "trailing",
+    ] {
         let started = Instant::now();
         let answer = gateway.get(&format!("/{case}"), "");
         assert!(started.elapsed() < Duration::from_secs(9), "{case}");
@@ -1552,8 +1575,8 @@ fn an_aggregate_bounds_the_bytes_of_a_backend_and_of_the_answer() {
             "{case}"
         );
     }
-    // Refused for the size, each of the four, and none by the timeout.
-    eventually(|| gateway.backends("error") == 4);
+    // Refused each, for the size or for the value, and none by the timeout.
+    eventually(|| gateway.backends("error") == 7);
     assert_eq!(gateway.backends("timeout"), 0);
 
     let answer = gateway.get("/total-at", "");
