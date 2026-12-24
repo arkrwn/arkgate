@@ -494,6 +494,14 @@ unaffected, while streams still running are cut. The GOAWAY is best effort.
 A client that completes TLS and sends no HTTP/2 preface within `head-timeout`
 is closed too. See [ADR 0034](adr/0034-experimental-http2-to-clients.md).
 
+An upgrade request, such as a WebSocket handshake, is inspected as a request
+and then passed through. The messages after an upgrade are not inspected.
+Known limitation on Linux: when an upstream on the same host answers
+`101 Switching Protocols` immediately, the connection can close right after
+the 101 and the client has to connect again. An upstream on another host
+answers later and is not affected in this way. This is a known defect of
+the HTTP library in use. See issue 241.
+
 `max-connections` counts connections, also with HTTP/2. One connection carries
 up to `http2-max-streams` requests at the same time, so plan with the product
 of the two. Only `https` is accepted as `:scheme`. A stream that is refused on
