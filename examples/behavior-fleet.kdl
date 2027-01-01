@@ -1,0 +1,100 @@
+// Experimental: behavior analysis and a combined score for several proxies
+// behind one balancer.
+//
+// Without `scope "global"` each proxy counts what it sees. A balancer that
+// spreads a client over four proxies then turns `min-samples=20` into 80
+// requests, and a hold of one proxy is no hold of the others. With it the
+// proxies tell each other of every request through the store, and each
+// counts a client as if all of its requests had come to it.
+//
+// The process file of every proxy needs three lines for this policy, and
+// the policy is refused without the first two:
+//
+//     store "10.0.0.9:6379"
+//     behavior-key "behavior.key"
+//     replicas 4
+//
+// `on-store-error "local"` is what a proxy counts with while the store is
+// away: its share of each threshold, so 5 of the 20 with four proxies.
+//
+// The `scoring` block is in `shadow` here: it records what `enforce` would
+// do and refuses nothing.
+
+schema-version 1
+
+trust {
+    ingress "edge" {
+        peer-cidrs "192.0.2.0/24"
+        mtls-required #true
+        client-ip header="CF-Connecting-IP"
+    }
+}
+
+behavior {
+    mode "shadow"
+    scope "global"
+    on-store-error "local"
+
+    signal "auth-failure-burst" window="5m" min-samples=10 weight=60
+    signal "credential-stuffing" window="10m" min-samples=10 distinct=5 weight=80
+    signal "enumeration" window="5m" min-samples=20 distinct=15 weight=50
+}
+
+scoring {
+    mode "shadow"
+    scope "global"
+    half-life "10m"
+
+    input "rule-block" weight=30
+    input "auth-failure-burst" weight=40
+    input "credential-stuffing" weight=60
+    input "enumeration" weight=50
+
+    stage enter=50 leave=20 {
+        action "detect" reason="SCORE_WATCH"
+    }
+    stage enter=100 leave=40 {
+        action "block" reason="SCORE_HOLD" status=429 hold="10m"
+    }
+}
+
+route "login" {
+    match host="api.example.com" method="POST" path="/v1/auth/login"
+    upstream "app"
+    on-engine-error "fail-closed"
+
+    body content-type="application/json" {
+        max-bytes 8192
+        max-inspect-time "5ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+
+    behavior role="login" {
+        account json="/username" lowercase=#true
+        failure-status 401 403
+    }
+}
+
+route "api" {
+    match host="api.example.com" path-prefix="/v1/"
+    upstream "app"
+    on-engine-error "fail-closed"
+
+    behavior role="api"
+}
+
+test "a sign-in passes: the layer only records" {
+    request method="POST" host="api.example.com" path="/v1/auth/login" ip="198.51.100.7" body="{\"username\":\"alice\",\"password\":\"example\"}"
+    expect "allow"
+}
+
+test "a body that is not JSON is rejected" {
+    request method="POST" host="api.example.com" path="/v1/auth/login" ip="198.51.100.7" body="username=alice"
+    expect "block" reason="BODY_UNPARSEABLE"
+}
+
+test "a path of the API is read" {
+    request method="GET" host="api.example.com" path="/v1/orders" ip="198.51.100.7"
+    expect "allow"
+}

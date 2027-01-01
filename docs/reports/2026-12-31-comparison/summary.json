@@ -1,0 +1,2190 @@
+{
+ "machine": {
+  "rules that Arkgate imported": {
+   "rules": 206,
+   "entries": {
+    "control": 229,
+    "skipped: a rule that is not translated": 42,
+    "skipped: non-rule directive": 38,
+    "skipped: outside explicit PL1": 195,
+    "skipped: unsupported variable TX": 7,
+    "translated": 206
+   }
+  },
+  "machine": "8 CPUs, x86_64, Linux 7.0.0-38-generic",
+  "use of the CPUs": "the program [0, 1, 2, 3], the upstream [4, 5], the load generator [6, 7]",
+  "cpu": "Intel(R) Xeon(R) E-2386G CPU @ 3.50GHz",
+  "memory_mib": 32090,
+  "arkgate": "arkgate 0.1.0-dev",
+  "nginx": "nginx version: nginx/1.22.1",
+  "krakend": "KrakenD Version: 3.0.8",
+  "rounds": 3
+ },
+ "left_out": {},
+ "summary": [
+  {
+   "name": "direct",
+   "group": "plain",
+   "rounds": 3,
+   "highest_rate_held": [
+    8000,
+    4000,
+    16000
+   ],
+   "rates": {
+    "1000": {
+     "p50_ms": [
+      0.753,
+      0.637,
+      0.907
+     ],
+     "p99_ms": [
+      5.356,
+      2.353,
+      9.972
+     ],
+     "answered": [
+      20000,
+      20000,
+      20000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 60000
+     },
+     "cpu_ms_per_request": null,
+     "peak_rss_mib": null,
+     "attacks": {}
+    },
+    "5000": {
+     "p50_ms": [
+      0.67,
+      0.659,
+      0.676
+     ],
+     "p99_ms": [
+      24.391,
+      4.273,
+      49.651
+     ],
+     "answered": [
+      100000,
+      100000,
+      100000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 300000
+     },
+     "cpu_ms_per_request": null,
+     "peak_rss_mib": null,
+     "attacks": {}
+    },
+    "10000": {
+     "p50_ms": [
+      0.291,
+      0.28,
+      0.405
+     ],
+     "p99_ms": [
+      27.294,
+      11.64,
+      125.975
+     ],
+     "answered": [
+      200000,
+      200000,
+      200000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 600000
+     },
+     "cpu_ms_per_request": null,
+     "peak_rss_mib": null,
+     "attacks": {}
+    }
+   },
+   "stopped": {
+    "ladder": [
+     {
+      "rate": 24000,
+      "held": false,
+      "p99_ms": 4256.677,
+      "no_answer": 182806,
+      "achieved_rps": 4361.5
+     },
+     {
+      "rate": 12000,
+      "held": false,
+      "p99_ms": 395.303,
+      "no_answer": 0,
+      "achieved_rps": 11999.9
+     },
+     {
+      "rate": 8000,
+      "held": false,
+      "p99_ms": 306.813,
+      "no_answer": 0,
+      "achieved_rps": 7984.1
+     }
+    ]
+   }
+  },
+  {
+   "name": "arkgate",
+   "group": "plain",
+   "rounds": 3,
+   "highest_rate_held": [
+    4000,
+    4000,
+    12000
+   ],
+   "rates": {
+    "1000": {
+     "p50_ms": [
+      1.037,
+      0.892,
+      1.102
+     ],
+     "p99_ms": [
+      4.731,
+      3.522,
+      7.831
+     ],
+     "answered": [
+      20000,
+      20000,
+      20000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 60000
+     },
+     "cpu_ms_per_request": [
+      0.41,
+      0.275,
+      0.411
+     ],
+     "peak_rss_mib": [
+      31.801,
+      31.523,
+      34.012
+     ],
+     "attacks": {}
+    },
+    "5000": {
+     "p50_ms": [
+      0.43,
+      0.385,
+      0.889
+     ],
+     "p99_ms": [
+      3.62,
+      3.345,
+      678.783
+     ],
+     "answered": [
+      100000,
+      100000,
+      100000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 300000
+     },
+     "cpu_ms_per_request": [
+      0.196,
+      0.184,
+      0.333
+     ],
+     "peak_rss_mib": [
+      35.184,
+      34.523,
+      187.832
+     ],
+     "attacks": {}
+    },
+    "10000": {
+     "p50_ms": [
+      0.496,
+      0.395,
+      1.638
+     ],
+     "p99_ms": [
+      64.066,
+      8.04,
+      159.692
+     ],
+     "answered": [
+      200000,
+      200000,
+      200000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 600000
+     },
+     "cpu_ms_per_request": [
+      0.21,
+      0.177,
+      0.243
+     ],
+     "peak_rss_mib": [
+      113.195,
+      51.055,
+      251.27
+     ],
+     "attacks": {}
+    }
+   },
+   "stopped": {
+    "ladder": [
+     {
+      "rate": 8000,
+      "held": false,
+      "p99_ms": 159.884,
+      "no_answer": 0,
+      "achieved_rps": 7997.3
+     },
+     {
+      "rate": 8000,
+      "held": false,
+      "p99_ms": 252.12,
+      "no_answer": 0,
+      "achieved_rps": 7999.9
+     },
+     {
+      "rate": 16000,
+      "held": false,
+      "p99_ms": 2882.809,
+      "no_answer": 13651,
+      "achieved_rps": 11738.4
+     }
+    ]
+   }
+  },
+  {
+   "name": "nginx",
+   "group": "plain",
+   "rounds": 3,
+   "highest_rate_held": [
+    8000,
+    4000,
+    8000
+   ],
+   "rates": {
+    "1000": {
+     "p50_ms": [
+      1.117,
+      1.106,
+      1.187
+     ],
+     "p99_ms": [
+      6.743,
+      6.532,
+      8.646
+     ],
+     "answered": [
+      20000,
+      20000,
+      20000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 60000
+     },
+     "cpu_ms_per_request": [
+      0.254,
+      0.227,
+      0.268
+     ],
+     "peak_rss_mib": [
+      45.074,
+      44.688,
+      45.293
+     ],
+     "attacks": {}
+    },
+    "5000": {
+     "p50_ms": [
+      0.512,
+      0.443,
+      0.52
+     ],
+     "p99_ms": [
+      9.173,
+      4.133,
+      11.204
+     ],
+     "answered": [
+      100000,
+      100000,
+      100000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 300000
+     },
+     "cpu_ms_per_request": [
+      0.128,
+      0.112,
+      0.139
+     ],
+     "peak_rss_mib": [
+      45.824,
+      44.938,
+      46.668
+     ],
+     "attacks": {}
+    },
+    "10000": {
+     "p50_ms": [
+      0.391,
+      0.388,
+      1.049
+     ],
+     "p99_ms": [
+      141.705,
+      75.547,
+      227.291
+     ],
+     "answered": [
+      200000,
+      200000,
+      200000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 600000
+     },
+     "cpu_ms_per_request": [
+      0.092,
+      0.089,
+      0.124
+     ],
+     "peak_rss_mib": [
+      53.812,
+      51.477,
+      57.855
+     ],
+     "attacks": {}
+    }
+   },
+   "stopped": {
+    "ladder": [
+     {
+      "rate": 8000,
+      "held": false,
+      "p99_ms": 259.222,
+      "no_answer": 0,
+      "achieved_rps": 7999.2
+     },
+     {
+      "rate": 12000,
+      "held": false,
+      "p99_ms": 3649.433,
+      "no_answer": 26265,
+      "achieved_rps": 9372.4
+     },
+     {
+      "rate": 12000,
+      "held": false,
+      "p99_ms": 4970.261,
+      "no_answer": 45971,
+      "achieved_rps": 7401.2
+     }
+    ]
+   }
+  },
+  {
+   "name": "nginx-no-log",
+   "group": "plain",
+   "rounds": 3,
+   "highest_rate_held": [
+    8000,
+    2000,
+    16000
+   ],
+   "rates": {
+    "1000": {
+     "p50_ms": [
+      0.993,
+      0.936,
+      1.14
+     ],
+     "p99_ms": [
+      5.106,
+      4.885,
+      6.646
+     ],
+     "answered": [
+      20000,
+      20000,
+      20000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 60000
+     },
+     "cpu_ms_per_request": [
+      0.153,
+      0.141,
+      0.255
+     ],
+     "peak_rss_mib": [
+      45.906,
+      45.887,
+      46.176
+     ],
+     "attacks": {}
+    },
+    "5000": {
+     "p50_ms": [
+      0.512,
+      0.491,
+      0.571
+     ],
+     "p99_ms": [
+      5.846,
+      5.106,
+      30.437
+     ],
+     "answered": [
+      100000,
+      100000,
+      100000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 300000
+     },
+     "cpu_ms_per_request": [
+      0.106,
+      0.085,
+      0.126
+     ],
+     "peak_rss_mib": [
+      46.301,
+      46.012,
+      47.531
+     ],
+     "attacks": {}
+    },
+    "10000": {
+     "p50_ms": [
+      0.372,
+      0.221,
+      0.395
+     ],
+     "p99_ms": [
+      116.94,
+      4.49,
+      199.558
+     ],
+     "answered": [
+      200000,
+      200000,
+      200000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 600000
+     },
+     "cpu_ms_per_request": [
+      0.081,
+      0.056,
+      0.084
+     ],
+     "peak_rss_mib": [
+      49.449,
+      46.262,
+      54.703
+     ],
+     "attacks": {}
+    }
+   },
+   "stopped": {
+    "ladder": [
+     {
+      "rate": 12000,
+      "held": false,
+      "p99_ms": 131.176,
+      "no_answer": 0,
+      "achieved_rps": 11999.9
+     },
+     {
+      "rate": 4000,
+      "held": false,
+      "p99_ms": 179.015,
+      "no_answer": 0,
+      "achieved_rps": 3999.9
+     },
+     {
+      "rate": 24000,
+      "held": false,
+      "p99_ms": 4870.041,
+      "no_answer": 194871,
+      "achieved_rps": 3583.5
+     }
+    ]
+   }
+  },
+  {
+   "name": "pingora",
+   "group": "plain",
+   "rounds": 3,
+   "highest_rate_held": [
+    8000,
+    4000,
+    12000
+   ],
+   "rates": {
+    "1000": {
+     "p50_ms": [
+      1.247,
+      1,
+      1.249
+     ],
+     "p99_ms": [
+      7.09,
+      4.292,
+      7.689
+     ],
+     "answered": [
+      20000,
+      20000,
+      20000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 60000
+     },
+     "cpu_ms_per_request": [
+      0.412,
+      0.245,
+      0.449
+     ],
+     "peak_rss_mib": [
+      10.211,
+      9.84,
+      10.312
+     ],
+     "attacks": {}
+    },
+    "5000": {
+     "p50_ms": [
+      0.551,
+      0.53,
+      0.558
+     ],
+     "p99_ms": [
+      5.991,
+      5.291,
+      7.462
+     ],
+     "answered": [
+      100000,
+      100000,
+      100000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 300000
+     },
+     "cpu_ms_per_request": [
+      0.186,
+      0.177,
+      0.198
+     ],
+     "peak_rss_mib": [
+      16.141,
+      15.184,
+      18.613
+     ],
+     "attacks": {}
+    },
+    "10000": {
+     "p50_ms": [
+      0.788,
+      0.48,
+      1.569
+     ],
+     "p99_ms": [
+      290.796,
+      205.373,
+      569.33
+     ],
+     "answered": [
+      200000,
+      200000,
+      200000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 600000
+     },
+     "cpu_ms_per_request": [
+      0.187,
+      0.167,
+      0.198
+     ],
+     "peak_rss_mib": [
+      205.855,
+      135.535,
+      236.012
+     ],
+     "attacks": {}
+    }
+   },
+   "stopped": {
+    "ladder": [
+     {
+      "rate": 8000,
+      "held": false,
+      "p99_ms": 637.859,
+      "no_answer": 0,
+      "achieved_rps": 7999.9
+     },
+     {
+      "rate": 12000,
+      "held": false,
+      "p99_ms": 4890.165,
+      "no_answer": 69000,
+      "achieved_rps": 4415.7
+     },
+     {
+      "rate": 16000,
+      "held": false,
+      "p99_ms": 5344.08,
+      "no_answer": 115153,
+      "achieved_rps": 3393.5
+     }
+    ]
+   }
+  },
+  {
+   "name": "krakend",
+   "group": "plain",
+   "rounds": 3,
+   "highest_rate_held": [
+    4000,
+    2000,
+    4000
+   ],
+   "rates": {
+    "1000": {
+     "p50_ms": [
+      1.391,
+      1.303,
+      1.59
+     ],
+     "p99_ms": [
+      7.426,
+      6.919,
+      12.518
+     ],
+     "answered": [
+      20000,
+      20000,
+      20000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 60000
+     },
+     "cpu_ms_per_request": [
+      0.692,
+      0.66,
+      0.919
+     ],
+     "peak_rss_mib": [
+      64.367,
+      61.816,
+      64.414
+     ],
+     "attacks": {}
+    },
+    "5000": {
+     "p50_ms": [
+      0.789,
+      0.704,
+      1.032
+     ],
+     "p99_ms": [
+      57.305,
+      8.721,
+      64.347
+     ],
+     "answered": [
+      100000,
+      100000,
+      100000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 300000
+     },
+     "cpu_ms_per_request": [
+      0.337,
+      0.33,
+      0.379
+     ],
+     "peak_rss_mib": [
+      90.219,
+      68.266,
+      94.598
+     ],
+     "attacks": {}
+    },
+    "10000": {
+     "p50_ms": [
+      2.927,
+      0.485,
+      4.256
+     ],
+     "p99_ms": [
+      891.854,
+      104.179,
+      1373.908
+     ],
+     "answered": [
+      200000,
+      200000,
+      200000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 600000
+     },
+     "cpu_ms_per_request": [
+      0.269,
+      0.22,
+      0.278
+     ],
+     "peak_rss_mib": [
+      564.648,
+      146.281,
+      586.137
+     ],
+     "attacks": {}
+    }
+   },
+   "stopped": {
+    "ladder": [
+     {
+      "rate": 8000,
+      "held": false,
+      "p99_ms": 132.21,
+      "no_answer": 0,
+      "achieved_rps": 7993.6
+     },
+     {
+      "rate": 8000,
+      "held": false,
+      "p99_ms": 100.957,
+      "no_answer": 0,
+      "achieved_rps": 7999.0
+     },
+     {
+      "rate": 4000,
+      "held": false,
+      "p99_ms": 141.496,
+      "no_answer": 0,
+      "achieved_rps": 3999.7
+     }
+    ]
+   }
+  },
+  {
+   "name": "go-proxy",
+   "group": "plain",
+   "rounds": 3,
+   "highest_rate_held": [
+    4000,
+    4000,
+    8000
+   ],
+   "rates": {
+    "1000": {
+     "p50_ms": [
+      1.388,
+      1.372,
+      1.459
+     ],
+     "p99_ms": [
+      9.58,
+      8.164,
+      10.059
+     ],
+     "answered": [
+      20000,
+      20000,
+      20000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 60000
+     },
+     "cpu_ms_per_request": [
+      0.716,
+      0.701,
+      0.777
+     ],
+     "peak_rss_mib": [
+      21.164,
+      21.059,
+      22.484
+     ],
+     "attacks": {}
+    },
+    "5000": {
+     "p50_ms": [
+      0.894,
+      0.755,
+      1.063
+     ],
+     "p99_ms": [
+      28.684,
+      18.26,
+      50.084
+     ],
+     "answered": [
+      100000,
+      100000,
+      100000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 300000
+     },
+     "cpu_ms_per_request": [
+      0.326,
+      0.303,
+      0.358
+     ],
+     "peak_rss_mib": [
+      50.594,
+      39.816,
+      60.121
+     ],
+     "attacks": {}
+    },
+    "10000": {
+     "p50_ms": [
+      0.848,
+      0.481,
+      2.749
+     ],
+     "p99_ms": [
+      158.712,
+      55.105,
+      410.161
+     ],
+     "answered": [
+      200000,
+      200000,
+      200000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 600000
+     },
+     "cpu_ms_per_request": [
+      0.212,
+      0.2,
+      0.246
+     ],
+     "peak_rss_mib": [
+      128.883,
+      58.227,
+      204.41
+     ],
+     "attacks": {}
+    }
+   },
+   "stopped": {
+    "ladder": [
+     {
+      "rate": 8000,
+      "held": false,
+      "p99_ms": 253.423,
+      "no_answer": 0,
+      "achieved_rps": 7997.5
+     },
+     {
+      "rate": 12000,
+      "held": false,
+      "p99_ms": 176.257,
+      "no_answer": 0,
+      "achieved_rps": 11852.5
+     },
+     {
+      "rate": 8000,
+      "held": false,
+      "p99_ms": 507.198,
+      "no_answer": 0,
+      "achieved_rps": 7999.4
+     }
+    ]
+   }
+  },
+  {
+   "name": "arkgate-crs",
+   "group": "waf",
+   "rounds": 3,
+   "highest_rate_held": [
+    2000,
+    1000,
+    2000
+   ],
+   "rates": {
+    "50": {
+     "p50_ms": [
+      2.686,
+      2.635,
+      2.689
+     ],
+     "p99_ms": [
+      17.281,
+      15.059,
+      20.586
+     ],
+     "answered": [
+      1000,
+      1000,
+      1000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 2856,
+      "403": 144
+     },
+     "cpu_ms_per_request": [
+      2.41,
+      2.04,
+      2.43
+     ],
+     "peak_rss_mib": [
+      122.648,
+      122.578,
+      123.273
+     ],
+     "attacks": {
+      "attack-sqli": {
+       "403": 57
+      },
+      "attack-xss": {
+       "403": 87
+      }
+     }
+    },
+    "500": {
+     "p50_ms": [
+      2.501,
+      2.154,
+      2.706
+     ],
+     "p99_ms": [
+      32.718,
+      18.995,
+      34.167
+     ],
+     "answered": [
+      10000,
+      10000,
+      10000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 28572,
+      "403": 1428
+     },
+     "cpu_ms_per_request": [
+      2.531,
+      1.937,
+      2.54
+     ],
+     "peak_rss_mib": [
+      134.773,
+      134.398,
+      135.328
+     ],
+     "attacks": {
+      "attack-sqli": {
+       "403": 570
+      },
+      "attack-xss": {
+       "403": 858
+      }
+     }
+    }
+   },
+   "stopped": {
+    "ladder": [
+     {
+      "rate": 2000,
+      "held": false,
+      "p99_ms": 83.886,
+      "no_answer": 0,
+      "achieved_rps": 1999.5
+     },
+     {
+      "rate": 3000,
+      "held": false,
+      "p99_ms": 263.792,
+      "no_answer": 0,
+      "achieved_rps": 2994.7
+     },
+     {
+      "rate": 3000,
+      "held": false,
+      "p99_ms": 54.204,
+      "no_answer": 0,
+      "achieved_rps": 2998.7
+     }
+    ],
+    "light": [
+     {
+      "rate": 4000,
+      "held": false,
+      "p99_ms": 111.521,
+      "no_answer": 0,
+      "achieved_rps": 3988.3
+     },
+     {
+      "rate": 4000,
+      "held": false,
+      "p99_ms": 146.878,
+      "no_answer": 0,
+      "achieved_rps": 3999.5
+     },
+     {
+      "rate": 8000,
+      "held": false,
+      "p99_ms": 265.227,
+      "no_answer": 0,
+      "achieved_rps": 7927.3
+     }
+    ],
+    "bare": [
+     {
+      "rate": 4000,
+      "held": false,
+      "p99_ms": 94.049,
+      "no_answer": 0,
+      "achieved_rps": 3991.7
+     },
+     {
+      "rate": 4000,
+      "held": false,
+      "p99_ms": 112.42,
+      "no_answer": 0,
+      "achieved_rps": 3999.2
+     },
+     {
+      "rate": 8000,
+      "held": false,
+      "p99_ms": 144.449,
+      "no_answer": 0,
+      "achieved_rps": 7985.0
+     }
+    ]
+   },
+   "attacks_forwarded": 0,
+   "testkit": {
+    "sqli": {
+     "expected": "blocked",
+     "as_expected": 4,
+     "other": 0,
+     "which": []
+    },
+    "xss": {
+     "expected": "blocked",
+     "as_expected": 4,
+     "other": 0,
+     "which": []
+    },
+    "other-attacks": {
+     "expected": "blocked",
+     "as_expected": 5,
+     "other": 0,
+     "which": []
+    },
+    "harmless": {
+     "expected": "passed",
+     "as_expected": 6,
+     "other": 0,
+     "which": []
+    }
+   },
+   "highest_light_rate_held": [
+    2000,
+    2000,
+    4000
+   ],
+   "highest_bare_rate_held": [
+    2000,
+    2000,
+    4000
+   ],
+   "gentle": {
+    "rate": 20,
+    "cpu_ms_per_request": [
+     2.275,
+     2.075,
+     2.4
+    ],
+    "kinds": {
+     "attack-sqli": {
+      "sent": 24,
+      "answered": 24,
+      "p50_ms": [
+       2.24,
+       2.129,
+       2.431
+      ],
+      "p99_ms": [
+       3.242,
+       2.855,
+       3.751
+      ],
+      "statuses": {
+       "403": 24
+      }
+     },
+     "attack-xss": {
+      "sent": 33,
+      "answered": 33,
+      "p50_ms": [
+       2.054,
+       1.906,
+       2.093
+      ],
+      "p99_ms": [
+       3.51,
+       3.331,
+       4.331
+      ],
+      "statuses": {
+       "403": 33
+      }
+     },
+     "get": {
+      "sent": 798,
+      "answered": 798,
+      "p50_ms": [
+       2.448,
+       2.407,
+       2.473
+      ],
+      "p99_ms": [
+       7.125,
+       6.283,
+       22.844
+      ],
+      "statuses": {
+       "200": 798
+      }
+     },
+     "post-16k": {
+      "sent": 90,
+      "answered": 90,
+      "p50_ms": [
+       5.223,
+       5.158,
+       5.473
+      ],
+      "p99_ms": [
+       9.102,
+       8.665,
+       9.3
+      ],
+      "statuses": {
+       "200": 90
+      }
+     },
+     "post-1k": {
+      "sent": 231,
+      "answered": 231,
+      "p50_ms": [
+       2.684,
+       2.61,
+       2.85
+      ],
+      "p99_ms": [
+       5.314,
+       5.08,
+       13.127
+      ],
+      "statuses": {
+       "200": 231
+      }
+     },
+     "post-60k": {
+      "sent": 24,
+      "answered": 24,
+      "p50_ms": [
+       12.496,
+       12.351,
+       12.901
+      ],
+      "p99_ms": [
+       17.813,
+       15.961,
+       19.117
+      ],
+      "statuses": {
+       "200": 24
+      }
+     }
+    }
+   }
+  },
+  {
+   "name": "coraza-crs",
+   "group": "waf",
+   "rounds": 3,
+   "highest_rate_held": [
+    0,
+    0,
+    0
+   ],
+   "rates": {
+    "50": {
+     "p50_ms": [
+      5.947,
+      4.86,
+      12.538
+     ],
+     "p99_ms": [
+      635.02,
+      493.307,
+      839.226
+     ],
+     "answered": [
+      1000,
+      1000,
+      1000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 2856,
+      "403": 144
+     },
+     "cpu_ms_per_request": [
+      45.11,
+      41.42,
+      54.46
+     ],
+     "peak_rss_mib": [
+      670.301,
+      652.559,
+      852.527
+     ],
+     "attacks": {
+      "attack-sqli": {
+       "403": 57
+      },
+      "attack-xss": {
+       "403": 87
+      }
+     }
+    },
+    "500": {
+     "p50_ms": [
+      915.968,
+      782.02,
+      1217.806
+     ],
+     "p99_ms": [
+      1955.172,
+      1940.647,
+      1990.566
+     ],
+     "answered": [
+      709,
+      607,
+      748
+     ],
+     "no_answer": 27936,
+     "statuses": {
+      "0": 27936,
+      "200": 1784,
+      "403": 280
+     },
+     "cpu_ms_per_request": [
+      120.028,
+      114.439,
+      140.988
+     ],
+     "peak_rss_mib": [
+      4453.375,
+      4030.211,
+      4461.422
+     ],
+     "attacks": {
+      "attack-sqli": {
+       "0": 458,
+       "403": 112
+      },
+      "attack-xss": {
+       "0": 690,
+       "403": 168
+      }
+     }
+    }
+   },
+   "stopped": {
+    "ladder": [
+     {
+      "rate": 25,
+      "held": false,
+      "p99_ms": 642.313,
+      "no_answer": 0,
+      "achieved_rps": 24.2
+     },
+     {
+      "rate": 25,
+      "held": false,
+      "p99_ms": 647.236,
+      "no_answer": 0,
+      "achieved_rps": 23.9
+     },
+     {
+      "rate": 25,
+      "held": false,
+      "p99_ms": 411.871,
+      "no_answer": 0,
+      "achieved_rps": 24.6
+     }
+    ],
+    "light": [
+     {
+      "rate": 100,
+      "held": false,
+      "p99_ms": 456.123,
+      "no_answer": 0,
+      "achieved_rps": 99.9
+     },
+     {
+      "rate": 100,
+      "held": false,
+      "p99_ms": 320.548,
+      "no_answer": 0,
+      "achieved_rps": 99.9
+     },
+     {
+      "rate": 200,
+      "held": false,
+      "p99_ms": 71.749,
+      "no_answer": 0,
+      "achieved_rps": 199.9
+     }
+    ],
+    "bare": [
+     {
+      "rate": 500,
+      "held": false,
+      "p99_ms": 56.603,
+      "no_answer": 0,
+      "achieved_rps": 499.9
+     },
+     {
+      "rate": 1000,
+      "held": false,
+      "p99_ms": 1169.938,
+      "no_answer": 0,
+      "achieved_rps": 998.9
+     },
+     {
+      "rate": 2000,
+      "held": false,
+      "p99_ms": 1821.329,
+      "no_answer": 10364,
+      "achieved_rps": 803.0
+     }
+    ]
+   },
+   "attacks_forwarded": 0,
+   "testkit": {
+    "sqli": {
+     "expected": "blocked",
+     "as_expected": 4,
+     "other": 0,
+     "which": []
+    },
+    "xss": {
+     "expected": "blocked",
+     "as_expected": 4,
+     "other": 0,
+     "which": []
+    },
+    "other-attacks": {
+     "expected": "blocked",
+     "as_expected": 5,
+     "other": 0,
+     "which": []
+    },
+    "harmless": {
+     "expected": "passed",
+     "as_expected": 6,
+     "other": 0,
+     "which": []
+    }
+   },
+   "highest_light_rate_held": [
+    0,
+    0,
+    100
+   ],
+   "highest_bare_rate_held": [
+    500,
+    200,
+    1000
+   ],
+   "gentle": {
+    "rate": 20,
+    "cpu_ms_per_request": [
+     45.475,
+     45.0,
+     48.625
+    ],
+    "kinds": {
+     "attack-sqli": {
+      "sent": 24,
+      "answered": 24,
+      "p50_ms": [
+       3.626,
+       3.225,
+       4.395
+      ],
+      "p99_ms": [
+       5.73,
+       5.242,
+       8.116
+      ],
+      "statuses": {
+       "403": 24
+      }
+     },
+     "attack-xss": {
+      "sent": 33,
+      "answered": 33,
+      "p50_ms": [
+       4.164,
+       3.676,
+       4.354
+      ],
+      "p99_ms": [
+       6.925,
+       6.297,
+       9.527
+      ],
+      "statuses": {
+       "403": 33
+      }
+     },
+     "get": {
+      "sent": 798,
+      "answered": 798,
+      "p50_ms": [
+       4.859,
+       4.076,
+       5.281
+      ],
+      "p99_ms": [
+       17.074,
+       16.28,
+       20.729
+      ],
+      "statuses": {
+       "200": 798
+      }
+     },
+     "post-16k": {
+      "sent": 90,
+      "answered": 90,
+      "p50_ms": [
+       289.879,
+       282.174,
+       300.99
+      ],
+      "p99_ms": [
+       471.253,
+       446.02,
+       521.459
+      ],
+      "statuses": {
+       "200": 90
+      }
+     },
+     "post-1k": {
+      "sent": 231,
+      "answered": 231,
+      "p50_ms": [
+       26.839,
+       23.533,
+       31.243
+      ],
+      "p99_ms": [
+       64.581,
+       62.684,
+       98.921
+      ],
+      "statuses": {
+       "200": 231
+      }
+     },
+     "post-60k": {
+      "sent": 24,
+      "answered": 24,
+      "p50_ms": [
+       416.186,
+       413.906,
+       507.719
+      ],
+      "p99_ms": [
+       507.827,
+       501.563,
+       587.615
+      ],
+      "statuses": {
+       "200": 24
+      }
+     }
+    }
+   }
+  },
+  {
+   "name": "modsecurity-crs",
+   "group": "waf",
+   "rounds": 3,
+   "highest_rate_held": [
+    0,
+    0,
+    0
+   ],
+   "rates": {
+    "50": {
+     "p50_ms": [
+      0,
+      0,
+      7.542
+     ],
+     "p99_ms": [
+      0,
+      0,
+      1102.697
+     ],
+     "answered": [
+      0,
+      0,
+      1000
+     ],
+     "no_answer": 2000,
+     "statuses": {
+      "0": 2000,
+      "200": 952,
+      "403": 48
+     },
+     "cpu_ms_per_request": [
+      51.06,
+      51.06,
+      51.06
+     ],
+     "peak_rss_mib": [
+      207.055,
+      206.035,
+      207.477
+     ],
+     "attacks": {
+      "attack-sqli": {
+       "0": 38,
+       "403": 19
+      },
+      "attack-xss": {
+       "0": 58,
+       "403": 29
+      }
+     }
+    },
+    "500": {
+     "p50_ms": [
+      0,
+      0,
+      340.889
+     ],
+     "p99_ms": [
+      0,
+      0,
+      1407.384
+     ],
+     "answered": [
+      0,
+      0,
+      312
+     ],
+     "no_answer": 29688,
+     "statuses": {
+      "0": 29688,
+      "200": 294,
+      "403": 18
+     },
+     "cpu_ms_per_request": [
+      283.718,
+      283.718,
+      283.718
+     ],
+     "peak_rss_mib": [
+      207.477,
+      206.676,
+      211.359
+     ],
+     "attacks": {
+      "attack-sqli": {
+       "0": 562,
+       "403": 8
+      },
+      "attack-xss": {
+       "0": 848,
+       "403": 10
+      }
+     }
+    }
+   },
+   "stopped": {
+    "ladder": [
+     {
+      "rate": 25,
+      "held": false,
+      "p99_ms": 1678.954,
+      "no_answer": 3,
+      "achieved_rps": 21.8
+     },
+     {
+      "rate": 25,
+      "held": false,
+      "p99_ms": 1566.046,
+      "no_answer": 7,
+      "achieved_rps": 21.4
+     },
+     {
+      "rate": 25,
+      "held": false,
+      "p99_ms": 1453.876,
+      "no_answer": 0,
+      "achieved_rps": 23.2
+     }
+    ],
+    "light": [
+     {
+      "rate": 100,
+      "held": false,
+      "p99_ms": 425.98,
+      "no_answer": 0,
+      "achieved_rps": 99.2
+     },
+     {
+      "rate": 100,
+      "held": false,
+      "p99_ms": 366.392,
+      "no_answer": 0,
+      "achieved_rps": 99.3
+     },
+     {
+      "rate": 200,
+      "held": false,
+      "p99_ms": 210.092,
+      "no_answer": 0,
+      "achieved_rps": 196.5
+     }
+    ],
+    "bare": [
+     {
+      "rate": 500,
+      "held": false,
+      "p99_ms": 145.091,
+      "no_answer": 0,
+      "achieved_rps": 499.6
+     },
+     {
+      "rate": 500,
+      "held": false,
+      "p99_ms": 885.149,
+      "no_answer": 132,
+      "achieved_rps": 479.7
+     },
+     {
+      "rate": 500,
+      "held": false,
+      "p99_ms": 1696.297,
+      "no_answer": 143,
+      "achieved_rps": 482.9
+     }
+    ]
+   },
+   "attacks_forwarded": 0,
+   "testkit": {
+    "sqli": {
+     "expected": "blocked",
+     "as_expected": 4,
+     "other": 0,
+     "which": []
+    },
+    "xss": {
+     "expected": "blocked",
+     "as_expected": 4,
+     "other": 0,
+     "which": []
+    },
+    "other-attacks": {
+     "expected": "blocked",
+     "as_expected": 5,
+     "other": 0,
+     "which": []
+    },
+    "harmless": {
+     "expected": "passed",
+     "as_expected": 6,
+     "other": 0,
+     "which": []
+    }
+   },
+   "highest_light_rate_held": [
+    0,
+    0,
+    100
+   ],
+   "highest_bare_rate_held": [
+    200,
+    200,
+    200
+   ],
+   "gentle": {
+    "rate": 20,
+    "cpu_ms_per_request": [
+     102.7,
+     42.3,
+     105.95
+    ],
+    "kinds": {
+     "attack-sqli": {
+      "sent": 24,
+      "answered": 24,
+      "p50_ms": [
+       6.112,
+       2.968,
+       6.222
+      ],
+      "p99_ms": [
+       7.798,
+       3.534,
+       9.723
+      ],
+      "statuses": {
+       "403": 24
+      }
+     },
+     "attack-xss": {
+      "sent": 33,
+      "answered": 33,
+      "p50_ms": [
+       7.173,
+       3.427,
+       7.519
+      ],
+      "p99_ms": [
+       11.24,
+       3.893,
+       14.661
+      ],
+      "statuses": {
+       "403": 33
+      }
+     },
+     "get": {
+      "sent": 798,
+      "answered": 798,
+      "p50_ms": [
+       8.905,
+       4.308,
+       9.132
+      ],
+      "p99_ms": [
+       636.465,
+       7.441,
+       688.778
+      ],
+      "statuses": {
+       "200": 798
+      }
+     },
+     "post-16k": {
+      "sent": 90,
+      "answered": 90,
+      "p50_ms": [
+       533.799,
+       221.744,
+       560.206
+      ],
+      "p99_ms": [
+       799.5,
+       398.418,
+       977.044
+      ],
+      "statuses": {
+       "200": 90
+      }
+     },
+     "post-1k": {
+      "sent": 231,
+      "answered": 231,
+      "p50_ms": [
+       39.69,
+       17.315,
+       44.808
+      ],
+      "p99_ms": [
+       109.374,
+       37.394,
+       616.333
+      ],
+      "statuses": {
+       "200": 231
+      }
+     },
+     "post-60k": {
+      "sent": 24,
+      "answered": 24,
+      "p50_ms": [
+       2003.454,
+       824.618,
+       2078.832
+      ],
+      "p99_ms": [
+       2876.403,
+       966.918,
+       3092.452
+      ],
+      "statuses": {
+       "200": 24
+      }
+     }
+    }
+   }
+  },
+  {
+   "name": "arkgate-crs-repeated",
+   "group": "waf",
+   "rounds": 3,
+   "highest_rate_held": [
+    3000,
+    3000,
+    4000
+   ],
+   "rates": {
+    "50": {
+     "p50_ms": [
+      2.431,
+      1.601,
+      2.677
+     ],
+     "p99_ms": [
+      8.068,
+      4.619,
+      8.201
+     ],
+     "answered": [
+      1000,
+      1000,
+      1000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 2856,
+      "403": 144
+     },
+     "cpu_ms_per_request": [
+      1.5,
+      0.95,
+      1.84
+     ],
+     "peak_rss_mib": [
+      116.207,
+      116.172,
+      116.457
+     ],
+     "attacks": {
+      "attack-sqli": {
+       "403": 57
+      },
+      "attack-xss": {
+       "403": 87
+      }
+     }
+    },
+    "500": {
+     "p50_ms": [
+      2.072,
+      1.342,
+      2.293
+     ],
+     "p99_ms": [
+      9.709,
+      3.896,
+      11.751
+     ],
+     "answered": [
+      10000,
+      10000,
+      10000
+     ],
+     "no_answer": 0,
+     "statuses": {
+      "200": 28572,
+      "403": 1428
+     },
+     "cpu_ms_per_request": [
+      1.399,
+      0.714,
+      1.687
+     ],
+     "peak_rss_mib": [
+      121.707,
+      121.547,
+      121.832
+     ],
+     "attacks": {
+      "attack-sqli": {
+       "403": 570
+      },
+      "attack-xss": {
+       "403": 858
+      }
+     }
+    }
+   },
+   "stopped": {
+    "ladder": [
+     {
+      "rate": 4000,
+      "held": false,
+      "p99_ms": 56.997,
+      "no_answer": 0,
+      "achieved_rps": 3998.6
+     },
+     {
+      "rate": 4000,
+      "held": false,
+      "p99_ms": 71.728,
+      "no_answer": 0,
+      "achieved_rps": 3994.2
+     },
+     {
+      "rate": 6000,
+      "held": false,
+      "p99_ms": 619.722,
+      "no_answer": 0,
+      "achieved_rps": 5862.5
+     }
+    ],
+    "light": [
+     {
+      "rate": 4000,
+      "held": false,
+      "p99_ms": 100.769,
+      "no_answer": 0,
+      "achieved_rps": 3999.7
+     },
+     {
+      "rate": 8000,
+      "held": false,
+      "p99_ms": 418.713,
+      "no_answer": 0,
+      "achieved_rps": 7999.2
+     },
+     {
+      "rate": 1000,
+      "held": false,
+      "p99_ms": 109.138,
+      "no_answer": 0,
+      "achieved_rps": 1000.0
+     }
+    ],
+    "bare": [
+     {
+      "rate": 4000,
+      "held": false,
+      "p99_ms": 330.531,
+      "no_answer": 0,
+      "achieved_rps": 3999.5
+     },
+     {
+      "rate": 8000,
+      "held": false,
+      "p99_ms": 1891.853,
+      "no_answer": 865,
+      "achieved_rps": 7637.4
+     },
+     {
+      "rate": 4000,
+      "held": false,
+      "p99_ms": 57.595,
+      "no_answer": 0,
+      "achieved_rps": 3998.3
+     }
+    ]
+   },
+   "attacks_forwarded": 0,
+   "testkit": {
+    "sqli": {
+     "expected": "blocked",
+     "as_expected": 4,
+     "other": 0,
+     "which": []
+    },
+    "xss": {
+     "expected": "blocked",
+     "as_expected": 4,
+     "other": 0,
+     "which": []
+    },
+    "other-attacks": {
+     "expected": "blocked",
+     "as_expected": 5,
+     "other": 0,
+     "which": []
+    },
+    "harmless": {
+     "expected": "passed",
+     "as_expected": 6,
+     "other": 0,
+     "which": []
+    }
+   },
+   "highest_light_rate_held": [
+    2000,
+    500,
+    4000
+   ],
+   "highest_bare_rate_held": [
+    2000,
+    2000,
+    4000
+   ],
+   "gentle": {
+    "rate": 20,
+    "cpu_ms_per_request": [
+     1.8,
+     1.0,
+     2.0
+    ],
+    "kinds": {
+     "attack-sqli": {
+      "sent": 24,
+      "answered": 24,
+      "p50_ms": [
+       2.093,
+       1.426,
+       2.109
+      ],
+      "p99_ms": [
+       3.105,
+       1.667,
+       3.606
+      ],
+      "statuses": {
+       "403": 24
+      }
+     },
+     "attack-xss": {
+      "sent": 33,
+      "answered": 33,
+      "p50_ms": [
+       2.18,
+       1.427,
+       2.347
+      ],
+      "p99_ms": [
+       2.645,
+       2.059,
+       2.667
+      ],
+      "statuses": {
+       "403": 33
+      }
+     },
+     "get": {
+      "sent": 798,
+      "answered": 798,
+      "p50_ms": [
+       2.323,
+       1.523,
+       2.609
+      ],
+      "p99_ms": [
+       6.53,
+       4.007,
+       7.118
+      ],
+      "statuses": {
+       "200": 798
+      }
+     },
+     "post-16k": {
+      "sent": 90,
+      "answered": 90,
+      "p50_ms": [
+       3.071,
+       2.056,
+       3.484
+      ],
+      "p99_ms": [
+       6.421,
+       2.918,
+       7.092
+      ],
+      "statuses": {
+       "200": 90
+      }
+     },
+     "post-1k": {
+      "sent": 231,
+      "answered": 231,
+      "p50_ms": [
+       2.773,
+       1.637,
+       3.004
+      ],
+      "p99_ms": [
+       6.633,
+       3.35,
+       9.735
+      ],
+      "statuses": {
+       "200": 231
+      }
+     },
+     "post-60k": {
+      "sent": 24,
+      "answered": 24,
+      "p50_ms": [
+       4.513,
+       3.295,
+       5.426
+      ],
+      "p99_ms": [
+       5.141,
+       3.412,
+       6.21
+      ],
+      "statuses": {
+       "200": 24
+      }
+     }
+    }
+   }
+  }
+ ]
+}

@@ -1,0 +1,120 @@
+// Experimental: given objects. The proxy reads which objects the
+// application gave to which client, and sees a client ask for one that it
+// was never given.
+//
+// An application names the objects of a client in its own answers: the
+// list of the orders of an account, the invoices of an order. The client
+// then asks for one of them by its ID. An application that checks the
+// owner of an object answers nobody else. One that forgot the check on one
+// route answers anybody who knows or guesses an ID, and every one of those
+// requests is a plain request with a good session and the answer 200.
+// Nothing in such a request is an attack: what is wrong is that this
+// client asks for an object that the application listed for somebody else.
+//
+// The proxy cannot check an owner. It can remember what it saw:
+//
+// - `gives` on a route names a place in the JSON answers of that route
+//   where the IDs of objects are. The answers stay as they are.
+// - `kind` on the `id` of an object route says what kind of object the ID
+//   in the request names.
+// - A request for an object that an answer gave to another client and
+//   never to this one is `object-foreign`. A request for an object that no
+//   answer gave to anybody, from a client that has been given a list of
+//   that kind, is `object-ungiven`: it knows its list, and this is not on
+//   it.
+//
+// Both are inputs of the combined score, once for each object of a client.
+// Neither refuses a request by itself, and the application still answers
+// what it answers: with `mode "shadow"` here the score records what it
+// would do.
+//
+// Who a client is: the value of the cookie `session` here. A route that
+// verifies a token knows its client by the subject of the token instead,
+// which no client can choose. An object that the application gives to
+// more than four clients is one that everybody may ask for.
+
+schema-version 1
+
+trust {
+    ingress "edge" {
+        peer-cidrs "192.0.2.0/24"
+        mtls-required #true
+        client-ip header="CF-Connecting-IP"
+    }
+}
+
+behavior {
+    mode "shadow"
+
+    // What was given is kept for a day in 16 MiB, and an answer is read up
+    // to its first 256 KiB.
+    given keep="24h" memory=16 max-bytes=262144 {
+        holder cookie="session"
+    }
+
+    signal "sequential-id" window="5m" min-samples=8 weight=50
+}
+
+scoring {
+    mode "shadow"
+    half-life "30m"
+
+    input "sequential-id" weight=50
+    input "object-foreign" weight=60
+    input "object-ungiven" weight=15
+
+    stage enter=60 leave=20 {
+        action "detect" reason="SCORE_WATCH"
+    }
+    stage enter=120 leave=40 {
+        action "block" reason="SCORE_HOLD" status=429 hold="30m"
+    }
+}
+
+// The list of the orders of the client that asks. Each element of `items`
+// has the ID of an order, and the invoices of that order by their IDs.
+route "orders" {
+    match host="shop.example.com" method="GET" path="/v1/orders"
+    upstream "app"
+    on-engine-error "fail-closed"
+
+    behavior role="api" {
+        gives "order" json="/items/*/id"
+        gives "invoice" json="/items/*/invoices/*"
+    }
+}
+
+// One order, by the ID in the third part of the path. Its answer names the
+// invoices of the order once more, so a client that came here by a link
+// holds them too.
+route "order" {
+    match host="shop.example.com" method="GET" path-prefix="/v1/orders/"
+    upstream "app"
+    on-engine-error "fail-closed"
+
+    behavior role="object" {
+        id segment=3 kind="order"
+        gives "invoice" json="/invoices/*/id"
+    }
+}
+
+// One invoice, by a parameter of the query.
+route "invoice" {
+    match host="shop.example.com" method="GET" path="/v1/invoice"
+    upstream "app"
+    on-engine-error "fail-closed"
+
+    behavior role="object" {
+        id query="id" kind="invoice"
+    }
+}
+
+test "the list of the orders is answered" {
+    request method="GET" host="shop.example.com" path="/v1/orders" ip="198.51.100.7"
+    expect "allow"
+}
+
+test "an order is passed on: the application decides who may read it" {
+    request method="GET" host="shop.example.com" path="/v1/orders/8841" ip="198.51.100.7"
+    expect "allow"
+}

@@ -1,0 +1,74 @@
+{
+  "about": "A walk over item numbers: one client alone, then many addresses of one network that take one item each. Behavior analysis is experimental.",
+  "steps": [
+    {
+      "name": "one client reads seven items, number after number, and each is answered",
+      "request": {
+        "method": "GET",
+        "path": "/items/${n}",
+        "headers": {"X-Demo-Client": "198.18.${run}.10"}
+      },
+      "repeat": 7,
+      "expect": {"status": 200}
+    },
+    {
+      "name": "its eighth item is refused: the walk was seen and the client is held",
+      "wait": 0.5,
+      "request": {
+        "method": "GET",
+        "path": "/items/8",
+        "headers": {"X-Demo-Client": "198.18.${run}.10"}
+      },
+      "expect": {"status": 429}
+    },
+    {
+      "name": "another address of its network reads an item and is answered",
+      "request": {
+        "method": "GET",
+        "path": "/items/500",
+        "headers": {"X-Demo-Client": "198.18.${run}.99"}
+      },
+      "expect": {"status": 200}
+    },
+    {
+      "name": "thirteen addresses of one network take one item each: none of them did a walk alone",
+      "request": {
+        "method": "GET",
+        "path": "/items/${n}",
+        "headers": {"X-Demo-Client": "198.19.${run}.${n}"}
+      },
+      "repeat": 13,
+      "expect": {"status": 200}
+    },
+    {
+      "name": "a new address of that network goes on with the walk and gets this one answer",
+      "wait": 0.5,
+      "request": {
+        "method": "GET",
+        "path": "/items/14",
+        "headers": {"X-Demo-Client": "198.19.${run}.14"}
+      },
+      "expect": {"status": 200}
+    },
+    {
+      "name": "its next request is refused: the network was seen as one walker",
+      "wait": 0.5,
+      "request": {
+        "method": "GET",
+        "path": "/items/15",
+        "headers": {"X-Demo-Client": "198.19.${run}.14"}
+      },
+      "expect": {"status": 429}
+    },
+    {
+      "name": "a neighbour in that network that reads one item is not held",
+      "request": {
+        "method": "GET",
+        "path": "/items/900",
+        "headers": {"X-Demo-Client": "198.19.${run}.200"}
+      },
+      "repeat": 3,
+      "expect": {"status": 200}
+    }
+  ]
+}

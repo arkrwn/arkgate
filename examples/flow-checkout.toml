@@ -1,0 +1,250 @@
+schema-version = 1
+
+[[routes]]
+id = "checkout-start"
+upstream = "shop"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["POST"]
+path = "/v1/checkout"
+
+[[routes.rate-limits]]
+id = "checkout-start-per-ip"
+mode = "enforce"
+key = ["client-ip"]
+limit = 20
+per = "1m"
+burst = 10
+scope = "local"
+on-store-error = "local"
+
+[routes.rate-limits.action]
+kind = "block"
+status = 429
+reason = "RL_CHECKOUT_START"
+
+[[routes]]
+id = "checkout-confirm"
+upstream = "shop"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["POST"]
+path = "/v1/checkout/confirm"
+
+[[routes]]
+id = "checkout-submit"
+upstream = "shop"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["POST"]
+path = "/v1/checkout/submit"
+
+[[routes.rules]]
+id = "submit-needs-a-key"
+mode = "enforce"
+
+[routes.rules.when.header]
+name = "Idempotency-Key"
+matcher = "absent"
+
+[routes.rules.action]
+kind = "block"
+status = 400
+reason = "SUBMIT_NO_KEY"
+
+[[routes]]
+id = "checkout-cancel"
+upstream = "shop"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["POST"]
+path = "/v1/checkout/cancel"
+
+[[routes]]
+id = "checkout-rest"
+upstream = "shop"
+on-engine-error = "fail-closed"
+
+[routes.match]
+path-prefix = "/v1/checkout/"
+
+[[routes.rules]]
+id = "checkout-unknown"
+mode = "enforce"
+
+[routes.rules.when.path]
+prefix = "/v1/checkout/"
+
+[routes.rules.action]
+kind = "block"
+status = 404
+reason = "CHECKOUT_UNKNOWN"
+
+[[flows]]
+id = "checkout"
+mode = "shadow"
+bind = "ticket"
+carrier = "cookie"
+expires = "15m"
+pin = [{ client-prefix = { v4 = 24, v6 = 56 } }]
+strikes = 3
+
+[[flows.steps]]
+id = "start"
+route = "checkout-start"
+once = false
+end = false
+at = [
+    80,
+    120,
+]
+
+[[flows.steps]]
+id = "confirm"
+route = "checkout-confirm"
+after = [["start"]]
+once = false
+end = false
+at = [
+    320,
+    120,
+]
+
+[flows.steps.gap]
+min = "2s"
+max = "10m"
+
+[[flows.steps]]
+id = "submit"
+route = "checkout-submit"
+after = [["confirm"]]
+once = true
+end = true
+success = [
+    200,
+    201,
+]
+at = [
+    560,
+    60,
+]
+
+[[flows.steps]]
+id = "cancel"
+route = "checkout-cancel"
+after = [["start"]]
+once = false
+end = true
+at = [
+    560,
+    180,
+]
+
+[[tests]]
+name = "a checkout can be started"
+
+[tests.request]
+method = "POST"
+host = "shop.example.com"
+path = "/v1/checkout"
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "a submit with a key passes the rules of its route"
+
+[tests.request]
+method = "POST"
+host = "shop.example.com"
+path = "/v1/checkout/submit"
+headers = [[
+    "idempotency-key",
+    "7f3c9a52",
+]]
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "a submit without a key is blocked by the rule, with or without a flow"
+
+[tests.request]
+method = "POST"
+host = "shop.example.com"
+path = "/v1/checkout/submit"
+
+[tests.expect]
+action = "block"
+reason = "SUBMIT_NO_KEY"
+
+[[tests]]
+name = "a cancel passes"
+
+[tests.request]
+method = "POST"
+host = "shop.example.com"
+path = "/v1/checkout/cancel"
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "another method on the path of a step is blocked"
+
+[tests.request]
+method = "GET"
+host = "shop.example.com"
+path = "/v1/checkout/submit"
+headers = [[
+    "idempotency-key",
+    "7f3c9a52",
+]]
+
+[tests.expect]
+action = "block"
+reason = "CHECKOUT_UNKNOWN"
+
+[[tests]]
+name = "another method on the path of the entry step is blocked"
+
+[tests.request]
+method = "HEAD"
+host = "shop.example.com"
+path = "/v1/checkout"
+
+[tests.expect]
+action = "block"
+reason = "CHECKOUT_UNKNOWN"
+
+[[tests]]
+name = "the path of a step under another host is blocked"
+
+[tests.request]
+method = "POST"
+host = "other.example.com"
+path = "/v1/checkout/confirm"
+
+[tests.expect]
+action = "block"
+reason = "CHECKOUT_UNKNOWN"
+
+[[tests]]
+name = "a path of the checkout that is no step is blocked"
+
+[tests.request]
+method = "POST"
+host = "shop.example.com"
+path = "/v1/checkout/refund"
+
+[tests.expect]
+action = "block"
+reason = "CHECKOUT_UNKNOWN"

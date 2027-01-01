@@ -1,0 +1,127 @@
+// Traps, lures and one face for refusals.
+//
+// A trap is a place, a name or a value that no client of the application
+// uses, so whoever touches one is looking for what is not theirs. A decoy
+// gives a file with a canary in it, and the canary marks whoever tries it
+// later, from any address. A lure is a path that the proxy plants where no
+// person looks. The `answers` block gives every refusal one status, one
+// body and a short hold, so that a client that probes cannot read from the
+// answer which protection it tripped. Combined scoring adds it up.
+
+schema-version 1
+
+traps {
+    path "/backup.zip" "/db.sql" "/old-admin"
+    prefix "/internal-debug/"
+    parameter "debug" "is_admin"
+    header "X-Debug-Token"
+    cookie "admin_session"
+    credential "decoy-key-7Qz4Xn1TrapW9c2Lk"
+    decoy "/.env.production" body="APP_ENV=production\nAPI_KEY=decoy-key-7Qz4Xn1TrapW9c2Lk\n"
+    lure "header" name="X-Debug-Endpoint" path="/debug/session/"
+    lure "html" path="/staff/export/"
+    lure "robots" path="/staff-archive/"
+}
+
+answers {
+    status 404
+    keep 401 429
+    body "{\"error\":\"not found\"}" content-type="application/json"
+    header "Cache-Control" "no-store"
+    delay "40ms" jitter="60ms"
+}
+
+scoring {
+    mode "enforce"
+    half-life "30m"
+
+    input "trap" weight=40
+    input "lure" weight=60
+    input "canary" weight=100
+
+    stage enter=40 leave=20 {
+        action "detect" reason="SCORE_PROBING"
+    }
+    stage enter=100 leave=40 {
+        action "block" reason="SCORE_HUNTING" status=429 hold="30m"
+    }
+}
+
+exception "backup-job" expires="2027-06-30" owner="platform" {
+    rule "trap.path"
+    when {
+        ip "203.0.113.0/28"
+    }
+}
+
+test "a trap path is refused" {
+    request method="GET" path="/backup.zip" ip="192.0.2.7"
+    expect "block" reason="TRAP_PATH"
+}
+
+test "a place under a trap prefix is refused" {
+    request method="GET" path="/internal-debug/vars" ip="192.0.2.7"
+    expect "block" reason="TRAP_PATH"
+}
+
+test "a trap parameter is refused on any path" {
+    request method="GET" path="/items?page=2&debug=1" ip="192.0.2.7"
+    expect "block" reason="TRAP_PARAMETER"
+}
+
+test "a trap header is refused" {
+    request method="GET" path="/items" ip="192.0.2.7" {
+        header "x-debug-token" "1"
+    }
+    expect "block" reason="TRAP_HEADER"
+}
+
+test "a trap cookie is refused among other cookies" {
+    request method="GET" path="/items" ip="192.0.2.7" {
+        header "cookie" "theme=dark; admin_session=1"
+    }
+    expect "block" reason="TRAP_COOKIE"
+}
+
+test "a decoy gives its file" {
+    request method="GET" path="/.env.production" ip="192.0.2.7"
+    expect "respond" reason="TRAP_DECOY"
+}
+
+test "the canary of the decoy is refused wherever it is sent" {
+    request method="GET" path="/api/items" ip="198.51.100.20" {
+        header "authorization" "Bearer decoy-key-7Qz4Xn1TrapW9c2Lk"
+    }
+    expect "block" reason="TRAP_CREDENTIAL"
+}
+
+test "the canary is found in a body too" {
+    request method="POST" path="/api/session" ip="198.51.100.20" body="{\"key\":\"decoy-key-7Qz4Xn1TrapW9c2Lk\"}" {
+        header "content-type" "application/json"
+    }
+    expect "block" reason="TRAP_CREDENTIAL"
+}
+
+test "what follows a lure is refused" {
+    request method="GET" path="/staff-archive/2024.tar" ip="192.0.2.7"
+    expect "block" reason="TRAP_LURE"
+}
+
+test "the backup job has its exception" {
+    request method="GET" path="/backup.zip" ip="203.0.113.5"
+    expect "allow"
+}
+
+test "a cookie with a longer name is no trap" {
+    request method="GET" path="/items" ip="192.0.2.7" {
+        header "cookie" "not_admin_session=1"
+    }
+    expect "allow"
+}
+
+test "an ordinary request passes" {
+    request method="GET" path="/items/7?page=2" ip="192.0.2.7" {
+        header "user-agent" "Mozilla/5.0"
+    }
+    expect "allow"
+}

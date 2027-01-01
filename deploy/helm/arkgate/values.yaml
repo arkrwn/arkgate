@@ -1,0 +1,151 @@
+# Number of proxy replicas. Each replica compiles the same policy on its own.
+replicaCount: 2
+
+image:
+  # Build the image from the repository and push it to a registry you control.
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# The listener inside the pod. It binds every address, so the process requires
+# mutual TLS. `mode` is waf, waf+gateway or gateway.
+listener:
+  port: 8443
+  mode: waf
+  # Name of the upstream below that a waf listener forwards to.
+  fixedUpstream: app
+  # Experimental HTTP/2 over TLS. Off by default. Limits apply only when enabled.
+  http2: false
+  http2MaxStreams: 100
+  http2MaxResets: 20
+  http2MaxHeaderBytes: 65536
+  http2IdleTimeout: 60
+  # The Alt-Svc header that the listener sends, such as h3=":443"; ma=3600, for
+  # a front that serves HTTP/3 on the same host. Empty: no answer has the header.
+  # The Alt-Svc of an upstream is always removed.
+  altSvc: ""
+
+# Worker threads of the listener. About one CPU each under full load. Without
+# a number the proxy starts one for each CPU of the node, or of the CPU limit if
+# there is one, and needs more memory on a large node. 0 means no number.
+threads: 2
+
+# Include request details in the audit log. Disable if paths hold secrets.
+logDetails: true
+# Up to eight additional request header names. Requires logDetails.
+logHeaders: []
+
+# Name of an existing secret of type kubernetes.io/tls that also holds `ca.crt`,
+# the authority that signs client certificates of the ingress in front.
+tls:
+  secretName: ""
+
+# Upstreams by name. An address is an IP and a port, for example the cluster
+# IP of a service. Host names are not resolved.
+upstreams:
+  - name: app
+    address: ""
+    honeypot: false
+
+# The policy file, in KDL. See docs/config-kdl.md. With the admin role this is
+# only version 1. Later versions come from the web UI.
+policy: |
+  schema-version 1
+  route "all" {
+      match path-prefix="/"
+      upstream "app"
+      on-engine-error "fail-closed"
+  }
+
+# Extra files next to the policy, such as a JSON schema, by file name.
+policyFiles: {}
+
+# Name of an existing config map whose files are also placed next to the
+# policy, for a CRS import report that is too large for this file.
+policyFilesFrom: ""
+
+# Address of a Redis compatible store on a private address, as host IP and
+# port, for shared rate limits, for sequence flows with the scope global and
+# for behavior analysis and scores that the proxies count together. Leave
+# empty for a policy that shares nothing.
+store: ""
+
+# Keys that every proxy has, for the parts of a policy with `scope "global"`.
+# Each value is the name of a secret that you create, with one entry `key` of
+# 32 to 4096 random bytes. See "Proxies that work as one" in the README.
+keys:
+  # The key that the tickets of sequence flows are signed with. Without it
+  # each pod draws its own, and a ticket of one pod is no ticket at another.
+  flowSecretName: ""
+  # The key of behavior analysis and of the scores. Needs `store`.
+  behaviorSecretName: ""
+
+# The admin role with the web UI. See the README for the two steps of the
+# first installation.
+admin:
+  enabled: false
+  # The content of signing.pub. The admin role creates it on its first start.
+  publicKey: ""
+  # A secret of type kubernetes.io/tls that also holds `ca.crt`. The
+  # certificate must be valid for <release>-arkgate-admin.<namespace>.svc.
+  tlsSecretName: ""
+  # A secret with the key `token`, 32 to 256 visible characters. Who has it
+  # can read the policy.
+  tokenSecretName: ""
+  # Days that requests stay in the history for analytics and events, 1 to 366.
+  historyDays: 31
+  # Networks in which a change from the web UI or the API may place an
+  # upstream, such as the service range of the cluster. Empty means that
+  # upstreams come from this file only. Whoever can approve a policy can
+  # send traffic to any address in these networks.
+  upstreamNetworks: []
+  # Holds the signing key, accounts, versions, the admin audit log and up to
+  # 512 MiB of request history.
+  storage:
+    size: 1Gi
+    className: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 1Gi
+  # Who may open the web UI besides `kubectl port-forward`, as the `from` list
+  # of a network policy.
+  allowFrom: []
+
+# The metrics port has no authentication and shows client addresses. The admin
+# role can always read it. `expose` opens it without the admin role, and
+# `allowFrom` names others, as the `from` list of a network policy. The cluster
+# must enforce network policies.
+metrics:
+  expose: false
+  allowFrom: []
+
+service:
+  type: ClusterIP
+  port: 443
+
+# See docs/sizing.md for what was measured. With the CRS rules a proxy needs
+# more than 256Mi, because two policies are in memory while one replaces the
+# other.
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    memory: 1Gi
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# The pod waits 5 seconds for the cluster to send connections elsewhere, then
+# up to 20 for its open requests. Less than 30 is refused.
+terminationGracePeriodSeconds: 30
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []

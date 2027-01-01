@@ -1,0 +1,99 @@
+// Experimental: shapes. The proxy notes what a client looks like below
+// HTTP, beside what its `User-Agent` says that it is.
+//
+// A `User-Agent` is one line that a program writes as it likes, and most
+// programs that are no browser write the line of one. Two things are
+// harder to write: the ciphers that a program offers when it opens TLS,
+// which its TLS library decides, and the way in which it opens HTTP/2,
+// which its HTTP library decides. The proxy hashes each of them into a
+// shape of 16 hex digits. A shape names software and no person: every
+// copy of one program has the same.
+//
+// Nothing here knows what the shape of a browser is. The proxy learns it:
+// it counts, for each of the three browser engines, which shapes the
+// clients that name that engine come with. Once one shape has `many`
+// clients, a shape with fewer than `share` percent of them is rare. A
+// request that names a browser and has a rare shape, or that speaks
+// HTTP/1 where it was offered HTTP/2, has the sign of something that is
+// no browser. That alone refuses nobody, because a person behind a proxy
+// that opens TLS for them looks the same. The input `false-browser` adds
+// to a request that already has another input: a trap that such a client
+// touches weighs more than the same trap from a browser.
+//
+// Two more things come of a shape:
+//
+// - `holder` names the cookie of a session. A session that began in a
+//   browser and comes again from another program, or from the same one
+//   with another shape, was carried somewhere else: the usual way of a
+//   program to work with the login of a person. The input
+//   `shape-changed` counts it once for each such change.
+// - `listed` names shapes that this site does not want, as a record of
+//   the proxy showed them. The input `shape-listed` counts every request
+//   with one of them.
+//
+// Behind a trusted ingress the connection is the one of the ingress, so
+// the proxy sees no shape of the client. `header` names the header in
+// which the ingress says what it saw, in any form of its own: the value
+// is hashed into a shape. The proxy takes that header off every request
+// that came through no ingress, so a client cannot choose its shape.
+
+schema-version 1
+
+trust {
+    ingress "edge" {
+        peer-cidrs "192.0.2.0/24"
+        mtls-required #true
+        client-ip header="CF-Connecting-IP"
+    }
+}
+
+traps {
+    path "/old-admin"
+}
+
+behavior {
+    mode "shadow"
+
+    // A client counts for its shape for an hour, and so long the shape of
+    // a session is remembered. The usual shape of an engine is one that
+    // 50 clients have, and a rare one has fewer than 5 in 100 of that.
+    shapes keep="1h" many=50 share=5 header="x-client-shape" {
+        holder cookie="session"
+        listed "3f9a0c1d22b4e6f8" "9c41d07be2a6510f"
+    }
+
+    signal "sequential-id" window="5m" min-samples=8 weight=50
+}
+
+scoring {
+    mode "shadow"
+    half-life "30m"
+
+    input "sequential-id" weight=50
+    input "trap" weight=20
+    input "shape-listed" weight=30
+    input "shape-changed" weight=40
+    input "false-browser" weight=40
+
+    stage enter=60 leave=20 {
+        action "detect" reason="SCORE_WATCH"
+    }
+    stage enter=120 leave=40 {
+        action "block" reason="SCORE_HOLD" status=429 hold="30m"
+    }
+}
+
+route "orders" {
+    match host="shop.example.com" method="GET" path-prefix="/v1/orders/"
+    upstream "app"
+    on-engine-error "fail-closed"
+
+    behavior role="object" {
+        id segment=3
+    }
+}
+
+test "an order is passed on, whatever its client looks like" {
+    request method="GET" host="shop.example.com" path="/v1/orders/8841" ip="198.51.100.7"
+    expect "allow"
+}

@@ -1,0 +1,136 @@
+{
+  "schema-version": 1,
+  "traps": {
+    "mode": "enforce",
+    "paths": [
+      "/backup.zip",
+      "/db.sql",
+      "/old-admin"
+    ],
+    "prefixes": [
+      "/internal-debug/"
+    ],
+    "parameters": [
+      "debug",
+      "is_admin"
+    ],
+    "lures": [
+      {
+        "kind": "robots",
+        "path": "/staff-archive/"
+      }
+    ]
+  },
+  "scoring": {
+    "mode": "enforce",
+    "half-life": "30m",
+    "inputs": [
+      {
+        "id": "trap",
+        "weight": 40
+      },
+      {
+        "id": "lure",
+        "weight": 60
+      },
+      {
+        "id": "rule-block",
+        "weight": 30
+      },
+      {
+        "id": "crs-block",
+        "weight": 30
+      },
+      {
+        "id": "persistence",
+        "weight": 5
+      }
+    ],
+    "stages": [
+      {
+        "enter": 40,
+        "leave": 20,
+        "action": {
+          "kind": "detect",
+          "reason": "SCORE_WATCH"
+        }
+      },
+      {
+        "enter": 80,
+        "leave": 40,
+        "action": {
+          "kind": "slow",
+          "reason": "SCORE_SLOW",
+          "hold": "10m",
+          "delay": "2s",
+          "jitter": "1s"
+        }
+      },
+      {
+        "enter": 160,
+        "leave": 80,
+        "action": {
+          "kind": "respond",
+          "reason": "SCORE_ANSWER",
+          "status": 200,
+          "hold": "30m",
+          "body": "{\"items\":[],\"next\":null}",
+          "content-type": "application/json"
+        }
+      },
+      {
+        "enter": 400,
+        "leave": 160,
+        "action": {
+          "kind": "block",
+          "reason": "SCORE_BLOCK",
+          "status": 429,
+          "hold": "1h"
+        }
+      }
+    ]
+  },
+  "tests": [
+    {
+      "name": "a trap path is refused",
+      "request": {
+        "method": "GET",
+        "path": "/backup.zip",
+        "ip": "192.0.2.7"
+      },
+      "expect": {
+        "action": "block",
+        "reason": "TRAP_PATH"
+      }
+    },
+    {
+      "name": "a place that only robots.txt names is a trap",
+      "request": {
+        "method": "GET",
+        "path": "/staff-archive/2024.tar",
+        "ip": "192.0.2.7"
+      },
+      "expect": {
+        "action": "block",
+        "reason": "TRAP_LURE"
+      }
+    },
+    {
+      "name": "an ordinary request passes",
+      "request": {
+        "method": "GET",
+        "path": "/items/7?page=2",
+        "ip": "192.0.2.7",
+        "headers": [
+          [
+            "user-agent",
+            "Mozilla/5.0"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "allow"
+      }
+    }
+  ]
+}

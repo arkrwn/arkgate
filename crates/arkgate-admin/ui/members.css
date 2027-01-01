@@ -1,0 +1,23 @@
+/* Members, groups and the reference of roles. Only the tokens of style.css. */
+.m-back { display: inline-block; margin-bottom: 0.25rem; }
+.m-name { display: inline-flex; flex-direction: column; vertical-align: middle; }
+.m-name small { color: var(--soft); font-weight: 400; }
+.quiet[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
+.m-yes { color: var(--good); }
+.m-yes .icon { width: 18px; height: 18px; }
+
+/* The matrix of a group keeps its first column in view when it scrolls sideways. */
+.m-matrix th, .m-matrix td { vertical-align: top; }
+.m-matrix td { min-width: 9rem; }
+.m-matrix thead th:first-child, .m-matrix tbody th[scope="row"] { position: sticky; left: 0; z-index: 1; background: var(--surface); }
+.m-matrix thead th:first-child { background: var(--sunken); }
+
+@media (max-width: 640px) {
+  /* A matrix becomes one card per area, each cell under the name of its action. */
+  .m-matrix table, .m-matrix thead, .m-matrix tbody, .m-matrix tr, .m-matrix th, .m-matrix td { display: block; }
+  .m-matrix thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .m-matrix tr { padding: 0.5rem 0; border-top: 1px solid var(--line); }
+  .m-matrix tbody th[scope="row"] { position: static; padding-bottom: 0.2rem; }
+  .m-matrix td { min-width: 0; padding-top: 0.3rem; padding-bottom: 0.3rem; border: 0; }
+  .m-matrix td::before { content: attr(data-label); display: block; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--soft); }
+}

@@ -1,0 +1,17 @@
+schema-version 1
+route "a" {
+    match method="POST" path="/a"
+    upstream "u"
+    on-engine-error "fail-closed"
+}
+route "b" {
+    match host="shop.example.com" path="/b"
+    upstream "u"
+    on-engine-error "fail-closed"
+}
+flow "f" {
+    mode "enforce"
+    expires "15m"
+    step "a" route="a"
+    step "b" route="b" { after "a" }
+}

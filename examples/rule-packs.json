@@ -1,0 +1,199 @@
+{
+  "schema-version": 1,
+  "rules": [
+    {
+      "id": "partners-only",
+      "mode": "enforce",
+      "when": {
+        "all": [
+          {
+            "path": {
+              "prefix": "/partners"
+            }
+          },
+          {
+            "not": {
+              "ip": [
+                "198.51.100.0/24"
+              ]
+            }
+          }
+        ]
+      },
+      "action": {
+        "kind": "block",
+        "status": 403,
+        "reason": "PARTNERS_ONLY"
+      }
+    }
+  ],
+  "packs": {
+    "use": [
+      {
+        "name": "default"
+      },
+      {
+        "name": "wordpress",
+        "mode": "shadow"
+      }
+    ],
+    "off": [
+      "probes.server-status",
+      "exploits.thinkphp-invoke"
+    ]
+  },
+  "exceptions": [
+    {
+      "id": "scanner-of-the-team",
+      "rule": "scanners.tool-user-agent",
+      "when": {
+        "ip": [
+          "203.0.113.0/28"
+        ]
+      },
+      "expires": "2027-06-30",
+      "owner": "infosec"
+    }
+  ],
+  "tests": [
+    {
+      "name": "the rule of the policy itself still acts",
+      "request": {
+        "method": "GET",
+        "path": "/partners/prices",
+        "ip": "192.0.2.7",
+        "headers": [
+          [
+            "user-agent",
+            "Mozilla/5.0"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "block",
+        "reason": "PARTNERS_ONLY"
+      }
+    },
+    {
+      "name": "an environment file is refused by a pack",
+      "request": {
+        "method": "GET",
+        "path": "/.env",
+        "ip": "192.0.2.7",
+        "headers": [
+          [
+            "user-agent",
+            "Mozilla/5.0"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "block",
+        "reason": "PROBE_DOT_ENV"
+      }
+    },
+    {
+      "name": "a scanner is refused by a pack",
+      "request": {
+        "method": "GET",
+        "path": "/items",
+        "ip": "192.0.2.7",
+        "headers": [
+          [
+            "user-agent",
+            "sqlmap/1.8.4#stable (https://sqlmap.org)"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "block",
+        "reason": "SCANNER_USER_AGENT"
+      }
+    },
+    {
+      "name": "the scanner of the team has its exception",
+      "request": {
+        "method": "GET",
+        "path": "/items",
+        "ip": "203.0.113.5",
+        "headers": [
+          [
+            "user-agent",
+            "sqlmap/1.8.4#stable (https://sqlmap.org)"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "allow"
+      }
+    },
+    {
+      "name": "a rule that is switched off does nothing",
+      "request": {
+        "method": "GET",
+        "path": "/server-status",
+        "ip": "192.0.2.7",
+        "headers": [
+          [
+            "user-agent",
+            "Mozilla/5.0"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "allow"
+      }
+    },
+    {
+      "name": "a pack that only records does not refuse",
+      "request": {
+        "method": "GET",
+        "path": "/wp-admin/install.php",
+        "ip": "192.0.2.7",
+        "headers": [
+          [
+            "user-agent",
+            "Mozilla/5.0"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "allow"
+      }
+    },
+    {
+      "name": "a rule that its pack wrote to record does not refuse",
+      "request": {
+        "method": "GET",
+        "path": "/api/items",
+        "ip": "192.0.2.7",
+        "headers": [
+          [
+            "user-agent",
+            "python-requests/2.32.3"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "allow"
+      }
+    },
+    {
+      "name": "an ordinary request passes",
+      "request": {
+        "method": "GET",
+        "path": "/items/7",
+        "ip": "192.0.2.7",
+        "headers": [
+          [
+            "user-agent",
+            "Mozilla/5.0"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "allow"
+      }
+    }
+  ]
+}

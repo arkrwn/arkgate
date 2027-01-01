@@ -1,0 +1,84 @@
+{
+  "schema-version": 1,
+  "agents": {
+    "max-age": "1h",
+    "forward": "x-verified-agent",
+    "impostor": {
+      "action": "block",
+      "status": 403
+    },
+    "agents": [
+      {
+        "name": "search-crawler",
+        "keys": [
+          "FiGuZculPcEysCdurf-VjfzwhgV0_p5-dA25R50V51c",
+          "xZsc6xn3VAiWz2xuFNj_DDmVmshrxT9MJyxj0NsHDdk"
+        ],
+        "user-agents": [
+          "ExampleSearchBot/"
+        ],
+        "scored": false
+      },
+      {
+        "name": "bulk-reader",
+        "keys": [
+          "zI93vWnvtmCEDSbvuQX1iOgzs5dycYhGgEsHCqEThPA"
+        ],
+        "user-agents": [
+          "ExampleBulkReader/"
+        ],
+        "action": "block",
+        "status": 403
+      }
+    ]
+  },
+  "scoring": {
+    "mode": "enforce",
+    "half-life": "30m",
+    "inputs": [
+      {
+        "id": "false-agent",
+        "weight": 60
+      },
+      {
+        "id": "rule-block",
+        "weight": 30
+      },
+      {
+        "id": "crs-block",
+        "weight": 30
+      }
+    ],
+    "stages": [
+      {
+        "enter": 110,
+        "leave": 50,
+        "action": {
+          "kind": "block",
+          "reason": "SCORE_BLOCK",
+          "status": 429,
+          "hold": "1h"
+        }
+      }
+    ]
+  },
+  "tests": [
+    {
+      "name": "an ordinary request passes",
+      "request": {
+        "method": "GET",
+        "path": "/items/7?page=2",
+        "ip": "192.0.2.7",
+        "headers": [
+          [
+            "user-agent",
+            "Mozilla/5.0"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "allow"
+      }
+    }
+  ]
+}

@@ -1,0 +1,267 @@
+{
+  "schema-version": 1,
+  "trust": [
+    {
+      "id": "edge",
+      "peer-cidrs": [
+        "192.0.2.0/24"
+      ],
+      "mtls-required": true,
+      "client-ip": {
+        "header": "CF-Connecting-IP"
+      }
+    }
+  ],
+  "routes": [
+    {
+      "id": "home",
+      "match": {
+        "host": "shop.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path": "/"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed"
+    },
+    {
+      "id": "catalog",
+      "match": {
+        "host": "shop.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path-prefix": "/catalog"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed"
+    },
+    {
+      "id": "item",
+      "match": {
+        "host": "shop.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path-prefix": "/items/"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "object",
+        "id": {
+          "segment": 2
+        }
+      }
+    },
+    {
+      "id": "cart",
+      "match": {
+        "host": "shop.example.com",
+        "path-prefix": "/cart"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed"
+    },
+    {
+      "id": "checkout",
+      "match": {
+        "host": "shop.example.com",
+        "methods": [
+          "POST"
+        ],
+        "path": "/checkout"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed"
+    },
+    {
+      "id": "account",
+      "match": {
+        "host": "shop.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path": "/account"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed"
+    },
+    {
+      "id": "export",
+      "match": {
+        "host": "shop.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path": "/account/export"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed"
+    },
+    {
+      "id": "assets",
+      "match": {
+        "host": "shop.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path-prefix": "/assets/"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed"
+    }
+  ],
+  "behavior": {
+    "mode": "shadow",
+    "on-store-error": "local",
+    "on-error": "allow",
+    "signals": [
+      {
+        "id": "unusual-order",
+        "window": "10m",
+        "min-samples": 5,
+        "weight": 40
+      },
+      {
+        "id": "sequential-id",
+        "window": "5m",
+        "min-samples": 8,
+        "weight": 50
+      }
+    ],
+    "order": {
+      "gap": "10m",
+      "first": [
+        "home",
+        "catalog"
+      ],
+      "after": [
+        {
+          "route": "home",
+          "next": [
+            "home",
+            "catalog",
+            "account"
+          ]
+        },
+        {
+          "route": "catalog",
+          "next": [
+            "catalog",
+            "item",
+            "home"
+          ]
+        },
+        {
+          "route": "item",
+          "next": [
+            "item",
+            "catalog",
+            "cart"
+          ]
+        },
+        {
+          "route": "cart",
+          "next": [
+            "cart",
+            "item",
+            "checkout"
+          ]
+        },
+        {
+          "route": "checkout",
+          "next": [
+            "home",
+            "account"
+          ]
+        },
+        {
+          "route": "account",
+          "next": [
+            "account",
+            "export",
+            "home"
+          ]
+        }
+      ]
+    }
+  },
+  "scoring": {
+    "mode": "shadow",
+    "half-life": "10m",
+    "inputs": [
+      {
+        "id": "rule-block",
+        "weight": 30
+      },
+      {
+        "id": "unusual-order",
+        "weight": 40
+      },
+      {
+        "id": "sequential-id",
+        "weight": 50
+      }
+    ],
+    "stages": [
+      {
+        "enter": 40,
+        "leave": 10,
+        "action": {
+          "kind": "detect",
+          "reason": "SCORE_WATCH"
+        }
+      },
+      {
+        "enter": 100,
+        "leave": 30,
+        "action": {
+          "kind": "block",
+          "reason": "SCORE_HOLD",
+          "status": 429,
+          "hold": "10m"
+        }
+      }
+    ]
+  },
+  "tests": [
+    {
+      "name": "the home page is read",
+      "request": {
+        "method": "GET",
+        "host": "shop.example.com",
+        "path": "/",
+        "ip": "198.51.100.7"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    },
+    {
+      "name": "an item is read",
+      "request": {
+        "method": "GET",
+        "host": "shop.example.com",
+        "path": "/items/1042",
+        "ip": "198.51.100.7"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    },
+    {
+      "name": "the export is answered: the order only records",
+      "request": {
+        "method": "GET",
+        "host": "shop.example.com",
+        "path": "/account/export",
+        "ip": "198.51.100.7"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    }
+  ]
+}

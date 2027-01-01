@@ -1,0 +1,171 @@
+{
+  "schema-version": 1,
+  "trust": [
+    {
+      "id": "edge",
+      "peer-cidrs": [
+        "192.0.2.0/24"
+      ],
+      "mtls-required": true,
+      "client-ip": {
+        "header": "CF-Connecting-IP"
+      }
+    }
+  ],
+  "routes": [
+    {
+      "id": "orders",
+      "match": {
+        "host": "shop.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path": "/v1/orders"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "api",
+        "gives": [
+          {
+            "kind": "order",
+            "json": "/items/*/id"
+          },
+          {
+            "kind": "invoice",
+            "json": "/items/*/invoices/*"
+          }
+        ]
+      }
+    },
+    {
+      "id": "order",
+      "match": {
+        "host": "shop.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path-prefix": "/v1/orders/"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "object",
+        "id": {
+          "segment": 3,
+          "kind": "order"
+        },
+        "gives": [
+          {
+            "kind": "invoice",
+            "json": "/invoices/*/id"
+          }
+        ]
+      }
+    },
+    {
+      "id": "invoice",
+      "match": {
+        "host": "shop.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path": "/v1/invoice"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "object",
+        "id": {
+          "query": "id",
+          "kind": "invoice"
+        }
+      }
+    }
+  ],
+  "behavior": {
+    "mode": "shadow",
+    "on-store-error": "local",
+    "on-error": "allow",
+    "signals": [
+      {
+        "id": "sequential-id",
+        "window": "5m",
+        "min-samples": 8,
+        "weight": 50
+      }
+    ],
+    "given": {
+      "keep": "24h",
+      "memory": 16,
+      "max-bytes": 262144,
+      "holder": {
+        "cookie": "session"
+      }
+    }
+  },
+  "scoring": {
+    "mode": "shadow",
+    "half-life": "30m",
+    "inputs": [
+      {
+        "id": "sequential-id",
+        "weight": 50
+      },
+      {
+        "id": "object-foreign",
+        "weight": 60
+      },
+      {
+        "id": "object-ungiven",
+        "weight": 15
+      }
+    ],
+    "stages": [
+      {
+        "enter": 60,
+        "leave": 20,
+        "action": {
+          "kind": "detect",
+          "reason": "SCORE_WATCH"
+        }
+      },
+      {
+        "enter": 120,
+        "leave": 40,
+        "action": {
+          "kind": "block",
+          "reason": "SCORE_HOLD",
+          "status": 429,
+          "hold": "30m"
+        }
+      }
+    ]
+  },
+  "tests": [
+    {
+      "name": "the list of the orders is answered",
+      "request": {
+        "method": "GET",
+        "host": "shop.example.com",
+        "path": "/v1/orders",
+        "ip": "198.51.100.7"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    },
+    {
+      "name": "an order is passed on: the application decides who may read it",
+      "request": {
+        "method": "GET",
+        "host": "shop.example.com",
+        "path": "/v1/orders/8841",
+        "ip": "198.51.100.7"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    }
+  ]
+}

@@ -1,0 +1,284 @@
+[package]
+name = "arkgate-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license-file = "../LICENSE"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arkgate-admin = { path = "../crates/arkgate-admin" }
+arkgate-behavior = { path = "../crates/arkgate-behavior" }
+arkgate-config = { path = "../crates/arkgate-config" }
+arkgate-engine = { path = "../crates/arkgate-engine" }
+arkgate-flow = { path = "../crates/arkgate-flow" }
+arkgate-policy = { path = "../crates/arkgate-policy" }
+arkgate-proxy = { path = "../crates/arkgate-proxy" }
+arkgate-state = { path = "../crates/arkgate-state" }
+bytes = "1"
+http = "1"
+openssl = "0.10"
+pingora-http = "0.9.1"
+serde_json = "1.0"
+
+[workspace]
+
+[[bin]]
+name = "kdl_from_str"
+path = "fuzz_targets/kdl_from_str.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_parse"
+path = "fuzz_targets/json_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "toml_parse"
+path = "fuzz_targets/toml_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "normalize_query"
+path = "fuzz_targets/normalize_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "normalize_path"
+path = "fuzz_targets/normalize_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transform_apply"
+path = "fuzz_targets/transform_apply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transform_raw"
+path = "fuzz_targets/transform_raw.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aggregate_value"
+path = "fuzz_targets/aggregate_value.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "body_parse"
+path = "fuzz_targets/body_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xml_parse"
+path = "fuzz_targets/xml_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crs_request"
+path = "fuzz_targets/crs_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multipart_parse"
+path = "fuzz_targets/multipart_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xss_detect"
+path = "fuzz_targets/xss_detect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sqli_detect"
+path = "fuzz_targets/sqli_detect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "state_snapshot"
+path = "fuzz_targets/state_snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "format_roundtrip"
+path = "fuzz_targets/format_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "admin_policy_check"
+path = "fuzz_targets/admin_policy_check.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "strict_request"
+path = "fuzz_targets/strict_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "route_token"
+path = "fuzz_targets/route_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oidc_token"
+path = "fuzz_targets/oidc_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oidc_response"
+path = "fuzz_targets/oidc_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "admin_analytics"
+path = "fuzz_targets/admin_analytics.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "admin_token"
+path = "fuzz_targets/admin_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "admin_mcp"
+path = "fuzz_targets/admin_mcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ws_tunnel"
+path = "fuzz_targets/ws_tunnel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ws_frame"
+path = "fuzz_targets/ws_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "behavior_sketch"
+path = "fuzz_targets/behavior_sketch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "behavior_table"
+path = "fuzz_targets/behavior_table.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "behavior_signals"
+path = "fuzz_targets/behavior_signals.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "krakend_import"
+path = "fuzz_targets/krakend_import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "flow_ticket"
+path = "fuzz_targets/flow_ticket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "behavior_share"
+path = "fuzz_targets/behavior_share.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agent_signature"
+path = "fuzz_targets/agent_signature.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "given_ids"
+path = "fuzz_targets/given_ids.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shape_opening"
+path = "fuzz_targets/shape_opening.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prompt_text"
+path = "fuzz_targets/prompt_text.rs"
+test = false
+doc = false
+bench = false
+
+# The same crate as the root workspace builds with, see
+# ../vendor/pingora-proxy/ARKGATE.md.
+[patch.crates-io]
+pingora-proxy = { path = "../vendor/pingora-proxy" }

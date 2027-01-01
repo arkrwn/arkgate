@@ -1,0 +1,8 @@
+schema-version 1
+
+rule "r" {
+    when {
+        path regex="(unclosed"
+    }
+    action "block" status=403 reason="X"
+}

@@ -1,0 +1,36 @@
+{
+  "version": 3,
+  "name": "synthetic exact",
+  "host": ["http://10.20.0.5:8080"],
+  "output_encoding": "no-op",
+  "endpoints": [
+    {
+      "endpoint": "/v1/status",
+      "method": "GET",
+      "timeout": "3s",
+      "input_headers": ["*"],
+      "input_query_strings": ["*"],
+      "backend": [{ "url_pattern": "/internal/status", "encoding": "no-op" }]
+    },
+    {
+      "endpoint": "/v1/orders",
+      "method": "POST",
+      "input_headers": ["*"],
+      "input_query_strings": ["*"],
+      "backend": [
+        {
+          "host": ["http://[fd00:20::7]:9000/"],
+          "url_pattern": "/orders",
+          "encoding": "no-op",
+          "method": "POST"
+        }
+      ]
+    },
+    {
+      "endpoint": "/health",
+      "input_headers": ["*"],
+      "input_query_strings": ["*"],
+      "backend": [{ "host": ["http://10.20.0.5:8080"], "url_pattern": "/health", "encoding": "no-op" }]
+    }
+  ]
+}

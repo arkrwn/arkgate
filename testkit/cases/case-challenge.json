@@ -1,0 +1,215 @@
+{
+  "about": "Work, the first step of the ladder of the dev policy: a client that followed a lure and touched traps is asked for a proof of work before its requests go on. With the proof it is answered as before, by header or by cookie. The proof of one client is nothing to another, a browser gets a page that does the work, and a client beside it is asked nothing. Experimental.",
+  "steps": [
+    {
+      "name": "a client follows a lure, a path that only the proxy ever named",
+      "request": {
+        "path": "/debug/session/",
+        "headers": {
+          "X-Demo-Client": "198.29.${run}.10",
+          "User-Agent": "stock-sync/2.${run}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "and touches a trap seven times. Five touches and the lure are 40 points, the first step of the ladder, so the last ones may be asked for work already",
+      "request": {
+        "path": "/old-admin",
+        "headers": {
+          "X-Demo-Client": "198.29.${run}.10",
+          "User-Agent": "stock-sync/2.${run}"
+        }
+      },
+      "repeat": 7,
+      "expect": {
+        "status": [
+          404,
+          429
+        ]
+      }
+    },
+    {
+      "name": "now the shop is not answered: the proxy asks for work, 10 zero bits on a token, and the kit does it",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.29.${run}.10",
+          "User-Agent": "stock-sync/2.${run}"
+        }
+      },
+      "save": {
+        "proof": {
+          "work": "arkgate-work"
+        }
+      },
+      "expect": {
+        "status": 429,
+        "headers": {
+          "Arkgate-Work": "*",
+          "Arkgate-Work-Bits": "10",
+          "Cache-Control": "no-store",
+          "Content-Type": "application/json"
+        },
+        "body-contains": "\"work\":\"sha-256\",\"bits\":10,"
+      }
+    },
+    {
+      "name": "with the proof in a header the shop answers as before",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.29.${run}.10",
+          "User-Agent": "stock-sync/2.${run}",
+          "Arkgate-Proof": "${proof}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "and with the proof in the cookie that the page of a browser sets",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.29.${run}.10",
+          "User-Agent": "stock-sync/2.${run}"
+        },
+        "cookies": {
+          "ag_work": "${proof}"
+        }
+      },
+      "repeat": 3,
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "a client beside it that touched nothing is asked nothing",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.29.${run}.11",
+          "User-Agent": "stock-sync/2.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app",
+        "no_header": [
+          "Arkgate-Work"
+        ]
+      }
+    },
+    {
+      "name": "a second client follows the lure",
+      "request": {
+        "path": "/debug/session/",
+        "headers": {
+          "X-Demo-Client": "198.30.${run}.10",
+          "User-Agent": "stock-sync/2.${run}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "and touches the trap seven times",
+      "request": {
+        "path": "/old-admin",
+        "headers": {
+          "X-Demo-Client": "198.30.${run}.10",
+          "User-Agent": "stock-sync/2.${run}"
+        }
+      },
+      "repeat": 7,
+      "expect": {
+        "status": [
+          404,
+          429
+        ]
+      }
+    },
+    {
+      "name": "the proof of the first client is nothing to it: it is asked for its own work",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.30.${run}.10",
+          "User-Agent": "stock-sync/2.${run}",
+          "Arkgate-Proof": "${proof}"
+        }
+      },
+      "expect": {
+        "status": 429,
+        "headers": {
+          "Arkgate-Work": "*",
+          "Arkgate-Work-Bits": "10",
+          "Cache-Control": "no-store"
+        }
+      }
+    },
+    {
+      "name": "a third client follows the lure",
+      "request": {
+        "path": "/debug/session/",
+        "headers": {
+          "X-Demo-Client": "198.31.${run}.10",
+          "User-Agent": "stock-sync/2.${run}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "and touches the trap seven times",
+      "request": {
+        "path": "/old-admin",
+        "headers": {
+          "X-Demo-Client": "198.31.${run}.10",
+          "User-Agent": "stock-sync/2.${run}"
+        }
+      },
+      "repeat": 7,
+      "expect": {
+        "status": [
+          404,
+          429
+        ]
+      }
+    },
+    {
+      "name": "it asks as a browser does, and gets a page that does the work by itself, with a policy that lets only its own script run",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.31.${run}.10",
+          "User-Agent": "stock-sync/2.${run}",
+          "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"
+        }
+      },
+      "expect": {
+        "status": 429,
+        "headers": {
+          "Arkgate-Work": "*",
+          "Arkgate-Work-Bits": "10",
+          "Cache-Control": "no-store",
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": "*",
+          "X-Content-Type-Options": "nosniff"
+        },
+        "body-contains": "<!doctype html>"
+      }
+    }
+  ]
+}

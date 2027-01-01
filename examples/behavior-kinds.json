@@ -1,0 +1,247 @@
+{
+  "schema-version": 1,
+  "trust": [
+    {
+      "id": "edge",
+      "peer-cidrs": [
+        "192.0.2.0/24"
+      ],
+      "mtls-required": true,
+      "client-ip": {
+        "header": "CF-Connecting-IP"
+      }
+    }
+  ],
+  "routes": [
+    {
+      "id": "login",
+      "match": {
+        "host": "shop.example.com",
+        "methods": [
+          "POST"
+        ],
+        "path": "/v1/login"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "body": {
+        "content-type": "application/json",
+        "max-bytes": 8192,
+        "max-inspect-time": "5ms",
+        "on-oversize": {
+          "block": {
+            "status": 413
+          }
+        },
+        "on-unparseable": {
+          "block": {
+            "status": 400
+          }
+        }
+      },
+      "behavior": {
+        "role": "login",
+        "account": {
+          "json": "/username",
+          "lowercase": true
+        },
+        "failure-status": [
+          401,
+          403
+        ]
+      }
+    },
+    {
+      "id": "orders",
+      "match": {
+        "host": "shop.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path-prefix": "/v1/orders/"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "object",
+        "id": {
+          "segment": 3
+        }
+      }
+    },
+    {
+      "id": "account",
+      "match": {
+        "host": "shop.example.com",
+        "path-prefix": "/v1/account"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "api"
+      }
+    }
+  ],
+  "behavior": {
+    "mode": "shadow",
+    "on-store-error": "local",
+    "on-error": "allow",
+    "entities": [
+      {
+        "kind": "ip"
+      },
+      {
+        "kind": "network",
+        "factor": 4
+      },
+      {
+        "kind": "subject"
+      }
+    ],
+    "signals": [
+      {
+        "id": "auth-failure-burst",
+        "window": "5m",
+        "min-samples": 10,
+        "weight": 40
+      },
+      {
+        "id": "credential-stuffing",
+        "window": "10m",
+        "min-samples": 10,
+        "distinct": 5,
+        "weight": 60
+      },
+      {
+        "id": "enumeration",
+        "window": "5m",
+        "min-samples": 20,
+        "distinct": 15,
+        "weight": 40
+      },
+      {
+        "id": "sequential-id",
+        "window": "5m",
+        "min-samples": 8,
+        "weight": 50
+      },
+      {
+        "id": "object-probing",
+        "window": "5m",
+        "min-samples": 20,
+        "distinct": 10,
+        "weight": 50
+      },
+      {
+        "id": "identity-change",
+        "window": "1h",
+        "distinct": 8,
+        "weight": 60
+      }
+    ]
+  },
+  "scoring": {
+    "mode": "shadow",
+    "half-life": "10m",
+    "inputs": [
+      {
+        "id": "rule-block",
+        "weight": 30
+      },
+      {
+        "id": "rate-limited",
+        "weight": 10
+      },
+      {
+        "id": "auth-failure-burst",
+        "weight": 40
+      },
+      {
+        "id": "credential-stuffing",
+        "weight": 60
+      },
+      {
+        "id": "enumeration",
+        "weight": 40
+      },
+      {
+        "id": "sequential-id",
+        "weight": 50
+      },
+      {
+        "id": "object-probing",
+        "weight": 50
+      },
+      {
+        "id": "identity-change",
+        "weight": 60
+      }
+    ],
+    "stages": [
+      {
+        "enter": 60,
+        "leave": 20,
+        "action": {
+          "kind": "detect",
+          "reason": "SCORE_WATCH"
+        }
+      },
+      {
+        "enter": 120,
+        "leave": 40,
+        "action": {
+          "kind": "block",
+          "reason": "SCORE_HOLD",
+          "status": 429,
+          "hold": "10m"
+        }
+      }
+    ],
+    "subject": {
+      "spares": true
+    },
+    "network": {
+      "whole": true
+    }
+  },
+  "tests": [
+    {
+      "name": "a login passes",
+      "request": {
+        "method": "POST",
+        "host": "shop.example.com",
+        "path": "/v1/login",
+        "ip": "198.51.100.7",
+        "body": "{\"username\":\"alice\",\"password\":\"example\"}"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    },
+    {
+      "name": "an order is read",
+      "request": {
+        "method": "GET",
+        "host": "shop.example.com",
+        "path": "/v1/orders/1042",
+        "ip": "198.51.100.7"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    },
+    {
+      "name": "a login that is not JSON is rejected",
+      "request": {
+        "method": "POST",
+        "host": "shop.example.com",
+        "path": "/v1/login",
+        "body": "username=alice"
+      },
+      "expect": {
+        "action": "block",
+        "reason": "BODY_UNPARSEABLE"
+      }
+    }
+  ]
+}

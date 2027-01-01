@@ -1,0 +1,188 @@
+{
+  "about": "The usual order of the routes: a visitor who walks through the shop, and a script that takes the export and the cart in turns. Behavior analysis is experimental.",
+  "steps": [
+    {
+      "name": "a visitor opens the shop",
+      "request": {
+        "method": "GET",
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.20.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "reads an item",
+      "request": {
+        "method": "GET",
+        "path": "/items/40",
+        "headers": {
+          "X-Demo-Client": "198.20.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "puts it into the cart",
+      "request": {
+        "method": "GET",
+        "path": "/cart",
+        "headers": {
+          "X-Demo-Client": "198.20.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "reads another item",
+      "request": {
+        "method": "GET",
+        "path": "/items/77",
+        "headers": {
+          "X-Demo-Client": "198.20.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "goes back to the shop and opens the account",
+      "request": {
+        "method": "GET",
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.20.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the account is answered",
+      "request": {
+        "method": "GET",
+        "path": "/account",
+        "headers": {
+          "X-Demo-Client": "198.20.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the export after the account is in order and is answered",
+      "request": {
+        "method": "GET",
+        "path": "/account/export",
+        "headers": {
+          "X-Demo-Client": "198.20.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "a script asks for the export first, and is answered",
+      "request": {
+        "method": "GET",
+        "path": "/account/export",
+        "headers": {
+          "X-Demo-Client": "198.20.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "then for the cart, which nothing leads to from there",
+      "request": {
+        "method": "GET",
+        "path": "/cart",
+        "headers": {
+          "X-Demo-Client": "198.20.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the export again",
+      "request": {
+        "method": "GET",
+        "path": "/account/export",
+        "headers": {
+          "X-Demo-Client": "198.20.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the cart again: the fourth request out of order, still answered",
+      "request": {
+        "method": "GET",
+        "path": "/cart",
+        "headers": {
+          "X-Demo-Client": "198.20.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "its fifth request is refused: the order was left and the client is held",
+      "wait": 0.5,
+      "request": {
+        "method": "GET",
+        "path": "/account/export",
+        "headers": {
+          "X-Demo-Client": "198.20.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 429
+      }
+    },
+    {
+      "name": "held at the start of a visit as well",
+      "request": {
+        "method": "GET",
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.20.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 429
+      }
+    },
+    {
+      "name": "the visitor is not held and goes on",
+      "request": {
+        "method": "GET",
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.20.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

@@ -1,0 +1,63 @@
+// Experimental: signed agents, the programs that say who they are with a
+// signature and not with a name.
+//
+// A `User-Agent` is a text that anybody writes, and the address of a
+// crawler is a list that somebody has to keep. An agent that signs its
+// requests, as RFC 9421 says and with the tag `web-bot-auth`, proves with
+// each request that it holds a key. The policy lists the public half of
+// that key, and the proxy fetches nothing.
+//
+// - `search-crawler` is welcome. Its requests are not counted and not
+//   held by the client score, from any address. It has two keys while it
+//   changes from one to the other.
+// - `bulk-reader` signs too, and is refused: the site does not serve it.
+// - A request with `ExampleSearchBot/` in its User-Agent and no good
+//   signature of that agent is an impostor, and is refused. The input
+//   `false-agent` counts it, so the second lie holds the client for an
+//   hour, whatever name it takes then.
+// - The application reads the name of a verified agent in
+//   `x-verified-agent`. The proxy takes that header out of every other
+//   request.
+//
+// The keys here are examples that nobody signs with. Put the `x` of the
+// public key of each agent in their place, from the agent itself.
+
+schema-version 1
+
+agents {
+    max-age "1h"
+    forward "x-verified-agent"
+    impostor "block" status=403
+
+    agent "search-crawler" {
+        key "FiGuZculPcEysCdurf-VjfzwhgV0_p5-dA25R50V51c"
+        key "xZsc6xn3VAiWz2xuFNj_DDmVmshrxT9MJyxj0NsHDdk"
+        user-agent "ExampleSearchBot/"
+        scored #false
+    }
+    agent "bulk-reader" {
+        key "zI93vWnvtmCEDSbvuQX1iOgzs5dycYhGgEsHCqEThPA"
+        user-agent "ExampleBulkReader/"
+        action "block" status=403
+    }
+}
+
+scoring {
+    mode "enforce"
+    half-life "30m"
+
+    input "false-agent" weight=60
+    input "rule-block" weight=30
+    input "crs-block" weight=30
+
+    stage enter=110 leave=50 {
+        action "block" reason="SCORE_BLOCK" status=429 hold="1h"
+    }
+}
+
+test "an ordinary request passes" {
+    request method="GET" path="/items/7?page=2" ip="192.0.2.7" {
+        header "user-agent" "Mozilla/5.0"
+    }
+    expect "allow"
+}

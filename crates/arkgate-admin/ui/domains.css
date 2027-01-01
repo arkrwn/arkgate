@@ -1,0 +1,40 @@
+/* Domains. Only what the shared parts do not cover: the name cell, the
+   sparkline cell, and the layout of the route and domain forms. */
+.dm-name { display: grid; justify-items: start; gap: 0.15rem; min-width: 11rem; }
+.dm-name a { font-weight: 600; overflow-wrap: anywhere; }
+.dm-name small { color: var(--soft); }
+.dm-name .notice { margin-top: 0.3rem; font-size: 0.9rem; }
+.dm-number { display: flex; align-items: center; justify-content: flex-end; gap: 0.6rem; font-variant-numeric: tabular-nums; }
+.dm-number .spark { width: 56px; height: 26px; flex: none; --mark: var(--allow); }
+.dm-number.is-block .spark { --mark: var(--block); }
+.dm-dash { color: var(--soft); }
+
+.dm-stack { display: grid; gap: 1rem; }
+.dm-form { display: grid; gap: 1.1rem; max-width: 46rem; }
+.dm-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 1rem; align-items: start; }
+.dm-stack > .field, .dm-pair > .field, .dm-form > .field { margin-top: 0; }
+.dm-paths { display: grid; gap: 0.5rem; margin-bottom: 0.5rem; }
+.dm-path { display: grid; grid-template-columns: minmax(9rem, 13rem) minmax(0, 1fr) auto; gap: 0.5rem; align-items: start; }
+.dm-path .label-line { display: none; }
+/* The places of the answers of a route that name objects: a kind and a pointer in each row. */
+.dm-given { display: grid; gap: 0.5rem; justify-items: start; }
+.dm-given > .dm-paths { width: 100%; margin-bottom: 0; }
+.dm-gives { display: grid; grid-template-columns: minmax(7rem, 11rem) minmax(0, 1fr) auto; gap: 0.5rem; align-items: start; }
+.dm-gives .label-line { display: none; }
+.dm-gives > .field { margin-top: 0; }
+.dm-texts { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.5rem; align-items: start; }
+.dm-texts .label-line { display: none; }
+.dm-texts > .field { margin-top: 0; }
+.dm-methods { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 1rem; }
+.dm-methods label { display: inline-flex; gap: 0.4rem; align-items: center; font-weight: 500; }
+.dm-methods input { width: 18px; height: 18px; min-height: 0; flex: none; accent-color: var(--accent); }
+.dm-preview { display: grid; gap: 0.5rem; }
+.dm-preview .code { max-height: 22rem; }
+.dm-preview .code > div { grid-template-columns: 3rem 1.5rem max-content; }
+
+@media (max-width: 640px) {
+  .dm-path { grid-template-columns: minmax(0, 1fr) auto; }
+  .dm-path select { grid-column: 1 / -1; }
+  .dm-gives { grid-template-columns: minmax(0, 1fr) auto; }
+  .dm-gives > .field:first-child { grid-column: 1 / -1; }
+}

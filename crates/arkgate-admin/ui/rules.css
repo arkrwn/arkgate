@@ -1,0 +1,223 @@
+/* The Rules page: one ordered list of rules in groups, and the parts of the rule form that it adds. */
+.rules-panel { position: relative; overflow: clip; padding-bottom: 8px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--mid); }
+.rules-top { display: flex; align-items: center; gap: 12px; padding: 16px var(--pad) 0; }
+.rules-top .list-bar { flex: 1 1 auto; }
+.rules-all { display: flex; align-items: center; justify-content: center; width: 28px; margin: 0; }
+.rules-all input { width: 18px; height: 18px; min-height: 0; }
+.rules-help { display: flex; align-items: center; gap: 8px; margin: 0; padding: 14px var(--pad) 16px; font-size: 14px; }
+.rules-help .icon { width: 16px; height: 16px; }
+.bulk-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin: 12px var(--pad) 0; padding: 8px 12px 8px 16px; border-radius: var(--radius); background: var(--sunken); }
+.bulk-bar .row { gap: 8px; }
+.bulk-bar button { min-height: 36px; }
+
+.rule-group { padding: 0; margin: 0; }
+.rule-group-head { display: flex; align-items: center; gap: 12px; padding: 8px var(--pad); border-top: 1px solid var(--line); background: var(--sunken); }
+.rule-group-head h2 { flex: 0 1 auto; min-width: 0; font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
+.rule-group-head .soft { font-size: 13px; }
+.rule-group-head .quiet { margin-left: auto; }
+.rule-list { margin: 0; padding: 0; list-style: none; }
+.rule-list:empty { height: 0; min-height: 0; }
+.rule-group.bare .rule-group-head { padding-block: 2px; }
+
+.rule-row {
+  display: grid; grid-template-columns: 28px 28px 32px 48px minmax(0, 1fr) 116px 164px 168px; align-items: center; gap: 4px 12px;
+  min-height: 64px; padding: 8px var(--pad); border-top: 1px solid var(--line); background: var(--surface);
+}
+.rule-list > .rule-row:first-child { border-top: 0; }
+.rule-row > * { min-width: 0; }
+.rule-pick { grid-column: 1; display: flex; justify-content: center; }
+.rule-pick input { width: 18px; height: 18px; min-height: 0; }
+.rule-handle { grid-column: 2; width: 28px; min-height: 36px; padding: 0; border: 0; background: none; color: var(--soft); cursor: grab; touch-action: none; border-radius: 8px; }
+.rule-handle .icon { stroke-width: 3.2; }
+.rule-handle:hover { background: var(--sunken); color: var(--ink); }
+.rule-handle:active { cursor: grabbing; }
+.rule-pos { grid-column: 3; color: var(--soft); font: 500 14px/1 var(--mono); font-variant-numeric: tabular-nums; text-align: right; }
+.rule-sw { grid-column: 4; }
+.rule-body { grid-column: 5; display: grid; gap: 2px; }
+.rule-name { display: block; font-weight: 500; overflow-wrap: anywhere; }
+.rule-when { color: var(--soft); font-size: 13px; line-height: 1.45; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.rule-kind { grid-column: 6; }
+.rule-course { grid-column: 7; min-width: 0; }
+.rule-course .spark { width: 84px; height: 28px; }
+.rule-actions { grid-column: 8; display: inline-flex; justify-content: flex-end; gap: 0; }
+.rule-actions .quiet { width: 40px; min-height: 40px; }
+.rule-row.off .rule-name { color: var(--soft); }
+.rule-row.off .rule-name::after { content: "Off"; margin-left: 10px; padding: 1px 8px; border: 1px solid var(--line); border-radius: 12px; font-size: 12px; font-weight: 500; vertical-align: 1px; }
+.rule-row.landed { animation: rule-landed 1.4s var(--ease); }
+@keyframes rule-landed { from { background: color-mix(in srgb, var(--accent) 18%, var(--surface)); } to { background: var(--surface); } }
+.rules-panel.viewing .rule-row { grid-template-columns: 32px 48px minmax(0, 1fr) 116px 164px; }
+.rules-panel.viewing .rule-pos { grid-column: 1; }
+.rules-panel.viewing .rule-sw { grid-column: 2; }
+.rules-panel.viewing .rule-body { grid-column: 3; }
+.rules-panel.viewing .rule-kind { grid-column: 4; }
+.rules-panel.viewing .rule-course { grid-column: 5; }
+
+.rule-switch { position: relative; width: 44px; min-height: 26px; height: 26px; padding: 0; border: 1px solid var(--edge); border-radius: 999px; background: var(--sunken); transition: background var(--quick), border-color var(--quick); }
+.rule-switch::before { content: ""; position: absolute; inset: -8px -2px; }
+.rule-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 20px; height: 20px; border-radius: 50%; background: var(--soft); transition: transform var(--quick) var(--ease), background var(--quick); }
+.rule-switch[aria-checked="true"] { border-color: var(--ink); background: var(--ink); }
+.rule-switch[aria-checked="true"]::after { transform: translateX(18px); background: var(--surface); }
+.rule-switch:hover { background: var(--line); }
+.rule-switch[aria-checked="true"]:hover { background: var(--ink); }
+
+/* Lifting a rule: the row follows the pointer, a line shows where it lands. */
+.rule-row.lifted { position: relative; z-index: 5; border-radius: var(--radius); box-shadow: var(--high); cursor: grabbing; transition: none; }
+.rule-row.lifted-keys { box-shadow: 0 0 0 2px var(--accent); }
+.rule-drop { position: absolute; z-index: 6; height: 3px; margin-top: -2px; border-radius: 2px; background: var(--accent); pointer-events: none; }
+.rule-drop::before { content: ""; position: absolute; left: -4px; top: -3px; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); }
+body.dragging { cursor: grabbing; user-select: none; -webkit-user-select: none; }
+body.dragging * { cursor: grabbing; }
+
+.draft-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; padding: 12px 16px 12px 20px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--mid); }
+.draft-count { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
+.draft-bar .row { gap: 8px; }
+
+/* The rule form: the switch between the form and the text, and the text. */
+.builder .segments { justify-self: start; }
+.rule-source { min-height: 18rem; resize: vertical; white-space: pre; overflow: auto; tab-size: 4; font: 400 13px/1.5 var(--mono); }
+.rule-text-edit { display: grid; gap: 8px; }
+.rule-text-edit .wrong { margin: 0; color: var(--block); font-size: 13px; font-weight: 500; }
+.rule-text-edit .fine { margin: 0; color: var(--soft); font-size: 13px; }
+.conditions > .condition > select[aria-label="How the conditions join"] { flex: 0 1 16rem; }
+
+@media (max-width: 900px) {
+  .rules-top { flex-wrap: wrap; padding-top: 12px; }
+  .rule-row, .rules-panel.viewing .rule-row { grid-template-columns: 28px 28px 28px 48px minmax(0, 1fr); gap: 8px 10px; padding-block: 12px; }
+  .rule-pick, .rule-handle, .rule-pos, .rule-sw { grid-row: 1; }
+  .rule-pick { grid-column: 1; }
+  .rule-handle { grid-column: 2; }
+  .rule-pos { grid-column: 3; text-align: center; }
+  .rule-sw { grid-column: 4; }
+  .rule-kind { grid-row: 1; grid-column: 5; justify-self: end; }
+  .rule-body, .rules-panel.viewing .rule-body { grid-row: 2; grid-column: 1 / -1; }
+  .rule-course, .rules-panel.viewing .rule-course { grid-row: 3; grid-column: 1 / 4; }
+  .rule-actions { grid-row: 3; grid-column: 4 / -1; justify-self: end; }
+  .rules-panel.viewing .rule-pos { grid-column: 1; }
+  .rules-panel.viewing .rule-sw { grid-column: 2 / 4; }
+  .rules-panel.viewing .rule-kind { grid-column: 4 / -1; }
+  .rule-actions .quiet, .rule-handle { width: 44px; }
+  .rule-handle { width: 28px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rule-row.landed { animation: none; }
+  .rule-switch, .rule-switch::after { transition: none; }
+}
+
+/* The mode of a rule: two choices side by side. */
+.mode-choice { min-width: 0; margin: 0; padding: 0; border: 0; }
+.mode-choice legend { margin-bottom: 6px; font-size: 14px; font-weight: 500; }
+.mode-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.mode-option { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); cursor: pointer; }
+.mode-option:has(input:checked) { border-color: var(--ink); }
+.mode-option input { flex: 0 0 18px; width: 18px; height: 18px; min-height: 0; padding: 0; margin: 2px 0 0; accent-color: var(--accent); }
+.mode-option .fine { display: block; margin: 2px 0 0; color: var(--soft); font-size: 13px; }
+@media (max-width: 560px) { .mode-options { grid-template-columns: 1fr; } }
+
+/* A course with no requests draws nothing, and the count keeps its place. */
+.rule-course .no-course { display: inline-block; width: 110px; height: 32px; }
+
+/* After a save: the rule only records. */
+.rule-note { margin-bottom: 12px; align-items: center; }
+.rule-note > div { flex: 1; min-width: 0; }
+.rule-note .row { gap: 8px; flex-wrap: wrap; }
+
+/* The Rate limits tab: the same list, with the rate where a rule has its place. */
+.limit-row { grid-template-columns: 48px minmax(0, 1fr) 168px 116px 164px 128px; }
+.limit-row .rule-sw { grid-column: 1; }
+.limit-row .rule-body { grid-column: 2; }
+.limit-rate { grid-column: 3; display: grid; gap: 2px; }
+.limit-rate strong { font-size: 15px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.limit-rate .soft { font-size: 13px; }
+.limit-row .rule-kind { grid-column: 4; }
+.limit-row .rule-course { grid-column: 5; }
+.limit-row .rule-actions { grid-column: 6; }
+.limit-row .rule-when { font-family: inherit; }
+.rules-panel.viewing .limit-row { grid-template-columns: 48px minmax(0, 1fr) 168px 116px 164px; }
+.rules-panel.viewing .limit-row .rule-sw { grid-column: 1; }
+.rules-panel.viewing .limit-row .rule-body { grid-column: 2; }
+.rules-panel.viewing .limit-row .rule-kind { grid-column: 4; }
+.rules-panel.viewing .limit-row .rule-course { grid-column: 5; }
+
+/* The form of a rate limit: the keys it counts by, one line each. */
+.limit-form .segments { justify-self: start; }
+.limit-keys { display: grid; gap: 12px; }
+.limit-key { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+.limit-key .field { flex: 0 1 15rem; }
+.limit-key .checks.one { min-height: 44px; display: inline-flex; align-items: center; }
+.limit-key .quiet { margin-left: auto; }
+
+@media (max-width: 900px) {
+  .limit-row, .rules-panel.viewing .limit-row { grid-template-columns: 48px minmax(0, 1fr); gap: 8px 10px; padding-block: 12px; }
+  .limit-row .rule-sw { grid-row: 1; grid-column: 1; }
+  .limit-row .rule-kind, .rules-panel.viewing .limit-row .rule-kind { grid-row: 1; grid-column: 2; justify-self: end; }
+  .limit-row .rule-body, .rules-panel.viewing .limit-row .rule-body { grid-row: 2; grid-column: 1 / -1; }
+  .limit-rate { grid-row: 3; grid-column: 1 / -1; grid-auto-flow: column; justify-content: start; align-items: baseline; gap: 12px; }
+  .limit-row .rule-course, .rules-panel.viewing .limit-row .rule-course { grid-row: 4; grid-column: 1 / 2; }
+  .limit-row .rule-actions { grid-row: 4; grid-column: 2; justify-self: end; }
+}
+
+/* The Packs tab: a pack is a group that folds, with one switch for all of its rules. */
+.pack-folder-head { gap: 12px 16px; flex-wrap: wrap; }
+.pack-folder-head .pack-all { margin-left: auto; font-size: 13px; }
+.pack { border-top: 1px solid var(--line); }
+.pack-head { display: grid; grid-template-columns: 48px minmax(0, 1fr) auto 40px; align-items: center; gap: 4px 12px; min-height: 72px; padding: 12px var(--pad); background: var(--surface); }
+.pack-title { display: grid; gap: 2px; min-width: 0; }
+.pack-title h2 { display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
+.pack-title p { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.pack-title .pack-facts { font-size: 13px; }
+.pack.idle .pack-title h2, .pack.idle .pack-title p:not(.pack-facts) { color: var(--soft); }
+.pack-more { width: 40px; min-height: 40px; }
+.pack-more .icon { transition: transform var(--quick) var(--ease); }
+.pack-more[aria-expanded="true"] .icon { transform: rotate(90deg); }
+.pack-rules { border-top: 1px solid var(--line); background: var(--sunken); }
+.pack-about { margin: 0; padding: 12px var(--pad) 12px calc(var(--pad) + 60px); max-width: 92ch; font-size: 13px; line-height: 1.5; }
+.pack-row { grid-template-columns: 48px minmax(0, 1fr) 132px 164px 44px; margin-left: calc(var(--pad) + 12px); padding-left: 0; background: none; }
+.pack-row .rule-sw { grid-column: 1; }
+.pack-row .rule-body { grid-column: 2; }
+.pack-row .rule-kind { grid-column: 3; }
+.pack-row .rule-course { grid-column: 4; }
+.pack-row .rule-actions { grid-column: 5; }
+.pack-row .rule-when { font-family: inherit; -webkit-line-clamp: 3; }
+.pack-row.idle .rule-name, .pack-row.idle .rule-when { color: var(--soft); }
+.pack-tags { display: flex; flex-wrap: wrap; gap: 2px 12px; font-size: 12px; }
+.rules-panel.viewing .pack-row { grid-template-columns: 48px minmax(0, 1fr) 132px 164px; }
+.rules-panel.viewing .pack-row .rule-sw { grid-column: 1; }
+.rules-panel.viewing .pack-row .rule-body { grid-column: 2; }
+.rules-panel.viewing .pack-row .rule-kind { grid-column: 3; }
+.rules-panel.viewing .pack-row .rule-course { grid-column: 4; }
+.rule-switch:disabled { opacity: 0.45; cursor: not-allowed; }
+@media (max-width: 900px) {
+  .pack-head { grid-template-columns: 48px minmax(0, 1fr) 40px; }
+  .pack-head .segments, .pack-head > .state { grid-row: 2; grid-column: 2 / -1; justify-self: start; }
+  .pack-about { padding-left: var(--pad); }
+  .pack-row, .rules-panel.viewing .pack-row { grid-template-columns: 48px minmax(0, 1fr); gap: 8px 10px; margin-left: var(--pad); padding-block: 12px; }
+  .pack-row .rule-sw { grid-row: 1; grid-column: 1; }
+  .pack-row .rule-kind, .rules-panel.viewing .pack-row .rule-kind { grid-row: 1; grid-column: 2; justify-self: end; }
+  .pack-row .rule-body, .rules-panel.viewing .pack-row .rule-body { grid-row: 2; grid-column: 1 / -1; }
+  .pack-row .rule-course, .rules-panel.viewing .pack-row .rule-course { grid-row: 3; grid-column: 1 / 2; }
+  .pack-row .rule-actions { grid-row: 3; grid-column: 2; justify-self: end; }
+}
+@media (prefers-reduced-motion: reduce) { .pack-more .icon { transition: none; } }
+
+/* The Traps tab: a group for each kind of trap, a row for each trap. */
+.traps-top:empty { display: none; }
+.traps-top .trap-status { font-size: 14px; }
+.trap-head { min-height: 52px; flex-wrap: wrap; }
+.trap-head .soft { flex: 1 1 240px; min-width: 0; }
+.trap-head .rule-course { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 8px; }
+.trap-head .quiet { width: 40px; min-height: 40px; margin-left: auto; }
+.trap-group.idle .trap-head h2 { color: var(--soft); }
+.trap-row, .rules-panel.viewing .trap-row { grid-template-columns: minmax(0, 1fr) auto auto; min-height: 52px; padding-left: calc(var(--pad) + 12px); }
+.trap-row .rule-body { grid-column: 1; }
+.trap-row .rule-kind { grid-column: 2; }
+.trap-row .rule-actions { grid-column: 3; }
+.trap-row .rule-when { -webkit-line-clamp: 2; white-space: pre-wrap; }
+.face-panel { margin-top: 24px; }
+.face-panel .face-none { margin: 0; max-width: 92ch; line-height: 1.5; }
+.face-panel .face-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.face-panel .face-headers { display: grid; gap: 2px; }
+@media (max-width: 720px) {
+  .trap-row, .rules-panel.viewing .trap-row { grid-template-columns: minmax(0, 1fr) auto; padding-left: var(--pad); }
+  .trap-row .rule-kind { grid-row: 2; grid-column: 1; justify-self: start; }
+  .trap-row .rule-actions { grid-row: 1; grid-column: 2; }
+}

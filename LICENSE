@@ -1,0 +1,163 @@
+Arkgate License
+Version 1.0
+
+Copyright (c) 2026-2027 arkrwn. All rights are reserved except those that
+this license grants.
+
+This license covers Arkgate: the source code, the documentation, the rule
+packs of the project and the other files of this repository, and every
+build that is made from them ("the software"). It does not cover the
+components of other people that section 8 names.
+
+In short: anybody may use, copy, change and pass on the software free of
+charge, a person as well as an organization or a company. Nobody may give
+it another name, offer it as a service, sell it or earn money from it in
+another way without a written permission of the licensor. The sections
+below are the terms. Where the two differ, the sections decide.
+
+
+1. Words
+
+"The licensor" is the holder of the copyright in the software, named above.
+
+"You" are the person or the organization that uses the software. An
+organization includes every company that controls it, that it controls, or
+that is under the same control as it.
+
+"Your own needs" are the operation of the software by you, or by people who
+work for you under your direction, to protect, serve or test applications,
+services and systems that are yours.
+
+"Written permission" is a permission in writing, on paper or in electronic
+form, that the licensor gave to you by name.
+
+
+2. What you may do
+
+Free of charge and without asking anybody, you may:
+
+a. use and run the software for your own needs, in any number of copies and
+   on any number of machines. This holds also where the applications and
+   services that it protects earn money for you.
+
+b. read, copy and change the software for your own needs.
+
+c. give copies of the software to others, changed or not, under the
+   conditions of section 4.
+
+
+3. What you may not do without written permission
+
+a. Another name. You may not distribute or offer the software, or a work
+   made from it, under another name or as a product of your own. You may
+   not remove, hide or replace its name, its logo, its copyright notices,
+   its attribution notices or this license.
+
+b. A service. You may not offer the software to others as a hosted or
+   managed service: a service in which people outside your organization
+   get the functions of the software, whether they pay for it or not. An
+   application of yours that the software protects is not such a service,
+   whoever its users are.
+
+c. A sale. You may not sell, rent, lease or sublicense the software or a
+   work made from it, and you may not make it a part of a product or of a
+   service that you offer for a fee.
+
+d. Paid work for others. You may not install, configure, operate, support
+   or maintain the software for another person or organization for a fee,
+   and you may not offer training or advice on it for a fee. People who
+   work for the organization that uses the software, under its direction,
+   do not need a permission for that work.
+
+e. Other commercial use. You may not do anything else whose purpose is to
+   earn money from the software itself, as distinct from the applications
+   and services that it protects.
+
+
+4. Conditions for a copy that you give to others
+
+a. The copy comes with this license and with every notice of copyright,
+   license and attribution of the software, unchanged.
+
+b. A changed copy keeps the name Arkgate, says in a place that a reader
+   meets first that it is a changed version, and names who changed it and
+   when. It does not present itself as the software of the licensor.
+
+c. Whoever receives the copy receives it under this license and under no
+   other terms. You add no condition of your own.
+
+d. You ask no payment for the copy.
+
+
+5. Name and logo
+
+The name Arkgate and its logo stay with the licensor. This license lets
+you use them to say what the software is and where it comes from, and for
+nothing else.
+
+
+6. Patents
+
+The licensor grants you a license under every patent claim that the
+licensor can license and that the software, as the licensor published it,
+would infringe. The license covers the acts that this license permits and
+no others. It ends on the day on which you, or an organization that you
+belong to, claims before a court that the software infringes a patent.
+
+
+7. Changes that you send to the project
+
+When you send a change to the project so that it becomes part of the
+software, you keep your copyright in it. You grant the licensor a
+permanent, worldwide, free right that cannot be withdrawn to use, change
+and distribute your change as part of the software, and to license it
+under this license, under a later version of it, and under other terms,
+written permissions included. You confirm that you have the right to grant
+this.
+
+
+8. Components of other people
+
+The software contains and uses components that other people wrote. Each of
+them stays under its own license. This license does not change, widen or
+narrow any of those licenses.
+
+ATTRIBUTION.md names the components and their licenses. The folder
+`licenses` and the folder `vendor` carry license texts, and a build
+carries the license texts of everything in it. A file of this repository
+that names another license for itself, such as a rule pack whose `license`
+line names one, is under the license that it names.
+
+
+9. When your rights end
+
+Your rights under this license end by themselves when you break it. If it
+is your first breach, and you end it within 30 days after you learn of it,
+your rights come back. When your rights have ended, you stop using and
+distributing the software.
+
+
+10. No warranty
+
+The software is provided "as is", without a warranty of any kind, express
+or implied, including the warranties of merchantability, of fitness for a
+particular purpose and of non-infringement. You alone decide whether it
+fits what you use it for, and you carry the risk of using it.
+
+
+11. Limit of liability
+
+As far as the law allows, the licensor and the people who contributed to
+the software are not liable to you for any damage that comes from this
+license or from the use of the software, whether direct, indirect,
+special, incidental or consequential, and whatever the legal ground, even
+if they were told that such damage could happen.
+
+
+12. How to ask for a permission
+
+Ask the licensor in writing and say who you are and what you want to do.
+The licensor is reached through the repository of the project: open an
+issue that asks for a contact, and leave out everything that is private.
+A permission holds only for the person or organization that it names and
+for what it says.

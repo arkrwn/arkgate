@@ -1,0 +1,166 @@
+{
+  "about": "The ladder of the dev policy: a client that follows the lures of the proxy is first slowed, then answered by the proxy itself with a list that is empty, and refused when it still goes on. A client beside it in the same network is answered as always. Experimental.",
+  "steps": [
+    {
+      "name": "a client follows a lure, a path that only the proxy ever named, and is caught as at any trap",
+      "request": {
+        "path": "/debug/session/",
+        "headers": {
+          "X-Demo-Client": "198.25.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "one lure holds nobody: the shop answers it",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.25.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "it follows a second lure",
+      "request": {
+        "path": "/staff-archive/2024.tar",
+        "headers": {
+          "X-Demo-Client": "198.25.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "now it is slowed: the shop still answers it, and each answer is held for 600 ms first",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.25.${run}.10"
+        }
+      },
+      "repeat": 2,
+      "expect": {
+        "status": 200,
+        "body": "app",
+        "took-at-least": 0.5
+      }
+    },
+    {
+      "name": "six requests at once do not get it through faster: four wait, and the others are refused at once. The four go on at the same moment, and the pool of the dev profile has one place, so those that find it taken get 503 from the pool",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.25.${run}.10"
+        }
+      },
+      "parallel": 6,
+      "expect": {
+        "status": [
+          200,
+          429,
+          503
+        ],
+        "took-at-least": 0.5,
+        "seen": {
+          "200": 1,
+          "429": 1
+        }
+      }
+    },
+    {
+      "name": "a client beside it in the same network is not slowed for it and not refused",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.25.${run}.77"
+        }
+      },
+      "repeat": 6,
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "it follows a third lure, which is held like its other requests",
+      "request": {
+        "path": "/staff/export/",
+        "headers": {
+          "X-Demo-Client": "198.25.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": "",
+        "took-at-least": 0.5
+      }
+    },
+    {
+      "name": "now the proxy answers it itself: a list that is empty, in the place of the shop",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.25.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "{\"items\":[],\"next\":null}",
+        "header": {
+          "content-type": "application/json"
+        }
+      }
+    },
+    {
+      "name": "it goes on, and each request that it sends while it is held counts",
+      "request": {
+        "path": "/items/${n}",
+        "headers": {
+          "X-Demo-Client": "198.25.${run}.10"
+        }
+      },
+      "repeat": 6,
+      "expect": {
+        "status": [
+          200,
+          429
+        ]
+      }
+    },
+    {
+      "name": "so it is refused in the end",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.25.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 429
+      }
+    },
+    {
+      "name": "and the client beside it is still answered by the shop",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.25.${run}.77"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    }
+  ]
+}

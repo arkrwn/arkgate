@@ -1,0 +1,29 @@
+# A scanner with 30 addresses of one network: three paths from each,
+# 90 paths that do not exist in 90 seconds. No address is near the
+# test of one address, which is 20 answers and 15 paths. The network
+# needs four times as much, 80 and 60, and has it at the 80th request.
+t=1000 ip=rotator* net=cloud status=404 role=api path=/af7716d64-* times=30 step=10
+t=1300 ip=rotator* net=cloud status=404 role=api path=/bf7716d64-* times=30 step=10
+t=1600 ip=rotator* net=cloud status=404 role=api path=/cf7716d64-* times=30 step=10
+# Twin 1: a campus. Twelve people open the same dead link twice and
+# read pages that exist. 24 answers for one path are no scan.
+t=3000 ip=student* net=campus status=404 role=api path=/timetable-f7716d64 times=12 step=20
+t=3400 ip=student* net=campus status=404 role=api path=/timetable-f7716d64 times=12 step=20
+t=3100 ip=student* net=campus status=200 role=api path=/home times=12 step=20
+# Twin 2: one address that scans 30 paths. It is seen as an address,
+# and its network, which has nobody else, is far from four times that.
+t=5000 ip=loner net=home status=404 role=api path=/df7716d64-* times=30 step=10
+# Twin 3: just under. Ten addresses of one network with seven paths
+# each are 70 answers, and the network needs 80.
+t=7000 ip=near* net=almost status=404 role=api path=/ef7716d64-0-* times=10 step=10
+t=7100 ip=near* net=almost status=404 role=api path=/ef7716d64-1-* times=10 step=10
+t=7200 ip=near* net=almost status=404 role=api path=/ef7716d64-2-* times=10 step=10
+t=7300 ip=near* net=almost status=404 role=api path=/ef7716d64-3-* times=10 step=10
+t=7400 ip=near* net=almost status=404 role=api path=/ef7716d64-4-* times=10 step=10
+t=7500 ip=near* net=almost status=404 role=api path=/ef7716d64-5-* times=10 step=10
+t=7600 ip=near* net=almost status=404 role=api path=/ef7716d64-6-* times=10 step=10
+# Twin 4: the scan of the first lines again without a network. The
+# addresses are counted alone, and none of them is seen.
+t=9000 ip=unnamed* status=404 role=api path=/ff7716d64-* times=30 step=10
+t=9300 ip=unnamed* status=404 role=api path=/gf7716d64-* times=30 step=10
+t=9600 ip=unnamed* status=404 role=api path=/hf7716d64-* times=30 step=10

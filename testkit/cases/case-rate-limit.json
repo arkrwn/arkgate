@@ -1,0 +1,42 @@
+{
+  "about": "The route /login allows 5 requests per minute and client, and a burst of 3",
+  "steps": [
+    {
+      "name": "many sign-ins in a row are slowed down",
+      "request": {
+        "path": "/login"
+      },
+      "repeat": 12,
+      "expect": {
+        "status": [
+          200,
+          429
+        ],
+        "seen": {
+          "429": 4
+        }
+      }
+    },
+    {
+      "name": "the refusal says when to come back",
+      "request": {
+        "path": "/login"
+      },
+      "expect": {
+        "status": 429,
+        "headers": {
+          "Retry-After": "*"
+        }
+      }
+    },
+    {
+      "name": "other paths are not affected",
+      "request": {
+        "path": "/"
+      },
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

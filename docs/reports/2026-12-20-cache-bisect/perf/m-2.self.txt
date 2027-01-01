@@ -1,0 +1,60 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 59K of event 'cpu-clock'
+# Event count (approx.): 29918451750
+#
+# Overhead  Symbol                                                                                                                                                                                      
+# ........  ............................................................................................................................................................................................
+#
+    10.20%  [.] arkgate_engine::crs::chain                                                                                                                                                              
+     9.74%  [k] finish_task_switch.isra.0                                                                                                                                                               
+     9.65%  [k] _raw_spin_unlock_irqrestore                                                                                                                                                             
+     3.94%  [.] malloc                                                                                                                                                                                  
+     2.25%  [.] <core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write                                                                                                    
+     1.85%  [k] _raw_spin_unlock_irq                                                                                                                                                                    
+     1.53%  [.] <std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&(usize, usize)>                                                                                                
+     1.51%  [.] <regex_automata::meta::regex::Regex>::is_match::<regex_automata::util::search::Input>                                                                                                   
+     1.47%  [.] cfree                                                                                                                                                                                   
+     1.38%  [.] <arkgate_engine::crs::PreparedLink>::base::{closure#1}                                                                                                                                  
+     1.23%  [.] <regex_automata::util::pool::inner::Pool<regex_automata::meta::regex::Cache, alloc::boxed::Box<dyn core::ops::function::Fn<(), Output = regex_automata::meta::regex::Cache> + core::mark
+     1.19%  [.] <arkgate_engine::crs::Test>::matches                                                                                                                                                    
+     1.04%  [.] 0x0000000000096565                                                                                                                                                                      
+     0.83%  [.] regex_automata::hybrid::search::find_fwd                                                                                                                                                
+     0.82%  [.] <hashbrown::map::HashMap<(usize, usize), alloc::rc::Rc<arkgate_engine::crs::Text>, std::hash::random::RandomState>>::insert                                                             
+     0.81%  [.] realloc                                                                                                                                                                                 
+     0.77%  [.] <std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&usize>                                                                                                         
+     0.70%  [.] aho_corasick::automaton::try_find_fwd::<&aho_corasick::dfa::DFA>                                                                                                                        
+     0.67%  [.] <hashbrown::raw::RawTable<((usize, usize), alloc::rc::Rc<arkgate_engine::crs::Text>)>>::reserve_rehash::<hashbrown::map::make_hasher<(usize, usize), alloc::rc::Rc<arkgate_engine::crs::
+     0.62%  [.] <arkgate_engine::crs::PreparedLink>::hit                                                                                                                                                
+     0.59%  [.] 0x00000000000951f3                                                                                                                                                                      
+     0.51%  [.] <tokio::runtime::scheduler::multi_thread::worker::Context>::run                                                                                                                         
+     0.51%  [.] 0x000000000016395a                                                                                                                                                                      
+     0.44%  [.] 0x0000000000097880                                                                                                                                                                      
+     0.41%  [.] <arkgate_engine::crs::PreparedLink>::run::{closure#5}                                                                                                                                   
+     0.38%  [.] <arkgate_engine::crs::Prepared>::evaluate                                                                                                                                               
+     0.36%  [k] futex_wake                                                                                                                                                                              
+     0.36%  [.] 0x0000000000095196                                                                                                                                                                      
+     0.35%  [.] 0x0000000000095079                                                                                                                                                                      
+     0.34%  [.] <std::sync::mpmc::waker::SyncWaker>::notify                                                                                                                                             
+     0.34%  [.] <serde_json::read::SliceRead as serde_json::read::Read>::parse_str                                                                                                                      
+     0.33%  [.] regex_automata::dfa::search::find_fwd::<&regex_automata::dfa::dense::DFA<alloc::vec::Vec<u32>>>                                                                                         
+     0.32%  [.] <pingora_proxy::HttpProxy<arkgate_proxy::service::Proxy>>::proxy_to_upstream::{closure#0}                                                                                               
+     0.32%  [.] 0x0000000000097612                                                                                                                                                                      
+     0.32%  [.] arkgate_engine::crs::transaction::json_pairs                                                                                                                                            
+     0.32%  [.] <<serde_json::value::Value as serde_core::de::Deserialize>::deserialize::ValueVisitor as serde_core::de::Visitor>::visit_map::<serde_json::de::MapAccess<serde_json::read::SliceRead>>  
+     0.29%  [.] __rustc::__rdl_alloc                                                                                                                                                                    
+     0.29%  [.] alloc::fmt::format::format_inner                                                                                                                                                        
+     0.29%  [.] core::ptr::drop_glue::<arkgate_engine::crs::Cache>                                                                                                                                      
+     0.29%  [.] 0x0000000000095093                                                                                                                                                                      
+     0.29%  [.] 0x000000000009508d                                                                                                                                                                      
+     0.28%  [.] <alloc::collections::btree::map::entry::VacantEntry<alloc::string::String, serde_json::value::Value>>::insert_entry                                                                     
+     0.28%  [.] <regex_automata::meta::strategy::Core as regex_automata::meta::strategy::Strategy>::is_match                                                                                            
+     0.27%  [.] <std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&[u8]>                                                                                                          
+     0.27%  [.] syscall                                                                                                                                                                                 
+     0.27%  [.] serde_json::ser::format_escaped_str_contents::<&mut alloc::vec::Vec<u8>, serde_json::ser::CompactFormatter>                                                                             
+     0.26%  [.] <core::future::poll_fn::PollFn<<pingora_proxy::HttpProxy<arkgate_proxy::service::Proxy>>::proxy_handle_upstream::{closure#0}::{closure#0}> as core::future::future::Future>::poll       
+     0.26%  [.] <arkgate_engine::crs::PreparedSelector>::selects                                                                                                                                        
+     0.25%  [.] <regex_automata::util::pool::inner::Pool<regex_automata::meta::regex::Cache, alloc::boxed::Box<dyn core::ops::function::Fn<(), Output = regex_automata::meta::regex::Cache> + core::mark

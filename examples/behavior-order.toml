@@ -1,0 +1,235 @@
+schema-version = 1
+
+[[trust]]
+id = "edge"
+peer-cidrs = ["192.0.2.0/24"]
+mtls-required = true
+
+[trust.client-ip]
+header = "CF-Connecting-IP"
+
+[[routes]]
+id = "home"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["GET"]
+path = "/"
+
+[[routes]]
+id = "catalog"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["GET"]
+path-prefix = "/catalog"
+
+[[routes]]
+id = "item"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["GET"]
+path-prefix = "/items/"
+
+[routes.behavior]
+role = "object"
+
+[routes.behavior.id]
+segment = 2
+
+[[routes]]
+id = "cart"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+path-prefix = "/cart"
+
+[[routes]]
+id = "checkout"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["POST"]
+path = "/checkout"
+
+[[routes]]
+id = "account"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["GET"]
+path = "/account"
+
+[[routes]]
+id = "export"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["GET"]
+path = "/account/export"
+
+[[routes]]
+id = "assets"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["GET"]
+path-prefix = "/assets/"
+
+[behavior]
+mode = "shadow"
+on-store-error = "local"
+on-error = "allow"
+
+[[behavior.signals]]
+id = "unusual-order"
+window = "10m"
+min-samples = 5
+weight = 40
+
+[[behavior.signals]]
+id = "sequential-id"
+window = "5m"
+min-samples = 8
+weight = 50
+
+[behavior.order]
+gap = "10m"
+first = [
+    "home",
+    "catalog",
+]
+
+[[behavior.order.after]]
+route = "home"
+next = [
+    "home",
+    "catalog",
+    "account",
+]
+
+[[behavior.order.after]]
+route = "catalog"
+next = [
+    "catalog",
+    "item",
+    "home",
+]
+
+[[behavior.order.after]]
+route = "item"
+next = [
+    "item",
+    "catalog",
+    "cart",
+]
+
+[[behavior.order.after]]
+route = "cart"
+next = [
+    "cart",
+    "item",
+    "checkout",
+]
+
+[[behavior.order.after]]
+route = "checkout"
+next = [
+    "home",
+    "account",
+]
+
+[[behavior.order.after]]
+route = "account"
+next = [
+    "account",
+    "export",
+    "home",
+]
+
+[scoring]
+mode = "shadow"
+half-life = "10m"
+
+[[scoring.inputs]]
+id = "rule-block"
+weight = 30
+
+[[scoring.inputs]]
+id = "unusual-order"
+weight = 40
+
+[[scoring.inputs]]
+id = "sequential-id"
+weight = 50
+
+[[scoring.stages]]
+enter = 40
+leave = 10
+
+[scoring.stages.action]
+kind = "detect"
+reason = "SCORE_WATCH"
+
+[[scoring.stages]]
+enter = 100
+leave = 30
+
+[scoring.stages.action]
+kind = "block"
+reason = "SCORE_HOLD"
+status = 429
+hold = "10m"
+
+[[tests]]
+name = "the home page is read"
+
+[tests.request]
+method = "GET"
+host = "shop.example.com"
+path = "/"
+ip = "198.51.100.7"
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "an item is read"
+
+[tests.request]
+method = "GET"
+host = "shop.example.com"
+path = "/items/1042"
+ip = "198.51.100.7"
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "the export is answered: the order only records"
+
+[tests.request]
+method = "GET"
+host = "shop.example.com"
+path = "/account/export"
+ip = "198.51.100.7"
+
+[tests.expect]
+action = "allow"

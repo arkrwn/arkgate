@@ -1,0 +1,15 @@
+# A token that many hold: one subject from twelve networks in twenty
+# minutes, one request from each. identity-change needs 8 networks.
+t=1000 ip=holder* net=n9578231a-* sub=shared status=200 role=api path=/v1/me times=12 step=1000
+# Twin 1: a person on the way. Three networks, sixty requests in each.
+t=1000 ip=phone-home net=t9578231a-home sub=traveller status=200 role=api path=/v1/me times=60 step=10
+t=4000 ip=phone-train net=t9578231a-train sub=traveller status=200 role=api path=/v1/me times=60 step=10
+t=7000 ip=phone-office net=t9578231a-office sub=traveller status=200 role=api path=/v1/me times=60 step=10
+# Twin 2: a desk. Six hundred requests from two addresses of one network.
+t=1000 ip=desk-0 net=d9578231a sub=clerk status=200 role=api path=/v1/orders times=300 step=10
+t=1001 ip=desk-1 net=d9578231a sub=clerk status=200 role=api path=/v1/orders times=300 step=10
+# Twin 3: just under. Seven networks, and the signal needs eight.
+t=2000 ip=roamer* net=r9578231a-* sub=roamer status=200 role=api path=/v1/me times=7 step=1000
+# Twin 4: twelve networks without a token. Nobody is signed in, so
+# there is no subject to count.
+t=3000 ip=guest* net=g9578231a-* status=200 role=api path=/home times=12 step=1000

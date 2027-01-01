@@ -1,0 +1,148 @@
+{
+  "achieved_rps": 98.86610349242535,
+  "after_write_p50_ms": 36.405,
+  "after_write_p99_ms": 916.251,
+  "answered": 1500,
+  "answers": {
+    "200": {
+      "count": 1429,
+      "p50_ms": 38.348,
+      "p99_ms": 917.226
+    },
+    "403": {
+      "count": 71,
+      "p50_ms": 11.749,
+      "p99_ms": 101.815
+    }
+  },
+  "elapsed_s": 15.172035177,
+  "failures": {},
+  "kinds": {
+    "attack-sqli": {
+      "403": 28
+    },
+    "attack-xss": {
+      "403": 43
+    },
+    "get": {
+      "200": 1000
+    },
+    "post-16k": {
+      "200": 114
+    },
+    "post-1k": {
+      "200": 286
+    },
+    "post-60k": {
+      "200": 29
+    }
+  },
+  "max_ms": 1175.854,
+  "never_written": 0,
+  "no_answer": 0,
+  "not_sent": 0,
+  "p50_ms": 37.031,
+  "p95_ms": 494.838,
+  "p99_ms": 917.226,
+  "peak_in_flight": 23,
+  "rate": 100,
+  "seconds": 15,
+  "sent": 1500,
+  "series": [
+    {
+      "done": 90,
+      "p99_ms": 512.605,
+      "second": 0
+    },
+    {
+      "done": 93,
+      "p99_ms": 749.841,
+      "second": 1
+    },
+    {
+      "done": 104,
+      "p99_ms": 907.053,
+      "second": 2
+    },
+    {
+      "done": 96,
+      "p99_ms": 1050.839,
+      "second": 3
+    },
+    {
+      "done": 106,
+      "p99_ms": 945.322,
+      "second": 4
+    },
+    {
+      "done": 97,
+      "p99_ms": 969.127,
+      "second": 5
+    },
+    {
+      "done": 110,
+      "p99_ms": 825.967,
+      "second": 6
+    },
+    {
+      "done": 93,
+      "p99_ms": 561.654,
+      "second": 7
+    },
+    {
+      "done": 104,
+      "p99_ms": 575.841,
+      "second": 8
+    },
+    {
+      "done": 100,
+      "p99_ms": 587.824,
+      "second": 9
+    },
+    {
+      "done": 98,
+      "p99_ms": 510.676,
+      "second": 10
+    },
+    {
+      "done": 107,
+      "p99_ms": 373.842,
+      "second": 11
+    },
+    {
+      "done": 97,
+      "p99_ms": 491.714,
+      "second": 12
+    },
+    {
+      "done": 100,
+      "p99_ms": 362.573,
+      "second": 13
+    },
+    {
+      "done": 100,
+      "p99_ms": 464.738,
+      "second": 14
+    },
+    {
+      "done": 5,
+      "p99_ms": 267.83,
+      "second": 15
+    }
+  ],
+  "statuses": {
+    "200": 1429,
+    "403": 71
+  },
+  "wait_p50_ms": 0.658,
+  "wait_p99_ms": 2.843,
+  "written_no_answer": 0,
+  "target": {
+    "peak_rss_kib": 1616348,
+    "cpu_s": 56.0,
+    "fds_first": 22,
+    "fds_last": 16,
+    "rss_first_kib": 412156,
+    "rss_last_kib": 1114644
+  }
+}

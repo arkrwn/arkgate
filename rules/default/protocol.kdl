@@ -1,0 +1,95 @@
+pack "protocol" version="1.0.0" {
+    title "Methods and headers that go around an access rule"
+    description "Requests that ask a server behind the proxy to read another method or another path than the one the proxy saw, and methods that exist to debug a server. A rule that looks at the path or the method is of little use when the upstream obeys such a header."
+    author "Arkgate"
+    license "LicenseRef-Arkgate-1.0"
+}
+
+rule "debug-method" {
+    about "TRACE, TRACK and DEBUG echo a request or start a debug session. No application needs them from the outside."
+    tags "protocol"
+    when {
+        method "TRACE" "TRACK" "DEBUG"
+    }
+    action "block" status=405 reason="PROTOCOL_DEBUG_METHOD"
+}
+
+rule "path-override" {
+    about "X-Original-URL and X-Rewrite-URL make some servers serve another path than the one in the request line, past every rule on the path."
+    tags "protocol" "bypass"
+    when {
+        any {
+            header "X-Original-URL" present=#true
+            header "X-Rewrite-URL" present=#true
+        }
+    }
+    action "block" status=403 reason="PROTOCOL_PATH_OVERRIDE"
+}
+
+rule "method-override" mode="shadow" {
+    about "A header that makes some frameworks read another method than the one in the request line. It records only: some older clients send it to reach PUT and DELETE through a POST."
+    tags "protocol" "bypass"
+    when {
+        any {
+            header "X-HTTP-Method-Override" present=#true
+            header "X-HTTP-Method" present=#true
+            header "X-Method-Override" present=#true
+        }
+    }
+    action "block" status=403 reason="PROTOCOL_METHOD_OVERRIDE"
+}
+
+rule "metadata-host" {
+    about "The Host names the metadata service of a cloud. A proxy that routes by the Host would lead the request to the keys of the machine."
+    tags "protocol" "ssrf"
+    when {
+        any {
+            host exact="169.254.169.254"
+            host exact="metadata.google.internal"
+            host exact="100.100.100.200"
+            host exact="[fd00:ec2::254]"
+        }
+    }
+    action "block" status=403 reason="PROTOCOL_METADATA_HOST"
+}
+
+test "a trace request" {
+    request method="TRACE" path="/"
+    expect "block" reason="PROTOCOL_DEBUG_METHOD"
+}
+
+test "another path in a header" {
+    request method="GET" path="/" {
+        header "X-Original-URL" "/admin/users"
+    }
+    expect "block" reason="PROTOCOL_PATH_OVERRIDE"
+}
+
+test "another method in a header" {
+    request method="POST" path="/items/7" {
+        header "X-HTTP-Method-Override" "DELETE"
+    }
+    expect "block" reason="PROTOCOL_METHOD_OVERRIDE"
+}
+
+test "the metadata service as the host" {
+    request method="GET" host="169.254.169.254" path="/latest/meta-data/"
+    expect "block" reason="PROTOCOL_METADATA_HOST"
+}
+
+test "the metadata service by its IPv6 address" {
+    request method="GET" host="[fd00:ec2::254]" path="/latest/meta-data/"
+    expect "block" reason="PROTOCOL_METADATA_HOST"
+}
+
+test "an ordinary request is left alone" {
+    request method="POST" host="shop.example.com" path="/items" {
+        header "Content-Type" "application/json"
+    }
+    expect "allow"
+}
+
+test "an options request is left alone" {
+    request method="OPTIONS" host="shop.example.com" path="/items"
+    expect "allow"
+}

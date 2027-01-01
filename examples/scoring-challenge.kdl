@@ -1,0 +1,71 @@
+// Experimental: work, a step of the ladder that makes a client pay before
+// its requests go on.
+//
+// A refusal costs a program nothing: it takes another address and starts
+// again. A wait costs it time and the proxy a connection. Work costs only
+// the client: the proxy answers with a token, and the client has to find a
+// value whose SHA-256 with that token begins with a number of zero bits.
+// Each bit doubles the hashes that it takes. The proxy checks the proof
+// with two hashes and stores nothing.
+//
+// - At 80 points a client is asked for 18 bits, 262,144 hashes on average.
+//   A browser does that by itself on a page of the proxy and comes back
+//   with the proof in a cookie. A program has to be written for it.
+// - At 160 it is asked for 22 bits, sixteen times as much, on the same
+//   token. What it did before does not count.
+// - At 320 it is refused for an hour.
+//
+// A proof is made for one client: its address, an IPv6 address as its
+// /64. A program that comes from many addresses works once for each, and
+// again when a token ends, here after five minutes.
+//
+// A request that is asked does not reach the application and has no
+// input. The input `persistence` counts it: 5 points for every request
+// that a client sends without the work. A client that ignores what it is
+// asked climbs to the step above, and one that stops falls off the ladder
+// as its score halves.
+
+schema-version 1
+
+traps {
+    path "/backup.zip" "/db.sql" "/old-admin"
+    prefix "/internal-debug/"
+    parameter "debug" "is_admin"
+}
+
+scoring {
+    mode "enforce"
+    half-life "30m"
+
+    input "trap" weight=40
+    input "rule-block" weight=30
+    input "crs-block" weight=30
+    input "persistence" weight=5
+
+    stage enter=80 leave=40 {
+        action "challenge" reason="SCORE_WORK" bits=18 valid="5m" status=429 hold="10m"
+    }
+    stage enter=160 leave=80 {
+        action "challenge" reason="SCORE_MORE_WORK" bits=22 valid="5m" status=429 hold="30m"
+    }
+    stage enter=320 leave=160 {
+        action "block" reason="SCORE_BLOCK" status=429 hold="1h"
+    }
+}
+
+test "a trap path is refused" {
+    request method="GET" path="/backup.zip" ip="192.0.2.7"
+    expect "block" reason="TRAP_PATH"
+}
+
+test "a trap parameter is refused on any path" {
+    request method="GET" path="/items?page=2&debug=1" ip="192.0.2.7"
+    expect "block" reason="TRAP_PARAMETER"
+}
+
+test "an ordinary request passes" {
+    request method="GET" path="/items/7?page=2" ip="192.0.2.7" {
+        header "user-agent" "Mozilla/5.0"
+    }
+    expect "allow"
+}

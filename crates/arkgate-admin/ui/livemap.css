@@ -1,0 +1,120 @@
+/* The live map. Colors come from the tokens of style.css. The picture is a
+   canvas, so every number on it is also in the lists and in the table. */
+.lm-view > * + * { margin-top: 16px; }
+.lm-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.lm-tile { min-height: 0; padding: 14px 20px 10px; }
+.lm-tile .figure { font-size: 38px; }
+.lm-tile .spark { height: 28px; }
+.lm-toolbar { margin-top: 16px; }
+.lm { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 24px; align-items: start; }
+.lm-main { min-width: 0; }
+.lm-side { display: grid; gap: 16px; min-width: 0; }
+.lm-side .panel-body, .lm-latest .panel-body { padding: 8px 12px 12px; }
+.lm-latest { margin-top: 16px; }
+
+.lm-stage { position: relative; height: clamp(500px, 70vh, 860px); overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius-lg); background: color-mix(in srgb, var(--surface) 38%, transparent); }
+.lm-stage.lm-flat { height: auto; min-height: 0; min-width: 0; aspect-ratio: 1.55 / 1; }
+.lm-host { position: absolute; inset: 0; }
+.lm-canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; outline: none; }
+.lm-canvas:active { cursor: grabbing; }
+.lm-canvas.over { cursor: pointer; }
+.lm-canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; border-radius: var(--radius-lg); }
+.lm-tools { position: absolute; top: 12px; right: 12px; display: flex; gap: 8px; }
+.lm-tools .quiet { background: var(--surface); border: 1px solid var(--line); }
+.lm-tools .quiet[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+.lm-card { position: absolute; z-index: 3; display: grid; gap: 2px; width: 236px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: var(--high); font-size: 13px; pointer-events: none; }
+.lm-card strong { font-weight: 500; font-size: 14px; }
+.lm-veil { position: absolute; left: 50%; top: 50%; z-index: 2; width: min(30rem, calc(100% - 48px)); padding: 20px 24px; transform: translate(-50%, -50%); border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--high); }
+.lm-veil.low { left: 16px; top: auto; bottom: 16px; width: min(26rem, calc(100% - 32px)); padding: 14px 18px; transform: none; font-size: 13px; }
+.lm-veil.low strong { margin-bottom: 4px; font-size: 15px; }
+.lm-veil strong { display: block; margin-bottom: 8px; font-size: 18px; font-weight: 500; }
+.lm-veil p + p, .lm-veil pre { margin-top: 8px; }
+.lm-veil pre { overflow-x: auto; padding: 10px 14px; border-radius: 12px; background: var(--sunken); font-size: 13px; }
+
+.lm-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 20px; margin-top: 12px; color: var(--soft); font-size: 13px; }
+.lm-legend .key::before { content: ""; display: inline-block; width: 18px; height: 3px; margin-right: 8px; vertical-align: 3px; border-radius: 2px; background: var(--mark); }
+.lm-legend .ringkey { display: inline-flex; align-items: center; gap: 8px; }
+.lm-legend .ringkey i { width: 14px; height: 14px; border: 1.5px solid var(--allow); border-radius: 50%; background: color-mix(in srgb, var(--allow) 20%, transparent); }
+.lm-legend .ringkey i.in { border-color: transparent; background: var(--block); }
+.lm-legend .ringkey i.on-list { border: 1.5px dashed var(--ink); background: none; }
+.lm-lists .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lm-lists code { display: block; margin-top: 8px; font-size: 12px; overflow-wrap: anywhere; }
+.lm-legend .pop-wrap { margin-left: 4px; vertical-align: middle; }
+.lm-table[hidden] { display: none; }
+.lm-table { border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); overflow: hidden; }
+.map-switch { margin-top: 8px; }
+
+.lm-rank ol, .lm-feed { list-style: none; margin: 0; padding: 0; }
+.lm-rank li { position: relative; display: flex; align-items: center; gap: 4px; }
+.lm-rank li > button:first-child { flex: 1; min-width: 0; display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 2px 12px; padding: 8px 12px 12px; border: 0; border-radius: 12px; background: none; text-align: left; font-weight: 400; }
+.lm-rank li > button:first-child:hover, .lm-rank li > button[aria-pressed="true"] { background: var(--sunken); }
+.lm-rank .figures { display: flex; align-items: baseline; gap: 8px; font-variant-numeric: tabular-nums; }
+.lm-rank .track { grid-column: 1 / -1; display: block; height: 4px; border-radius: 2px; background: var(--sunken); overflow: hidden; }
+.lm-rank .bar { display: block; height: 100%; border-radius: 2px; background: color-mix(in srgb, var(--allow) 55%, transparent); overflow: hidden; }
+.lm-rank .cut { display: block; height: 100%; background: var(--block); }
+.lm-rank .unknown { display: flex; justify-content: space-between; width: 100%; padding: 8px 12px; }
+.lm-rank li .row { display: flex; justify-content: space-between; gap: 12px; padding: 8px 12px 0; }
+.lm-rank li:has(> .row) { display: block; padding-bottom: 8px; }
+.lm-rank li:has(> .row) .track { margin: 6px 12px 0; }
+.lm-rank > p { padding: 4px 12px; font-size: 13px; }
+.lm-rank li .quiet { flex: none; opacity: 0; width: 36px; height: 36px; }
+.lm-rank li:is(:hover, :focus-within) .quiet { opacity: 1; }
+@media (hover: none) { .lm-rank li .quiet { opacity: 1; } }
+
+.lm-feed li { display: grid; grid-template-columns: auto auto 1fr auto; align-items: center; gap: 12px; min-height: 44px; padding: 4px 8px; border-radius: 12px; font-size: 13px; }
+.lm-feed li + li { border-top: 1px solid var(--line); }
+.lm-feed .cc { font-size: 12px; }
+.lm-feed .why { display: grid; min-width: 0; }
+.lm-feed .why b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lm-feed .why small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lm-feed .mark, .lm-reasons .mark { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--allow); }
+.lm-feed li[data-mark="block"] .mark, .lm-reasons li[data-mark="block"] .mark { background: var(--block); }
+.lm-feed li[data-mark="respond"] .mark, .lm-reasons li[data-mark="respond"] .mark { background: var(--respond); border-radius: 2px; }
+.lm-feed li[data-mark="divert"] .mark, .lm-reasons li[data-mark="divert"] .mark { background: var(--divert); border-radius: 50% 50% 0 50%; }
+.lm-feed li[data-mark="shadow"] .mark, .lm-reasons li[data-mark="shadow"] .mark { background: none; border: 2px solid var(--shadow); }
+/* A reason has the colour of the decision that it stands for. */
+.lm-reasons li { --mark: var(--block); }
+.lm-reasons li[data-mark="respond"] { --mark: var(--respond); }
+.lm-reasons li[data-mark="divert"] { --mark: var(--divert); }
+.lm-reasons li[data-mark="shadow"] { --mark: var(--shadow); }
+.lm-reasons li[data-mark="allow"] { --mark: var(--allow); }
+.lm-reasons .row { align-items: center; }
+.lm-reasons .row b { margin-left: auto; font-variant-numeric: tabular-nums; }
+.lm-reasons .row .mark { margin-right: 8px; }
+.lm-reasons .bar { background: color-mix(in srgb, var(--mark) 70%, transparent); }
+.lm-rank li.enter, .lm-feed li.enter { animation: lm-in 0.22s var(--ease); }
+.lm-rank .bar, .lm-rank .cut { transition: width 0.3s var(--ease); }
+.lm-unknown { padding: 4px 12px; font-size: 13px; }
+@keyframes lm-in { from { opacity: 0; transform: translateY(-8px); } }
+
+html.lm-wall .side-bar, html.lm-wall header, html.lm-wall .head, html.lm-wall .lm-toolbar, html.lm-wall .lm-rank, html.lm-wall .lm-reasons, html.lm-wall .lm-side, html.lm-wall .lm-legend .soft, html.lm-wall .lm-keys { display: none; }
+html.lm-wall .stage { margin-left: 0; }
+html.lm-wall main { max-width: none; padding: 0; }
+/* The wall: the picture fills the screen, the numbers lie over its top, the newest list over its right side, the legend inside its lower left. */
+html.lm-wall .lm-main { display: contents; }
+html.lm-wall .lm { display: block; }
+html.lm-wall .lm-stage, html.lm-wall .lm-stage.lm-flat { position: fixed; inset: 0; z-index: 1; height: auto; min-height: 0; aspect-ratio: auto; border: 0; border-radius: 0; background: none; }
+html.lm-wall .lm-tiles { position: fixed; top: 16px; left: 20px; right: 450px; z-index: 2; margin: 0; }
+html.lm-wall .lm-latest { position: fixed; top: 16px; right: 20px; bottom: 76px; width: 410px; z-index: 2; margin: 0; overflow: hidden; background: color-mix(in srgb, var(--surface) 72%, transparent); backdrop-filter: blur(14px); }
+html.lm-wall .lm-legend { position: fixed; left: 24px; bottom: 18px; z-index: 2; margin: 0; }
+html.lm-wall .lm-tools { top: auto; bottom: 16px; right: 20px; }
+html.lm-wall .lm-tile .figure { font-size: 56px; }
+html.lm-wall .lm-tile { background: color-mix(in srgb, var(--surface) 62%, transparent); backdrop-filter: blur(14px); }
+
+@media (max-width: 1100px) {
+  .lm { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 700px) {
+  .lm-toolbar .segments button { padding: 0 10px; }
+  .lm-toolbar .segments { max-width: 100%; }
+  .lm-tiles { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .lm-tile { display: grid; grid-template-columns: 1fr auto; align-items: center; padding: 10px 16px; }
+  .lm-tile .spark { display: none; }
+  .lm-tile .figure { font-size: 30px; }
+  .lm-stage { height: 56vh; min-height: 340px; }
+  .lm-stage.lm-flat { height: auto; min-height: 0; aspect-ratio: 1.2 / 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lm-feed li.enter, .lm-rank li.enter { animation: none; }
+  .lm-rank .bar, .lm-rank .cut { transition: none; }
+}

@@ -1,0 +1,122 @@
+schema-version = 1
+
+[traps]
+mode = "enforce"
+paths = [
+    "/backup.zip",
+    "/db.sql",
+    "/old-admin",
+]
+prefixes = ["/internal-debug/"]
+parameters = [
+    "debug",
+    "is_admin",
+]
+
+[[traps.lures]]
+kind = "robots"
+path = "/staff-archive/"
+
+[scoring]
+mode = "enforce"
+half-life = "30m"
+
+[[scoring.inputs]]
+id = "trap"
+weight = 40
+
+[[scoring.inputs]]
+id = "lure"
+weight = 60
+
+[[scoring.inputs]]
+id = "rule-block"
+weight = 30
+
+[[scoring.inputs]]
+id = "crs-block"
+weight = 30
+
+[[scoring.inputs]]
+id = "persistence"
+weight = 5
+
+[[scoring.stages]]
+enter = 40
+leave = 20
+
+[scoring.stages.action]
+kind = "detect"
+reason = "SCORE_WATCH"
+
+[[scoring.stages]]
+enter = 80
+leave = 40
+
+[scoring.stages.action]
+kind = "slow"
+reason = "SCORE_SLOW"
+hold = "10m"
+delay = "2s"
+jitter = "1s"
+
+[[scoring.stages]]
+enter = 160
+leave = 80
+
+[scoring.stages.action]
+kind = "respond"
+reason = "SCORE_ANSWER"
+status = 200
+hold = "30m"
+body = '{"items":[],"next":null}'
+content-type = "application/json"
+
+[[scoring.stages]]
+enter = 400
+leave = 160
+
+[scoring.stages.action]
+kind = "block"
+reason = "SCORE_BLOCK"
+status = 429
+hold = "1h"
+
+[[tests]]
+name = "a trap path is refused"
+
+[tests.request]
+method = "GET"
+path = "/backup.zip"
+ip = "192.0.2.7"
+
+[tests.expect]
+action = "block"
+reason = "TRAP_PATH"
+
+[[tests]]
+name = "a place that only robots.txt names is a trap"
+
+[tests.request]
+method = "GET"
+path = "/staff-archive/2024.tar"
+ip = "192.0.2.7"
+
+[tests.expect]
+action = "block"
+reason = "TRAP_LURE"
+
+[[tests]]
+name = "an ordinary request passes"
+
+[tests.request]
+method = "GET"
+path = "/items/7?page=2"
+ip = "192.0.2.7"
+headers = [[
+    "user-agent",
+    "Mozilla/5.0",
+]]
+
+[tests.expect]
+action = "allow"

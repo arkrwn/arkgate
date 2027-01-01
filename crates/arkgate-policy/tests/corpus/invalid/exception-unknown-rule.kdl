@@ -1,0 +1,6 @@
+schema-version 1
+
+exception "e" expires="2030-12-31" owner="team" {
+    rule "ghost"
+    when { ip "203.0.113.0/28" }
+}

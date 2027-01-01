@@ -1,0 +1,205 @@
+{
+  "about": "The rule packs of the dev policy: probes, scanners, protocol tricks and known exploits are refused, and what a pack only records passes",
+  "steps": [
+    {
+      "name": "the configuration of a repository is not there",
+      "request": {
+        "path": "/.git/config",
+        "headers": {
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "the keys of a cloud are not there",
+      "request": {
+        "path": "/.aws/credentials",
+        "headers": {
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "the environment of the application is not there",
+      "request": {
+        "path": "/actuator/env",
+        "headers": {
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "the status page of the server is not there",
+      "request": {
+        "path": "/server-status",
+        "headers": {
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "a debug method is refused",
+      "request": {
+        "method": "TRACE",
+        "path": "/",
+        "headers": {
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+        }
+      },
+      "expect": {
+        "status": 405
+      }
+    },
+    {
+      "name": "a header that names another path is refused",
+      "request": {
+        "path": "/",
+        "headers": {
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
+          "X-Original-URL": "/admin"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "body": ""
+      }
+    },
+    {
+      "name": "a scanner that says its name is refused",
+      "request": {
+        "path": "/",
+        "headers": {
+          "User-Agent": "Mozilla/5.00 (Nikto/2.5.0) (Evasions:None) (Test:Port Check)"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "body": ""
+      }
+    },
+    {
+      "name": "a header of a scanner is refused",
+      "request": {
+        "path": "/",
+        "headers": {
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
+          "Acunetix-Aspect": "enabled"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "body": ""
+      }
+    },
+    {
+      "name": "a lookup of Log4j in a header is refused",
+      "raw": [
+        "GET / HTTP/1.1",
+        "Host: example.com",
+        "User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
+        "X-Api-Version: ${jndi:ldap://example.com/a}",
+        "Connection: close",
+        "",
+        ""
+      ],
+      "expect": {
+        "status": 403,
+        "body": ""
+      }
+    },
+    {
+      "name": "the eval helper of PHPUnit is refused",
+      "request": {
+        "path": "/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php",
+        "headers": {
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+        }
+      },
+      "expect": {
+        "status": 403,
+        "body": ""
+      }
+    },
+    {
+      "name": "a script with a library is recorded and passes",
+      "request": {
+        "path": "/",
+        "headers": {
+          "User-Agent": "python-requests/2.32.3"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "a crawler of an AI service is recorded and passes",
+      "request": {
+        "path": "/",
+        "headers": {
+          "User-Agent": "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "the health of the application passes",
+      "request": {
+        "path": "/actuator/health",
+        "headers": {
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "a page about environments passes",
+      "request": {
+        "path": "/docs/environment",
+        "headers": {
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "a browser passes",
+      "request": {
+        "path": "/",
+        "headers": {
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    }
+  ]
+}

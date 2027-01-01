@@ -1,0 +1,40 @@
+--- a/src/proxy_h1.rs
++++ b/src/proxy_h1.rs
+@@ -11,6 +11,12 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
++//
++// Modified by the Arkgate project on 2026-12-31: `proxy_handle_upstream` no
++// longer ends an upgraded connection when the end of the request body that
++// came before the upgrade is taken after the 101 was read. The change is
++// marked with "Arkgate:" below, and ARKGATE.md in the root of this crate says
++// why it is carried.
+ 
+ use futures::future::OptionFuture;
+ use futures::StreamExt;
+@@ -324,12 +330,23 @@
+                 },
+ 
+                 body = rx.recv(), if !request_done => {
++                    // Arkgate: the end of the request body that came before the
++                    // upgrade is a `Body` task, and everything that the client
++                    // sends after the 101 is an `UpgradedBody` task. When the
++                    // 101 was read before this branch took that first end, the
++                    // end is not the end of the upgraded connection.
++                    let ended_before_upgrade = matches!(body, Some(HttpTask::Body(_, true)));
+                     match send_body_to1(client_session, body).await {
+                         Ok(send_done) => {
+                             request_done = send_done;
+                             // An upgraded request is terminated when either side is done
+                             if request_done && client_session.was_upgraded() {
+-                                response_done = true;
++                                if ended_before_upgrade {
++                                    // continue receiving from downstream after body mode change
++                                    request_done = false;
++                                } else {
++                                    response_done = true;
++                                }
+                             }
+                         },
+                         Err(e) => {

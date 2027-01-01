@@ -1,0 +1,179 @@
+{
+  "schema-version": 1,
+  "trust": [
+    {
+      "id": "edge",
+      "peer-cidrs": [
+        "192.0.2.0/24"
+      ],
+      "mtls-required": true,
+      "client-ip": {
+        "header": "CF-Connecting-IP"
+      }
+    }
+  ],
+  "routes": [
+    {
+      "id": "login",
+      "match": {
+        "host": "api.example.com",
+        "methods": [
+          "POST"
+        ],
+        "path": "/v1/auth/login"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "body": {
+        "content-type": "application/json",
+        "max-bytes": 8192,
+        "max-inspect-time": "5ms",
+        "on-oversize": {
+          "block": {
+            "status": 413
+          }
+        },
+        "on-unparseable": {
+          "block": {
+            "status": 400
+          }
+        }
+      },
+      "behavior": {
+        "role": "login",
+        "account": {
+          "json": "/username",
+          "lowercase": true
+        },
+        "failure-status": [
+          401,
+          403
+        ]
+      }
+    },
+    {
+      "id": "api",
+      "match": {
+        "host": "api.example.com",
+        "path-prefix": "/v1/"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "api"
+      }
+    }
+  ],
+  "behavior": {
+    "mode": "shadow",
+    "on-store-error": "local",
+    "on-error": "allow",
+    "scope": "global",
+    "signals": [
+      {
+        "id": "auth-failure-burst",
+        "window": "5m",
+        "min-samples": 10,
+        "weight": 60
+      },
+      {
+        "id": "credential-stuffing",
+        "window": "10m",
+        "min-samples": 10,
+        "distinct": 5,
+        "weight": 80
+      },
+      {
+        "id": "enumeration",
+        "window": "5m",
+        "min-samples": 20,
+        "distinct": 15,
+        "weight": 50
+      }
+    ]
+  },
+  "scoring": {
+    "mode": "shadow",
+    "half-life": "10m",
+    "inputs": [
+      {
+        "id": "rule-block",
+        "weight": 30
+      },
+      {
+        "id": "auth-failure-burst",
+        "weight": 40
+      },
+      {
+        "id": "credential-stuffing",
+        "weight": 60
+      },
+      {
+        "id": "enumeration",
+        "weight": 50
+      }
+    ],
+    "stages": [
+      {
+        "enter": 50,
+        "leave": 20,
+        "action": {
+          "kind": "detect",
+          "reason": "SCORE_WATCH"
+        }
+      },
+      {
+        "enter": 100,
+        "leave": 40,
+        "action": {
+          "kind": "block",
+          "reason": "SCORE_HOLD",
+          "status": 429,
+          "hold": "10m"
+        }
+      }
+    ],
+    "scope": "global"
+  },
+  "tests": [
+    {
+      "name": "a sign-in passes: the layer only records",
+      "request": {
+        "method": "POST",
+        "host": "api.example.com",
+        "path": "/v1/auth/login",
+        "ip": "198.51.100.7",
+        "body": "{\"username\":\"alice\",\"password\":\"example\"}"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    },
+    {
+      "name": "a body that is not JSON is rejected",
+      "request": {
+        "method": "POST",
+        "host": "api.example.com",
+        "path": "/v1/auth/login",
+        "ip": "198.51.100.7",
+        "body": "username=alice"
+      },
+      "expect": {
+        "action": "block",
+        "reason": "BODY_UNPARSEABLE"
+      }
+    },
+    {
+      "name": "a path of the API is read",
+      "request": {
+        "method": "GET",
+        "host": "api.example.com",
+        "path": "/v1/orders",
+        "ip": "198.51.100.7"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    }
+  ]
+}

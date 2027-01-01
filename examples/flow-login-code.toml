@@ -1,0 +1,187 @@
+schema-version = 1
+
+[[routes]]
+id = "login-start"
+upstream = "identity"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "id.example.com"
+methods = ["POST"]
+path = "/v1/login"
+
+[[routes.rate-limits]]
+id = "login-start-per-ip"
+mode = "enforce"
+key = ["client-ip"]
+limit = 10
+per = "1m"
+burst = 5
+scope = "local"
+on-store-error = "local"
+
+[routes.rate-limits.action]
+kind = "block"
+status = 429
+reason = "RL_LOGIN_START"
+
+[[routes]]
+id = "login-code"
+upstream = "identity"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "id.example.com"
+methods = ["POST"]
+path = "/v1/login/code"
+
+[[routes]]
+id = "login-resend"
+upstream = "identity"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "id.example.com"
+methods = ["POST"]
+path = "/v1/login/resend"
+
+[[routes]]
+id = "login-session"
+upstream = "identity"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "id.example.com"
+methods = ["POST"]
+path = "/v1/login/session"
+
+[[routes]]
+id = "login-help"
+upstream = "identity"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "id.example.com"
+methods = ["GET"]
+path = "/v1/login/help"
+
+[[routes]]
+id = "identity-rest"
+upstream = "identity"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "id.example.com"
+path-prefix = "/"
+
+[[flows]]
+id = "login-code"
+mode = "shadow"
+bind = "ticket"
+carrier = "cookie"
+expires = "10m"
+strikes = 3
+budget = 20
+
+[[flows.pin]]
+
+[flows.pin.client-prefix]
+v4 = 24
+v6 = 56
+
+[[flows.guards]]
+path-prefix = "/v1/login/"
+host = "id.example.com"
+open = ["login-help"]
+
+[[flows.steps]]
+id = "start"
+route = "login-start"
+once = false
+end = false
+at = [
+    80,
+    120,
+]
+
+[[flows.steps]]
+id = "code"
+route = "login-code"
+after = [["start"]]
+once = false
+end = false
+at = [
+    320,
+    60,
+]
+tries = 5
+
+[[flows.steps]]
+id = "resend"
+route = "login-resend"
+after = [["start"]]
+once = false
+end = false
+at = [
+    320,
+    180,
+]
+tries = 3
+
+[flows.steps.gap]
+min = "30s"
+
+[[flows.steps]]
+id = "session"
+route = "login-session"
+after = [["code"]]
+once = true
+end = true
+at = [
+    560,
+    60,
+]
+
+[[tests]]
+name = "a sign-in can be started"
+
+[tests.request]
+method = "POST"
+host = "id.example.com"
+path = "/v1/login"
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "a code passes the rules of its route"
+
+[tests.request]
+method = "POST"
+host = "id.example.com"
+path = "/v1/login/code"
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "the page of help has a route of its own"
+
+[tests.request]
+method = "GET"
+host = "id.example.com"
+path = "/v1/login/help"
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "the rest of the host has a route"
+
+[tests.request]
+method = "GET"
+host = "id.example.com"
+path = "/v1/profile"
+
+[tests.expect]
+action = "allow"

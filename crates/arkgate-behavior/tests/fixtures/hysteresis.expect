@@ -1,0 +1,6 @@
+t=0 ip=edge fired=auth-failure-burst:50@50/1 auth=50/0 bot=0/0 recon=0/0 reasons=-
+t=0 ip=under fired=auth-failure-burst:50@50/1 auth=50/0 bot=0/0 recon=0/0 reasons=-
+t=100 ip=edge fired=auth-failure-burst:75@75/2 auth=125/1 bot=0/0 recon=0/0 reasons=BHV_EXACT
+t=700 ip=under fired=auth-failure-burst:50@50/1 auth=100/0 bot=0/0 recon=0/0 reasons=-
+t=15999 ip=edge fired=- auth=65/1 bot=0/0 recon=0/0 reasons=BHV_EXACT
+t=16000 ip=edge fired=- auth=62/0 bot=0/0 recon=0/0 reasons=-

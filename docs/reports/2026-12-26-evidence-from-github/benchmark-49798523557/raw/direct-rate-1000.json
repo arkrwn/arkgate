@@ -1,0 +1,131 @@
+{
+  "achieved_rps": 1000.0166320099526,
+  "after_write_p50_ms": 0.057,
+  "after_write_p99_ms": 0.188,
+  "answered": 15000,
+  "answers": {
+    "200": {
+      "count": 15000,
+      "p50_ms": 0.58,
+      "p99_ms": 1.176
+    }
+  },
+  "elapsed_s": 14.999750524,
+  "failures": {},
+  "kinds": {
+    "get": {
+      "200": 10500
+    },
+    "post-16k": {
+      "200": 1200
+    },
+    "post-1k": {
+      "200": 3000
+    },
+    "post-60k": {
+      "200": 300
+    }
+  },
+  "max_ms": 7.315,
+  "never_written": 0,
+  "no_answer": 0,
+  "not_sent": 0,
+  "p50_ms": 0.58,
+  "p95_ms": 1.108,
+  "p99_ms": 1.176,
+  "peak_in_flight": 8,
+  "rate": 1000,
+  "seconds": 15,
+  "sent": 15000,
+  "series": [
+    {
+      "done": 1000,
+      "p99_ms": 1.181,
+      "second": 0
+    },
+    {
+      "done": 1000,
+      "p99_ms": 1.164,
+      "second": 1
+    },
+    {
+      "done": 1000,
+      "p99_ms": 1.176,
+      "second": 2
+    },
+    {
+      "done": 1000,
+      "p99_ms": 1.183,
+      "second": 3
+    },
+    {
+      "done": 1000,
+      "p99_ms": 1.17,
+      "second": 4
+    },
+    {
+      "done": 1000,
+      "p99_ms": 1.182,
+      "second": 5
+    },
+    {
+      "done": 999,
+      "p99_ms": 1.169,
+      "second": 6
+    },
+    {
+      "done": 1001,
+      "p99_ms": 1.173,
+      "second": 7
+    },
+    {
+      "done": 999,
+      "p99_ms": 1.157,
+      "second": 8
+    },
+    {
+      "done": 1001,
+      "p99_ms": 1.163,
+      "second": 9
+    },
+    {
+      "done": 1000,
+      "p99_ms": 1.173,
+      "second": 10
+    },
+    {
+      "done": 1000,
+      "p99_ms": 1.183,
+      "second": 11
+    },
+    {
+      "done": 1000,
+      "p99_ms": 1.165,
+      "second": 12
+    },
+    {
+      "done": 1000,
+      "p99_ms": 1.176,
+      "second": 13
+    },
+    {
+      "done": 1000,
+      "p99_ms": 1.181,
+      "second": 14
+    }
+  ],
+  "statuses": {
+    "200": 15000
+  },
+  "wait_p50_ms": 0.52,
+  "wait_p99_ms": 1.095,
+  "written_no_answer": 0,
+  "target": {
+    "peak_rss_kib": 14716,
+    "cpu_s": 1.0,
+    "fds_first": 8,
+    "fds_last": 6,
+    "rss_first_kib": 13728,
+    "rss_last_kib": 14716
+  }
+}

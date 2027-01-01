@@ -1,0 +1,1 @@
+{"schema-version":1,"rules":[{"id":"r","mode":"shadow","when":{"method":["TRACE"]},"action":{"kind":"divert","to":"honeypot","reason":"X"}}]}

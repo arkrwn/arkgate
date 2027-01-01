@@ -1,0 +1,119 @@
+{
+  "schema-version": 1,
+  "traps": {
+    "mode": "enforce",
+    "paths": [
+      "/backup.zip",
+      "/db.sql",
+      "/old-admin"
+    ],
+    "prefixes": [
+      "/internal-debug/"
+    ],
+    "parameters": [
+      "debug",
+      "is_admin"
+    ]
+  },
+  "scoring": {
+    "mode": "enforce",
+    "half-life": "30m",
+    "inputs": [
+      {
+        "id": "trap",
+        "weight": 40
+      },
+      {
+        "id": "rule-block",
+        "weight": 30
+      },
+      {
+        "id": "crs-block",
+        "weight": 30
+      },
+      {
+        "id": "persistence",
+        "weight": 5
+      }
+    ],
+    "stages": [
+      {
+        "enter": 80,
+        "leave": 40,
+        "action": {
+          "kind": "challenge",
+          "reason": "SCORE_WORK",
+          "status": 429,
+          "hold": "10m",
+          "bits": 18,
+          "valid": "5m"
+        }
+      },
+      {
+        "enter": 160,
+        "leave": 80,
+        "action": {
+          "kind": "challenge",
+          "reason": "SCORE_MORE_WORK",
+          "status": 429,
+          "hold": "30m",
+          "bits": 22,
+          "valid": "5m"
+        }
+      },
+      {
+        "enter": 320,
+        "leave": 160,
+        "action": {
+          "kind": "block",
+          "reason": "SCORE_BLOCK",
+          "status": 429,
+          "hold": "1h"
+        }
+      }
+    ]
+  },
+  "tests": [
+    {
+      "name": "a trap path is refused",
+      "request": {
+        "method": "GET",
+        "path": "/backup.zip",
+        "ip": "192.0.2.7"
+      },
+      "expect": {
+        "action": "block",
+        "reason": "TRAP_PATH"
+      }
+    },
+    {
+      "name": "a trap parameter is refused on any path",
+      "request": {
+        "method": "GET",
+        "path": "/items?page=2&debug=1",
+        "ip": "192.0.2.7"
+      },
+      "expect": {
+        "action": "block",
+        "reason": "TRAP_PARAMETER"
+      }
+    },
+    {
+      "name": "an ordinary request passes",
+      "request": {
+        "method": "GET",
+        "path": "/items/7?page=2",
+        "ip": "192.0.2.7",
+        "headers": [
+          [
+            "user-agent",
+            "Mozilla/5.0"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "allow"
+      }
+    }
+  ]
+}

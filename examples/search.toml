@@ -1,0 +1,149 @@
+schema-version = 1
+
+[[routes]]
+id = "search"
+upstream = "krakend"
+on-engine-error = "fail-open"
+
+[routes.match]
+host = "api.example.com"
+methods = ["POST"]
+path = "/v1/search"
+
+[routes.body]
+content-type = "application/json"
+max-bytes = 65536
+max-depth = 8
+max-inspect-time = "5ms"
+schema = "schemas/search.v1.json"
+
+[routes.body.on-oversize.block]
+status = 413
+
+[routes.body.on-unparseable.block]
+status = 400
+
+[[routes.rules]]
+id = "es-forbidden-keys"
+mode = "enforce"
+
+[routes.rules.when]
+json-key-anywhere = [
+    "script",
+    "runtime_mappings",
+]
+
+[routes.rules.action]
+kind = "block"
+status = 422
+reason = "ES_FORBIDDEN_KEY"
+
+[[routes.rules]]
+id = "es-query-allowlist"
+mode = "enforce"
+
+[routes.rules.when.not.json]
+pointer = "/query/type"
+
+[routes.rules.when.not.json.matcher]
+in = [
+    "match",
+    "term",
+    "range",
+]
+
+[routes.rules.action]
+kind = "block"
+status = 422
+reason = "ES_QUERY_TYPE"
+
+[[routes.rules]]
+id = "es-page-size"
+mode = "enforce"
+
+[routes.rules.when.json]
+pointer = "/size"
+
+[routes.rules.when.json.matcher]
+gt = 100.0
+
+[routes.rules.action]
+kind = "block"
+status = 422
+reason = "ES_PAGE_SIZE"
+
+[[tests]]
+name = "a simple search passes"
+
+[tests.request]
+method = "POST"
+host = "api.example.com"
+path = "/v1/search"
+body = '{"query":{"type":"match","text":"shoes"},"size":20}'
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "a script is rejected at any depth"
+
+[tests.request]
+method = "POST"
+host = "api.example.com"
+path = "/v1/search"
+body = '{"query":{"type":"match","filter":[{"script":{"source":"1"}}]}}'
+
+[tests.expect]
+action = "block"
+reason = "ES_FORBIDDEN_KEY"
+
+[[tests]]
+name = "an unlisted query type is rejected"
+
+[tests.request]
+method = "POST"
+host = "api.example.com"
+path = "/v1/search"
+body = '{"query":{"type":"fuzzy"}}'
+
+[tests.expect]
+action = "block"
+reason = "ES_QUERY_TYPE"
+
+[[tests]]
+name = "a large page is rejected"
+
+[tests.request]
+method = "POST"
+host = "api.example.com"
+path = "/v1/search"
+body = '{"query":{"type":"term"},"size":500}'
+
+[tests.expect]
+action = "block"
+reason = "ES_PAGE_SIZE"
+
+[[tests]]
+name = "an unknown top-level field fails the schema"
+
+[tests.request]
+method = "POST"
+host = "api.example.com"
+path = "/v1/search"
+body = '{"query":{"type":"term"},"explain":true}'
+
+[tests.expect]
+action = "block"
+reason = "BODY_SCHEMA"
+
+[[tests]]
+name = "a search without a body is rejected by the allowlist"
+
+[tests.request]
+method = "POST"
+host = "api.example.com"
+path = "/v1/search"
+
+[tests.expect]
+action = "block"
+reason = "ES_QUERY_TYPE"

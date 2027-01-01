@@ -1,0 +1,200 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "arkgate.name" . }}
+  labels: {{- include "arkgate.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels: {{- include "arkgate.labels" . | nindent 6 }}
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels: {{- include "arkgate.labels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.admin.enabled }}
+        checksum/key: {{ .Values.admin.publicKey | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      {{- $keys := include "arkgate.keys" . | splitList " " | compact }}
+      {{- if $keys }}
+      initContainers:
+        # The proxy takes a key only from a regular file that it owns and
+        # that nobody else can read. A file of a secret volume is a link,
+        # belongs to root and is readable by the group. So each key is
+        # copied once into memory, as the user of the proxy and with the
+        # mode 600. A new key reaches a pod when the pod starts again.
+        - name: keys
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sh", "-euc"]
+          args:
+            - |
+              umask 077
+              for name in {{ join " " $keys }}; do
+                cp "/keys-in/$name/key" "/keys/$name.key"
+              done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 32Mi
+          volumeMounts:
+            - name: keys
+              mountPath: /keys
+            {{- range $keys }}
+            - name: {{ . }}-key
+              mountPath: /keys-in/{{ . }}
+              readOnly: true
+            {{- end }}
+      {{- end }}
+      containers:
+        - name: proxy
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The entry point of the image starts another role.
+          command: ["arkgate"]
+          args: ["serve", "--role", "proxy", "/config/arkgate.kdl"]
+          ports:
+            - name: https
+              containerPort: {{ .Values.listener.port }}
+            {{- if include "arkgate.metricsOpen" . }}
+            - name: metrics
+              containerPort: 9090
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # Other nodes still send connections for a moment after the pod has to
+          # stop. The proxy waits for that before it closes its listener.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]
+          startupProbe:
+            tcpSocket:
+              port: https
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            tcpSocket:
+              port: https
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: https
+            periodSeconds: 10
+            failureThreshold: 3
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            {{- if .Values.admin.enabled }}
+            - name: trust
+              mountPath: /trust
+              readOnly: true
+            {{- else }}
+            - name: policy
+              mountPath: /policy
+              readOnly: true
+            {{- end }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            - name: state
+              mountPath: /state
+            {{- if $keys }}
+            - name: keys
+              mountPath: /keys
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "arkgate.name" . }}
+            items:
+              - key: arkgate.kdl
+                path: arkgate.kdl
+        {{- if .Values.admin.enabled }}
+        - name: trust
+          projected:
+            sources:
+              - configMap:
+                  name: {{ include "arkgate.name" . }}-admin
+                  items:
+                    - key: signing.pub
+                      path: signing.pub
+              - secret:
+                  name: {{ .Values.admin.tlsSecretName }}
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - secret:
+                  name: {{ .Values.admin.tokenSecretName }}
+                  items:
+                    - key: token
+                      path: token
+        {{- else }}
+        - name: policy
+          {{- include "arkgate.policyFiles" . | nindent 10 }}
+        {{- end }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.secretName }}
+        - name: state
+          emptyDir: {}
+        {{- if $keys }}
+        - name: keys
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        {{- range $keys }}
+        - name: {{ . }}-key
+          secret:
+            secretName: {{ index $.Values.keys (printf "%sSecretName" .) }}
+            defaultMode: 0440
+            items:
+              - key: key
+                path: key
+        {{- end }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints: {{- toYaml . | nindent 8 }}
+      {{- end }}

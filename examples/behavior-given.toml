@@ -1,0 +1,145 @@
+schema-version = 1
+
+[[trust]]
+id = "edge"
+peer-cidrs = ["192.0.2.0/24"]
+mtls-required = true
+
+[trust.client-ip]
+header = "CF-Connecting-IP"
+
+[[routes]]
+id = "orders"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["GET"]
+path = "/v1/orders"
+
+[routes.behavior]
+role = "api"
+
+[[routes.behavior.gives]]
+kind = "order"
+json = "/items/*/id"
+
+[[routes.behavior.gives]]
+kind = "invoice"
+json = "/items/*/invoices/*"
+
+[[routes]]
+id = "order"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["GET"]
+path-prefix = "/v1/orders/"
+
+[routes.behavior]
+role = "object"
+
+[routes.behavior.id]
+segment = 3
+kind = "order"
+
+[[routes.behavior.gives]]
+kind = "invoice"
+json = "/invoices/*/id"
+
+[[routes]]
+id = "invoice"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["GET"]
+path = "/v1/invoice"
+
+[routes.behavior]
+role = "object"
+
+[routes.behavior.id]
+query = "id"
+kind = "invoice"
+
+[behavior]
+mode = "shadow"
+on-store-error = "local"
+on-error = "allow"
+
+[[behavior.signals]]
+id = "sequential-id"
+window = "5m"
+min-samples = 8
+weight = 50
+
+[behavior.given]
+keep = "24h"
+memory = 16
+max-bytes = 262144
+
+[behavior.given.holder]
+cookie = "session"
+
+[scoring]
+mode = "shadow"
+half-life = "30m"
+
+[[scoring.inputs]]
+id = "sequential-id"
+weight = 50
+
+[[scoring.inputs]]
+id = "object-foreign"
+weight = 60
+
+[[scoring.inputs]]
+id = "object-ungiven"
+weight = 15
+
+[[scoring.stages]]
+enter = 60
+leave = 20
+
+[scoring.stages.action]
+kind = "detect"
+reason = "SCORE_WATCH"
+
+[[scoring.stages]]
+enter = 120
+leave = 40
+
+[scoring.stages.action]
+kind = "block"
+reason = "SCORE_HOLD"
+status = 429
+hold = "30m"
+
+[[tests]]
+name = "the list of the orders is answered"
+
+[tests.request]
+method = "GET"
+host = "shop.example.com"
+path = "/v1/orders"
+ip = "198.51.100.7"
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "an order is passed on: the application decides who may read it"
+
+[tests.request]
+method = "GET"
+host = "shop.example.com"
+path = "/v1/orders/8841"
+ip = "198.51.100.7"
+
+[tests.expect]
+action = "allow"

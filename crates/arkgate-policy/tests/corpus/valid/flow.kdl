@@ -1,0 +1,26 @@
+schema-version 1
+route "a" {
+    match method="POST" path="/a"
+    upstream "u"
+    on-engine-error "fail-closed"
+}
+route "b" {
+    match method="POST" path="/b"
+    upstream "u"
+    on-engine-error "fail-closed"
+}
+route "c" {
+    match method="POST" path="/c"
+    upstream "u"
+    on-engine-error "fail-closed"
+}
+flow "f" {
+    mode "enforce"
+    bind "subject"
+    carrier "header"
+    expires "24h"
+    reject status=404
+    step "a" route="a"
+    step "b" route="b" { after "a"; success 201 }
+    step "c" route="c" { after "a" "b"; after "b"; once; end; at 0 10000 }
+}

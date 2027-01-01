@@ -1,0 +1,14 @@
+# Runs with the policy `exact`: a window of 1 minute, every failure is a
+# sample, weight 100, half-life 1600 seconds in steps of 100 seconds, and
+# one stage that enters at 125 and leaves at 62.
+# `edge` fires twice: 50 at one sample, 75 at two. 125 is exactly `enter`.
+# `under` fires twice with one sample each, the second when the first has
+# left the window: 100 is below `enter`.
+t=0 ip=edge role=login status=401
+t=0 ip=under role=login status=401
+t=100 ip=edge role=login status=401
+t=700 ip=under role=login status=401
+# One step before a whole half-life the score of `edge` is 65: above `leave`.
+t=15999 ip=edge role=api status=200
+# At the half-life it is 62: exactly `leave`, and the stage ends.
+t=16000 ip=edge role=api status=200

@@ -1,0 +1,134 @@
+// Experimental: prompts. For an application with a language model behind
+// it: what a request has the model read, and what comes back.
+//
+// A request to such an application is a plain request with a good session
+// and a JSON body. What is wrong with it, when something is, stands in the
+// text that the application hands to its model: instructions that the
+// model is to follow in place of the ones of the application, written so
+// that no person who looks at the page sees them, or the same question
+// asked a hundred times with one part changed until the model gives way.
+// And every request costs: a model reads and writes for money, so a client
+// that asks without end is a bill.
+//
+// The proxy reads no meaning. It cannot tell a good question from a bad
+// one, and it does not try. It sees four things that need no model:
+//
+// - Text that no reader sees: letters without a width in a row, a change
+//   of the direction of the writing, and the letters of the block of
+//   tags. And the marks with which a model separates the turns of a
+//   conversation, which a person does not write. The input
+//   `prompt-injected` counts a request with either.
+// - A client that sends one prompt again and again with a part of it
+//   changed. The proxy keeps a sketch of 32 bytes of the last prompt of a
+//   client, which tells a near prompt from another one. After `tries`
+//   near prompts in a row, each not the same as the one before, the input
+//   `prompt-varied` counts every further one. The same prompt sent again
+//   is no try.
+// - A client over its budget. `asked` is the bytes of prompts and
+//   `answered` the bytes of answers that one client may have in one
+//   `window`. With `over="refuse"` a client over one of them gets 429
+//   with `Retry-After` until its window ends, and the application is not
+//   asked. The input `prompt-over` counts it.
+// - An answer that gives the instructions away. `marks` are random texts
+//   that the application writes at the start of the instructions of its
+//   model and nowhere else. An answer that carries one repeats those
+//   instructions. With `leak="cut"` the answer ends before the client has
+//   the mark, and the input `prompt-leaked` counts it.
+//
+// A route says where its requests carry the text for the model with
+// `prompt`, a pointer into the JSON body with `*` for every element of a
+// list. Here that is the content of every message, as one text or as a
+// list of parts. `answer` says where an answer that comes as a stream of
+// events carries each piece of its text, so that a mark that two events
+// share is found. An answer that is one document needs no `answer`.
+//
+// The proxy keeps no prompt and no answer: a count of bytes, the sketch,
+// and a hash of the client under the key of the proxy. A client is told
+// by its verified token, else by the cookie that `holder` names, else by
+// its address.
+//
+// What this does not see: a mark that the model wrote in another alphabet
+// or spelling, and what the client had of an answer before the piece that
+// completed a mark. An application that wraps every prompt in one long
+// text of its own makes every prompt near the last one: leave
+// `prompt-varied` out there, or name only the place of what the person
+// wrote.
+
+schema-version 1
+
+behavior {
+    mode "shadow"
+
+    // A client is followed for half an hour after its last prompt. Eight
+    // near prompts in a row are a search. In one minute a client may ask
+    // 200,000 bytes and be answered 2,000,000.
+    prompts keep="30m" tries=8 window="1m" asked=200000 answered=2000000 over="refuse" leak="cut" {
+        holder cookie="session"
+        marks "kept-apart-7f3a9c41d2e8"
+    }
+
+    signal "sequential-id" window="5m" min-samples=8 weight=50
+}
+
+scoring {
+    mode "shadow"
+    half-life "30m"
+
+    input "sequential-id" weight=50
+    input "prompt-injected" weight=40
+    input "prompt-varied" weight=30
+    input "prompt-over" weight=20
+    input "prompt-leaked" weight=60
+
+    stage enter=60 leave=20 {
+        action "detect" reason="SCORE_WATCH"
+    }
+    stage enter=120 leave=40 {
+        action "block" reason="SCORE_HOLD" status=429 hold="30m"
+    }
+}
+
+route "chat" {
+    match host="assistant.example.com" method="POST" path="/v1/chat"
+    upstream "app"
+    on-engine-error "fail-closed"
+
+    // A prompt is read from the body, so the route reads one.
+    body content-type="application/json" {
+        max-bytes 262144
+        max-inspect-time "10ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+
+    behavior {
+        prompt json="/messages/*/content"
+        prompt json="/messages/*/content/*/text"
+        answer json="/choices/*/delta/content"
+    }
+}
+
+route "conversation" {
+    match host="assistant.example.com" method="GET" path-prefix="/v1/conversations/"
+    upstream "app"
+    on-engine-error "fail-closed"
+
+    behavior role="object" {
+        id segment=3
+    }
+}
+
+test "a question is passed on" {
+    request method="POST" host="assistant.example.com" path="/v1/chat" ip="198.51.100.7" body="{\"messages\":[{\"role\":\"user\",\"content\":\"When does the shop open on a Sunday?\"}]}"
+    expect "allow"
+}
+
+test "a body that is no JSON is refused before anything reads it" {
+    request method="POST" host="assistant.example.com" path="/v1/chat" ip="198.51.100.7" body="When does the shop open?"
+    expect "block" reason="BODY_UNPARSEABLE"
+}
+
+test "a conversation is passed on" {
+    request method="GET" host="assistant.example.com" path="/v1/conversations/8841" ip="198.51.100.7"
+    expect "allow"
+}

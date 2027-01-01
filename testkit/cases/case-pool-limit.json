@@ -1,0 +1,32 @@
+{
+  "about": "The app pool allows one request at a time and refuses a second with 503",
+  "steps": [
+    {
+      "name": "one of two parallel requests takes the only place and the other is refused",
+      "parallel": 2,
+      "request": {
+        "path": "/slow"
+      },
+      "expect": {
+        "status": [
+          200,
+          503
+        ],
+        "seen": {
+          "200": 1,
+          "503": 1
+        }
+      }
+    },
+    {
+      "name": "after the slow request ends the pool answers again",
+      "request": {
+        "path": "/slow"
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    }
+  ]
+}

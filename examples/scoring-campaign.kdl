@@ -1,0 +1,67 @@
+// Experimental: a campaign, one program that comes from many addresses.
+//
+// A score belongs to an address. A caller with a pool of addresses sends
+// two or three requests from each and moves on, so no address of the pool
+// ever reaches a stage. What the caller does not change with the address
+// is the program that sends the requests: the same headers in the same
+// order, with the same client name.
+//
+// The `campaign` node counts the requests by that look. The clients with
+// one look are a campaign while, within ten minutes, at least 20 of their
+// requests had an input of the score, from at least 5 addresses, and those
+// were at least half of everything that the look sent. A request of a
+// campaign that has an input then gets the input `campaign` on top.
+//
+// With the weights here an address alone is held at its third trap. An
+// address of a campaign is held at its first: 40 for the trap and 100 for
+// the campaign. A request that touches nothing is never held, whatever
+// the other clients with its look do. A browser that many people use is no
+// campaign: its requests that touch a trap are few among all that it
+// sends.
+//
+// A limit does not count for a campaign. The clients of one application
+// reach a limit together when the application is slow.
+
+schema-version 1
+
+traps {
+    path "/backup.zip" "/db.sql" "/old-admin"
+    prefix "/internal-debug/"
+    parameter "debug" "is_admin"
+}
+
+scoring {
+    mode "enforce"
+    half-life "30m"
+    campaign window="10m" clients=5 min-samples=20 share=50
+
+    input "trap" weight=40
+    input "rule-block" weight=30
+    input "crs-block" weight=30
+    input "rate-limited" weight=10
+    input "campaign" weight=100
+
+    stage enter=40 leave=20 {
+        action "detect" reason="SCORE_PROBING"
+    }
+    stage enter=120 leave=40 {
+        action "block" reason="SCORE_HUNTING" status=429 hold="10m"
+    }
+}
+
+test "a trap path is refused" {
+    request method="GET" path="/backup.zip" ip="192.0.2.7"
+    expect "block" reason="TRAP_PATH"
+}
+
+test "a trap parameter is refused on any path" {
+    request method="GET" path="/items?page=2&debug=1" ip="192.0.2.7"
+    expect "block" reason="TRAP_PARAMETER"
+}
+
+test "an ordinary request passes" {
+    request method="GET" path="/items/7?page=2" ip="192.0.2.7" {
+        header "user-agent" "Mozilla/5.0"
+    }
+    expect "allow"
+}

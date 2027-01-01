@@ -1,0 +1,62 @@
+// A rule pack. Copy this file to rules/community/<name>.kdl, give the pack
+// the name of the file, and replace everything below.
+//
+// Check it with: arkgate pack check rules/community/<name>.kdl
+
+pack "template" version="1.0.0" {
+    // One line for a list.
+    title "What the rules of this pack are about"
+    // What the pack is for, who should use it, and what it can get wrong.
+    description "Two or three sentences for the person who decides whether to run the pack."
+    author "Your name or the name of your team"
+    // A pack that is shared is under Apache-2.0.
+    license "Apache-2.0"
+}
+
+// A rule is the rule of a policy, with an `about` line and tags. The
+// conditions are the ones of docs/config-kdl.md, without `address-list`.
+// The action is "block" or "respond".
+rule "example-admin-export" {
+    about "The export of the admin area with a format that only the old client asked for."
+    tags "example"
+    when {
+        path exact="/admin/export"
+        query "format" exact="legacy"
+    }
+    action "block" status=403 reason="TEMPLATE_ADMIN_EXPORT"
+}
+
+// A rule that would also match ordinary traffic of some sites records only.
+rule "example-old-client" mode="shadow" {
+    about "The old client, by the name in its User-Agent."
+    tags "example"
+    when {
+        header "User-Agent" regex=#"^OldClient/[0-9]"#
+    }
+    action "block" status=403 reason="TEMPLATE_OLD_CLIENT"
+}
+
+// For every rule a request that it matches. The check runs every rule as
+// if it acted, so a rule that records only is tested the same way.
+test "the old export" {
+    request method="GET" path="/admin/export?format=legacy" {
+        header "User-Agent" "Mozilla/5.0"
+    }
+    expect "block" reason="TEMPLATE_ADMIN_EXPORT"
+}
+
+test "the old client" {
+    request method="GET" path="/" {
+        header "User-Agent" "OldClient/3.1"
+    }
+    expect "block" reason="TEMPLATE_OLD_CLIENT"
+}
+
+// And the requests that the pack leaves alone. These are the tests that
+// keep a rule from refusing a visitor.
+test "the export in the current format is left alone" {
+    request method="GET" path="/admin/export?format=csv" {
+        header "User-Agent" "Mozilla/5.0"
+    }
+    expect "allow"
+}

@@ -1,0 +1,78 @@
+// Experimental: a ladder, four steps that a client climbs with its score.
+//
+// A score that knows one answer, a refusal, tells a caller the moment that
+// it was seen. A program that plans its next request from the last answer
+// reads that at once: it changes its address or its pace and starts again,
+// and it has learned where the line is.
+//
+// The stages here do more with the time before the refusal:
+//
+// - At 40 points the client is watched and nothing changes for it.
+// - At 80 every request of it waits two to three seconds and is then
+//   answered as before. A person waits for a page. A program with ten
+//   thousand requests has ten thousand waits, and no answer says why.
+//   At most four requests of one client wait at a time, and a fifth is
+//   refused at once.
+// - At 160 the proxy answers it itself, with a list that is empty,
+//   whatever it asks for. Nothing of it reaches the application, and what
+//   it plans from its answers it plans from nothing.
+// - At 400 it is refused for an hour.
+//
+// A request that the proxy answers itself is not evaluated and has no
+// input. The input `persistence` counts it: 5 points for every request
+// that a client sends while it is held. A client that goes on asking the
+// empty list for more reaches the refusal after 48 requests at the most,
+// and one that stops falls off the ladder as its score halves.
+//
+// A stage never lasts longer than its `hold`. The client is then one step
+// down, with its score cut to where that step is left.
+
+schema-version 1
+
+traps {
+    path "/backup.zip" "/db.sql" "/old-admin"
+    prefix "/internal-debug/"
+    parameter "debug" "is_admin"
+    lure "robots" path="/staff-archive/"
+}
+
+scoring {
+    mode "enforce"
+    half-life "30m"
+
+    input "trap" weight=40
+    input "lure" weight=60
+    input "rule-block" weight=30
+    input "crs-block" weight=30
+    input "persistence" weight=5
+
+    stage enter=40 leave=20 {
+        action "detect" reason="SCORE_WATCH"
+    }
+    stage enter=80 leave=40 {
+        action "slow" reason="SCORE_SLOW" delay="2s" jitter="1s" hold="10m"
+    }
+    stage enter=160 leave=80 {
+        action "respond" reason="SCORE_ANSWER" status=200 body="{\"items\":[],\"next\":null}" content-type="application/json" hold="30m"
+    }
+    stage enter=400 leave=160 {
+        action "block" reason="SCORE_BLOCK" status=429 hold="1h"
+    }
+}
+
+test "a trap path is refused" {
+    request method="GET" path="/backup.zip" ip="192.0.2.7"
+    expect "block" reason="TRAP_PATH"
+}
+
+test "a place that only robots.txt names is a trap" {
+    request method="GET" path="/staff-archive/2024.tar" ip="192.0.2.7"
+    expect "block" reason="TRAP_LURE"
+}
+
+test "an ordinary request passes" {
+    request method="GET" path="/items/7?page=2" ip="192.0.2.7" {
+        header "user-agent" "Mozilla/5.0"
+    }
+    expect "allow"
+}

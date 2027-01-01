@@ -1,0 +1,169 @@
+{
+  "schema-version": 1,
+  "routes": [
+    {
+      "id": "search",
+      "match": {
+        "host": "api.example.com",
+        "methods": [
+          "POST"
+        ],
+        "path": "/v1/search"
+      },
+      "upstream": "krakend",
+      "on-engine-error": "fail-open",
+      "body": {
+        "content-type": "application/json",
+        "max-bytes": 65536,
+        "max-depth": 8,
+        "max-inspect-time": "5ms",
+        "on-oversize": {
+          "block": {
+            "status": 413
+          }
+        },
+        "on-unparseable": {
+          "block": {
+            "status": 400
+          }
+        },
+        "schema": "schemas/search.v1.json"
+      },
+      "rules": [
+        {
+          "id": "es-forbidden-keys",
+          "mode": "enforce",
+          "when": {
+            "json-key-anywhere": [
+              "script",
+              "runtime_mappings"
+            ]
+          },
+          "action": {
+            "kind": "block",
+            "status": 422,
+            "reason": "ES_FORBIDDEN_KEY"
+          }
+        },
+        {
+          "id": "es-query-allowlist",
+          "mode": "enforce",
+          "when": {
+            "not": {
+              "json": {
+                "pointer": "/query/type",
+                "matcher": {
+                  "in": [
+                    "match",
+                    "term",
+                    "range"
+                  ]
+                }
+              }
+            }
+          },
+          "action": {
+            "kind": "block",
+            "status": 422,
+            "reason": "ES_QUERY_TYPE"
+          }
+        },
+        {
+          "id": "es-page-size",
+          "mode": "enforce",
+          "when": {
+            "json": {
+              "pointer": "/size",
+              "matcher": {
+                "gt": 100.0
+              }
+            }
+          },
+          "action": {
+            "kind": "block",
+            "status": 422,
+            "reason": "ES_PAGE_SIZE"
+          }
+        }
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "name": "a simple search passes",
+      "request": {
+        "method": "POST",
+        "host": "api.example.com",
+        "path": "/v1/search",
+        "body": "{\"query\":{\"type\":\"match\",\"text\":\"shoes\"},\"size\":20}"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    },
+    {
+      "name": "a script is rejected at any depth",
+      "request": {
+        "method": "POST",
+        "host": "api.example.com",
+        "path": "/v1/search",
+        "body": "{\"query\":{\"type\":\"match\",\"filter\":[{\"script\":{\"source\":\"1\"}}]}}"
+      },
+      "expect": {
+        "action": "block",
+        "reason": "ES_FORBIDDEN_KEY"
+      }
+    },
+    {
+      "name": "an unlisted query type is rejected",
+      "request": {
+        "method": "POST",
+        "host": "api.example.com",
+        "path": "/v1/search",
+        "body": "{\"query\":{\"type\":\"fuzzy\"}}"
+      },
+      "expect": {
+        "action": "block",
+        "reason": "ES_QUERY_TYPE"
+      }
+    },
+    {
+      "name": "a large page is rejected",
+      "request": {
+        "method": "POST",
+        "host": "api.example.com",
+        "path": "/v1/search",
+        "body": "{\"query\":{\"type\":\"term\"},\"size\":500}"
+      },
+      "expect": {
+        "action": "block",
+        "reason": "ES_PAGE_SIZE"
+      }
+    },
+    {
+      "name": "an unknown top-level field fails the schema",
+      "request": {
+        "method": "POST",
+        "host": "api.example.com",
+        "path": "/v1/search",
+        "body": "{\"query\":{\"type\":\"term\"},\"explain\":true}"
+      },
+      "expect": {
+        "action": "block",
+        "reason": "BODY_SCHEMA"
+      }
+    },
+    {
+      "name": "a search without a body is rejected by the allowlist",
+      "request": {
+        "method": "POST",
+        "host": "api.example.com",
+        "path": "/v1/search"
+      },
+      "expect": {
+        "action": "block",
+        "reason": "ES_QUERY_TYPE"
+      }
+    }
+  ]
+}

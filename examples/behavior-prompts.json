@@ -1,0 +1,181 @@
+{
+  "schema-version": 1,
+  "routes": [
+    {
+      "id": "chat",
+      "match": {
+        "host": "assistant.example.com",
+        "methods": [
+          "POST"
+        ],
+        "path": "/v1/chat"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "body": {
+        "content-type": "application/json",
+        "max-bytes": 262144,
+        "max-inspect-time": "10ms",
+        "on-oversize": {
+          "block": {
+            "status": 413
+          }
+        },
+        "on-unparseable": {
+          "block": {
+            "status": 400
+          }
+        }
+      },
+      "behavior": {
+        "role": "api",
+        "prompt": [
+          {
+            "json": "/messages/*/content"
+          },
+          {
+            "json": "/messages/*/content/*/text"
+          }
+        ],
+        "answer": [
+          {
+            "json": "/choices/*/delta/content"
+          }
+        ]
+      }
+    },
+    {
+      "id": "conversation",
+      "match": {
+        "host": "assistant.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path-prefix": "/v1/conversations/"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "object",
+        "id": {
+          "segment": 3
+        }
+      }
+    }
+  ],
+  "behavior": {
+    "mode": "shadow",
+    "on-store-error": "local",
+    "on-error": "allow",
+    "signals": [
+      {
+        "id": "sequential-id",
+        "window": "5m",
+        "min-samples": 8,
+        "weight": 50
+      }
+    ],
+    "prompts": {
+      "keep": "30m",
+      "tries": 8,
+      "window": "1m",
+      "asked": 200000,
+      "answered": 2000000,
+      "over": "refuse",
+      "leak": "cut",
+      "holder": {
+        "cookie": "session"
+      },
+      "marks": [
+        "kept-apart-7f3a9c41d2e8"
+      ]
+    }
+  },
+  "scoring": {
+    "mode": "shadow",
+    "half-life": "30m",
+    "inputs": [
+      {
+        "id": "sequential-id",
+        "weight": 50
+      },
+      {
+        "id": "prompt-injected",
+        "weight": 40
+      },
+      {
+        "id": "prompt-varied",
+        "weight": 30
+      },
+      {
+        "id": "prompt-over",
+        "weight": 20
+      },
+      {
+        "id": "prompt-leaked",
+        "weight": 60
+      }
+    ],
+    "stages": [
+      {
+        "enter": 60,
+        "leave": 20,
+        "action": {
+          "kind": "detect",
+          "reason": "SCORE_WATCH"
+        }
+      },
+      {
+        "enter": 120,
+        "leave": 40,
+        "action": {
+          "kind": "block",
+          "reason": "SCORE_HOLD",
+          "status": 429,
+          "hold": "30m"
+        }
+      }
+    ]
+  },
+  "tests": [
+    {
+      "name": "a question is passed on",
+      "request": {
+        "method": "POST",
+        "host": "assistant.example.com",
+        "path": "/v1/chat",
+        "ip": "198.51.100.7",
+        "body": "{\"messages\":[{\"role\":\"user\",\"content\":\"When does the shop open on a Sunday?\"}]}"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    },
+    {
+      "name": "a body that is no JSON is refused before anything reads it",
+      "request": {
+        "method": "POST",
+        "host": "assistant.example.com",
+        "path": "/v1/chat",
+        "ip": "198.51.100.7",
+        "body": "When does the shop open?"
+      },
+      "expect": {
+        "action": "block",
+        "reason": "BODY_UNPARSEABLE"
+      }
+    },
+    {
+      "name": "a conversation is passed on",
+      "request": {
+        "method": "GET",
+        "host": "assistant.example.com",
+        "path": "/v1/conversations/8841",
+        "ip": "198.51.100.7"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    }
+  ]
+}

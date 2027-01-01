@@ -1,0 +1,3 @@
+keys:
+  flowSecretName: arkgate-flow-key
+  behaviorSecretName: arkgate-behavior-key

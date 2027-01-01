@@ -1,0 +1,20 @@
+schema-version 1
+route "a" {
+    match method="POST" path="/a"
+    upstream "u"
+    on-engine-error "fail-closed"
+}
+route "b" {
+    match method="POST" path="/b"
+    upstream "u"
+    on-engine-error "fail-closed"
+}
+route "c" {
+    match method="POST" path="/c"
+    upstream "u"
+    on-engine-error "fail-closed"
+}
+flow "f" {
+    expires "15m"
+    step "a" route="a"
+}

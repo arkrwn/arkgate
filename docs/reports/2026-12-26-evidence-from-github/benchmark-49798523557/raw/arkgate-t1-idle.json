@@ -1,0 +1,12 @@
+[
+  {
+    "asked": 1000,
+    "opened": 1000,
+    "kib_per_connection": 0.54
+  },
+  {
+    "asked": 5000,
+    "opened": 5000,
+    "kib_per_connection": 22.3
+  }
+]

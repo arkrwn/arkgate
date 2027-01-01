@@ -1,0 +1,26 @@
+{
+  "about": "A rule that you add in the web UI",
+  "first": "Add the rule of the README in the web UI and let the second account approve it.",
+  "steps": [
+    {
+      "name": "your new rule blocks the path",
+      "request": {
+        "path": "/blocked-by-me"
+      },
+      "expect": {
+        "status": 403,
+        "body": ""
+      }
+    },
+    {
+      "name": "everything else still works",
+      "request": {
+        "path": "/"
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    }
+  ]
+}

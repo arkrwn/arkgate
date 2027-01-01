@@ -1,0 +1,111 @@
+// Experimental: behavior analysis for an address, its network and the
+// signed-in subject, and one combined score for each of them.
+//
+// A caller that changes its address inside one network is counted as that
+// network, and an account that comes from many networks is counted as its
+// subject. The `scoring` block is in `shadow` here: it records what
+// `enforce` would do and refuses nothing. With `enforce`, a subject in the
+// stage is held from any address, `whole` holds every address of a network
+// in the stage, and `spares` lets a signed-in subject that did nothing go
+// on from a held address.
+//
+// The subject is the one of a token that a `jwt` line of the process file
+// verified on the route. Without such a line nobody is a subject.
+
+schema-version 1
+
+trust {
+    ingress "edge" {
+        peer-cidrs "192.0.2.0/24"
+        mtls-required #true
+        client-ip header="CF-Connecting-IP"
+    }
+}
+
+behavior {
+    mode "shadow"
+    entity "ip"
+    entity "network" factor=4
+    entity "subject"
+
+    signal "auth-failure-burst" window="5m" min-samples=10 weight=40
+    signal "credential-stuffing" window="10m" min-samples=10 distinct=5 weight=60
+    signal "enumeration" window="5m" min-samples=20 distinct=15 weight=40
+    signal "sequential-id" window="5m" min-samples=8 weight=50
+    signal "object-probing" window="5m" min-samples=20 distinct=10 weight=50
+    signal "identity-change" window="1h" distinct=8 weight=60
+}
+
+scoring {
+    mode "shadow"
+    half-life "10m"
+    network whole=#true
+    subject spares=#true
+
+    input "rule-block" weight=30
+    input "rate-limited" weight=10
+    input "auth-failure-burst" weight=40
+    input "credential-stuffing" weight=60
+    input "enumeration" weight=40
+    input "sequential-id" weight=50
+    input "object-probing" weight=50
+    input "identity-change" weight=60
+
+    stage enter=60 leave=20 {
+        action "detect" reason="SCORE_WATCH"
+    }
+    stage enter=120 leave=40 {
+        action "block" reason="SCORE_HOLD" status=429 hold="10m"
+    }
+}
+
+route "login" {
+    match host="shop.example.com" method="POST" path="/v1/login"
+    upstream "app"
+    on-engine-error "fail-closed"
+
+    body content-type="application/json" {
+        max-bytes 8192
+        max-inspect-time "5ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+
+    behavior role="login" {
+        account json="/username" lowercase=#true
+        failure-status 401 403
+    }
+}
+
+route "orders" {
+    match host="shop.example.com" method="GET" path-prefix="/v1/orders/"
+    upstream "app"
+    on-engine-error "fail-closed"
+
+    behavior role="object" {
+        id segment=3
+    }
+}
+
+route "account" {
+    match host="shop.example.com" path-prefix="/v1/account"
+    upstream "app"
+    on-engine-error "fail-closed"
+
+    behavior role="api"
+}
+
+test "a login passes" {
+    request method="POST" host="shop.example.com" path="/v1/login" ip="198.51.100.7" body="{\"username\":\"alice\",\"password\":\"example\"}"
+    expect "allow"
+}
+
+test "an order is read" {
+    request method="GET" host="shop.example.com" path="/v1/orders/1042" ip="198.51.100.7"
+    expect "allow"
+}
+
+test "a login that is not JSON is rejected" {
+    request method="POST" host="shop.example.com" path="/v1/login" body="username=alice"
+    expect "block" reason="BODY_UNPARSEABLE"
+}

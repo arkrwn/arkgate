@@ -1,0 +1,21 @@
+schema-version = 1
+
+[[rules]]
+id = "r"
+
+[rules.when.path]
+prefix = "/admin"
+
+[rules.action]
+kind = "block"
+status = 403
+reason = "X"
+
+[[exceptions]]
+id = "e"
+rule = "r"
+expires = "2030-12-31"
+owner = "team"
+
+[exceptions.when]
+ip = ["203.0.113.0/28"]

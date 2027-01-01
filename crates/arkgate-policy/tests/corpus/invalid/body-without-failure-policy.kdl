@@ -1,0 +1,12 @@
+schema-version 1
+
+route "a" {
+    match path="/a"
+    upstream "u"
+    on-engine-error "fail-open"
+    body content-type="application/json" {
+        max-bytes 1024
+        max-inspect-time "5ms"
+        on-oversize "block" status=413
+    }
+}

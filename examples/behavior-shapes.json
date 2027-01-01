@@ -1,0 +1,127 @@
+{
+  "schema-version": 1,
+  "trust": [
+    {
+      "id": "edge",
+      "peer-cidrs": [
+        "192.0.2.0/24"
+      ],
+      "mtls-required": true,
+      "client-ip": {
+        "header": "CF-Connecting-IP"
+      }
+    }
+  ],
+  "routes": [
+    {
+      "id": "orders",
+      "match": {
+        "host": "shop.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path-prefix": "/v1/orders/"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "object",
+        "id": {
+          "segment": 3
+        }
+      }
+    }
+  ],
+  "traps": {
+    "mode": "enforce",
+    "paths": [
+      "/old-admin"
+    ]
+  },
+  "behavior": {
+    "mode": "shadow",
+    "on-store-error": "local",
+    "on-error": "allow",
+    "signals": [
+      {
+        "id": "sequential-id",
+        "window": "5m",
+        "min-samples": 8,
+        "weight": 50
+      }
+    ],
+    "shapes": {
+      "keep": "1h",
+      "many": 50,
+      "share": 5,
+      "header": "x-client-shape",
+      "holder": {
+        "cookie": "session"
+      },
+      "listed": [
+        "3f9a0c1d22b4e6f8",
+        "9c41d07be2a6510f"
+      ]
+    }
+  },
+  "scoring": {
+    "mode": "shadow",
+    "half-life": "30m",
+    "inputs": [
+      {
+        "id": "sequential-id",
+        "weight": 50
+      },
+      {
+        "id": "trap",
+        "weight": 20
+      },
+      {
+        "id": "shape-listed",
+        "weight": 30
+      },
+      {
+        "id": "shape-changed",
+        "weight": 40
+      },
+      {
+        "id": "false-browser",
+        "weight": 40
+      }
+    ],
+    "stages": [
+      {
+        "enter": 60,
+        "leave": 20,
+        "action": {
+          "kind": "detect",
+          "reason": "SCORE_WATCH"
+        }
+      },
+      {
+        "enter": 120,
+        "leave": 40,
+        "action": {
+          "kind": "block",
+          "reason": "SCORE_HOLD",
+          "status": 429,
+          "hold": "30m"
+        }
+      }
+    ]
+  },
+  "tests": [
+    {
+      "name": "an order is passed on, whatever its client looks like",
+      "request": {
+        "method": "GET",
+        "host": "shop.example.com",
+        "path": "/v1/orders/8841",
+        "ip": "198.51.100.7"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    }
+  ]
+}

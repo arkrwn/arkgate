@@ -1,0 +1,114 @@
+{
+  "schema-version": 1,
+  "traps": {
+    "mode": "enforce",
+    "paths": [
+      "/backup.zip",
+      "/db.sql",
+      "/old-admin"
+    ],
+    "prefixes": [
+      "/internal-debug/"
+    ],
+    "parameters": [
+      "debug",
+      "is_admin"
+    ]
+  },
+  "scoring": {
+    "mode": "enforce",
+    "half-life": "30m",
+    "inputs": [
+      {
+        "id": "trap",
+        "weight": 40
+      },
+      {
+        "id": "rule-block",
+        "weight": 30
+      },
+      {
+        "id": "crs-block",
+        "weight": 30
+      },
+      {
+        "id": "rate-limited",
+        "weight": 10
+      },
+      {
+        "id": "rhythm",
+        "weight": 25
+      }
+    ],
+    "stages": [
+      {
+        "enter": 40,
+        "leave": 20,
+        "action": {
+          "kind": "detect",
+          "reason": "SCORE_PROBING"
+        }
+      },
+      {
+        "enter": 120,
+        "leave": 40,
+        "action": {
+          "kind": "slow",
+          "reason": "SCORE_PLANNING",
+          "hold": "10m",
+          "delay": "3s",
+          "jitter": "2s"
+        }
+      }
+    ],
+    "rhythm": {
+      "run": 12,
+      "pause": "500ms",
+      "idle": "60s",
+      "spread": 30
+    }
+  },
+  "tests": [
+    {
+      "name": "a trap path is refused",
+      "request": {
+        "method": "GET",
+        "path": "/backup.zip",
+        "ip": "192.0.2.7"
+      },
+      "expect": {
+        "action": "block",
+        "reason": "TRAP_PATH"
+      }
+    },
+    {
+      "name": "a trap parameter is refused on any path",
+      "request": {
+        "method": "GET",
+        "path": "/items?page=2&debug=1",
+        "ip": "192.0.2.7"
+      },
+      "expect": {
+        "action": "block",
+        "reason": "TRAP_PARAMETER"
+      }
+    },
+    {
+      "name": "an ordinary request passes",
+      "request": {
+        "method": "GET",
+        "path": "/items/7?page=2",
+        "ip": "192.0.2.7",
+        "headers": [
+          [
+            "user-agent",
+            "Mozilla/5.0"
+          ]
+        ]
+      },
+      "expect": {
+        "action": "allow"
+      }
+    }
+  ]
+}

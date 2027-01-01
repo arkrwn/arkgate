@@ -1,0 +1,9 @@
+// A comment line.
+schema-version 1 // trailing comment
+
+/* block
+   comment */
+rule "r" {
+    when { path prefix="/a"; }
+    action "block" status=403 reason="X"
+}

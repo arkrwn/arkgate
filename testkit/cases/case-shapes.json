@@ -1,0 +1,282 @@
+{
+  "about": "Shapes of the dev policy: what a client looks like below HTTP, beside what its User-Agent says. Every request of the dev profile comes through a trusted ingress, which is this machine, so the kit names the shape of each client in the header that the ingress would write. A tool whose shape the policy lists is slowed and then refused, under any User-Agent. A session that began in a browser and comes from a script is counted once, and the browser of its owner is not. A client that names a browser and looks like none of the clients that came with that browser is nothing by that alone, and a trap that it touches weighs 26 times what it does for others. Each client has a network of its own, because the score of a network holds an address of it from its first input on. Experimental.",
+  "steps": [
+    {
+      "name": "a tool whose shape the policy lists asks for the shop: the request is answered, and counted",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.45.${run}.10",
+          "X-Client-Shape": "kit-listed-tool",
+          "User-Agent": "stock-sync/3.1"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "its next request is slowed, whatever it writes into its User-Agent: the shape is of its libraries",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.45.${run}.10",
+          "X-Client-Shape": "kit-listed-tool",
+          "User-Agent": "inventory-report/1.0"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "took-at-least": 0.5
+      }
+    },
+    {
+      "name": "and it is refused from then on",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.45.${run}.10",
+          "X-Client-Shape": "kit-listed-tool"
+        }
+      },
+      "repeat": 2,
+      "expect": {
+        "status": 429
+      }
+    },
+    {
+      "name": "a client with a shape that nobody listed is answered as always",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.46.${run}.10",
+          "X-Client-Shape": "kit-other-tool"
+        }
+      },
+      "repeat": 4,
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "carol signs in with her browser and uses the shop",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.47.${run}.10",
+          "X-Client-Shape": "kit-browser",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        },
+        "cookies": {
+          "session": "carol-${run}"
+        }
+      },
+      "repeat": 3,
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "her session comes from a script at another address: it is answered, and the proxy notes that the session was carried into another program",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.48.${run}.10",
+          "X-Client-Shape": "kit-script-${run}",
+          "User-Agent": "account-export/1.2"
+        },
+        "cookies": {
+          "session": "carol-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "the script is slowed from then on, and the change counts no second time",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.48.${run}.10",
+          "X-Client-Shape": "kit-script-${run}",
+          "User-Agent": "account-export/1.2"
+        },
+        "cookies": {
+          "session": "carol-${run}"
+        }
+      },
+      "repeat": 2,
+      "expect": {
+        "status": 200,
+        "took-at-least": 0.5,
+        "body": "app"
+      }
+    },
+    {
+      "name": "carol in her browser is answered as always",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.47.${run}.10",
+          "X-Client-Shape": "kit-browser",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        },
+        "cookies": {
+          "session": "carol-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "and so she is at another address with the same browser: a session may move, as a phone does",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.49.${run}.10",
+          "X-Client-Shape": "kit-browser",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        },
+        "cookies": {
+          "session": "carol-${run}"
+        }
+      },
+      "repeat": 2,
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "sixteen clients come with one browser, each from a network of its own: the proxy learns what that browser looks like",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.50.${n}.${run}",
+          "X-Client-Shape": "kit-browser",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+      },
+      "repeat": 16,
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "a client that names the same browser and looks like none of them uses the shop: that alone costs it nothing",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.51.${run}.10",
+          "X-Client-Shape": "kit-library-${run}",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+      },
+      "repeat": 3,
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "it touches a trap, which is two points for anybody and 52 for a client that is no browser under the name of one",
+      "request": {
+        "path": "/old-admin",
+        "headers": {
+          "X-Demo-Client": "198.51.${run}.10",
+          "X-Client-Shape": "kit-library-${run}",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "so it is slowed",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.51.${run}.10",
+          "X-Client-Shape": "kit-library-${run}",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app",
+        "took-at-least": 0.5
+      }
+    },
+    {
+      "name": "one of the sixteen touches the same trap",
+      "request": {
+        "path": "/old-admin",
+        "headers": {
+          "X-Demo-Client": "198.50.3.${run}",
+          "X-Client-Shape": "kit-browser",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "and is answered as always: it looks like what it says it is",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.50.3.${run}",
+          "X-Client-Shape": "kit-browser",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }
+      },
+      "repeat": 2,
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "a client that says it is a script and has the same rare shape touches the trap too, and is not held: it claims nothing",
+      "request": {
+        "path": "/old-admin",
+        "headers": {
+          "X-Demo-Client": "198.52.${run}.10",
+          "X-Client-Shape": "kit-library-${run}",
+          "User-Agent": "report-export/3.1"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "its next request is answered",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.52.${run}.10",
+          "X-Client-Shape": "kit-library-${run}",
+          "User-Agent": "report-export/3.1"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    }
+  ]
+}

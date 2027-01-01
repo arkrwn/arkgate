@@ -1,0 +1,260 @@
+{
+  "about": "Given objects of the dev policy: the application lists the documents of a session, and the proxy notes which session was given which. The mock application gives any document to whoever asks, as one with broken object authorization does. A client that asks for a document that was listed for another session is counted: the first one slows it and the second one refuses it. A client that asks for documents that nobody was listed, after it has seen its own list, is counted too, with less. Its own documents cost a client nothing. Each client has a network of its own, because the score of a network holds an address of it from its first input on. Experimental.",
+  "steps": [
+    {
+      "name": "ann lists her documents, and the proxy reads which ones the application gave her",
+      "request": {
+        "path": "/documents",
+        "headers": {
+          "X-Demo-Client": "198.37.${run}.10"
+        },
+        "cookies": {
+          "session": "ann-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body-contains": "\"items\""
+      }
+    },
+    {
+      "name": "ann opens each of them, which is what a list is for",
+      "request": {
+        "path": "/documents/ann-${run}-${n}",
+        "headers": {
+          "X-Demo-Client": "198.37.${run}.10"
+        },
+        "cookies": {
+          "session": "ann-${run}"
+        }
+      },
+      "repeat": 3,
+      "expect": {
+        "status": 200,
+        "body-contains": "\"owner\""
+      }
+    },
+    {
+      "name": "bob lists his own",
+      "request": {
+        "path": "/documents",
+        "headers": {
+          "X-Demo-Client": "198.38.${run}.20"
+        },
+        "cookies": {
+          "session": "bob-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body-contains": "\"items\""
+      }
+    },
+    {
+      "name": "bob opens one of his own",
+      "request": {
+        "path": "/documents/bob-${run}-1",
+        "headers": {
+          "X-Demo-Client": "198.38.${run}.20"
+        },
+        "cookies": {
+          "session": "bob-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body-contains": "\"owner\""
+      }
+    },
+    {
+      "name": "bob asks for a document of ann: the application has no check and answers, and the proxy counts it",
+      "request": {
+        "path": "/documents/ann-${run}-1",
+        "headers": {
+          "X-Demo-Client": "198.38.${run}.20"
+        },
+        "cookies": {
+          "session": "bob-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body-contains": "\"owner\""
+      }
+    },
+    {
+      "name": "now bob is slowed: the same document again is answered after 600 ms, and counts no second time",
+      "request": {
+        "path": "/documents/ann-${run}-1",
+        "headers": {
+          "X-Demo-Client": "198.38.${run}.20"
+        },
+        "cookies": {
+          "session": "bob-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "took-at-least": 0.5
+      }
+    },
+    {
+      "name": "bob asks for a second document of ann",
+      "request": {
+        "path": "/documents/ann-${run}-2",
+        "headers": {
+          "X-Demo-Client": "198.38.${run}.20"
+        },
+        "cookies": {
+          "session": "bob-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "took-at-least": 0.5
+      }
+    },
+    {
+      "name": "and is refused from then on, his own list included",
+      "request": {
+        "path": "/documents",
+        "headers": {
+          "X-Demo-Client": "198.38.${run}.20"
+        },
+        "cookies": {
+          "session": "bob-${run}"
+        }
+      },
+      "repeat": 2,
+      "expect": {
+        "status": 429
+      }
+    },
+    {
+      "name": "ann is answered as always",
+      "request": {
+        "path": "/documents/ann-${run}-3",
+        "headers": {
+          "X-Demo-Client": "198.37.${run}.10"
+        },
+        "cookies": {
+          "session": "ann-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body-contains": "\"owner\""
+      }
+    },
+    {
+      "name": "ann comes back with a new session at the same address and still holds what she was listed",
+      "request": {
+        "path": "/documents/ann-${run}-2",
+        "headers": {
+          "X-Demo-Client": "198.37.${run}.10"
+        },
+        "cookies": {
+          "session": "ann-again-${run}"
+        }
+      },
+      "repeat": 3,
+      "expect": {
+        "status": 200,
+        "body-contains": "\"owner\""
+      }
+    },
+    {
+      "name": "dave asks for documents that nobody was listed, before he has seen any list: nothing says that he should know better",
+      "request": {
+        "path": "/documents/zed-${run}-${n}9",
+        "headers": {
+          "X-Demo-Client": "198.40.${run}.40"
+        },
+        "cookies": {
+          "session": "dave-${run}"
+        }
+      },
+      "repeat": 6,
+      "expect": {
+        "status": 404
+      }
+    },
+    {
+      "name": "so dave is not slowed and not refused",
+      "request": {
+        "path": "/documents",
+        "headers": {
+          "X-Demo-Client": "198.40.${run}.40"
+        },
+        "cookies": {
+          "session": "dave-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body-contains": "\"items\""
+      }
+    },
+    {
+      "name": "erin lists her documents",
+      "request": {
+        "path": "/documents",
+        "headers": {
+          "X-Demo-Client": "198.41.${run}.50"
+        },
+        "cookies": {
+          "session": "erin-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body-contains": "\"items\""
+      }
+    },
+    {
+      "name": "and then asks for three that nobody was listed: she has seen her list, and these are not on it",
+      "request": {
+        "path": "/documents/zed-${run}-${n}8",
+        "headers": {
+          "X-Demo-Client": "198.41.${run}.50"
+        },
+        "cookies": {
+          "session": "erin-${run}"
+        }
+      },
+      "repeat": 3,
+      "expect": {
+        "status": 404
+      }
+    },
+    {
+      "name": "erin is slowed",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.41.${run}.50"
+        },
+        "cookies": {
+          "session": "erin-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app",
+        "took-at-least": 0.5
+      }
+    },
+    {
+      "name": "a request without a session is refused by the application, and that says nothing about a document",
+      "request": {
+        "path": "/documents",
+        "headers": {
+          "X-Demo-Client": "198.42.${run}.60"
+        }
+      },
+      "expect": {
+        "status": 401
+      }
+    }
+  ]
+}

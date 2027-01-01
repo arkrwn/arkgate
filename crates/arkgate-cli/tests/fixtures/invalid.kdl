@@ -1,0 +1,9 @@
+schema-version 1
+
+rule "admin" {
+    when {
+        path prefix="/admin"
+        ip "not-a-network"
+    }
+    action "block" status=200 reason="bad reason"
+}

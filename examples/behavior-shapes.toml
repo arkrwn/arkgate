@@ -1,0 +1,107 @@
+schema-version = 1
+
+[[trust]]
+id = "edge"
+peer-cidrs = ["192.0.2.0/24"]
+mtls-required = true
+
+[trust.client-ip]
+header = "CF-Connecting-IP"
+
+[[routes]]
+id = "orders"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["GET"]
+path-prefix = "/v1/orders/"
+
+[routes.behavior]
+role = "object"
+
+[routes.behavior.id]
+segment = 3
+
+[traps]
+mode = "enforce"
+paths = ["/old-admin"]
+
+[behavior]
+mode = "shadow"
+on-store-error = "local"
+on-error = "allow"
+
+[[behavior.signals]]
+id = "sequential-id"
+window = "5m"
+min-samples = 8
+weight = 50
+
+[behavior.shapes]
+keep = "1h"
+many = 50
+share = 5
+header = "x-client-shape"
+listed = [
+    "3f9a0c1d22b4e6f8",
+    "9c41d07be2a6510f",
+]
+
+[behavior.shapes.holder]
+cookie = "session"
+
+[scoring]
+mode = "shadow"
+half-life = "30m"
+
+[[scoring.inputs]]
+id = "sequential-id"
+weight = 50
+
+[[scoring.inputs]]
+id = "trap"
+weight = 20
+
+[[scoring.inputs]]
+id = "shape-listed"
+weight = 30
+
+[[scoring.inputs]]
+id = "shape-changed"
+weight = 40
+
+[[scoring.inputs]]
+id = "false-browser"
+weight = 40
+
+[[scoring.stages]]
+enter = 60
+leave = 20
+
+[scoring.stages.action]
+kind = "detect"
+reason = "SCORE_WATCH"
+
+[[scoring.stages]]
+enter = 120
+leave = 40
+
+[scoring.stages.action]
+kind = "block"
+reason = "SCORE_HOLD"
+status = 429
+hold = "30m"
+
+[[tests]]
+name = "an order is passed on, whatever its client looks like"
+
+[tests.request]
+method = "GET"
+host = "shop.example.com"
+path = "/v1/orders/8841"
+ip = "198.51.100.7"
+
+[tests.expect]
+action = "allow"

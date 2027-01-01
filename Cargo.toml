@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["fuzz", "vendor"]
+
+[workspace.package]
+version = "0.1.0-rc.1"
+edition = "2024"
+rust-version = "1.95"
+license-file = "LICENSE"
+repository = "https://github.com/arkrwn/arkgate"
+publish = false
+
+[workspace.dependencies]
+arkgate-proxy = { path = "crates/arkgate-proxy" }
+pingora = { version = "=0.9.1", features = ["proxy", "openssl"] }
+arkgate-config = { path = "crates/arkgate-config" }
+arkgate-engine = { path = "crates/arkgate-engine" }
+arkgate-policy = { path = "crates/arkgate-policy" }
+arkgate-state = { path = "crates/arkgate-state" }
+arkgate-admin = { path = "crates/arkgate-admin" }
+arkgate-behavior = { path = "crates/arkgate-behavior" }
+arkgate-flow = { path = "crates/arkgate-flow" }
+
+aho-corasick = "1.1"
+clap = { version = "4.6", features = ["derive"] }
+ipnet = { version = "2.12", features = ["serde"] }
+kdl = "6.7"
+regex = "1.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+thiserror = "2.0"
+toml = "1.2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# pingora-proxy 0.9.1 with one change of ours: an upgraded connection no longer
+# ends right after the 101 when the upstream answers at once. See
+# vendor/pingora-proxy/ARKGATE.md. Drop this block when a
+# release of Pingora has the fix.
+[patch.crates-io]
+pingora-proxy = { path = "vendor/pingora-proxy" }

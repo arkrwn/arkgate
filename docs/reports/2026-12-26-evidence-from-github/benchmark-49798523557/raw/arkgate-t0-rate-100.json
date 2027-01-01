@@ -1,0 +1,131 @@
+{
+  "achieved_rps": 100.06274585907381,
+  "after_write_p50_ms": 0.262,
+  "after_write_p99_ms": 0.701,
+  "answered": 1500,
+  "answers": {
+    "200": {
+      "count": 1500,
+      "p50_ms": 0.926,
+      "p99_ms": 1.506
+    }
+  },
+  "elapsed_s": 14.990594023,
+  "failures": {},
+  "kinds": {
+    "get": {
+      "200": 1050
+    },
+    "post-16k": {
+      "200": 120
+    },
+    "post-1k": {
+      "200": 300
+    },
+    "post-60k": {
+      "200": 30
+    }
+  },
+  "max_ms": 1.769,
+  "never_written": 0,
+  "no_answer": 0,
+  "not_sent": 0,
+  "p50_ms": 0.926,
+  "p95_ms": 1.373,
+  "p99_ms": 1.506,
+  "peak_in_flight": 1,
+  "rate": 100,
+  "seconds": 15,
+  "sent": 1500,
+  "series": [
+    {
+      "done": 100,
+      "p99_ms": 1.467,
+      "second": 0
+    },
+    {
+      "done": 100,
+      "p99_ms": 1.498,
+      "second": 1
+    },
+    {
+      "done": 100,
+      "p99_ms": 1.546,
+      "second": 2
+    },
+    {
+      "done": 100,
+      "p99_ms": 1.475,
+      "second": 3
+    },
+    {
+      "done": 100,
+      "p99_ms": 1.467,
+      "second": 4
+    },
+    {
+      "done": 100,
+      "p99_ms": 1.356,
+      "second": 5
+    },
+    {
+      "done": 100,
+      "p99_ms": 1.494,
+      "second": 6
+    },
+    {
+      "done": 100,
+      "p99_ms": 1.438,
+      "second": 7
+    },
+    {
+      "done": 100,
+      "p99_ms": 1.523,
+      "second": 8
+    },
+    {
+      "done": 100,
+      "p99_ms": 1.537,
+      "second": 9
+    },
+    {
+      "done": 100,
+      "p99_ms": 1.446,
+      "second": 10
+    },
+    {
+      "done": 100,
+      "p99_ms": 1.444,
+      "second": 11
+    },
+    {
+      "done": 100,
+      "p99_ms": 1.58,
+      "second": 12
+    },
+    {
+      "done": 100,
+      "p99_ms": 1.417,
+      "second": 13
+    },
+    {
+      "done": 100,
+      "p99_ms": 1.468,
+      "second": 14
+    }
+  ],
+  "statuses": {
+    "200": 1500
+  },
+  "wait_p50_ms": 0.598,
+  "wait_p99_ms": 1.176,
+  "written_no_answer": 0,
+  "target": {
+    "peak_rss_kib": 22140,
+    "cpu_s": 0.0,
+    "fds_first": 21,
+    "fds_last": 20,
+    "rss_first_kib": 21720,
+    "rss_last_kib": 22140
+  }
+}

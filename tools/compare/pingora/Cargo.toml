@@ -1,0 +1,20 @@
+# The smallest proxy that the Pingora framework gives: one listener, one
+# upstream, nothing else. The comparison report measures it next to Arkgate,
+# to show what Arkgate adds to the framework it is built on. It is a package
+# of its own and no member of the workspace.
+[package]
+name = "pingora-plain"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license-file = "../../../LICENSE"
+
+[workspace]
+
+[dependencies]
+async-trait = "0.1"
+# The version that Arkgate is built on, without its patch.
+pingora = { version = "=0.9.1", features = ["proxy"] }
+
+[profile.release]
+# The settings of the release profile of Arkgate: the defaults of Cargo.

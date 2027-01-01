@@ -1,0 +1,107 @@
+schema-version = 1
+
+[traps]
+mode = "enforce"
+paths = [
+    "/backup.zip",
+    "/db.sql",
+    "/old-admin",
+]
+prefixes = ["/internal-debug/"]
+parameters = [
+    "debug",
+    "is_admin",
+]
+
+[scoring]
+mode = "enforce"
+half-life = "30m"
+
+[[scoring.inputs]]
+id = "trap"
+weight = 40
+
+[[scoring.inputs]]
+id = "rule-block"
+weight = 30
+
+[[scoring.inputs]]
+id = "crs-block"
+weight = 30
+
+[[scoring.inputs]]
+id = "persistence"
+weight = 5
+
+[[scoring.stages]]
+enter = 80
+leave = 40
+
+[scoring.stages.action]
+kind = "challenge"
+reason = "SCORE_WORK"
+status = 429
+hold = "10m"
+bits = 18
+valid = "5m"
+
+[[scoring.stages]]
+enter = 160
+leave = 80
+
+[scoring.stages.action]
+kind = "challenge"
+reason = "SCORE_MORE_WORK"
+status = 429
+hold = "30m"
+bits = 22
+valid = "5m"
+
+[[scoring.stages]]
+enter = 320
+leave = 160
+
+[scoring.stages.action]
+kind = "block"
+reason = "SCORE_BLOCK"
+status = 429
+hold = "1h"
+
+[[tests]]
+name = "a trap path is refused"
+
+[tests.request]
+method = "GET"
+path = "/backup.zip"
+ip = "192.0.2.7"
+
+[tests.expect]
+action = "block"
+reason = "TRAP_PATH"
+
+[[tests]]
+name = "a trap parameter is refused on any path"
+
+[tests.request]
+method = "GET"
+path = "/items?page=2&debug=1"
+ip = "192.0.2.7"
+
+[tests.expect]
+action = "block"
+reason = "TRAP_PARAMETER"
+
+[[tests]]
+name = "an ordinary request passes"
+
+[tests.request]
+method = "GET"
+path = "/items/7?page=2"
+ip = "192.0.2.7"
+headers = [[
+    "user-agent",
+    "Mozilla/5.0",
+]]
+
+[tests.expect]
+action = "allow"

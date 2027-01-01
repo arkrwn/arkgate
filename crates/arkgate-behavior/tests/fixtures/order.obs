@@ -1,0 +1,153 @@
+# A script: the checkout and the export in turns, thirty requests in
+# five minutes. Nothing leads from one to the other, so none is in
+# order. unusual-order needs 5 of them that are half of all.
+t=1000 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=1100 ip=script status=200 role=api route=6 path=/o55df68a8-6
+t=1200 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=1300 ip=script status=200 role=api route=6 path=/o55df68a8-6
+t=1400 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=1500 ip=script status=200 role=api route=6 path=/o55df68a8-6
+t=1600 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=1700 ip=script status=200 role=api route=6 path=/o55df68a8-6
+t=1800 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=1900 ip=script status=200 role=api route=6 path=/o55df68a8-6
+t=2000 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=2100 ip=script status=200 role=api route=6 path=/o55df68a8-6
+t=2200 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=2300 ip=script status=200 role=api route=6 path=/o55df68a8-6
+t=2400 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=2500 ip=script status=200 role=api route=6 path=/o55df68a8-6
+t=2600 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=2700 ip=script status=200 role=api route=6 path=/o55df68a8-6
+t=2800 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=2900 ip=script status=200 role=api route=6 path=/o55df68a8-6
+t=3000 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=3100 ip=script status=200 role=api route=6 path=/o55df68a8-6
+t=3200 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=3300 ip=script status=200 role=api route=6 path=/o55df68a8-6
+t=3400 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=3500 ip=script status=200 role=api route=6 path=/o55df68a8-6
+t=3600 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=3700 ip=script status=200 role=api route=6 path=/o55df68a8-6
+t=3800 ip=script status=200 role=api route=4 path=/o55df68a8-4
+t=3900 ip=script status=200 role=api route=6 path=/o55df68a8-6
+# Twin 1: a shopper. Home, catalog, two items, cart and checkout,
+# five times over.
+t=1000 ip=shopper status=200 role=api route=0 path=/o55df68a8-0
+t=1020 ip=shopper status=200 role=api route=1 path=/o55df68a8-1
+t=1040 ip=shopper status=200 role=api route=2 path=/o55df68a8-2
+t=1060 ip=shopper status=200 role=api route=2 path=/o55df68a8-2
+t=1080 ip=shopper status=200 role=api route=3 path=/o55df68a8-3
+t=1100 ip=shopper status=200 role=api route=4 path=/o55df68a8-4
+t=1120 ip=shopper status=200 role=api route=0 path=/o55df68a8-0
+t=1140 ip=shopper status=200 role=api route=1 path=/o55df68a8-1
+t=1160 ip=shopper status=200 role=api route=2 path=/o55df68a8-2
+t=1180 ip=shopper status=200 role=api route=2 path=/o55df68a8-2
+t=1200 ip=shopper status=200 role=api route=3 path=/o55df68a8-3
+t=1220 ip=shopper status=200 role=api route=4 path=/o55df68a8-4
+t=1240 ip=shopper status=200 role=api route=0 path=/o55df68a8-0
+t=1260 ip=shopper status=200 role=api route=1 path=/o55df68a8-1
+t=1280 ip=shopper status=200 role=api route=2 path=/o55df68a8-2
+t=1300 ip=shopper status=200 role=api route=2 path=/o55df68a8-2
+t=1320 ip=shopper status=200 role=api route=3 path=/o55df68a8-3
+t=1340 ip=shopper status=200 role=api route=4 path=/o55df68a8-4
+t=1360 ip=shopper status=200 role=api route=0 path=/o55df68a8-0
+t=1380 ip=shopper status=200 role=api route=1 path=/o55df68a8-1
+t=1400 ip=shopper status=200 role=api route=2 path=/o55df68a8-2
+t=1420 ip=shopper status=200 role=api route=2 path=/o55df68a8-2
+t=1440 ip=shopper status=200 role=api route=3 path=/o55df68a8-3
+t=1460 ip=shopper status=200 role=api route=4 path=/o55df68a8-4
+t=1480 ip=shopper status=200 role=api route=0 path=/o55df68a8-0
+t=1500 ip=shopper status=200 role=api route=1 path=/o55df68a8-1
+t=1520 ip=shopper status=200 role=api route=2 path=/o55df68a8-2
+t=1540 ip=shopper status=200 role=api route=2 path=/o55df68a8-2
+t=1560 ip=shopper status=200 role=api route=3 path=/o55df68a8-3
+t=1580 ip=shopper status=200 role=api route=4 path=/o55df68a8-4
+# Twin 2: a bookmark. The visit starts at an item, which is one
+# request out of order, and goes on as the shop leads.
+t=1000 ip=bookmark status=200 role=api route=2 path=/o55df68a8-2
+t=1050 ip=bookmark status=200 role=api route=2 path=/o55df68a8-2
+t=1100 ip=bookmark status=200 role=api route=3 path=/o55df68a8-3
+t=1150 ip=bookmark status=200 role=api route=4 path=/o55df68a8-4
+t=1200 ip=bookmark status=200 role=api route=0 path=/o55df68a8-0
+t=1250 ip=bookmark status=200 role=api route=1 path=/o55df68a8-1
+t=1300 ip=bookmark status=200 role=api route=2 path=/o55df68a8-2
+# Twin 3: an office behind one address. Two people at once, one in
+# the shop and one in the account pages. Each request follows one
+# of the last four routes of the address.
+t=1000 ip=office status=200 role=api route=0 path=/o55df68a8-0
+t=1030 ip=office status=200 role=api route=0 path=/o55df68a8-0
+t=1060 ip=office status=200 role=api route=1 path=/o55df68a8-1
+t=1090 ip=office status=200 role=api route=5 path=/o55df68a8-5
+t=1120 ip=office status=200 role=api route=2 path=/o55df68a8-2
+t=1150 ip=office status=200 role=api route=5 path=/o55df68a8-5
+t=1180 ip=office status=200 role=api route=3 path=/o55df68a8-3
+t=1210 ip=office status=200 role=api route=6 path=/o55df68a8-6
+t=1240 ip=office status=200 role=api route=4 path=/o55df68a8-4
+t=1270 ip=office status=200 role=api route=0 path=/o55df68a8-0
+t=1300 ip=office status=200 role=api route=0 path=/o55df68a8-0
+t=1330 ip=office status=200 role=api route=1 path=/o55df68a8-1
+t=1360 ip=office status=200 role=api route=5 path=/o55df68a8-5
+t=1390 ip=office status=200 role=api route=2 path=/o55df68a8-2
+t=1420 ip=office status=200 role=api route=5 path=/o55df68a8-5
+t=1450 ip=office status=200 role=api route=3 path=/o55df68a8-3
+t=1480 ip=office status=200 role=api route=6 path=/o55df68a8-6
+t=1510 ip=office status=200 role=api route=4 path=/o55df68a8-4
+t=1540 ip=office status=200 role=api route=0 path=/o55df68a8-0
+t=1570 ip=office status=200 role=api route=0 path=/o55df68a8-0
+t=1600 ip=office status=200 role=api route=1 path=/o55df68a8-1
+t=1630 ip=office status=200 role=api route=5 path=/o55df68a8-5
+t=1660 ip=office status=200 role=api route=2 path=/o55df68a8-2
+t=1690 ip=office status=200 role=api route=5 path=/o55df68a8-5
+t=1720 ip=office status=200 role=api route=3 path=/o55df68a8-3
+t=1750 ip=office status=200 role=api route=6 path=/o55df68a8-6
+t=1780 ip=office status=200 role=api route=4 path=/o55df68a8-4
+t=1810 ip=office status=200 role=api route=0 path=/o55df68a8-0
+t=1840 ip=office status=200 role=api route=0 path=/o55df68a8-0
+t=1870 ip=office status=200 role=api route=1 path=/o55df68a8-1
+t=1900 ip=office status=200 role=api route=5 path=/o55df68a8-5
+t=1930 ip=office status=200 role=api route=2 path=/o55df68a8-2
+t=1960 ip=office status=200 role=api route=5 path=/o55df68a8-5
+t=1990 ip=office status=200 role=api route=3 path=/o55df68a8-3
+t=2020 ip=office status=200 role=api route=6 path=/o55df68a8-6
+t=2050 ip=office status=200 role=api route=4 path=/o55df68a8-4
+t=2080 ip=office status=200 role=api route=0 path=/o55df68a8-0
+t=2110 ip=office status=200 role=api route=0 path=/o55df68a8-0
+t=2140 ip=office status=200 role=api route=1 path=/o55df68a8-1
+t=2170 ip=office status=200 role=api route=5 path=/o55df68a8-5
+t=2200 ip=office status=200 role=api route=2 path=/o55df68a8-2
+t=2230 ip=office status=200 role=api route=5 path=/o55df68a8-5
+t=2260 ip=office status=200 role=api route=3 path=/o55df68a8-3
+t=2290 ip=office status=200 role=api route=6 path=/o55df68a8-6
+t=2320 ip=office status=200 role=api route=4 path=/o55df68a8-4
+# Twin 4: just under. Four requests out of order, and the signal needs five.
+t=1000 ip=short status=200 role=api route=4 path=/o55df68a8-4
+t=1100 ip=short status=200 role=api route=6 path=/o55df68a8-6
+t=1200 ip=short status=200 role=api route=4 path=/o55df68a8-4
+t=1300 ip=short status=200 role=api route=6 path=/o55df68a8-6
+# Twin 5: the export five times after twelve requests in order.
+# Five out of order are under half of the seventeen.
+t=1000 ip=mostly status=200 role=api route=0 path=/o55df68a8-0
+t=1040 ip=mostly status=200 role=api route=1 path=/o55df68a8-1
+t=1080 ip=mostly status=200 role=api route=2 path=/o55df68a8-2
+t=1120 ip=mostly status=200 role=api route=2 path=/o55df68a8-2
+t=1160 ip=mostly status=200 role=api route=3 path=/o55df68a8-3
+t=1200 ip=mostly status=200 role=api route=4 path=/o55df68a8-4
+t=1240 ip=mostly status=200 role=api route=0 path=/o55df68a8-0
+t=1280 ip=mostly status=200 role=api route=1 path=/o55df68a8-1
+t=1320 ip=mostly status=200 role=api route=2 path=/o55df68a8-2
+t=1360 ip=mostly status=200 role=api route=2 path=/o55df68a8-2
+t=1400 ip=mostly status=200 role=api route=3 path=/o55df68a8-3
+t=1440 ip=mostly status=200 role=api route=4 path=/o55df68a8-4
+t=1480 ip=mostly status=200 role=api route=6 path=/o55df68a8-6
+t=1520 ip=mostly status=200 role=api route=6 path=/o55df68a8-6
+t=1560 ip=mostly status=200 role=api route=6 path=/o55df68a8-6
+t=1600 ip=mostly status=200 role=api route=6 path=/o55df68a8-6
+t=1640 ip=mostly status=200 role=api route=6 path=/o55df68a8-6
+# Twin 6: a pause. Home and the catalog, then nothing for longer
+# than the gap of ten minutes. The item after it starts a visit
+# that no visit starts with, which is one request out of order.
+t=1000 ip=returner status=200 role=api route=0 path=/o55df68a8-0
+t=1020 ip=returner status=200 role=api route=1 path=/o55df68a8-1
+t=8100 ip=returner status=200 role=api route=2 path=/o55df68a8-2
+t=8120 ip=returner status=200 role=api route=3 path=/o55df68a8-3

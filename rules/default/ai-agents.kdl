@@ -1,0 +1,78 @@
+pack "ai-agents" version="1.0.0" {
+    title "Clients that say they are a crawler or an agent of an AI service"
+    description "Crawlers that collect pages for a model, assistants that fetch a page for one person, and the libraries that scripts and agents are written with, by the name in their User-Agent. Every rule records only: whether such a client is welcome is a choice of the site, and the name is the word of the client. Copy a rule into the policy to make it act. The names are written from the public pages of the services and from general knowledge, checked on 2026-12-31, and they change."
+    author "Arkgate"
+    license "LicenseRef-Arkgate-1.0"
+}
+
+rule "training-crawler" mode="shadow" {
+    about "A crawler that collects pages for the training of a model, such as GPTBot, ClaudeBot, CCBot or Bytespider."
+    tags "ai" "crawler"
+    when {
+        header "User-Agent" regex=#"(?i)\b(GPTBot|ClaudeBot|anthropic-ai|CCBot|Bytespider|Amazonbot|Applebot-Extended|Meta-ExternalAgent|FacebookBot|cohere-ai|cohere-training-data-crawler|Diffbot|ImagesiftBot|Omgilibot|Omgili|AI2Bot|Timpibot|PetalBot|PanguBot|Kangaroo Bot|img2dataset)\b"#
+    }
+    action "block" status=403 reason="AI_TRAINING_CRAWLER"
+}
+
+rule "assistant-fetch" mode="shadow" {
+    about "An assistant or an answer engine that fetches a page because one person asked, such as ChatGPT-User, Claude-User or Perplexity-User, or that indexes pages for such answers."
+    tags "ai" "assistant"
+    when {
+        header "User-Agent" regex=#"(?i)\b(ChatGPT-User|OAI-SearchBot|Claude-User|Claude-SearchBot|Claude-Web|PerplexityBot|Perplexity-User|MistralAI-User|DuckAssistBot|YouBot|Gemini-Deep-Research|Google-CloudVertexBot|Meta-ExternalFetcher|Bravebot)\b"#
+    }
+    action "block" status=403 reason="AI_ASSISTANT_FETCH"
+}
+
+rule "automation-library" mode="shadow" {
+    about "The default User-Agent of a library or of a browser without a window, which scripts and agents use: python-requests, aiohttp, Go-http-client, okhttp, HeadlessChrome and others."
+    tags "ai" "automation"
+    when {
+        any {
+            header "User-Agent" regex=#"(?i)^(python-requests|python-httpx|python-urllib|aiohttp|httpx|go-http-client|okhttp|axios|node-fetch|undici|got|java|libwww-perl|scrapy|ruby|faraday|guzzlehttp|reqwest|hyper)\b"#
+            header "User-Agent" regex=#"(?i)\b(HeadlessChrome|PhantomJS|Playwright|Puppeteer|Selenium)\b"#
+        }
+    }
+    action "block" status=403 reason="AI_AUTOMATION_LIBRARY"
+}
+
+test "a training crawler" {
+    request method="GET" path="/articles/1" {
+        header "User-Agent" "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)"
+    }
+    expect "block" reason="AI_TRAINING_CRAWLER"
+}
+
+test "an assistant that fetches for a person" {
+    request method="GET" path="/articles/1" {
+        header "User-Agent" "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; ChatGPT-User/1.0; +https://openai.com/bot"
+    }
+    expect "block" reason="AI_ASSISTANT_FETCH"
+}
+
+test "a script with a library" {
+    request method="GET" path="/api/items" {
+        header "User-Agent" "python-requests/2.32.3"
+    }
+    expect "block" reason="AI_AUTOMATION_LIBRARY"
+}
+
+test "a browser without a window" {
+    request method="GET" path="/" {
+        header "User-Agent" "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36"
+    }
+    expect "block" reason="AI_AUTOMATION_LIBRARY"
+}
+
+test "a browser is left alone" {
+    request method="GET" path="/articles/1" {
+        header "User-Agent" "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    }
+    expect "allow"
+}
+
+test "a search crawler is left alone" {
+    request method="GET" path="/articles/1" {
+        header "User-Agent" "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+    }
+    expect "allow"
+}

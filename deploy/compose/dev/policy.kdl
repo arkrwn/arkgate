@@ -1,0 +1,495 @@
+schema-version 1
+
+// For the demo traffic of the map only: tools/demo/live-map-demo.py says the
+// address of its client in a header. The proxy believes that header from
+// the gateway of the network "front" alone, which is the way in from this
+// machine. Never copy this to a proxy that others can reach: whoever sets
+// the header chooses the address that rate limits and rules see.
+trust {
+    ingress "this-machine" {
+        peer-cidrs "172.28.190.1/32"
+        client-ip header="X-Demo-Client"
+    }
+}
+
+// The imported OWASP Core Rule Set, on every route.
+crs "crs.json" {
+    max-bytes 32768
+    max-inspect-time "1000ms"
+    on-incomplete "block" status=400
+}
+
+// The rule packs that ship with Arkgate, see "Rule packs" in
+// docs/config-kdl.md. The test kit sends requests without a User-Agent, so
+// the rule that records those stays out.
+packs {
+    use "default"
+    off "scanners.no-user-agent"
+}
+
+// What no client of this shop uses, see "Traps" in docs/config-kdl.md. A
+// decoy gives a file with a canary key, and whoever sends that key later
+// is held by the score below. The lures are planted in a header of every
+// answer, behind the page /welcome and behind /robots.txt.
+traps {
+    path "/old-admin" "/db-dump.sql"
+    prefix "/internal-debug/"
+    parameter "debug_mode"
+    header "X-Debug-Token"
+    cookie "admin_session"
+    credential "decoy-key-7Qz4Xn1TrapW9c2Lk"
+    decoy "/.env.production" body="APP_ENV=production\nAPI_KEY=decoy-key-7Qz4Xn1TrapW9c2Lk\n"
+    lure "header" name="X-Debug-Endpoint" path="/debug/session/"
+    lure "html" path="/staff/export/"
+    lure "robots" path="/staff-archive/"
+}
+
+// Every refusal says that a cache must not keep it and is held for a
+// moment. The status of each refusal stays, so that the cases of the test
+// kit show which protection answered. A site that wants to hide that sets
+// `status 404` here, see "One face for refusals".
+answers {
+    header "Cache-Control" "no-store"
+    delay "5ms" jitter="10ms"
+}
+
+// Signed agents: two programs that sign their requests. The
+// crawler is welcome and the client score is kept away from it, the
+// scraper is refused, and a request that only has the name of one of them
+// is refused as an impostor. The application reads who signed in
+// `x-verified-agent`, which no client can write.
+//
+// The two keys are test keys that RFC 8037 and RFC 9421 print with their
+// private halves, so that the test kit can sign. Anybody can: the compiler
+// warns of each, and neither belongs in a policy outside a test. The
+// listener of the dev profile has no TLS, hence the scheme. Experimental.
+agents {
+    scheme "http"
+    max-age "10m"
+    forward "x-verified-agent"
+    impostor "block" status=403
+    agent "testkit-crawler" {
+        key "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        user-agent "TestkitCrawler/"
+        scored #false
+    }
+    agent "testkit-scraper" {
+        key "JrQLj5P_89iXES9-vFgrIy29clF9CC_oPPsw3c5D0bs"
+        user-agent "TestkitScraper/"
+        action "block" status=403
+    }
+}
+
+route "login" {
+    match path="/login"
+    upstream "app"
+    on-engine-error "fail-closed"
+    rate-limit "per-client" {
+        key "client-ip"
+        limit 5 per="1m" burst=3
+        scope "local"
+        on-store-error "local"
+        action "block" status=429 reason="LOGIN_LIMIT"
+    }
+}
+
+route "orders" {
+    match method="POST" path="/orders"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 4096
+        max-inspect-time "1000ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+    rule "quantity" {
+        when { json "/quantity" gt=100 }
+        action "block" status=422 reason="ORDER_TOO_LARGE"
+    }
+}
+
+route "checkout-start" {
+    match method="POST" path="/checkout/start"
+    upstream "app"
+    on-engine-error "fail-closed"
+    // A flow says in which order requests may come, a limit says how many.
+    rate-limit "checkout-start-per-client" {
+        key "client-ip"
+        limit 60 per="1m" burst=20
+        scope "local"
+        on-store-error "local"
+        action "block" status=429 reason="CHECKOUT_START_LIMIT"
+    }
+}
+
+route "checkout-confirm" {
+    match method="POST" path="/checkout/confirm"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+route "checkout-submit" {
+    match method="POST" path="/checkout/submit"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+route "checkout-cancel" {
+    match method="POST" path="/checkout/cancel"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+// A flow guards its step routes and nothing else. This route stands after
+// them and takes the rest of /checkout/, another method on the path of a
+// step included, so that none of it reaches the application through the
+// route "local" below.
+route "checkout-rest" {
+    match path-prefix="/checkout/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    rule "checkout-unknown" {
+        when { path prefix="/checkout/" }
+        action "block" status=404 reason="CHECKOUT_UNKNOWN"
+    }
+}
+
+// The order of the steps, and two counts for what the holder of a valid
+// ticket can do with it: `confirm` takes five requests in one journey, as a
+// step that checks a code would, and a journey takes thirty requests after
+// its start.
+flow "checkout" {
+    mode "enforce"
+    expires "15m"
+    reject status=403
+    budget 30
+    step "start" route="checkout-start"
+    step "confirm" route="checkout-confirm" { after "start"; tries 5 }
+    step "submit" route="checkout-submit" { after "confirm"; once; end }
+    step "cancel" route="checkout-cancel" { after "start"; end }
+}
+
+// Behavior analysis counts what a client does over many requests: here,
+// reading objects number after number, the walk that finds what belongs to
+// others. It counts for the address of a client and for the network of
+// that address, so that a walk from many addresses of one network is one
+// walk. It records and refuses nothing. Experimental.
+//
+// It also knows the usual order of the routes of the small shop below: a
+// visit starts at the shop or at an item, the cart follows an item and the
+// export follows the account. A client that takes the export and the cart
+// in turns follows none of it, with every answer a 200. The form of this
+// block in the web UI proposes such an order from the stored requests.
+//
+// The scope global makes the two proxies of this profile count as one: what
+// a client does at one of them is counted at the other within a tenth of a
+// second, so a visit that a balancer spreads over both is still one visit.
+// The process files name the store and the key that this needs.
+behavior {
+    mode "shadow"
+    scope "global"
+    entity "ip"
+    entity "network" factor=2
+
+    order gap="1m" {
+        first "shop" "items"
+        after "shop" "shop" "items" "account"
+        after "items" "items" "cart" "shop"
+        after "cart" "items" "shop"
+        after "account" "export" "shop"
+    }
+
+    signal "sequential-id" window="1m" min-samples=6 weight=100
+    signal "unusual-order" window="1m" min-samples=4 weight=100
+
+    // Given objects: the application lists the documents of a session, and
+    // the proxy notes which session was given which. A session is the
+    // value of the cookie `session`. Experimental.
+    given keep="10m" memory=1 {
+        holder cookie="session"
+    }
+
+    // Shapes: what a client looks like below HTTP. Every request of this
+    // profile comes through the ingress above, which is this machine, so
+    // whoever sends from here says in `X-Client-Shape` what the ingress
+    // would have seen, in any words. One shape is listed: the one of the
+    // value `kit-listed-tool`. A session is the value of the cookie
+    // `session`. A shape is usual for a browser once ten clients came
+    // with it, and rare below half of that. Experimental.
+    shapes keep="10m" many=10 share=50 header="x-client-shape" {
+        holder cookie="session"
+        listed "b7f07ba59c3c41de"
+    }
+
+    // Prompts: the assistant of the shop at `/assistant` hands the content
+    // of the messages of a request to its model. The proxy keeps no text
+    // of them. Three near prompts in a row, each not the same as the one
+    // before, are a search for the wording that gets through. A client
+    // may ask 2048 bytes in a minute, and one that is over that is
+    // refused with 429 until its minute ends. The mark is the one that
+    // the mock application has at the start of the instructions of its
+    // assistant: an answer that carries it ends before the client has it.
+    // A client is told by the cookie `session`. Experimental.
+    prompts keep="10m" tries=3 window="1m" asked=2048 over="refuse" leak="cut" {
+        holder cookie="session"
+        marks "kept-apart-7f3a9c41d2e8"
+    }
+
+    // Exploration: a client that maps the application instead of using it.
+    // The block counts twelve routes, and a sweep is nine of them.
+    signal "route-sweep" window="1m" min-samples=9 distinct=9 weight=100
+    signal "input-probing" window="1m" min-samples=6 distinct=3 weight=100
+    signal "access-probing" window="1m" min-samples=6 distinct=4 weight=100
+    signal "parameter-probing" window="1m" min-samples=24 distinct=16 weight=100
+}
+
+// The combined score acts on it: a client whose walk was seen is held for
+// a minute, and so is an address that goes on with the walk of its network.
+// A neighbour in that network that does nothing of it is not held. With
+// the scope global the score of a client is the same on both proxies, and
+// so is its hold.
+//
+// A campaign: a trap alone is two points, far below the stage, so one
+// address can touch many. When one program touches traps from many
+// addresses and does little else, its clients are a campaign, and a trap
+// of a campaign is 102 points: each new address of it is held after its
+// first trap. A request that touches nothing is never held for it. Each of
+// the two proxies counts the half that it sees: six addresses and six
+// requests with an input, which are three in four of what the program
+// sent. Experimental.
+//
+// The stages are the steps of a ladder. A client that follows a lure, a
+// path that only the proxy ever named, has 30 points for each. One that
+// also touched a few traps is asked for work first: the proxy answers with
+// a token, and the client has to find a value whose hash with it begins
+// with 10 zero bits. A browser does that by itself on a page of the proxy,
+// and a program has to be written for it. With the proof its requests go
+// on. At two lures it is slowed: each of its requests waits 600 ms and is then answered as
+// before. At three it is answered by the proxy itself, with a list that is
+// empty, and nothing of it reaches the shop. Each request that it sends
+// while it is held adds 4 points, so a client that goes on is refused. A
+// signal of the behavior block is 100 points and goes there at once.
+//
+// A rhythm: a client that sends one request at a time and takes a while
+// over each answer, never quite the same while, as a program does that
+// plans its next request from the last answer. That alone is nothing, and
+// a person has it too. A lure that such a client follows is 54 points
+// where it is 30 for a script in a loop, so the first one slows it and the
+// second one refuses it. Each of the two proxies counts the half that it
+// sees: four pauses in a row. Experimental.
+scoring {
+    mode "enforce"
+    scope "global"
+    half-life "1m"
+    network
+    campaign window="1m" clients=12 min-samples=12 share=75
+    rhythm run=8 pause="300ms" idle="10s" spread=20
+
+    input "sequential-id" weight=100
+    input "unusual-order" weight=100
+    input "trap" weight=2
+    input "canary" weight=100
+    input "route-sweep" weight=100
+    input "input-probing" weight=100
+    input "access-probing" weight=100
+    input "parameter-probing" weight=100
+    input "campaign" weight=100
+    input "lure" weight=30
+    input "persistence" weight=4
+    input "rhythm" weight=24
+    input "false-agent" weight=22
+    // A document that the application listed for another session is 55
+    // points the first time that a client asks for it: the first one slows
+    // the client and the second one refuses it. A document that nobody was
+    // listed is 18 points for a client that has seen its own list, so the
+    // third one slows it.
+    input "object-foreign" weight=55
+    input "object-ungiven" weight=18
+    // A request with the listed shape is 55 points, so the first one slows
+    // its client and the second one refuses it. A session that comes from
+    // another program than it began in is 55 points once. A client that
+    // names a browser and does not look like the browsers that came
+    // before is nothing by that alone: a trap that it touches is 52 points
+    // where it is 2 for any other client.
+    input "shape-listed" weight=55
+    input "shape-changed" weight=55
+    input "false-browser" weight=50
+    // A prompt with text that no reader sees, or with the marks that
+    // separate the turns of a conversation inside a model, is 55 points:
+    // the first one slows its client and the second one refuses it. So is
+    // every try of a client that sends one prompt in many wordings, from
+    // the third on, and an answer that carried the mark. A client over
+    // its budget is refused by the budget itself, and has 18 points for
+    // each prompt that was over.
+    input "prompt-injected" weight=55
+    input "prompt-varied" weight=55
+    input "prompt-over" weight=18
+    input "prompt-leaked" weight=55
+
+    stage enter=40 leave=5 {
+        action "challenge" reason="SCORE_WORK" bits=10 valid="1m" status=429 hold="1m"
+    }
+    stage enter=50 leave=6 {
+        action "slow" reason="SCORE_SLOW" delay="600ms" hold="1m"
+    }
+    stage enter=75 leave=12 {
+        action "respond" reason="SCORE_ANSWER" status=200 body="{\"items\":[],\"next\":null}" content-type="application/json" hold="1m"
+    }
+    stage enter=100 leave=20 {
+        action "block" reason="SCORE_HOLD" status=429 hold="1m"
+    }
+}
+
+// The objects that the walk is counted on: the number is the second part
+// of the path.
+route "items" {
+    match method="GET" path-prefix="/items/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="object" {
+        id segment=2
+    }
+}
+
+// The other routes of the shop that the order of the behavior block names.
+// The layer counts them because the order names them.
+route "shop" {
+    match method="GET" path="/shop"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+route "cart" {
+    match method="GET" path="/cart"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+route "account" {
+    match method="GET" path="/account"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+route "export" {
+    match method="GET" path="/account/export"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+// A small API for the signals of exploration. The mock application answers
+// 403 for everything under /api/admin/ and 422 for a path that ends in
+// /invalid, and 200 for the rest.
+route "api-profile" {
+    match path-prefix="/api/profile"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+
+route "api-search" {
+    match path-prefix="/api/search"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+
+route "api-orders" {
+    match path-prefix="/api/orders"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+
+route "api-admin" {
+    match path-prefix="/api/admin/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+
+// The documents of a session, for the given objects of the behavior block.
+// The list names the documents of the session that asks, and the proxy
+// reads their IDs from the answer. The mock application gives any document
+// to anybody, so only the proxy sees that a client asks for one that was
+// listed for another session.
+route "documents" {
+    match method="GET" path="/documents"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api" {
+        gives "document" json="/items/*/id"
+    }
+}
+
+route "document" {
+    match method="GET" path-prefix="/documents/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="object" {
+        id segment=2 kind="document"
+    }
+}
+
+// The assistant of the shop, for the prompts of the behavior block. The
+// mock application has no model: it answers from two phrases of the last
+// message, and gives its instructions away to whoever asks for them. A
+// prompt is read from the body, so the route reads one.
+route "assistant" {
+    match method="POST" path="/assistant"
+    upstream "app"
+    on-engine-error "fail-closed"
+    body content-type="application/json" {
+        max-bytes 65536
+        max-inspect-time "20ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+    behavior role="api" {
+        prompt json="/messages/*/content"
+        answer json="/choices/*/delta/content"
+    }
+}
+
+route "local" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    rule "deny" {
+        when { path exact="/deny" }
+        action "block" status=403 reason="LOCAL_DENY"
+    }
+    rule "watch" mode="shadow" {
+        when { path exact="/watch" }
+        action "block" status=403 reason="LOCAL_SHADOW"
+    }
+    rule "respond" {
+        when { path exact="/reply" }
+        action "respond" status=429 body="slow" reason="LOCAL_REPLY"
+    }
+    rule "divert" {
+        when { path exact="/trap" }
+        action "divert" to="decoy" strip-credentials=#true reason="LOCAL_DIVERT"
+    }
+}
+
+test "block locally" {
+    request method="GET" path="/deny" host="example.com" ip="192.0.2.1"
+    expect "block" reason="LOCAL_DENY"
+}
+
+test "another method on the path of a step is refused" {
+    request method="GET" path="/checkout/submit"
+    expect "block" reason="CHECKOUT_UNKNOWN"
+}
+
+test "a path of the checkout that is no step is refused" {
+    request method="POST" path="/checkout/refund"
+    expect "block" reason="CHECKOUT_UNKNOWN"
+}
+
+test "a large order is refused" {
+    request method="POST" path="/orders" body="{\"quantity\":5000}"
+    expect "block" reason="ORDER_TOO_LARGE"
+}

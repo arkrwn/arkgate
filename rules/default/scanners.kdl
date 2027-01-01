@@ -1,0 +1,110 @@
+pack "scanners" version="1.0.0" {
+    title "Requests that say which attack tool sent them"
+    description "A scanner that runs with its default settings names itself in the User-Agent or adds a header of its own, and a test for a blind flaw carries the name of a public callback service. The client chooses all of this, so the pack stops the careless and not the careful. A team that scans its own site with one of these tools adds an exception for the address of its scanner."
+    author "Arkgate"
+    license "LicenseRef-Arkgate-1.0"
+}
+
+rule "tool-user-agent" {
+    about "The User-Agent names a tool that looks for flaws or guesses paths and passwords, such as sqlmap, nikto, nuclei or ffuf."
+    tags "scanner" "recon"
+    when {
+        header "User-Agent" regex=#"(?i)\b(sqlmap|nikto|nuclei|nmap|masscan|zgrab|wpscan|joomscan|droopescan|dirbuster|dirsearch|gobuster|feroxbuster|ffuf|wfuzz|acunetix|netsparker|nessus|openvas|w3af|arachni|havij|hydra|whatweb|jaeles|dalfox|xsstrike|commix|fimap|zmeu|morfeus)\b"#
+    }
+    action "block" status=403 reason="SCANNER_USER_AGENT"
+}
+
+rule "tool-header" {
+    about "A header that only a scanner sends, such as the ones of Acunetix."
+    tags "scanner"
+    when {
+        any {
+            header "Acunetix-Aspect" present=#true
+            header "Acunetix-Aspect-Password" present=#true
+            header "Acunetix-Aspect-Queries" present=#true
+            header "X-Scanner" present=#true
+            header "X-Scan-Memo" present=#true
+        }
+    }
+    action "block" status=403 reason="SCANNER_HEADER"
+}
+
+rule "callback-service" {
+    about "A header that a client sets freely carries the name of a public service that reports a callback, such as interact.sh or oastify.com. A test for a blind flaw puts it there."
+    tags "scanner" "ssrf"
+    when {
+        any {
+            header "User-Agent" regex=#"(?i)\b(oast\.(pro|live|site|online|fun|me)|interact\.sh|interactsh\.com|oastify\.com|burpcollaborator\.net|dnslog\.cn|ceye\.io|canarytokens\.com)\b"#
+            header "Referer" regex=#"(?i)\b(oast\.(pro|live|site|online|fun|me)|interact\.sh|interactsh\.com|oastify\.com|burpcollaborator\.net|dnslog\.cn|ceye\.io)\b"#
+            header "Origin" regex=#"(?i)\b(oast\.(pro|live|site|online|fun|me)|interact\.sh|interactsh\.com|oastify\.com|burpcollaborator\.net|dnslog\.cn|ceye\.io)\b"#
+            header "X-Forwarded-Host" regex=#"(?i)\b(oast\.(pro|live|site|online|fun|me)|interact\.sh|interactsh\.com|oastify\.com|burpcollaborator\.net|dnslog\.cn|ceye\.io)\b"#
+        }
+    }
+    action "block" status=403 reason="SCANNER_CALLBACK"
+}
+
+rule "no-user-agent" mode="shadow" {
+    about "The request has no User-Agent. It records only: a health check and a small script of your own often have none."
+    tags "bot"
+    when {
+        bot "no-user-agent"
+    }
+    action "block" status=403 reason="SCANNER_NO_USER_AGENT"
+}
+
+test "sqlmap with its own name" {
+    request method="GET" path="/items?id=1" {
+        header "User-Agent" "sqlmap/1.8.4#stable (https://sqlmap.org)"
+    }
+    expect "block" reason="SCANNER_USER_AGENT"
+}
+
+test "nuclei with its own name" {
+    request method="GET" path="/" {
+        header "User-Agent" "Mozilla/5.0 (compatible; Nuclei - Open-source project)"
+    }
+    expect "block" reason="SCANNER_USER_AGENT"
+}
+
+test "a header of a scanner" {
+    request method="GET" path="/" {
+        header "User-Agent" "Mozilla/5.0"
+        header "Acunetix-Aspect" "enabled"
+    }
+    expect "block" reason="SCANNER_HEADER"
+}
+
+test "a callback name in the referer" {
+    request method="GET" path="/" {
+        header "User-Agent" "Mozilla/5.0"
+        header "Referer" "http://c8x2f.oast.pro/"
+    }
+    expect "block" reason="SCANNER_CALLBACK"
+}
+
+test "a request without a user agent" {
+    request method="GET" path="/"
+    expect "block" reason="SCANNER_NO_USER_AGENT"
+}
+
+test "a browser is left alone" {
+    request method="GET" path="/" {
+        header "User-Agent" "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+        header "Referer" "https://example.com/toast.html"
+    }
+    expect "allow"
+}
+
+test "curl is left alone" {
+    request method="GET" path="/health" {
+        header "User-Agent" "curl/8.9.1"
+    }
+    expect "allow"
+}
+
+test "a word that only holds the name of a tool is left alone" {
+    request method="GET" path="/" {
+        header "User-Agent" "Shopmapper/2.0 hydrated-client"
+    }
+    expect "allow"
+}

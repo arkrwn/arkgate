@@ -1,0 +1,125 @@
+// Experimental: behavior analysis that knows the usual order of the routes
+// of a shop, and a combined score that records what it would do.
+//
+// A visitor comes to the home page or to the catalog, opens items, puts
+// one into the cart and pays. A script that asks for the cart and the
+// export in turns is answered with 200 each time, fails no sign-in and
+// asks for no path that does not exist. `unusual-order` counts it, because
+// nothing leads from one of those routes to the other.
+//
+// The proxy learns nothing by itself: the `order` node is text of the
+// policy. The form of the block in the web UI proposes it from the stored
+// requests of the gateway and shows how many clients it would have seen.
+//
+// The `scoring` block is in `shadow` here: it records what `enforce` would
+// do and refuses nothing.
+
+schema-version 1
+
+trust {
+    ingress "edge" {
+        peer-cidrs "192.0.2.0/24"
+        mtls-required #true
+        client-ip header="CF-Connecting-IP"
+    }
+}
+
+behavior {
+    mode "shadow"
+
+    order gap="10m" {
+        first "home" "catalog"
+        after "home" "home" "catalog" "account"
+        after "catalog" "catalog" "item" "home"
+        after "item" "item" "catalog" "cart"
+        after "cart" "cart" "item" "checkout"
+        after "checkout" "home" "account"
+        after "account" "account" "export" "home"
+    }
+
+    signal "unusual-order" window="10m" min-samples=5 weight=40
+    signal "sequential-id" window="5m" min-samples=8 weight=50
+}
+
+scoring {
+    mode "shadow"
+    half-life "10m"
+
+    input "rule-block" weight=30
+    input "unusual-order" weight=40
+    input "sequential-id" weight=50
+
+    stage enter=40 leave=10 {
+        action "detect" reason="SCORE_WATCH"
+    }
+    stage enter=100 leave=30 {
+        action "block" reason="SCORE_HOLD" status=429 hold="10m"
+    }
+}
+
+route "home" {
+    match host="shop.example.com" method="GET" path="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+route "catalog" {
+    match host="shop.example.com" method="GET" path-prefix="/catalog"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+route "item" {
+    match host="shop.example.com" method="GET" path-prefix="/items/"
+    upstream "app"
+    on-engine-error "fail-closed"
+
+    behavior role="object" {
+        id segment=2
+    }
+}
+
+route "cart" {
+    match host="shop.example.com" path-prefix="/cart"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+route "checkout" {
+    match host="shop.example.com" method="POST" path="/checkout"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+route "account" {
+    match host="shop.example.com" method="GET" path="/account"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+route "export" {
+    match host="shop.example.com" method="GET" path="/account/export"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+route "assets" {
+    match host="shop.example.com" method="GET" path-prefix="/assets/"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+test "the home page is read" {
+    request method="GET" host="shop.example.com" path="/" ip="198.51.100.7"
+    expect "allow"
+}
+
+test "an item is read" {
+    request method="GET" host="shop.example.com" path="/items/1042" ip="198.51.100.7"
+    expect "allow"
+}
+
+test "the export is answered: the order only records" {
+    request method="GET" host="shop.example.com" path="/account/export" ip="198.51.100.7"
+    expect "allow"
+}

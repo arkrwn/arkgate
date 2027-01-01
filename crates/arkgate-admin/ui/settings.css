@@ -1,0 +1,48 @@
+/* The Settings area. Tokens and components of style.css only. */
+.set-wrap, .set-body { display: grid; gap: 0.9rem; min-width: 0; }
+.set-title { font-size: 1rem; font-weight: 620; margin-top: 0.6rem; }
+.set-value { overflow-wrap: anywhere; max-width: 30rem; font-size: 0.88rem; }
+.set-line { display: inline-flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
+.set-form { display: grid; gap: 0.7rem; }
+.set-form h3, .set-sub { margin: 0.4rem 0 0.3rem; font-size: 0.82rem; font-weight: 620; letter-spacing: 0.04em; text-transform: uppercase; color: var(--soft); }
+.set-form textarea { font: 0.85rem/1.4 var(--mono); }
+.set-item { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 0.6rem 0.8rem; align-items: start; padding: 0.7rem; border: 1px solid var(--line); border-radius: var(--radius); }
+.set-item > .quiet { justify-self: end; align-self: end; }
+.set-item .field, .set-grid .field { margin: 0; }
+.set-item .checks { grid-column: 1 / -1; }
+/* The fields of one item side by side over its whole width. */
+.set-item > .set-grid { grid-column: 1 / -1; margin-top: 0; }
+/* Whom the behavior layer counts: the three kinds side by side, and the factor of a network below them. */
+.set-who .checks { grid-column: auto; }
+.set-who .field { grid-column: 1 / -1; max-width: 24rem; }
+/* The inputs of the client score: one row for each, its weight beside it once it is on. */
+/* The body that a stage answers with has a row of its own. */
+.set-stage > .field:has(textarea) { grid-column: 1 / -1; }
+.score-inputs { grid-template-columns: minmax(0, 1fr); gap: 0.35rem; }
+.score-inputs h4 { margin: 0 0 0.2rem; font-size: 0.9rem; font-weight: 620; }
+.score-input { display: grid; grid-template-columns: minmax(0, 1fr) 9rem; gap: 0.3rem 0.8rem; align-items: start; min-height: 36px; }
+.score-input > .checks { align-self: center; }
+.score-input .label-line label { font-size: 0.78rem; color: var(--soft); }
+@media (max-width: 520px) { .score-input { grid-template-columns: minmax(0, 1fr); } }
+/* The usual order of the routes inside the item of its signal. */
+.order-box { grid-column: 1 / -1; display: grid; gap: 0.7rem; padding-top: 0.7rem; border-top: 1px solid var(--line); }
+.order-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-height: 36px; }
+.order-chips select, .order-learn select { width: auto; min-width: 9rem; }
+.order-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.5rem; align-items: end; }
+.order-ghost { display: inline-flex; align-items: center; gap: 2px; min-height: 30px; padding: 0 9px 0 5px; border: 1px dashed var(--soft); border-radius: 7px; background: none; color: var(--soft); font: 0.84rem var(--mono); }
+.order-ghost:hover { color: var(--ink); border-color: var(--ink); }
+.order-ghost .icon { width: 13px; height: 13px; margin: 0; }
+.order-learn { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+.order-result { display: grid; gap: 0.5rem; padding: 0.7rem; border-radius: var(--radius); background: var(--sunken); }
+.order-result p { margin: 0; }
+.set-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr)); gap: 0.6rem; align-items: start; margin-top: 0.5rem; }
+.set-form button .icon { width: 16px; height: 16px; margin-right: 0.2rem; }
+@media (max-width: 640px) {
+  .set-value { max-width: none; }
+}
+.set-legend { display: flex; flex-wrap: wrap; gap: 0.5rem 1.2rem; margin: 0; }
+.set-legend > div { display: flex; align-items: center; gap: 0.4rem; }
+.set-legend dt, .set-legend dd { margin: 0; }
+.set-legend dd { color: var(--soft); font-size: 0.82rem; }
+.fail-text { max-width: 22rem; white-space: normal; }
+td.shown .icon-row { opacity: 1; }

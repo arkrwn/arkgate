@@ -1,0 +1,157 @@
+schema-version = 1
+
+[[trust]]
+id = "edge"
+peer-cidrs = ["192.0.2.0/24"]
+mtls-required = true
+
+[trust.client-ip]
+header = "CF-Connecting-IP"
+
+[[routes]]
+id = "login"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "api.example.com"
+methods = ["POST"]
+path = "/v1/auth/login"
+
+[routes.body]
+content-type = "application/json"
+max-bytes = 8192
+max-inspect-time = "5ms"
+
+[routes.body.on-oversize.block]
+status = 413
+
+[routes.body.on-unparseable.block]
+status = 400
+
+[routes.behavior]
+role = "login"
+failure-status = [
+    401,
+    403,
+]
+
+[routes.behavior.account]
+json = "/username"
+lowercase = true
+
+[[routes]]
+id = "api"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "api.example.com"
+path-prefix = "/v1/"
+
+[routes.behavior]
+role = "api"
+
+[behavior]
+mode = "shadow"
+on-store-error = "local"
+on-error = "allow"
+scope = "global"
+
+[[behavior.signals]]
+id = "auth-failure-burst"
+window = "5m"
+min-samples = 10
+weight = 60
+
+[[behavior.signals]]
+id = "credential-stuffing"
+window = "10m"
+min-samples = 10
+distinct = 5
+weight = 80
+
+[[behavior.signals]]
+id = "enumeration"
+window = "5m"
+min-samples = 20
+distinct = 15
+weight = 50
+
+[scoring]
+mode = "shadow"
+half-life = "10m"
+scope = "global"
+
+[[scoring.inputs]]
+id = "rule-block"
+weight = 30
+
+[[scoring.inputs]]
+id = "auth-failure-burst"
+weight = 40
+
+[[scoring.inputs]]
+id = "credential-stuffing"
+weight = 60
+
+[[scoring.inputs]]
+id = "enumeration"
+weight = 50
+
+[[scoring.stages]]
+enter = 50
+leave = 20
+
+[scoring.stages.action]
+kind = "detect"
+reason = "SCORE_WATCH"
+
+[[scoring.stages]]
+enter = 100
+leave = 40
+
+[scoring.stages.action]
+kind = "block"
+reason = "SCORE_HOLD"
+status = 429
+hold = "10m"
+
+[[tests]]
+name = "a sign-in passes: the layer only records"
+
+[tests.request]
+method = "POST"
+host = "api.example.com"
+path = "/v1/auth/login"
+ip = "198.51.100.7"
+body = '{"username":"alice","password":"example"}'
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "a body that is not JSON is rejected"
+
+[tests.request]
+method = "POST"
+host = "api.example.com"
+path = "/v1/auth/login"
+ip = "198.51.100.7"
+body = "username=alice"
+
+[tests.expect]
+action = "block"
+reason = "BODY_UNPARSEABLE"
+
+[[tests]]
+name = "a path of the API is read"
+
+[tests.request]
+method = "GET"
+host = "api.example.com"
+path = "/v1/orders"
+ip = "198.51.100.7"
+
+[tests.expect]
+action = "allow"

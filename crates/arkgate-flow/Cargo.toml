@@ -1,0 +1,15 @@
+[package]
+name = "arkgate-flow"
+description = "Arkgate sequence flows: the rule of the order of steps, the ticket and the simulator, without I/O, clock or key."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+arkgate-engine.workspace = true
+
+[lints]
+workspace = true

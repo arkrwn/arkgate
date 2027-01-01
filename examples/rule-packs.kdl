@@ -1,0 +1,87 @@
+// Rule packs: the rules that ship with Arkgate, switched on in one block.
+//
+// `use "default"` runs every pack of the folder rules/default. The WordPress
+// pack of the community folder only records here, two rules are switched
+// off by name, and the scanner of the own team gets an exception like for
+// any other rule. The rules of the policy itself run first.
+
+schema-version 1
+
+rule "partners-only" {
+    when {
+        path prefix="/partners"
+        not {
+            ip "198.51.100.0/24"
+        }
+    }
+    action "block" status=403 reason="PARTNERS_ONLY"
+}
+
+packs {
+    use "default"
+    use "wordpress" mode="shadow"
+    off "probes.server-status" "exploits.thinkphp-invoke"
+}
+
+exception "scanner-of-the-team" expires="2027-06-30" owner="infosec" {
+    rule "scanners.tool-user-agent"
+    when {
+        ip "203.0.113.0/28"
+    }
+}
+
+test "the rule of the policy itself still acts" {
+    request method="GET" path="/partners/prices" ip="192.0.2.7" {
+        header "user-agent" "Mozilla/5.0"
+    }
+    expect "block" reason="PARTNERS_ONLY"
+}
+
+test "an environment file is refused by a pack" {
+    request method="GET" path="/.env" ip="192.0.2.7" {
+        header "user-agent" "Mozilla/5.0"
+    }
+    expect "block" reason="PROBE_DOT_ENV"
+}
+
+test "a scanner is refused by a pack" {
+    request method="GET" path="/items" ip="192.0.2.7" {
+        header "user-agent" "sqlmap/1.8.4#stable (https://sqlmap.org)"
+    }
+    expect "block" reason="SCANNER_USER_AGENT"
+}
+
+test "the scanner of the team has its exception" {
+    request method="GET" path="/items" ip="203.0.113.5" {
+        header "user-agent" "sqlmap/1.8.4#stable (https://sqlmap.org)"
+    }
+    expect "allow"
+}
+
+test "a rule that is switched off does nothing" {
+    request method="GET" path="/server-status" ip="192.0.2.7" {
+        header "user-agent" "Mozilla/5.0"
+    }
+    expect "allow"
+}
+
+test "a pack that only records does not refuse" {
+    request method="GET" path="/wp-admin/install.php" ip="192.0.2.7" {
+        header "user-agent" "Mozilla/5.0"
+    }
+    expect "allow"
+}
+
+test "a rule that its pack wrote to record does not refuse" {
+    request method="GET" path="/api/items" ip="192.0.2.7" {
+        header "user-agent" "python-requests/2.32.3"
+    }
+    expect "allow"
+}
+
+test "an ordinary request passes" {
+    request method="GET" path="/items/7" ip="192.0.2.7" {
+        header "user-agent" "Mozilla/5.0"
+    }
+    expect "allow"
+}

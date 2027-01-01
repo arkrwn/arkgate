@@ -1,0 +1,84 @@
+{
+  "achieved_rps": 200.20974974431965,
+  "after_write_p50_ms": 0.279,
+  "after_write_p99_ms": 0.43,
+  "answered": 800,
+  "answers": {
+    "200": {
+      "after_write_p99_ms": 0.43,
+      "count": 800,
+      "p50_ms": 0.918,
+      "p99_ms": 1.442,
+      "timed": 800,
+      "wait_p99_ms": 1.132
+    }
+  },
+  "elapsed_s": 3.9958093999999997,
+  "failures": {},
+  "kinds": {
+    "get": {
+      "200": 560
+    },
+    "post-16k": {
+      "200": 64
+    },
+    "post-1k": {
+      "200": 160
+    },
+    "post-60k": {
+      "200": 16
+    }
+  },
+  "max_ms": 2.486,
+  "never_written": 0,
+  "no_answer": 0,
+  "not_sent": 0,
+  "p50_ms": 0.918,
+  "p95_ms": 1.375,
+  "p99_ms": 1.442,
+  "peak_in_flight": 1,
+  "protocols": {
+    "HTTP/2.0": 800
+  },
+  "rate": 200,
+  "reused_503_after_write_to_first_byte_p99_ms": 0,
+  "reused_503_count": 0,
+  "seconds": 4,
+  "sent": 800,
+  "series": [
+    {
+      "done": 200,
+      "p99_ms": 1.432,
+      "second": 0
+    },
+    {
+      "done": 200,
+      "p99_ms": 1.473,
+      "second": 1
+    },
+    {
+      "done": 200,
+      "p99_ms": 1.404,
+      "second": 2
+    },
+    {
+      "done": 200,
+      "p99_ms": 1.456,
+      "second": 3
+    }
+  ],
+  "statuses": {
+    "200": 800
+  },
+  "wait_p50_ms": 0.618,
+  "wait_p99_ms": 1.132,
+  "written_no_answer": 0,
+  "target": {
+    "peak_rss_kib": 22568,
+    "cpu_s": 0.0,
+    "fds_first": 21,
+    "fds_last": 20,
+    "rss_first_kib": 21588,
+    "rss_last_kib": 22568
+  }
+}

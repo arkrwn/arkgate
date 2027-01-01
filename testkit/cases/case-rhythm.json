@@ -1,0 +1,311 @@
+{
+  "about": "The rhythm of the dev policy: a client that sends one request at a time and takes a while over each answer, never the same while, as a program does that plans its next request from the last answer. That alone is held against nobody. A lure that such a client follows counts for more: it is slowed after the first and refused after the second, where a script in a loop that follows the same two is only slowed. Experimental.",
+  "steps": [
+    {
+      "name": "a client asks for the shop",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.26.${run}.10",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "it asks again a while after the answer",
+      "wait": 0.4,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.26.${run}.10",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "and again after a longer while",
+      "wait": 0.9,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.26.${run}.10",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "and after a shorter one",
+      "wait": 0.5,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.26.${run}.10",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "and after the longest",
+      "wait": 1.2,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.26.${run}.10",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "six requests, one at a time, and never the same pause twice: nothing of that is held against it",
+      "wait": 0.6,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.26.${run}.10",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "it follows a path that only the proxy ever named, as slowly as before, and is answered as anybody",
+      "wait": 0.8,
+      "request": {
+        "path": "/debug/session/",
+        "headers": {
+          "X-Demo-Client": "198.26.${run}.10",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 404
+      }
+    },
+    {
+      "name": "one lure and its rhythm are enough for the first step: the shop answers it, and later",
+      "wait": 0.5,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.26.${run}.10",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app",
+        "took-at-least": 0.5
+      }
+    },
+    {
+      "name": "it follows a second one in the same way",
+      "wait": 0.7,
+      "request": {
+        "path": "/staff-archive/2024.tar",
+        "headers": {
+          "X-Demo-Client": "198.26.${run}.10",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 404
+      }
+    },
+    {
+      "name": "and is refused: two lures of a client that thinks between its requests are the last step",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.26.${run}.10",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 429
+      }
+    },
+    {
+      "name": "a script in another network asks six times in a row without a pause",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.27.${run}.20",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "repeat": 6,
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "and follows the same two lures at once",
+      "request": {
+        "path": "/debug/session/",
+        "headers": {
+          "X-Demo-Client": "198.27.${run}.20",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 404
+      }
+    },
+    {
+      "name": "the second of them",
+      "request": {
+        "path": "/staff-archive/2024.tar",
+        "headers": {
+          "X-Demo-Client": "198.27.${run}.20",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 404
+      }
+    },
+    {
+      "name": "it is slowed and not refused: two lures are the first step for a client without the rhythm",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.27.${run}.20",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app",
+        "took-at-least": 0.5
+      }
+    },
+    {
+      "name": "a third client, in a network of its own, that thinks between its requests and follows nothing",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.28.${run}.30",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "asks again after 0.5 seconds and is answered as always: a rhythm alone adds nothing",
+      "wait": 0.5,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.28.${run}.30",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "asks again after 1.0 seconds and is answered as always: a rhythm alone adds nothing",
+      "wait": 1.0,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.28.${run}.30",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "asks again after 0.4 seconds and is answered as always: a rhythm alone adds nothing",
+      "wait": 0.4,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.28.${run}.30",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "asks again after 0.9 seconds and is answered as always: a rhythm alone adds nothing",
+      "wait": 0.9,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.28.${run}.30",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "asks again after 0.6 seconds and is answered as always: a rhythm alone adds nothing",
+      "wait": 0.6,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.28.${run}.30",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "asks again after 1.1 seconds and is answered as always: a rhythm alone adds nothing",
+      "wait": 1.1,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.28.${run}.30",
+          "User-Agent": "price-watch/3.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    }
+  ]
+}

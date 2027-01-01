@@ -1,0 +1,123 @@
+schema-version = 1
+
+[[rules]]
+id = "admin-geo-ua"
+mode = "enforce"
+
+[rules.when]
+all = [
+    { path = { prefix = "/admin" } },
+    { any = [
+    { not = { country = [
+    "ID",
+    "SG",
+] } },
+    { asn = [
+    64496,
+    64511,
+] },
+    { header = { name = "User-Agent", matcher = { regex = '(?i)\b(sqlmap|nikto|masscan)\b' } } },
+    { header = { name = "User-Agent", matcher = "absent" } },
+] },
+]
+
+[rules.action]
+kind = "divert"
+to = "honeypot"
+strip-credentials = true
+reason = "ADMIN_GEO_UA"
+
+[[exceptions]]
+id = "vendor-pentest"
+rule = "admin-geo-ua"
+expires = "2027-01-31"
+owner = "infosec"
+
+[exceptions.when]
+ip = ["203.0.113.0/28"]
+
+[[tests]]
+name = "an admin from an allowed country passes"
+
+[tests.request]
+method = "GET"
+path = "/admin/users"
+country = "ID"
+headers = [[
+    "user-agent",
+    "Mozilla/5.0",
+]]
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "an admin request from another country is diverted"
+
+[tests.request]
+method = "GET"
+path = "/admin/users"
+country = "US"
+headers = [[
+    "user-agent",
+    "Mozilla/5.0",
+]]
+
+[tests.expect]
+action = "divert"
+reason = "ADMIN_GEO_UA"
+
+[[tests]]
+name = "a scanner is diverted even from an allowed country"
+
+[tests.request]
+method = "GET"
+path = "/admin"
+country = "SG"
+headers = [[
+    "user-agent",
+    "sqlmap/1.7",
+]]
+
+[tests.expect]
+action = "divert"
+reason = "ADMIN_GEO_UA"
+
+[[tests]]
+name = "a request without a user agent is diverted"
+
+[tests.request]
+method = "GET"
+path = "/admin"
+country = "ID"
+
+[tests.expect]
+action = "divert"
+reason = "ADMIN_GEO_UA"
+
+[[tests]]
+name = "an encoded path does not slip past the rule"
+
+[tests.request]
+method = "GET"
+path = "/public/../%61dmin/users"
+country = "US"
+headers = [[
+    "user-agent",
+    "Mozilla/5.0",
+]]
+
+[tests.expect]
+action = "divert"
+reason = "ADMIN_GEO_UA"
+
+[[tests]]
+name = "other paths are not affected"
+
+[tests.request]
+method = "GET"
+path = "/products"
+country = "US"
+
+[tests.expect]
+action = "allow"

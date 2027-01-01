@@ -1,0 +1,163 @@
+// A checkout that has to happen in order, as a sequence flow in shadow.
+//
+// The four routes are the steps of the flow "checkout": a checkout is
+// started, confirmed and then submitted once, or cancelled after its start.
+// In "shadow" the proxy forwards every request, adds the ticket to the
+// answer of a completed step and records each request that "enforce" would
+// refuse. Change the mode when the records show no refusal of a real client.
+//
+// A flow guards its step routes and nothing else. Each step route names its
+// method, and the route "checkout-rest" stands after them: it takes what is
+// left of the paths of the checkout, on every method and every host, and
+// blocks it. Without it a GET on the path of a step, or the same path under
+// another host, would be no step and could reach the application.
+//
+// The start of a checkout has a rate limit for each client. A flow says in
+// which order requests may come, a limit says how many: use both.
+//
+// The journey is pinned to the client network that started it: a ticket
+// that another network sends has no journey (cause "actor"). The confirm
+// step comes no sooner than 2 seconds and no later than 10 minutes after
+// the step before it, and a journey with 3 refused requests is locked.
+// These are the second stage.
+//
+// The ticket travels in the cookie "__Host-arkgate-flow-checkout", which a
+// browser keeps and returns only over HTTPS.
+//
+// Experimental. The tests below check the routes and the rule of this
+// policy. They do not run the flow: a test is one request, and a flow is
+// about the order of several. The simulator of the admin role runs a script
+// of steps against a flow.
+
+schema-version 1
+
+route "checkout-start" {
+    match host="shop.example.com" method="POST" path="/v1/checkout"
+    upstream "shop"
+    on-engine-error "fail-closed"
+
+    // Anyone may start a checkout, so the start has a limit for each
+    // client. Every started journey takes a place in the table of the
+    // proxy, and a client that starts and completes enough of them makes
+    // the proxy forget the journeys of others.
+    rate-limit "checkout-start-per-ip" {
+        key "client-ip"
+        limit 20 per="1m" burst=10
+        scope "local"
+        on-store-error "local"
+        action "block" status=429 reason="RL_CHECKOUT_START"
+    }
+}
+
+route "checkout-confirm" {
+    match host="shop.example.com" method="POST" path="/v1/checkout/confirm"
+    upstream "shop"
+    on-engine-error "fail-closed"
+}
+
+route "checkout-submit" {
+    match host="shop.example.com" method="POST" path="/v1/checkout/submit"
+    upstream "shop"
+    on-engine-error "fail-closed"
+
+    rule "submit-needs-a-key" {
+        when {
+            header "Idempotency-Key" absent=#true
+        }
+        action "block" status=400 reason="SUBMIT_NO_KEY"
+    }
+}
+
+route "checkout-cancel" {
+    match host="shop.example.com" method="POST" path="/v1/checkout/cancel"
+    upstream "shop"
+    on-engine-error "fail-closed"
+}
+
+// The rest of the checkout: not a step, so not forwarded. The route takes
+// "/v1/checkout" itself too, and a request is matched to the first route
+// that fits, so it has to stand after the step routes.
+route "checkout-rest" {
+    match path-prefix="/v1/checkout/"
+    upstream "shop"
+    on-engine-error "fail-closed"
+
+    rule "checkout-unknown" {
+        when {
+            path prefix="/v1/checkout/"
+        }
+        action "block" status=404 reason="CHECKOUT_UNKNOWN"
+    }
+}
+
+flow "checkout" {
+    mode "shadow"
+    expires "15m"
+    pin "client-prefix" v4=24 v6=56
+    strikes 3
+
+    step "start" route="checkout-start" {
+        at 80 120
+    }
+    step "confirm" route="checkout-confirm" {
+        after "start"
+        gap min="2s" max="10m"
+        at 320 120
+    }
+    step "submit" route="checkout-submit" {
+        after "confirm"
+        once
+        end
+        success 200 201
+        at 560 60
+    }
+    step "cancel" route="checkout-cancel" {
+        after "start"
+        end
+        at 560 180
+    }
+}
+
+test "a checkout can be started" {
+    request method="POST" host="shop.example.com" path="/v1/checkout"
+    expect "allow"
+}
+
+test "a submit with a key passes the rules of its route" {
+    request method="POST" host="shop.example.com" path="/v1/checkout/submit" {
+        header "idempotency-key" "7f3c9a52"
+    }
+    expect "allow"
+}
+
+test "a submit without a key is blocked by the rule, with or without a flow" {
+    request method="POST" host="shop.example.com" path="/v1/checkout/submit"
+    expect "block" reason="SUBMIT_NO_KEY"
+}
+
+test "a cancel passes" {
+    request method="POST" host="shop.example.com" path="/v1/checkout/cancel"
+    expect "allow"
+}
+
+test "another method on the path of a step is blocked" {
+    request method="GET" host="shop.example.com" path="/v1/checkout/submit" {
+        header "idempotency-key" "7f3c9a52"
+    }
+    expect "block" reason="CHECKOUT_UNKNOWN"
+}
+
+test "another method on the path of the entry step is blocked" {
+    request method="HEAD" host="shop.example.com" path="/v1/checkout"
+    expect "block" reason="CHECKOUT_UNKNOWN"
+}
+
+test "the path of a step under another host is blocked" {
+    request method="POST" host="other.example.com" path="/v1/checkout/confirm"
+    expect "block" reason="CHECKOUT_UNKNOWN"
+}
+
+test "a path of the checkout that is no step is blocked" {
+    request method="POST" host="shop.example.com" path="/v1/checkout/refund"
+    expect "block" reason="CHECKOUT_UNKNOWN"
+}

@@ -1,0 +1,19 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 54K of event 'cpu-clock'
+# Event count (approx.): 27040013250
+#
+# Overhead  Shared Object
+# ........  .................
+#
+    52.80%  arkgate
+    25.02%  [kernel.kallsyms]
+    21.76%  libc.so.6
+     0.36%  [vdso]
+     0.07%  libm.so.6
+#
+# (Tip: To add Node.js USDT(User-Level Statically Defined Tracing): perf buildid-cache --add `which node`)
+#

@@ -1,0 +1,50 @@
+[package]
+name = "arkgate-proxy"
+description = "Pingora adapter for the Arkgate engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+arkgate-behavior.workspace = true
+arkgate-config.workspace = true
+arkgate-engine.workspace = true
+arkgate-flow.workspace = true
+arkgate-policy.workspace = true
+arkgate-state.workspace = true
+pingora.workspace = true
+serde.workspace = true
+# The transformation gives numbers back as they came, so they are read exactly.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+kdl.workspace = true
+toml.workspace = true
+arc-swap = "1"
+async-trait = "0.1"
+bytes = "1"
+http = "1"
+tokio = { version = "1", features = ["time", "sync", "macros"] }
+openssl = "0.10"
+sha2.workspace = true
+lru = "0.18"
+ipnet.workspace = true
+redis = { version = "1.8", default-features = false, features = ["script"] }
+maxminddb = "0.34"
+# Inflates a compressed request body for inspection. It is in the
+# lock file already, through Pingora, with the same features.
+flate2 = { version = "1", default-features = false, features = ["zlib-ng"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+prometheus = { version = "0.14", default-features = false }
+# The effective user of the process for the split-key file. It is in the
+# lock file already, through Pingora.
+nix = { version = "0.31.4", default-features = false, features = ["user"] }
+
+[dev-dependencies]
+h2 = "0.4"
+tempfile = "3"
+tokio = { version = "1", features = ["net", "rt", "io-util"] }
+
+[lints]
+workspace = true

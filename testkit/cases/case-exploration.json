@@ -1,0 +1,340 @@
+{
+  "about": "Exploration: a client that maps the shop instead of using it. Many names of query parameters, input that the application refuses on several routes, many forbidden paths and requests on every route each get the client held, and a client that uses the shop is not. Behavior analysis is experimental.",
+  "steps": [
+    {
+      "name": "a client searches with the three names of the shop, twenty times, and each is answered",
+      "request": {
+        "path": "/api/search?q=shoes&page=${n}&sort=price",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.10"
+        }
+      },
+      "repeat": 20,
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "another client tries eight new names with each request, three times",
+      "request": {
+        "path": "/api/search?a${n}=1&b${n}=1&c${n}=1&d${n}=1&e${n}=1&f${n}=1&g${n}=1&h${n}=1",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.20"
+        }
+      },
+      "repeat": 3,
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "its next request is refused: the names were seen and the client is held",
+      "wait": 0.5,
+      "request": {
+        "path": "/api/search?q=shoes",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.20"
+        }
+      },
+      "expect": {
+        "status": 429
+      }
+    },
+    {
+      "name": "the client with the three names is still answered",
+      "request": {
+        "path": "/api/search?q=boots&page=2&sort=name",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "a client sends what the profile refuses, four times: one route, and it is answered each time",
+      "request": {
+        "path": "/api/profile/invalid",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.30"
+        }
+      },
+      "repeat": 4,
+      "expect": {
+        "status": 422
+      }
+    },
+    {
+      "name": "it goes on with the search: refused input on two routes",
+      "request": {
+        "path": "/api/search/invalid",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.30"
+        }
+      },
+      "expect": {
+        "status": 422
+      }
+    },
+    {
+      "name": "and with the orders: the third route and the sixth refusal, which the application still answers",
+      "request": {
+        "path": "/api/orders/invalid",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.30"
+        }
+      },
+      "expect": {
+        "status": 422
+      }
+    },
+    {
+      "name": "its next request is refused by the proxy: the client is held",
+      "wait": 0.5,
+      "request": {
+        "path": "/api/profile",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.30"
+        }
+      },
+      "expect": {
+        "status": 429
+      }
+    },
+    {
+      "name": "a client asks for one page of the administration, which the application forbids, five times",
+      "request": {
+        "path": "/api/admin/users",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.40"
+        }
+      },
+      "repeat": 5,
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "it is not held: one path that is forbidden is what a person runs into",
+      "wait": 0.5,
+      "request": {
+        "path": "/api/profile",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.40"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "another client tries one page of the administration after the other, six of them",
+      "request": {
+        "path": "/api/admin/page-${n}",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.50"
+        }
+      },
+      "repeat": 6,
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "its next request is refused by the proxy: the client is held",
+      "wait": 0.5,
+      "request": {
+        "path": "/api/profile",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.50"
+        }
+      },
+      "expect": {
+        "status": 429
+      }
+    },
+    {
+      "name": "a client walks the shop as a person does: four of the nine routes",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.60"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the items",
+      "request": {
+        "path": "/items/40",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.60"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the cart",
+      "request": {
+        "path": "/cart",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.60"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "and the shop again, which is answered",
+      "wait": 0.5,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.60"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "a client asks for every route in the order that a visit has: the shop",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.70"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "an item",
+      "request": {
+        "path": "/items/41",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.70"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the cart",
+      "request": {
+        "path": "/cart",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.70"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the shop again",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.70"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the account",
+      "request": {
+        "path": "/account",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.70"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the export",
+      "request": {
+        "path": "/account/export",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.70"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the profile",
+      "request": {
+        "path": "/api/profile",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.70"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the search",
+      "request": {
+        "path": "/api/search",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.70"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the orders",
+      "request": {
+        "path": "/api/orders",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.70"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "and the administration, the ninth route, which the application forbids",
+      "request": {
+        "path": "/api/admin/users",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.70"
+        }
+      },
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "its next request is refused by the proxy: it asked for every route and is held",
+      "wait": 0.5,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.23.${run}.70"
+        }
+      },
+      "expect": {
+        "status": 429
+      }
+    }
+  ]
+}

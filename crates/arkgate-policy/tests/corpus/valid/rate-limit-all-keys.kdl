@@ -1,0 +1,24 @@
+schema-version 1
+
+route "a" {
+    match path="/a"
+    upstream "u"
+    on-engine-error "fail-open"
+    body content-type="application/json" {
+        max-bytes 1024
+        max-inspect-time "5ms"
+        on-oversize "block" status=413
+        on-unparseable "block" status=400
+    }
+    rate-limit "l" mode="shadow" {
+        key "client-prefix" v4=24 v6=64
+        key "host"
+        key "method"
+        key "header" "X-Tenant"
+        key "json" "/user"
+        limit 100 per="1h" burst=20
+        scope "local"
+        on-store-error "local-full"
+        action "block" status=429 reason="RL"
+    }
+}

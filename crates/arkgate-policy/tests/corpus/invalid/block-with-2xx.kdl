@@ -1,0 +1,6 @@
+schema-version 1
+
+rule "r" {
+    when { path prefix="/a" }
+    action "block" status=200 reason="X"
+}

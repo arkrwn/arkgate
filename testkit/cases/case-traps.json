@@ -1,0 +1,241 @@
+{
+  "about": "Traps, lures and the face of refusals of the dev policy: what no client of the shop uses is refused, a decoy gives a file with a canary key, the client that tries the key is held, and the proxy plants paths where no person looks. Experimental.",
+  "steps": [
+    {
+      "name": "a path that nothing of the shop links to is not there",
+      "request": {
+        "path": "/old-admin",
+        "headers": {
+          "X-Demo-Client": "198.22.${run}.50"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": "",
+        "header": {
+          "cache-control": "no-store"
+        }
+      }
+    },
+    {
+      "name": "the same path in another spelling is the same trap",
+      "request": {
+        "path": "/OLD-admin/",
+        "headers": {
+          "X-Demo-Client": "198.22.${run}.50"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "everything under a trap prefix is not there",
+      "request": {
+        "path": "/internal-debug/vars",
+        "headers": {
+          "X-Demo-Client": "198.22.${run}.50"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "a parameter that the shop never reads is a trap on any path",
+      "request": {
+        "path": "/shop?debug_mode=1",
+        "headers": {
+          "X-Demo-Client": "198.22.${run}.50"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "the shop without it is answered",
+      "request": {
+        "path": "/shop"
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "a header that no browser sends is a trap",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Debug-Token": "1",
+          "X-Demo-Client": "198.22.${run}.50"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "a cookie that the shop never sets is a trap",
+      "request": {
+        "path": "/shop",
+        "cookies": {
+          "theme": "dark",
+          "admin_session": "1"
+        },
+        "headers": {
+          "X-Demo-Client": "198.22.${run}.50"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "a cookie with a longer name is no trap",
+      "request": {
+        "path": "/shop",
+        "cookies": {
+          "not_admin_session": "1"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "a decoy gives the file that the policy wrote, with a key that opens nothing",
+      "request": {
+        "path": "/.env.production",
+        "headers": {
+          "X-Demo-Client": "198.22.${run}.50"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body-contains": "API_KEY=decoy-key-",
+        "header": {
+          "content-type": "text/plain"
+        }
+      }
+    },
+    {
+      "name": "a client that sends that key is refused, whatever it asks for",
+      "request": {
+        "path": "/items/1",
+        "headers": {
+          "X-Demo-Client": "198.22.${run}.40",
+          "Authorization": "Bearer decoy-key-7Qz4Xn1TrapW9c2Lk"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "and it is held: its next request, without the key, is refused too",
+      "wait": 0.5,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.22.${run}.40"
+        }
+      },
+      "expect": {
+        "status": 429,
+        "header": {
+          "cache-control": "no-store"
+        }
+      }
+    },
+    {
+      "name": "another client is answered, with a path in a header that no page names",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.22.${run}.41"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app",
+        "header": {
+          "x-debug-endpoint": "*"
+        }
+      }
+    },
+    {
+      "name": "a refusal carries the same header, so the header does not mark refusals",
+      "request": {
+        "path": "/old-admin",
+        "headers": {
+          "X-Demo-Client": "198.22.${run}.41"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "header": {
+          "x-debug-endpoint": "*"
+        }
+      }
+    },
+    {
+      "name": "whoever asks for the place of that header is caught",
+      "request": {
+        "path": "/debug/session/",
+        "headers": {
+          "X-Demo-Client": "198.22.${run}.42"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "a page gets a comment behind it that names another such place",
+      "request": {
+        "path": "/welcome"
+      },
+      "expect": {
+        "status": 200,
+        "body-contains": "<!-- internal diagnostics: /staff/export/",
+        "no_header": [
+          "content-length",
+          "etag"
+        ]
+      }
+    },
+    {
+      "name": "robots.txt gets a line that forbids a third",
+      "request": {
+        "path": "/robots.txt"
+      },
+      "expect": {
+        "status": 200,
+        "body-contains": "Disallow: /staff-archive/"
+      }
+    },
+    {
+      "name": "a reader that takes robots.txt for a map and goes there is caught. It comes from another network: the one of the clients above is held by now, and an address of a held network is refused from its second trap on",
+      "request": {
+        "path": "/staff-archive/2024.tar",
+        "headers": {
+          "X-Demo-Client": "198.58.${run}.42"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+/* Traffic map. Colors come from the tokens of style.css. A band or node that
+   was blocked in part also has a pattern, so color is never the only sign. */
+.map-bar { align-items: end; }
+
+.map-flow { padding: 0.5rem; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); overflow-x: auto; }
+.map-svg { display: block; width: 100%; height: auto; min-width: 640px; }
+.map-svg .name { font-size: 12.5px; fill: var(--ink); paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
+.map-svg .name.special { font-style: italic; fill: var(--soft); }
+.map-svg .dim { opacity: 0.22; }
+
+.map-svg .band { cursor: pointer; transition: opacity 0.15s; }
+.map-svg .band .fill { fill: var(--band); opacity: 0.5; }
+.map-svg .band:hover .fill { opacity: 0.8; }
+.map-svg.hovering .band:not(.hot) { opacity: 0.18; }
+.map-svg.hovering .node:not(.hot) { opacity: 0.45; }
+.map-svg .over { pointer-events: none; opacity: 0.85; }
+.map-hatch { stroke: var(--surface); stroke-width: 1.6; }
+
+.map-svg .node { cursor: pointer; }
+.map-svg .node rect:not(.over) { fill: var(--band); stroke: var(--ink); stroke-opacity: 0.35; }
+.map-svg .node.rest rect:not(.over) { fill: var(--other); }
+.map-svg .node.on rect:not(.over) { stroke: var(--ink); stroke-opacity: 1; stroke-width: 2.5; }
+.map-svg .node:hover rect:not(.over) { stroke-opacity: 0.9; }
+.map-svg .node:focus-visible { outline: none; }
+.map-svg .node:focus-visible rect:not(.over) { stroke: var(--link); stroke-opacity: 1; stroke-width: 3; }
+
+.k0 { --band: color-mix(in srgb, var(--allow) 80%, var(--surface)); }
+.k1 { --band: color-mix(in srgb, var(--allow) 45%, var(--block)); }
+.k2 { --band: color-mix(in srgb, var(--block) 70%, var(--respond)); }
+.k3 { --band: var(--block); }
+rect.k0, rect.k1, rect.k2, rect.k3 { fill: var(--band); }
+
+.map-legend { display: flex; flex-wrap: wrap; gap: 0.4rem 1.25rem; list-style: none; padding: 0; margin: 0.75rem 0 0; font-size: 0.88rem; }
+.map-legend li { display: inline-flex; align-items: center; gap: 0.45rem; }
+.map-legend .swatch { width: 24px; height: 14px; }
+.map-readout { margin-top: 0.5rem; min-height: 2.6em; color: var(--soft); font-size: 0.9rem; }
+
+.map-layers { display: none; }
+.map-layer ul { list-style: none; padding: 0; margin: 0; }
+.map-layer h3 { margin: 0 0 0.35rem; font-weight: 560; color: var(--soft); }
+.map-layer + .map-layer { margin-top: 1.1rem; }
+.map-layer .item { position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 0.1rem; width: 100%; min-height: 46px; padding: 0.35rem 0.7rem; text-align: left; white-space: normal; border-radius: var(--radius); overflow: hidden; }
+.map-layer .item.on { border-color: var(--ink); box-shadow: inset 0 0 0 2px var(--ink); }
+.map-layer .item > :not(.bar) { position: relative; }
+.map-layer .item small { color: var(--soft); }
+.map-layer .bar { position: absolute; inset: 0 auto 0 0; min-width: 4px; background: color-mix(in srgb, var(--band) 24%, transparent); border-right: 3px solid var(--band); }
+.map-layer .bar.k2, .map-layer .bar.k3 { background-image: repeating-linear-gradient(45deg, transparent 0 5px, color-mix(in srgb, var(--band) 45%, transparent) 5px 7px); }
+.map-layer .name.special { font-style: italic; }
+
+@media (max-width: 900px) {
+  .map-flow, .map-legend + .map-readout { display: none; }
+  .map-layers { display: block; }
+}

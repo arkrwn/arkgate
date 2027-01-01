@@ -1,0 +1,261 @@
+schema-version = 1
+
+[traps]
+mode = "enforce"
+paths = [
+    "/backup.zip",
+    "/db.sql",
+    "/old-admin",
+]
+prefixes = ["/internal-debug/"]
+parameters = [
+    "debug",
+    "is_admin",
+]
+headers = ["X-Debug-Token"]
+cookies = ["admin_session"]
+credentials = ["decoy-key-7Qz4Xn1TrapW9c2Lk"]
+
+[[traps.decoys]]
+path = "/.env.production"
+body = """
+APP_ENV=production
+API_KEY=decoy-key-7Qz4Xn1TrapW9c2Lk
+"""
+
+[[traps.lures]]
+kind = "header"
+path = "/debug/session/"
+name = "X-Debug-Endpoint"
+
+[[traps.lures]]
+kind = "html"
+path = "/staff/export/"
+
+[[traps.lures]]
+kind = "robots"
+path = "/staff-archive/"
+
+[answers]
+status = 404
+keep = [
+    401,
+    429,
+]
+body = '{"error":"not found"}'
+content-type = "application/json"
+delay = "40ms"
+jitter = "60ms"
+
+[[answers.headers]]
+name = "Cache-Control"
+value = "no-store"
+
+[[exceptions]]
+id = "backup-job"
+rule = "trap.path"
+expires = "2027-06-30"
+owner = "platform"
+
+[exceptions.when]
+ip = ["203.0.113.0/28"]
+
+[scoring]
+mode = "enforce"
+half-life = "30m"
+
+[[scoring.inputs]]
+id = "trap"
+weight = 40
+
+[[scoring.inputs]]
+id = "lure"
+weight = 60
+
+[[scoring.inputs]]
+id = "canary"
+weight = 100
+
+[[scoring.stages]]
+enter = 40
+leave = 20
+
+[scoring.stages.action]
+kind = "detect"
+reason = "SCORE_PROBING"
+
+[[scoring.stages]]
+enter = 100
+leave = 40
+
+[scoring.stages.action]
+kind = "block"
+reason = "SCORE_HUNTING"
+status = 429
+hold = "30m"
+
+[[tests]]
+name = "a trap path is refused"
+
+[tests.request]
+method = "GET"
+path = "/backup.zip"
+ip = "192.0.2.7"
+
+[tests.expect]
+action = "block"
+reason = "TRAP_PATH"
+
+[[tests]]
+name = "a place under a trap prefix is refused"
+
+[tests.request]
+method = "GET"
+path = "/internal-debug/vars"
+ip = "192.0.2.7"
+
+[tests.expect]
+action = "block"
+reason = "TRAP_PATH"
+
+[[tests]]
+name = "a trap parameter is refused on any path"
+
+[tests.request]
+method = "GET"
+path = "/items?page=2&debug=1"
+ip = "192.0.2.7"
+
+[tests.expect]
+action = "block"
+reason = "TRAP_PARAMETER"
+
+[[tests]]
+name = "a trap header is refused"
+
+[tests.request]
+method = "GET"
+path = "/items"
+ip = "192.0.2.7"
+headers = [[
+    "x-debug-token",
+    "1",
+]]
+
+[tests.expect]
+action = "block"
+reason = "TRAP_HEADER"
+
+[[tests]]
+name = "a trap cookie is refused among other cookies"
+
+[tests.request]
+method = "GET"
+path = "/items"
+ip = "192.0.2.7"
+headers = [[
+    "cookie",
+    "theme=dark; admin_session=1",
+]]
+
+[tests.expect]
+action = "block"
+reason = "TRAP_COOKIE"
+
+[[tests]]
+name = "a decoy gives its file"
+
+[tests.request]
+method = "GET"
+path = "/.env.production"
+ip = "192.0.2.7"
+
+[tests.expect]
+action = "respond"
+reason = "TRAP_DECOY"
+
+[[tests]]
+name = "the canary of the decoy is refused wherever it is sent"
+
+[tests.request]
+method = "GET"
+path = "/api/items"
+ip = "198.51.100.20"
+headers = [[
+    "authorization",
+    "Bearer decoy-key-7Qz4Xn1TrapW9c2Lk",
+]]
+
+[tests.expect]
+action = "block"
+reason = "TRAP_CREDENTIAL"
+
+[[tests]]
+name = "the canary is found in a body too"
+
+[tests.request]
+method = "POST"
+path = "/api/session"
+ip = "198.51.100.20"
+headers = [[
+    "content-type",
+    "application/json",
+]]
+body = '{"key":"decoy-key-7Qz4Xn1TrapW9c2Lk"}'
+
+[tests.expect]
+action = "block"
+reason = "TRAP_CREDENTIAL"
+
+[[tests]]
+name = "what follows a lure is refused"
+
+[tests.request]
+method = "GET"
+path = "/staff-archive/2024.tar"
+ip = "192.0.2.7"
+
+[tests.expect]
+action = "block"
+reason = "TRAP_LURE"
+
+[[tests]]
+name = "the backup job has its exception"
+
+[tests.request]
+method = "GET"
+path = "/backup.zip"
+ip = "203.0.113.5"
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "a cookie with a longer name is no trap"
+
+[tests.request]
+method = "GET"
+path = "/items"
+ip = "192.0.2.7"
+headers = [[
+    "cookie",
+    "not_admin_session=1",
+]]
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "an ordinary request passes"
+
+[tests.request]
+method = "GET"
+path = "/items/7?page=2"
+ip = "192.0.2.7"
+headers = [[
+    "user-agent",
+    "Mozilla/5.0",
+]]
+
+[tests.expect]
+action = "allow"

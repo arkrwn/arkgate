@@ -1,0 +1,1 @@
+{"requests": 18000, "p50_us": 405.2, "p90_us": 475.6, "p99_us": 635.8, "closed_or_reconnected": 0, "last_headers": {"Cache-Control": "max-age=60", "Content-Type": "application/json", "Date": "Sun, 20 Dec 2026 10:31:04 GMT", "Content-Length": "11", "x-arkgate-trace": "aedbaa0ed7bb47e4", "Connection": "keep-alive"}}

@@ -1,0 +1,84 @@
+{
+  "achieved_rps": 0,
+  "after_write_p50_ms": 0,
+  "after_write_p99_ms": 0,
+  "answered": 0,
+  "answers": {},
+  "elapsed_s": 7.996474394,
+  "failures": {
+    "Client.Timeout exceeded while awaiting headers": 1200
+  },
+  "kinds": {
+    "get": {
+      "0": 840
+    },
+    "post-16k": {
+      "0": 96
+    },
+    "post-1k": {
+      "0": 240
+    },
+    "post-60k": {
+      "0": 24
+    }
+  },
+  "max_ms": 0,
+  "never_written": 621,
+  "no_answer": 1200,
+  "not_sent": 0,
+  "p50_ms": 0,
+  "p95_ms": 0,
+  "p99_ms": 0,
+  "peak_in_flight": 401,
+  "rate": 200,
+  "seconds": 6,
+  "sent": 1200,
+  "series": [
+    {
+      "done": 0,
+      "p99_ms": 0,
+      "second": 0
+    },
+    {
+      "done": 0,
+      "p99_ms": 0,
+      "second": 1
+    },
+    {
+      "done": 0,
+      "p99_ms": 0,
+      "second": 2
+    },
+    {
+      "done": 0,
+      "p99_ms": 0,
+      "second": 3
+    },
+    {
+      "done": 0,
+      "p99_ms": 0,
+      "second": 4
+    },
+    {
+      "done": 0,
+      "p99_ms": 0,
+      "second": 5
+    },
+    {
+      "done": 0,
+      "p99_ms": 0,
+      "second": 6
+    },
+    {
+      "done": 0,
+      "p99_ms": 0,
+      "second": 7
+    }
+  ],
+  "statuses": {
+    "0": 1200
+  },
+  "wait_p50_ms": 0,
+  "wait_p99_ms": 0,
+  "written_no_answer": 579
+}

@@ -1,0 +1,171 @@
+pack "probes" version="1.0.0" {
+    title "Requests for files that no application serves on purpose"
+    description "Paths that a scanner asks for to find secrets, source code and debug pages that were left on a server: environment files, repository folders, credential files and the debug pages of common frameworks. An application that serves one of these on purpose switches that rule off."
+    author "Arkgate"
+    license "LicenseRef-Arkgate-1.0"
+}
+
+rule "dot-env" {
+    about "An environment file such as .env or .env.production, at any depth. It holds the secrets of an application."
+    tags "recon" "secrets"
+    when {
+        path regex=#"(?i)(^|/)\.env(\.[a-z0-9._-]+)?$"#
+    }
+    action "block" status=404 reason="PROBE_DOT_ENV"
+}
+
+rule "repository-folder" {
+    about "The folder of a version control system such as .git or .svn. It gives away the source code and its history."
+    tags "recon" "source"
+    when {
+        path regex=#"(?i)(^|/)\.(git|svn|hg|bzr)(/|$)"#
+    }
+    action "block" status=404 reason="PROBE_REPOSITORY"
+}
+
+rule "credential-file" {
+    about "A file or folder that holds keys of a cloud, a registry or a shell, such as .aws/credentials, .npmrc, .kube/config or id_rsa."
+    tags "recon" "secrets"
+    when {
+        any {
+            path regex=#"(?i)(^|/)\.(aws|azure|gcloud|kube|docker|ssh|gnupg)(/|$)"#
+            path regex=#"(?i)(^|/)\.(npmrc|pypirc|netrc|dockercfg|git-credentials|htpasswd|pgpass|my\.cnf|s3cfg|boto)$"#
+            path regex=#"(?i)(^|/)id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$"#
+        }
+    }
+    action "block" status=404 reason="PROBE_CREDENTIAL_FILE"
+}
+
+rule "shell-history" {
+    about "A history or editor file of a home folder, such as .bash_history or .viminfo. A web root that is a home folder serves them."
+    tags "recon"
+    when {
+        path regex=#"(?i)(^|/)\.(bash_history|zsh_history|sh_history|mysql_history|psql_history|python_history|node_repl_history|viminfo|lesshst|DS_Store)$"#
+    }
+    action "block" status=404 reason="PROBE_SHELL_HISTORY"
+}
+
+rule "backup-file" mode="shadow" {
+    about "A file with the ending of a database dump or of a copy that an editor left, such as .sql, .bak, .old or .swp. It records only, because some sites offer such files for download."
+    tags "recon" "backup"
+    when {
+        path regex=#"(?i)(\.(sql|sql\.gz|sqlite|sqlite3|bak|backup|old|orig|save|swp|swo|dump)|~)$"#
+    }
+    action "block" status=404 reason="PROBE_BACKUP_FILE"
+}
+
+rule "server-status" {
+    about "The status pages of Apache httpd, which list the requests of other clients."
+    tags "recon" "debug"
+    when {
+        any {
+            path exact="/server-status"
+            path exact="/server-info"
+        }
+    }
+    action "block" status=404 reason="PROBE_SERVER_STATUS"
+}
+
+rule "debug-page" {
+    about "A debug page of a framework that prints its configuration or its memory: the env, heapdump and similar endpoints of Spring Boot Actuator, phpinfo, the profilers of Symfony and Laravel, and the trace pages of ASP.NET."
+    tags "recon" "debug"
+    when {
+        any {
+            path regex=#"(?i)(^|/)actuator/(env|heapdump|threaddump|logfile|configprops|jolokia|gateway)(/|$)"#
+            path regex=#"(?i)(^|/)(phpinfo|php_info|info)\.php$"#
+            path regex=#"(?i)^/(_profiler|_debugbar|telescope/requests|__debug__|debug/pprof)(/|$)"#
+            path regex=#"(?i)(^|/)(elmah|trace)\.axd$"#
+        }
+    }
+    action "block" status=404 reason="PROBE_DEBUG_PAGE"
+}
+
+test "an environment file at the root" {
+    request method="GET" path="/.env"
+    expect "block" reason="PROBE_DOT_ENV"
+}
+
+test "an environment file of a stage, deeper" {
+    request method="GET" path="/app/.env.production"
+    expect "block" reason="PROBE_DOT_ENV"
+}
+
+test "the configuration of a repository" {
+    request method="GET" path="/.git/config"
+    expect "block" reason="PROBE_REPOSITORY"
+}
+
+test "the keys of a cloud" {
+    request method="GET" path="/.aws/credentials"
+    expect "block" reason="PROBE_CREDENTIAL_FILE"
+}
+
+test "a private key" {
+    request method="GET" path="/backup/id_rsa"
+    expect "block" reason="PROBE_CREDENTIAL_FILE"
+}
+
+test "the token of a registry" {
+    request method="GET" path="/.npmrc"
+    expect "block" reason="PROBE_CREDENTIAL_FILE"
+}
+
+test "the history of a shell" {
+    request method="GET" path="/.bash_history"
+    expect "block" reason="PROBE_SHELL_HISTORY"
+}
+
+test "a database dump" {
+    request method="GET" path="/db/backup.sql"
+    expect "block" reason="PROBE_BACKUP_FILE"
+}
+
+test "a copy that an editor left" {
+    request method="GET" path="/index.php~"
+    expect "block" reason="PROBE_BACKUP_FILE"
+}
+
+test "the status page of httpd" {
+    request method="GET" path="/server-status"
+    expect "block" reason="PROBE_SERVER_STATUS"
+}
+
+test "the environment of an application" {
+    request method="GET" path="/actuator/env"
+    expect "block" reason="PROBE_DEBUG_PAGE"
+}
+
+test "the memory of an application behind a prefix" {
+    request method="GET" path="/api/actuator/heapdump"
+    expect "block" reason="PROBE_DEBUG_PAGE"
+}
+
+test "phpinfo" {
+    request method="GET" path="/phpinfo.php"
+    expect "block" reason="PROBE_DEBUG_PAGE"
+}
+
+test "the health of an application is left alone" {
+    request method="GET" path="/actuator/health"
+    expect "allow"
+}
+
+test "a page about environments is left alone" {
+    request method="GET" path="/docs/environment"
+    expect "allow"
+}
+
+test "a page whose name ends like a folder of a repository is left alone" {
+    request method="GET" path="/blog/what-is.github"
+    expect "allow"
+}
+
+test "a file of the well known folder is left alone" {
+    request method="GET" path="/.well-known/security.txt"
+    expect "allow"
+}
+
+test "an ordinary script and style are left alone" {
+    request method="GET" path="/assets/app.js"
+    expect "allow"
+}

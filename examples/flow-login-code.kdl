@@ -1,0 +1,135 @@
+// A sign-in with a one-time code, as a sequence flow in shadow.
+//
+// A client starts a sign-in, sends the code that it got, and then asks for
+// its session once. It may ask for the code again. The four routes are the
+// steps of the flow "login-code", and the order alone is the first stage of
+// No session without a code that the application accepted.
+//
+// What this example adds is the third stage:
+//
+// - "tries 5" on the step "code". A wrong code is a request that the
+//   application refuses, so the step does not complete and the order alone
+//   lets the client send the next guess. The flow forwards five requests of
+//   one journey to that step and refuses the sixth with the cause
+//   "exhausted". Trying every code now needs a new journey for every five
+//   guesses, and the start of a journey has a rate limit for each client.
+// - "budget 20" on the flow: one journey sends 20 requests after its start
+//   and no more, whatever the step.
+// - A "guard" on "/v1/login/". A request under that path whose route is no
+//   step is refused with the cause "outside": another method on the path of
+//   a step, or a path that nobody wrote a route for. The route "login-help"
+//   stays open by name. A prefix that ends in a slash also takes the place
+//   itself, so "/v1/login" is under the guard.
+//
+// The flow is kept by each proxy alone. A deployment with several replicas
+// behind a balancer sets `scope "global"` in the flow, and `store` and
+// `flow-key` in the process file: the replicas then count the tries and the
+// budget together and take a step that runs once together.
+//
+// Experimental. The tests below check the routes of this policy. They do
+// not run the flow: a test is one request, and a flow is about the order of
+// several. The simulator of the admin role runs a script of steps against a
+// flow, and the page Sequence flows saves a flow as a case of the test kit.
+
+schema-version 1
+
+route "login-start" {
+    match host="id.example.com" method="POST" path="/v1/login"
+    upstream "identity"
+    on-engine-error "fail-closed"
+
+    // A count bounds a journey and not a client. This limit bounds how many
+    // journeys one client starts.
+    rate-limit "login-start-per-ip" {
+        key "client-ip"
+        limit 10 per="1m" burst=5
+        scope "local"
+        on-store-error "local"
+        action "block" status=429 reason="RL_LOGIN_START"
+    }
+}
+
+route "login-code" {
+    match host="id.example.com" method="POST" path="/v1/login/code"
+    upstream "identity"
+    on-engine-error "fail-closed"
+}
+
+route "login-resend" {
+    match host="id.example.com" method="POST" path="/v1/login/resend"
+    upstream "identity"
+    on-engine-error "fail-closed"
+}
+
+route "login-session" {
+    match host="id.example.com" method="POST" path="/v1/login/session"
+    upstream "identity"
+    on-engine-error "fail-closed"
+}
+
+// Not a step, and open by name in the guard of the flow.
+route "login-help" {
+    match host="id.example.com" method="GET" path="/v1/login/help"
+    upstream "identity"
+    on-engine-error "fail-closed"
+}
+
+// The rest of the host. Without the guard this route would take another
+// method on the path of a step and forward it.
+route "identity-rest" {
+    match host="id.example.com" path-prefix="/"
+    upstream "identity"
+    on-engine-error "fail-closed"
+}
+
+flow "login-code" {
+    mode "shadow"
+    expires "10m"
+    pin "client-prefix" v4=24 v6=56
+    strikes 3
+    budget 20
+    guard path-prefix="/v1/login/" host="id.example.com" {
+        open "login-help"
+    }
+
+    step "start" route="login-start" {
+        at 80 120
+    }
+    step "code" route="login-code" {
+        after "start"
+        tries 5
+        at 320 60
+    }
+    step "resend" route="login-resend" {
+        after "start"
+        tries 3
+        gap min="30s"
+        at 320 180
+    }
+    step "session" route="login-session" {
+        after "code"
+        once
+        end
+        at 560 60
+    }
+}
+
+test "a sign-in can be started" {
+    request method="POST" host="id.example.com" path="/v1/login"
+    expect "allow"
+}
+
+test "a code passes the rules of its route" {
+    request method="POST" host="id.example.com" path="/v1/login/code"
+    expect "allow"
+}
+
+test "the page of help has a route of its own" {
+    request method="GET" host="id.example.com" path="/v1/login/help"
+    expect "allow"
+}
+
+test "the rest of the host has a route" {
+    request method="GET" host="id.example.com" path="/v1/profile"
+    expect "allow"
+}

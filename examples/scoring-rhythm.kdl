@@ -1,0 +1,66 @@
+// Experimental: a rhythm, a client that thinks between its requests.
+//
+// A browser asks for many things at once. A script in a loop asks again
+// the moment that it has an answer, or after the same sleep every time. A
+// program that plans each request from the last answer does neither: it
+// waits for the answer, takes a while over it that is never quite the
+// same, and then sends one request.
+//
+// The `rhythm` node counts that for each client: at least 12 pauses in a
+// row of half a second to a minute, each from the end of an answer to the
+// next request, of which one in four differs from the one before it by 30
+// percent. A request at once, or one while another is still answered,
+// halves the count.
+//
+// A rhythm says how a client sends and nothing about what. A person who
+// reads each page before the next click has it too. So it adds only to a
+// request that has another input: with the weights here a client is
+// slowed from its third trap, and a client with the rhythm from its
+// second. A client that touches nothing is never slowed, however it paces
+// itself.
+//
+// A limit does not count. A client that paces itself asks for little.
+
+schema-version 1
+
+traps {
+    path "/backup.zip" "/db.sql" "/old-admin"
+    prefix "/internal-debug/"
+    parameter "debug" "is_admin"
+}
+
+scoring {
+    mode "enforce"
+    half-life "30m"
+    rhythm run=12 pause="500ms" idle="60s" spread=30
+
+    input "trap" weight=40
+    input "rule-block" weight=30
+    input "crs-block" weight=30
+    input "rate-limited" weight=10
+    input "rhythm" weight=25
+
+    stage enter=40 leave=20 {
+        action "detect" reason="SCORE_PROBING"
+    }
+    stage enter=120 leave=40 {
+        action "slow" reason="SCORE_PLANNING" delay="3s" jitter="2s" hold="10m"
+    }
+}
+
+test "a trap path is refused" {
+    request method="GET" path="/backup.zip" ip="192.0.2.7"
+    expect "block" reason="TRAP_PATH"
+}
+
+test "a trap parameter is refused on any path" {
+    request method="GET" path="/items?page=2&debug=1" ip="192.0.2.7"
+    expect "block" reason="TRAP_PARAMETER"
+}
+
+test "an ordinary request passes" {
+    request method="GET" path="/items/7?page=2" ip="192.0.2.7" {
+        header "user-agent" "Mozilla/5.0"
+    }
+    expect "allow"
+}

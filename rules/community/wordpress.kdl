@@ -1,0 +1,129 @@
+pack "wordpress" version="1.0.0" {
+    title "A WordPress site: the paths that attacks start with"
+    description "For a site that runs WordPress. It closes the installer, the debug log and the lists of the users, which no visitor needs, and it records the calls of xmlrpc.php, which some plugins and the mobile app still use. A site without WordPress gets nothing from this pack that the pack `probes` does not give."
+    author "Arkgate maintainers"
+    license "Apache-2.0"
+}
+
+rule "installer" {
+    about "The installer and the upgrade page of WordPress. On a site that is set up, only an attacker asks for them."
+    tags "wordpress"
+    when {
+        any {
+            path exact="/wp-admin/install.php"
+            path exact="/wp-admin/setup-config.php"
+            path exact="/wp-admin/upgrade.php"
+        }
+    }
+    action "block" status=403 reason="WORDPRESS_INSTALLER"
+}
+
+rule "debug-log" {
+    about "The debug log of WordPress, which holds paths, queries and sometimes secrets when WP_DEBUG_LOG is on."
+    tags "wordpress" "secrets"
+    when {
+        path regex=#"(?i)^/wp-content/(debug\.log|uploads/.*\.log)$"#
+    }
+    action "block" status=404 reason="WORDPRESS_DEBUG_LOG"
+}
+
+rule "configuration-copy" {
+    about "A copy of wp-config.php with another ending, which the server sends as text with the password of the database."
+    tags "wordpress" "secrets"
+    when {
+        path regex=#"(?i)(^|/)wp-config\.(php[.~_-][a-z0-9.~_-]*|bak|old|txt|save|orig|swp|zip)$"#
+    }
+    action "block" status=404 reason="WORDPRESS_CONFIGURATION_COPY"
+}
+
+rule "user-list" {
+    about "The list of the users from the REST interface or from an author number, which gives the names to guess passwords for."
+    tags "wordpress" "recon"
+    when {
+        any {
+            path regex=#"(?i)^/wp-json/wp/v2/users(/|$)"#
+            all {
+                path exact="/"
+                query "author" regex=#"^[0-9]+$"#
+            }
+            all {
+                path exact="/"
+                query "rest_route" regex=#"(?i)^/wp/v2/users"#
+            }
+        }
+    }
+    action "block" status=403 reason="WORDPRESS_USER_LIST"
+}
+
+rule "php-in-uploads" {
+    about "A PHP file under the uploads folder. WordPress stores media there and runs no code from it, so such a request is a shell that somebody put there."
+    tags "wordpress" "rce"
+    when {
+        path regex=#"(?i)^/wp-content/uploads/.*\.(php[0-9]?|phtml|phar)$"#
+    }
+    action "block" status=403 reason="WORDPRESS_PHP_IN_UPLOADS"
+}
+
+rule "xmlrpc" mode="shadow" {
+    about "A call of xmlrpc.php, which is used to guess many passwords in one request and to send pingbacks to other sites. It records only: Jetpack and the mobile app use the same file."
+    tags "wordpress"
+    when {
+        path exact="/xmlrpc.php"
+    }
+    action "block" status=403 reason="WORDPRESS_XMLRPC"
+}
+
+test "the installer" {
+    request method="GET" path="/wp-admin/install.php"
+    expect "block" reason="WORDPRESS_INSTALLER"
+}
+
+test "the debug log" {
+    request method="GET" path="/wp-content/debug.log"
+    expect "block" reason="WORDPRESS_DEBUG_LOG"
+}
+
+test "a copy of the configuration" {
+    request method="GET" path="/wp-config.php.bak"
+    expect "block" reason="WORDPRESS_CONFIGURATION_COPY"
+}
+
+test "the users of the rest interface" {
+    request method="GET" path="/wp-json/wp/v2/users"
+    expect "block" reason="WORDPRESS_USER_LIST"
+}
+
+test "the user of a number" {
+    request method="GET" path="/?author=1"
+    expect "block" reason="WORDPRESS_USER_LIST"
+}
+
+test "a script among the uploads" {
+    request method="GET" path="/wp-content/uploads/2026/12/shell.php"
+    expect "block" reason="WORDPRESS_PHP_IN_UPLOADS"
+}
+
+test "a call of xmlrpc" {
+    request method="POST" path="/xmlrpc.php"
+    expect "block" reason="WORDPRESS_XMLRPC"
+}
+
+test "the sign-in page is left alone" {
+    request method="GET" path="/wp-login.php"
+    expect "allow"
+}
+
+test "a picture among the uploads is left alone" {
+    request method="GET" path="/wp-content/uploads/2026/12/photo.jpg"
+    expect "allow"
+}
+
+test "the posts of the rest interface are left alone" {
+    request method="GET" path="/wp-json/wp/v2/posts?author=3"
+    expect "allow"
+}
+
+test "the configuration itself is left to the server" {
+    request method="GET" path="/wp-config.php"
+    expect "allow"
+}

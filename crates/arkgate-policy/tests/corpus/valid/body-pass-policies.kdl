@@ -1,0 +1,17 @@
+schema-version 1
+
+route "a" {
+    match path="/a"
+    upstream "u"
+    on-engine-error "fail-open"
+    body content-type="application/json" {
+        max-bytes 1024
+        max-inspect-time "1s"
+        on-oversize "pass"
+        on-unparseable "pass"
+    }
+    rule "r" {
+        when { json "/a/b" lt=0.5 }
+        action "respond" status=200 body="blocked-page" reason="X"
+    }
+}

@@ -1,0 +1,13 @@
+image:
+  repository: registry.example/arkgate
+  tag: test
+tls:
+  secretName: arkgate-tls
+upstreams:
+  - name: app
+    address: "192.0.2.10:8080"
+store: "10.96.0.20:6379"
+policyFiles:
+  search.v1.json: |
+    {"type": "object"}
+policyFilesFrom: arkgate-crs

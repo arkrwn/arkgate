@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>One moment</title>
+<style nonce="{{nonce}}">
+body{margin:0;min-height:100vh;display:grid;place-items:center;font:16px/1.5 system-ui,sans-serif;background:#f6f6f4;color:#1c1c1a}
+main{max-width:28rem;padding:2rem}
+h1{font-size:1.25rem;font-weight:600;margin:0 0 .5rem}
+p{margin:0;color:#55554f}
+@media (prefers-color-scheme:dark){body{background:#161615;color:#ecece8}p{color:#a3a39b}}
+</style>
+</head>
+<body>
+<main>
+<h1>One moment</h1>
+<p id="say">This site asks your browser for a short calculation before it goes on. It needs nothing from you.</p>
+<noscript><p>This step needs JavaScript. Turn it on and load the page again.</p></noscript>
+</main>
+<script nonce="{{nonce}}">
+(function () {
+  "use strict";
+  var token = "{{token}}", bits = {{bits}}, age = {{age}};
+  var say = document.getElementById("say");
+  // The page loads again with the result in a cookie. A browser that does
+  // not keep it would calculate for ever, so it is told after three times.
+  var name = "ag_work:" + token + ":" + bits, tries = 0;
+  try {
+    tries = Number(sessionStorage.getItem(name)) || 0;
+    sessionStorage.setItem(name, String(tries + 1));
+  } catch (e) {
+    tries = 0;
+  }
+  if (tries >= 3) {
+    say.textContent = "This browser did not keep the result. Allow cookies for this site and load the page again.";
+    return;
+  }
+  var K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ]);
+  var W = new Uint32Array(64);
+  // The first 32 bits of the SHA-256 of a text of ASCII characters.
+  function first(text) {
+    var n = text.length, size = ((n + 9 + 63) >> 6) << 6, m = new Uint8Array(size), i;
+    for (i = 0; i < n; i++) m[i] = text.charCodeAt(i);
+    m[n] = 0x80;
+    m[size - 4] = (n * 8) >>> 24;
+    m[size - 3] = ((n * 8) >>> 16) & 255;
+    m[size - 2] = ((n * 8) >>> 8) & 255;
+    m[size - 1] = (n * 8) & 255;
+    var h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    var h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    for (var o = 0; o < size; o += 64) {
+      for (i = 0; i < 16; i++) W[i] = (m[o + 4 * i] << 24) | (m[o + 4 * i + 1] << 16) | (m[o + 4 * i + 2] << 8) | m[o + 4 * i + 3];
+      for (i = 16; i < 64; i++) {
+        var x = W[i - 15], y = W[i - 2];
+        W[i] = W[i - 16] + (((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3)) + W[i - 7] + (((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10));
+      }
+      var a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (i = 0; i < 64; i++) {
+        var t1 = (h + (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) + ((e & f) ^ (~e & g)) + K[i] + W[i]) >>> 0;
+        var t2 = ((((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    }
+    return h0;
+  }
+  var count = 0;
+  function done(value) {
+    var secure = location.protocol === "https:" ? "; secure" : "";
+    document.cookie = "ag_work=" + token + "." + value + "; path=/; max-age=" + age + "; samesite=lax" + secure;
+    if (document.cookie.indexOf("ag_work=") < 0) {
+      say.textContent = "This browser does not keep cookies for this site. Allow them and load the page again.";
+      return;
+    }
+    location.reload();
+  }
+  function run() {
+    var until = Date.now() + 40;
+    do {
+      for (var k = 0; k < 2000; k++) {
+        var value = (count++).toString(36);
+        if (first(token + "." + value) >>> (32 - bits) === 0) return done(value);
+      }
+    } while (Date.now() < until);
+    setTimeout(run, 0);
+  }
+  run();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,253 @@
+{
+  "schema-version": 1,
+  "trust": [
+    {
+      "id": "edge",
+      "peer-cidrs": [
+        "192.0.2.0/24"
+      ],
+      "mtls-required": true,
+      "client-ip": {
+        "header": "CF-Connecting-IP"
+      }
+    }
+  ],
+  "routes": [
+    {
+      "id": "profile",
+      "match": {
+        "host": "api.example.com",
+        "path": "/v1/profile"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "api"
+      }
+    },
+    {
+      "id": "search",
+      "match": {
+        "host": "api.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path": "/v1/search"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "api"
+      }
+    },
+    {
+      "id": "orders",
+      "match": {
+        "host": "api.example.com",
+        "path-prefix": "/v1/orders"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "api"
+      }
+    },
+    {
+      "id": "invoices",
+      "match": {
+        "host": "api.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path-prefix": "/v1/invoices"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "api"
+      }
+    },
+    {
+      "id": "addresses",
+      "match": {
+        "host": "api.example.com",
+        "path-prefix": "/v1/addresses"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "api"
+      }
+    },
+    {
+      "id": "payments",
+      "match": {
+        "host": "api.example.com",
+        "path-prefix": "/v1/payments"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "api"
+      }
+    },
+    {
+      "id": "messages",
+      "match": {
+        "host": "api.example.com",
+        "path-prefix": "/v1/messages"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "api"
+      }
+    },
+    {
+      "id": "reports",
+      "match": {
+        "host": "api.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path-prefix": "/v1/reports"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "api"
+      }
+    },
+    {
+      "id": "team",
+      "match": {
+        "host": "api.example.com",
+        "path-prefix": "/v1/team"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "api"
+      }
+    },
+    {
+      "id": "admin",
+      "match": {
+        "host": "api.example.com",
+        "path-prefix": "/v1/admin/"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed",
+      "behavior": {
+        "role": "api"
+      }
+    },
+    {
+      "id": "meta",
+      "match": {
+        "host": "api.example.com",
+        "methods": [
+          "GET"
+        ],
+        "path-prefix": "/v1/meta/"
+      },
+      "upstream": "app",
+      "on-engine-error": "fail-closed"
+    }
+  ],
+  "behavior": {
+    "mode": "shadow",
+    "on-store-error": "local",
+    "on-error": "allow",
+    "signals": [
+      {
+        "id": "route-sweep",
+        "weight": 50
+      },
+      {
+        "id": "input-probing",
+        "weight": 40
+      },
+      {
+        "id": "access-probing",
+        "weight": 40
+      },
+      {
+        "id": "parameter-probing",
+        "weight": 30
+      }
+    ]
+  },
+  "scoring": {
+    "mode": "shadow",
+    "half-life": "10m",
+    "inputs": [
+      {
+        "id": "rule-block",
+        "weight": 30
+      },
+      {
+        "id": "route-sweep",
+        "weight": 50
+      },
+      {
+        "id": "input-probing",
+        "weight": 40
+      },
+      {
+        "id": "access-probing",
+        "weight": 40
+      },
+      {
+        "id": "parameter-probing",
+        "weight": 30
+      }
+    ],
+    "stages": [
+      {
+        "enter": 40,
+        "leave": 10,
+        "action": {
+          "kind": "detect",
+          "reason": "SCORE_WATCH"
+        }
+      },
+      {
+        "enter": 100,
+        "leave": 30,
+        "action": {
+          "kind": "block",
+          "reason": "SCORE_HOLD",
+          "status": 429,
+          "hold": "10m"
+        }
+      }
+    ]
+  },
+  "tests": [
+    {
+      "name": "a search is answered",
+      "request": {
+        "method": "GET",
+        "host": "api.example.com",
+        "path": "/v1/search",
+        "ip": "198.51.100.7"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    },
+    {
+      "name": "the administration is passed on: the application decides who may read it",
+      "request": {
+        "method": "GET",
+        "host": "api.example.com",
+        "path": "/v1/admin/users",
+        "ip": "198.51.100.7"
+      },
+      "expect": {
+        "action": "allow"
+      }
+    }
+  ]
+}

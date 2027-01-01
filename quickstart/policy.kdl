@@ -1,0 +1,25 @@
+schema-version 1
+
+// Every request goes to the application, except the paths that this policy
+// blocks. A failure in the inspection blocks the request as well.
+route "all" {
+    match path-prefix="/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    rule "private-paths" {
+        when {
+            path prefix="/admin"
+        }
+        action "block" status=403 reason="PRIVATE_PATH"
+    }
+}
+
+test "a normal request passes" {
+    request method="GET" path="/"
+    expect "allow"
+}
+
+test "the admin path is blocked" {
+    request method="GET" path="/admin"
+    expect "block" reason="PRIVATE_PATH"
+}

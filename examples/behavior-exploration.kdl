@@ -1,0 +1,145 @@
+// Experimental: behavior analysis that sees a client map an API instead of
+// using it, and a combined score that records what it would do.
+//
+// A person, or an application written for this API, uses a few of its
+// routes, sends what the routes accept, asks for what it may read and
+// names the parameters that the API has. A client that works out what the
+// API is, and a program that plans its next request from the last answer
+// is such a client, does the opposite of each:
+//
+// - `route-sweep`: it asks for most of the routes within minutes.
+// - `input-probing`: the application refuses its input on several routes.
+// - `access-probing`: the application forbids it one path after the other.
+// - `parameter-probing`: it tries many names of parameters.
+//
+// None of the four needs a failed sign-in, a path that does not exist or
+// an object number. Each request of such a client can be answered with 200
+// or with a plain refusal of the application.
+//
+// The signals here have their defaults. The block counts the ten routes
+// with a `behavior` node, so a sweep is eight of them.
+
+schema-version 1
+
+trust {
+    ingress "edge" {
+        peer-cidrs "192.0.2.0/24"
+        mtls-required #true
+        client-ip header="CF-Connecting-IP"
+    }
+}
+
+behavior {
+    mode "shadow"
+
+    signal "route-sweep" weight=50
+    signal "input-probing" weight=40
+    signal "access-probing" weight=40
+    signal "parameter-probing" weight=30
+}
+
+scoring {
+    mode "shadow"
+    half-life "10m"
+
+    input "rule-block" weight=30
+    input "route-sweep" weight=50
+    input "input-probing" weight=40
+    input "access-probing" weight=40
+    input "parameter-probing" weight=30
+
+    stage enter=40 leave=10 {
+        action "detect" reason="SCORE_WATCH"
+    }
+    stage enter=100 leave=30 {
+        action "block" reason="SCORE_HOLD" status=429 hold="10m"
+    }
+}
+
+route "profile" {
+    match host="api.example.com" path="/v1/profile"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+
+route "search" {
+    match host="api.example.com" method="GET" path="/v1/search"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+
+route "orders" {
+    match host="api.example.com" path-prefix="/v1/orders"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+
+route "invoices" {
+    match host="api.example.com" method="GET" path-prefix="/v1/invoices"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+
+route "addresses" {
+    match host="api.example.com" path-prefix="/v1/addresses"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+
+route "payments" {
+    match host="api.example.com" path-prefix="/v1/payments"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+
+route "messages" {
+    match host="api.example.com" path-prefix="/v1/messages"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+
+route "reports" {
+    match host="api.example.com" method="GET" path-prefix="/v1/reports"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+
+route "team" {
+    match host="api.example.com" path-prefix="/v1/team"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+
+route "admin" {
+    match host="api.example.com" path-prefix="/v1/admin/"
+    upstream "app"
+    on-engine-error "fail-closed"
+    behavior role="api"
+}
+
+// Not counted: every client of the API takes its description and its
+// health, and neither says anything of what a client is after.
+route "meta" {
+    match host="api.example.com" method="GET" path-prefix="/v1/meta/"
+    upstream "app"
+    on-engine-error "fail-closed"
+}
+
+test "a search is answered" {
+    request method="GET" host="api.example.com" path="/v1/search" ip="198.51.100.7"
+    expect "allow"
+}
+
+test "the administration is passed on: the application decides who may read it" {
+    request method="GET" host="api.example.com" path="/v1/admin/users" ip="198.51.100.7"
+    expect "allow"
+}

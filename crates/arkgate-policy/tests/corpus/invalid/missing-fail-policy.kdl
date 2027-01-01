@@ -1,0 +1,6 @@
+schema-version 1
+
+route "a" {
+    match path="/a"
+    upstream "u"
+}

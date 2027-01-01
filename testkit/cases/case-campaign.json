@@ -1,0 +1,117 @@
+{
+  "about": "A campaign of the dev policy: one program that touches a trap from twenty addresses in twenty networks. No address does enough to be held alone. Once the program is seen as a campaign, a new address of it is held after its first trap, an address that touches nothing is not, and another program that touches the same trap is not. Experimental.",
+  "steps": [
+    {
+      "name": "one program asks for a path that nothing of the shop links to, once from each of twenty addresses in twenty networks, and each is answered as any trap",
+      "request": {
+        "path": "/old-admin",
+        "headers": {
+          "X-Demo-Client": "198.24.${n}.${run}",
+          "User-Agent": "stock-sync/2.${run}"
+        }
+      },
+      "repeat": 20,
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "the address that came first is not held: one trap is two points, and nobody knew of a campaign then",
+      "wait": 0.5,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.24.1.${run}",
+          "User-Agent": "stock-sync/2.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "the address that came last is held: its one trap was a trap of a campaign",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.24.20.${run}",
+          "User-Agent": "stock-sync/2.${run}"
+        }
+      },
+      "expect": {
+        "status": 429
+      }
+    },
+    {
+      "name": "a new address of the program that touches nothing is answered: nobody is held for what others did",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.24.40.${run}",
+          "User-Agent": "stock-sync/2.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "its first trap is answered as any trap",
+      "request": {
+        "path": "/old-admin",
+        "headers": {
+          "X-Demo-Client": "198.24.40.${run}",
+          "User-Agent": "stock-sync/2.${run}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "and after that one trap it is held",
+      "wait": 0.5,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.24.40.${run}",
+          "User-Agent": "stock-sync/2.${run}"
+        }
+      },
+      "expect": {
+        "status": 429
+      }
+    },
+    {
+      "name": "another program touches the same trap once, from an address of its own",
+      "request": {
+        "path": "/old-admin",
+        "headers": {
+          "X-Demo-Client": "198.24.50.${run}"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": ""
+      }
+    },
+    {
+      "name": "and is not held: its trap is two points, because its program is no campaign",
+      "wait": 0.5,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.24.50.${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    }
+  ]
+}

@@ -1,0 +1,221 @@
+schema-version = 1
+
+[[trust]]
+id = "edge"
+peer-cidrs = ["192.0.2.0/24"]
+mtls-required = true
+
+[trust.client-ip]
+header = "CF-Connecting-IP"
+
+[[routes]]
+id = "login"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["POST"]
+path = "/v1/login"
+
+[routes.body]
+content-type = "application/json"
+max-bytes = 8192
+max-inspect-time = "5ms"
+
+[routes.body.on-oversize.block]
+status = 413
+
+[routes.body.on-unparseable.block]
+status = 400
+
+[routes.behavior]
+role = "login"
+failure-status = [
+    401,
+    403,
+]
+
+[routes.behavior.account]
+json = "/username"
+lowercase = true
+
+[[routes]]
+id = "orders"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+methods = ["GET"]
+path-prefix = "/v1/orders/"
+
+[routes.behavior]
+role = "object"
+
+[routes.behavior.id]
+segment = 3
+
+[[routes]]
+id = "account"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "shop.example.com"
+path-prefix = "/v1/account"
+
+[routes.behavior]
+role = "api"
+
+[behavior]
+mode = "shadow"
+on-store-error = "local"
+on-error = "allow"
+
+[[behavior.entities]]
+kind = "ip"
+
+[[behavior.entities]]
+kind = "network"
+factor = 4
+
+[[behavior.entities]]
+kind = "subject"
+
+[[behavior.signals]]
+id = "auth-failure-burst"
+window = "5m"
+min-samples = 10
+weight = 40
+
+[[behavior.signals]]
+id = "credential-stuffing"
+window = "10m"
+min-samples = 10
+distinct = 5
+weight = 60
+
+[[behavior.signals]]
+id = "enumeration"
+window = "5m"
+min-samples = 20
+distinct = 15
+weight = 40
+
+[[behavior.signals]]
+id = "sequential-id"
+window = "5m"
+min-samples = 8
+weight = 50
+
+[[behavior.signals]]
+id = "object-probing"
+window = "5m"
+min-samples = 20
+distinct = 10
+weight = 50
+
+[[behavior.signals]]
+id = "identity-change"
+window = "1h"
+distinct = 8
+weight = 60
+
+[scoring]
+mode = "shadow"
+half-life = "10m"
+
+[[scoring.inputs]]
+id = "rule-block"
+weight = 30
+
+[[scoring.inputs]]
+id = "rate-limited"
+weight = 10
+
+[[scoring.inputs]]
+id = "auth-failure-burst"
+weight = 40
+
+[[scoring.inputs]]
+id = "credential-stuffing"
+weight = 60
+
+[[scoring.inputs]]
+id = "enumeration"
+weight = 40
+
+[[scoring.inputs]]
+id = "sequential-id"
+weight = 50
+
+[[scoring.inputs]]
+id = "object-probing"
+weight = 50
+
+[[scoring.inputs]]
+id = "identity-change"
+weight = 60
+
+[[scoring.stages]]
+enter = 60
+leave = 20
+
+[scoring.stages.action]
+kind = "detect"
+reason = "SCORE_WATCH"
+
+[[scoring.stages]]
+enter = 120
+leave = 40
+
+[scoring.stages.action]
+kind = "block"
+reason = "SCORE_HOLD"
+status = 429
+hold = "10m"
+
+[scoring.subject]
+spares = true
+
+[scoring.network]
+whole = true
+
+[[tests]]
+name = "a login passes"
+
+[tests.request]
+method = "POST"
+host = "shop.example.com"
+path = "/v1/login"
+ip = "198.51.100.7"
+body = '{"username":"alice","password":"example"}'
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "an order is read"
+
+[tests.request]
+method = "GET"
+host = "shop.example.com"
+path = "/v1/orders/1042"
+ip = "198.51.100.7"
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "a login that is not JSON is rejected"
+
+[tests.request]
+method = "POST"
+host = "shop.example.com"
+path = "/v1/login"
+body = "username=alice"
+
+[tests.expect]
+action = "block"
+reason = "BODY_UNPARSEABLE"

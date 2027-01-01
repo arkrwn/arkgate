@@ -1,0 +1,11 @@
+state "/state"
+store "/store"
+public-key "/trust/signing.pub"
+files "."
+// Published as version 1 on the first start. Later changes go through the UI.
+initial "policy.kdl"
+// Every address inside the container. The host publishes the port, by
+// default on loopback only.
+bind "0.0.0.0:443"
+any-address #true
+proxy name="proxy" metrics="172.28.193.2:9090"

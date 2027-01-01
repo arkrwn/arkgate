@@ -1,0 +1,5 @@
+schema-version 1
+
+/-rule "off" {
+    when { teapot "ignored" }
+}

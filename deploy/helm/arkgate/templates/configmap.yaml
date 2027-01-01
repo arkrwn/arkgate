@@ -1,0 +1,66 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "arkgate.name" . }}
+  labels: {{- include "arkgate.labels" . | nindent 4 }}
+data:
+  arkgate.kdl: |
+    {{- if .Values.admin.enabled }}
+    managed url="https://{{ include "arkgate.name" . }}-admin.{{ .Release.Namespace }}.svc:443" key="/trust/signing.pub" ca="/trust/ca.crt" token="/trust/token"
+    {{- else }}
+    policy "/policy/policy.kdl"
+    {{- end }}
+    state "/state"
+    {{- if .Values.threads }}
+    threads {{ .Values.threads }}
+    {{- end }}
+    {{- if include "arkgate.metricsOpen" . }}
+    // The address of a pod is not known here. The network policy of this
+    // chart limits who reaches the port.
+    metrics "0.0.0.0:9090"
+    any_metrics_address #true
+    {{- else }}
+    metrics "127.0.0.1:9090"
+    {{- end }}
+    {{- if eq (toString .Values.logDetails) "false" }}
+    log_details #false
+    {{- end }}
+    {{- range .Values.logHeaders }}
+    log_header {{ . | quote }}
+    {{- end }}
+    {{- if .Values.store }}
+    store {{ .Values.store | quote }}
+    replicas {{ .Values.replicaCount }}
+    {{- end }}
+    {{- range (include "arkgate.keys" . | splitList " ") }}
+    {{- if . }}
+    {{ . }}-key "/keys/{{ . }}.key"
+    {{- end }}
+    {{- end }}
+    {{- $fixed := "" }}
+    {{- if eq .Values.listener.mode "waf" }}
+    {{- $fixed = printf " fixed=%s" (required "listener.fixedUpstream is required for a waf listener" .Values.listener.fixedUpstream | quote) }}
+    {{- end }}
+    {{- $http2 := "" }}
+    {{- if .Values.listener.http2 }}
+    {{- $http2 = printf " http2=#true http2-max-streams=%d http2-max-resets=%d http2-max-header-bytes=%d http2-idle-timeout=%d" (int .Values.listener.http2MaxStreams) (int .Values.listener.http2MaxResets) (int .Values.listener.http2MaxHeaderBytes) (int .Values.listener.http2IdleTimeout) }}
+    {{- end }}
+    {{- $altSvc := "" }}
+    {{- if .Values.listener.altSvc }}
+    {{- $altSvc = printf " alt-svc=%s" (.Values.listener.altSvc | quote) }}
+    {{- end }}
+    listener bind="0.0.0.0:{{ .Values.listener.port }}" mode={{ .Values.listener.mode | quote }}{{ $fixed }}{{ $http2 }}{{ $altSvc }} cert="/tls/tls.crt" key="/tls/tls.key" ca="/tls/ca.crt"
+    {{- range .Values.upstreams }}
+    upstream name={{ .name | quote }} address={{ .address | quote }} honeypot=#{{ .honeypot | default false }}
+    {{- end }}
+    {{- if .Values.admin.enabled }}
+    {{- range .Values.admin.upstreamNetworks }}
+    upstream_network {{ . | quote }}
+    {{- end }}
+    {{- end }}
+  policy.kdl: |
+    {{- .Values.policy | nindent 4 }}
+  {{- range $name, $content := .Values.policyFiles }}
+  {{ $name }}: |
+    {{- $content | nindent 4 }}
+  {{- end }}

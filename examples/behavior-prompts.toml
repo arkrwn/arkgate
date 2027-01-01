@@ -1,0 +1,155 @@
+schema-version = 1
+
+[[routes]]
+id = "chat"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "assistant.example.com"
+methods = ["POST"]
+path = "/v1/chat"
+
+[routes.body]
+content-type = "application/json"
+max-bytes = 262144
+max-inspect-time = "10ms"
+
+[routes.body.on-oversize.block]
+status = 413
+
+[routes.body.on-unparseable.block]
+status = 400
+
+[routes.behavior]
+role = "api"
+
+[[routes.behavior.prompt]]
+json = "/messages/*/content"
+
+[[routes.behavior.prompt]]
+json = "/messages/*/content/*/text"
+
+[[routes.behavior.answer]]
+json = "/choices/*/delta/content"
+
+[[routes]]
+id = "conversation"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "assistant.example.com"
+methods = ["GET"]
+path-prefix = "/v1/conversations/"
+
+[routes.behavior]
+role = "object"
+
+[routes.behavior.id]
+segment = 3
+
+[behavior]
+mode = "shadow"
+on-store-error = "local"
+on-error = "allow"
+
+[[behavior.signals]]
+id = "sequential-id"
+window = "5m"
+min-samples = 8
+weight = 50
+
+[behavior.prompts]
+keep = "30m"
+tries = 8
+window = "1m"
+asked = 200000
+answered = 2000000
+over = "refuse"
+leak = "cut"
+marks = ["kept-apart-7f3a9c41d2e8"]
+
+[behavior.prompts.holder]
+cookie = "session"
+
+[scoring]
+mode = "shadow"
+half-life = "30m"
+
+[[scoring.inputs]]
+id = "sequential-id"
+weight = 50
+
+[[scoring.inputs]]
+id = "prompt-injected"
+weight = 40
+
+[[scoring.inputs]]
+id = "prompt-varied"
+weight = 30
+
+[[scoring.inputs]]
+id = "prompt-over"
+weight = 20
+
+[[scoring.inputs]]
+id = "prompt-leaked"
+weight = 60
+
+[[scoring.stages]]
+enter = 60
+leave = 20
+
+[scoring.stages.action]
+kind = "detect"
+reason = "SCORE_WATCH"
+
+[[scoring.stages]]
+enter = 120
+leave = 40
+
+[scoring.stages.action]
+kind = "block"
+reason = "SCORE_HOLD"
+status = 429
+hold = "30m"
+
+[[tests]]
+name = "a question is passed on"
+
+[tests.request]
+method = "POST"
+host = "assistant.example.com"
+path = "/v1/chat"
+ip = "198.51.100.7"
+body = '{"messages":[{"role":"user","content":"When does the shop open on a Sunday?"}]}'
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "a body that is no JSON is refused before anything reads it"
+
+[tests.request]
+method = "POST"
+host = "assistant.example.com"
+path = "/v1/chat"
+ip = "198.51.100.7"
+body = "When does the shop open?"
+
+[tests.expect]
+action = "block"
+reason = "BODY_UNPARSEABLE"
+
+[[tests]]
+name = "a conversation is passed on"
+
+[tests.request]
+method = "GET"
+host = "assistant.example.com"
+path = "/v1/conversations/8841"
+ip = "198.51.100.7"
+
+[tests.expect]
+action = "allow"

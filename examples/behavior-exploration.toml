@@ -1,0 +1,229 @@
+schema-version = 1
+
+[[trust]]
+id = "edge"
+peer-cidrs = ["192.0.2.0/24"]
+mtls-required = true
+
+[trust.client-ip]
+header = "CF-Connecting-IP"
+
+[[routes]]
+id = "profile"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "api.example.com"
+path = "/v1/profile"
+
+[routes.behavior]
+role = "api"
+
+[[routes]]
+id = "search"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "api.example.com"
+methods = ["GET"]
+path = "/v1/search"
+
+[routes.behavior]
+role = "api"
+
+[[routes]]
+id = "orders"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "api.example.com"
+path-prefix = "/v1/orders"
+
+[routes.behavior]
+role = "api"
+
+[[routes]]
+id = "invoices"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "api.example.com"
+methods = ["GET"]
+path-prefix = "/v1/invoices"
+
+[routes.behavior]
+role = "api"
+
+[[routes]]
+id = "addresses"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "api.example.com"
+path-prefix = "/v1/addresses"
+
+[routes.behavior]
+role = "api"
+
+[[routes]]
+id = "payments"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "api.example.com"
+path-prefix = "/v1/payments"
+
+[routes.behavior]
+role = "api"
+
+[[routes]]
+id = "messages"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "api.example.com"
+path-prefix = "/v1/messages"
+
+[routes.behavior]
+role = "api"
+
+[[routes]]
+id = "reports"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "api.example.com"
+methods = ["GET"]
+path-prefix = "/v1/reports"
+
+[routes.behavior]
+role = "api"
+
+[[routes]]
+id = "team"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "api.example.com"
+path-prefix = "/v1/team"
+
+[routes.behavior]
+role = "api"
+
+[[routes]]
+id = "admin"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "api.example.com"
+path-prefix = "/v1/admin/"
+
+[routes.behavior]
+role = "api"
+
+[[routes]]
+id = "meta"
+upstream = "app"
+on-engine-error = "fail-closed"
+
+[routes.match]
+host = "api.example.com"
+methods = ["GET"]
+path-prefix = "/v1/meta/"
+
+[behavior]
+mode = "shadow"
+on-store-error = "local"
+on-error = "allow"
+
+[[behavior.signals]]
+id = "route-sweep"
+weight = 50
+
+[[behavior.signals]]
+id = "input-probing"
+weight = 40
+
+[[behavior.signals]]
+id = "access-probing"
+weight = 40
+
+[[behavior.signals]]
+id = "parameter-probing"
+weight = 30
+
+[scoring]
+mode = "shadow"
+half-life = "10m"
+
+[[scoring.inputs]]
+id = "rule-block"
+weight = 30
+
+[[scoring.inputs]]
+id = "route-sweep"
+weight = 50
+
+[[scoring.inputs]]
+id = "input-probing"
+weight = 40
+
+[[scoring.inputs]]
+id = "access-probing"
+weight = 40
+
+[[scoring.inputs]]
+id = "parameter-probing"
+weight = 30
+
+[[scoring.stages]]
+enter = 40
+leave = 10
+
+[scoring.stages.action]
+kind = "detect"
+reason = "SCORE_WATCH"
+
+[[scoring.stages]]
+enter = 100
+leave = 30
+
+[scoring.stages.action]
+kind = "block"
+reason = "SCORE_HOLD"
+status = 429
+hold = "10m"
+
+[[tests]]
+name = "a search is answered"
+
+[tests.request]
+method = "GET"
+host = "api.example.com"
+path = "/v1/search"
+ip = "198.51.100.7"
+
+[tests.expect]
+action = "allow"
+
+[[tests]]
+name = "the administration is passed on: the application decides who may read it"
+
+[tests.request]
+method = "GET"
+host = "api.example.com"
+path = "/v1/admin/users"
+ip = "198.51.100.7"
+
+[tests.expect]
+action = "allow"

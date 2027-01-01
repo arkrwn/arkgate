@@ -1,0 +1,8 @@
+schema-version 1
+
+trust {
+    ingress "lb" {
+        peer-cidrs "198.51.100.10"
+        client-ip forwarded-for-hops=2
+    }
+}

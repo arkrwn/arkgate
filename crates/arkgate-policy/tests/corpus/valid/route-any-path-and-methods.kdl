@@ -1,0 +1,9 @@
+schema-version 1
+
+route "a" {
+    match host="API.example.com" {
+        methods "GET" "HEAD"
+    }
+    upstream "u"
+    on-engine-error "fail-closed"
+}

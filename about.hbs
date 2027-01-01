@@ -1,0 +1,13 @@
+Third party software in Arkgate
+===============================
+{{#each licenses}}
+
+-------------------------------------------------------------------------------
+{{{name}}}
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

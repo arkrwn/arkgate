@@ -1,0 +1,218 @@
+{
+  "about": "A checkout in order: start, confirm, submit, a step that is tried too often, and what is no step of it. Sequence flows are experimental.",
+  "steps": [
+    {
+      "name": "start begins a journey and hands back a ticket",
+      "request": {"method": "POST", "path": "/checkout/start"},
+      "save": {"ticket": {"cookie": "__Host-arkgate-flow-checkout"}},
+      "expect": {
+        "status": 200,
+        "body-contains": "\"step\": \"start\"",
+        "header": {"cache-control": "no-store", "set-cookie": "*"}
+      }
+    },
+    {
+      "name": "confirm after start passes with the ticket",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/confirm",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "save": {"ticket": {"cookie": "__Host-arkgate-flow-checkout"}},
+      "expect": {"status": 200, "body-contains": "\"step\": \"confirm\""}
+    },
+    {
+      "name": "submit after confirm passes and ends the journey",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/submit",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "save": {"ticket": {"cookie": "__Host-arkgate-flow-checkout"}},
+      "expect": {"status": 200, "body-contains": "\"step\": \"submit\""}
+    },
+    {
+      "name": "submit twice: the second is refused",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/submit",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "expect": {"status": 403, "body_empty": true}
+    },
+    {
+      "name": "a request after the journey ended is refused",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/confirm",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "expect": {"status": 403, "body_empty": true}
+    },
+    {
+      "name": "submit without any ticket is refused",
+      "request": {"method": "POST", "path": "/checkout/submit"},
+      "expect": {"status": 403, "body_empty": true, "no_header": ["set-cookie"]}
+    },
+    {
+      "name": "a new start begins a journey",
+      "request": {"method": "POST", "path": "/checkout/start"},
+      "save": {"ticket": {"cookie": "__Host-arkgate-flow-checkout"}},
+      "expect": {"status": 200}
+    },
+    {
+      "name": "submit right after start, skipping confirm, is refused",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/submit",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "expect": {"status": 403, "body_empty": true}
+    },
+    {
+      "name": "start again for the cancel journey",
+      "request": {"method": "POST", "path": "/checkout/start"},
+      "save": {"ticket": {"cookie": "__Host-arkgate-flow-checkout"}},
+      "expect": {"status": 200}
+    },
+    {
+      "name": "confirm for the cancel journey",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/confirm",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "save": {"ticket": {"cookie": "__Host-arkgate-flow-checkout"}},
+      "expect": {"status": 200}
+    },
+    {
+      "name": "cancel after confirm ends the journey",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/cancel",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "save": {"ticket": {"cookie": "__Host-arkgate-flow-checkout"}},
+      "expect": {"status": 200, "body-contains": "\"step\": \"cancel\""}
+    },
+    {
+      "name": "submit after cancel is refused",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/submit",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "expect": {"status": 403, "body_empty": true}
+    },
+    {
+      "name": "a new start after the end begins a journey again",
+      "request": {"method": "POST", "path": "/checkout/start"},
+      "save": {"ticket": {"cookie": "__Host-arkgate-flow-checkout"}},
+      "expect": {"status": 200}
+    },
+    {
+      "name": "confirm in the new journey passes",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/confirm",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "save": {"ticket": {"cookie": "__Host-arkgate-flow-checkout"}},
+      "expect": {"status": 200}
+    },
+    {
+      "name": "submit in the new journey passes",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/submit",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "expect": {"status": 200, "body-contains": "\"step\": \"submit\""}
+    },
+    {
+      "name": "start for the tampered ticket journey",
+      "request": {"method": "POST", "path": "/checkout/start"},
+      "save": {"ticket": {"cookie": "__Host-arkgate-flow-checkout"}},
+      "expect": {"status": 200}
+    },
+    {
+      "name": "a ticket with one character changed is refused",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/submit",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}x"}
+      },
+      "expect": {"status": 403, "body_empty": true}
+    },
+    {
+      "name": "start for the journey that guesses",
+      "request": {"method": "POST", "path": "/checkout/start"},
+      "save": {"ticket": {"cookie": "__Host-arkgate-flow-checkout"}},
+      "expect": {"status": 200}
+    },
+    {
+      "name": "confirm, request 1 of the 5 that the step takes in one journey",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/confirm",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "expect": {"status": 200}
+    },
+    {
+      "name": "confirm, request 2 of the 5 that the step takes in one journey",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/confirm",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "expect": {"status": 200}
+    },
+    {
+      "name": "confirm, request 3 of the 5 that the step takes in one journey",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/confirm",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "expect": {"status": 200}
+    },
+    {
+      "name": "confirm, request 4 of the 5 that the step takes in one journey",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/confirm",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "expect": {"status": 200}
+    },
+    {
+      "name": "confirm, request 5 of the 5 that the step takes in one journey",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/confirm",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "expect": {"status": 200}
+    },
+    {
+      "name": "confirm a sixth time: the tries of the step are used up",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/confirm",
+        "cookies": {"__Host-arkgate-flow-checkout": "${ticket}"}
+      },
+      "expect": {"status": 403, "body_empty": true, "no_header": ["set-cookie"]}
+    },
+    {
+      "name": "another method on the path of a step is no step: the route for the rest refuses it",
+      "request": {"method": "GET", "path": "/checkout/submit"},
+      "expect": {"status": 404, "no_header": ["set-cookie"]}
+    },
+    {
+      "name": "an unknown path under the prefix of the flow is refused",
+      "request": {"method": "POST", "path": "/checkout/refund"},
+      "expect": {"status": 404, "no_header": ["set-cookie"]}
+    }
+  ]
+}

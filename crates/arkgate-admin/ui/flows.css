@@ -1,0 +1,343 @@
+/* Sequence flows. The canvas is a plain field. A step is a card, a requirement is a wire into the left edge of the card that has it. Every color is one of the theme. */
+main:has(> .flow-editor) { max-width: 1760px; }
+
+/* The gallery */
+.flow-shapes { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.75rem; }
+.flow-shape { display: grid; gap: 0.15rem; align-content: start; padding: 0.8rem 0.9rem 0.9rem; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); color: inherit; text-decoration: none; }
+.flow-shape:hover { border-color: var(--edge); }
+.flow-shape .soft { font-size: 0.88rem; }
+.flow-shape[data-template="empty"] { align-content: center; border-style: dashed; }
+.flow-sketch { display: block; width: 100%; height: 84px; margin-bottom: 0.5rem; }
+.flow-sketch path { fill: none; stroke: var(--edge); stroke-width: 1.4; vector-effect: non-scaling-stroke; }
+.flow-sketch rect { fill: var(--sunken); stroke: var(--edge); stroke-width: 1.2; vector-effect: non-scaling-stroke; }
+.flow-paste { width: 100%; min-height: 9rem; font: 0.88rem var(--mono); resize: vertical; }
+
+/* The editor: routes, canvas, settings */
+.flow-editor { position: relative; display: grid; grid-template-columns: 264px minmax(0, 1fr) 332px; grid-template-areas: "routes middle settings" "routes under settings"; gap: 1rem; align-items: start; }
+.flow-routes { grid-area: routes; }
+.flow-middle { grid-area: middle; }
+.flow-under { grid-area: under; min-width: 0; }
+.flow-inspector { grid-area: settings; }
+.flow-routes, .flow-inspector { position: sticky; top: 74px; display: flex; flex-direction: column; max-height: calc(100vh - 92px); }
+.flow-routes > .panel-body, .flow-inspector > .panel-body { min-height: 0; overflow-y: auto; outline: none; }
+.flow-middle { display: grid; gap: 0.8rem; min-width: 0; }
+.flow-middle > * { min-width: 0; }
+.flow-bar { display: flex; flex-wrap: wrap; gap: 0.4rem 1rem; align-items: center; min-height: 38px; }
+.flow-strip { display: grid; gap: 0.6rem; outline: none; }
+.flow-strip:empty { display: none; }
+.flow-strip .notice ul { margin-top: 0.25rem; }
+.flow-strip .notice li { display: flex; flex-wrap: wrap; gap: 0 0.4rem; align-items: baseline; }
+.flow-strip .notice li .plain { font-family: var(--mono); font-size: 0.9em; }
+.flow-fine { display: flex; gap: 0.5rem; align-items: center; }
+.flow-routes .list-bar { margin-bottom: 0.7rem; }
+.flow-bar .tabs { flex: none; }
+
+/* The canvas */
+.flow-canvas {
+  position: relative; height: clamp(380px, calc(100vh - 420px), 680px); overflow: hidden; border: 1px solid var(--line); border-radius: 14px; outline: none;
+  background-color: var(--page);
+  cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.flow-canvas:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
+.flow-canvas.is-panning { cursor: grabbing; }
+.is-list .flow-canvas { height: 280px; }
+.flow-canvas.is-live { height: clamp(300px, 44vh, 520px); }
+.flow-world { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-origin: 0 0; }
+.flow-wires { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+.flow-wires.above { z-index: 4; }
+.flow-wire { fill: none; stroke: var(--edge); stroke-width: 1.75; stroke-linecap: round; }
+.flow-wire-hit { fill: none; stroke: transparent; stroke-width: 18; pointer-events: stroke; cursor: pointer; }
+.flow-wire.is-walked { stroke: var(--good); stroke-width: 2.5; }
+.flow-wire.is-bad { stroke: var(--warn); stroke-dasharray: 2 5; }
+.flow-wire.is-selected { stroke: var(--link); stroke-width: 3; }
+.flow-wire.is-temp { stroke: var(--link); stroke-width: 2; stroke-dasharray: 6 5; }
+/* The arrowhead of a wire, in the color of its line. Its edge is rounded by a stroke of the same color. */
+.flow-arrow { fill: var(--edge); stroke: var(--edge); stroke-width: 1; stroke-linejoin: round; }
+.flow-arrow.is-walked { fill: var(--good); stroke: var(--good); }
+.flow-arrow.is-bad { fill: var(--warn); stroke: var(--warn); }
+.flow-arrow.is-selected, .flow-arrow.is-temp { fill: var(--link); stroke: var(--link); }
+.flow-landing { position: absolute; left: 0; top: 0; width: 180px; height: 72px; border: 1.5px dashed var(--link); border-radius: 14px; background: color-mix(in srgb, var(--link) 8%, transparent); pointer-events: none; }
+.flow-traveller { position: absolute; left: 0; top: 0; z-index: 5; width: 12px; height: 12px; border: 2px solid var(--surface); border-radius: 50%; background: var(--link); offset-rotate: 0deg; offset-distance: 100%; pointer-events: none; }
+.flow-traveller.is-moving { animation: flow-travel 0.2s var(--ease) backwards; }
+.flow-blank { position: absolute; inset: 0; display: grid; place-items: center; padding: 1rem; text-align: center; pointer-events: none; }
+.flow-hint { position: absolute; left: 0; top: 0; z-index: 6; max-width: 250px; padding: 4px 9px; border-radius: 8px; background: var(--ink); color: var(--page); font-size: 12.5px; pointer-events: none; }
+.flow-tools { position: absolute; top: 10px; right: 10px; z-index: 5; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; cursor: default; }
+.flow-tools > span { display: inline-flex; padding: 2px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); box-shadow: var(--low); }
+.flow-tools button { min-width: 40px; min-height: 40px; padding: 0 0.6rem; border: 0; background: none; box-shadow: none; color: var(--ink); }
+.flow-tools button:hover { background: var(--sunken); transform: none; box-shadow: none; }
+.flow-tools .icon { width: 18px; height: 18px; }
+.flow-level { min-width: 56px; font-variant-numeric: tabular-nums; font-weight: 500; }
+
+/* A card. Its size is fixed, so that the wires know where it ends. */
+.flow-card {
+  position: absolute; left: 0; top: 0; z-index: 1; width: 180px; height: 72px; padding: 11px 14px; border: 1px solid var(--line); border-radius: 14px; outline: none;
+  background: var(--raised); box-shadow: var(--low), inset 0 1px 0 var(--rim); font-size: 14px; line-height: 20px; cursor: grab;
+}
+.flow-canvas:not(.editable) .flow-card { cursor: default; }
+.flow-canvas.is-live .flow-card, .flow-canvas.is-picking .flow-card { cursor: pointer; }
+.flow-card:hover { border-color: var(--edge); }
+.flow-card:focus-visible { outline: 2px solid var(--link); outline-offset: 3px; }
+.flow-card.is-selected { border-color: var(--link); box-shadow: 0 0 0 2px var(--link), var(--mid); }
+.flow-card.has-problem { border-color: var(--warn); }
+.flow-card.is-selected.has-problem { border-color: var(--link); }
+.flow-card.is-dragged { z-index: 3; box-shadow: var(--high); cursor: grabbing; }
+.flow-card.is-settling { transition: translate 0.18s var(--ease); }
+.flow-name { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.flow-name strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 630; }
+.flow-name small { flex: none; color: var(--soft); font-size: 11.5px; }
+.flow-route { display: block; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--soft); font: 12px/18px var(--mono); }
+/* Method, path, host on one line. With little room the first part of the path gives way to a mark that it is cut, then the host, and the last part of the path at the very end. */
+.flow-path { display: flex; align-items: baseline; min-width: 0; white-space: nowrap; }
+.flow-path > b { flex: none; margin-right: 6px; }
+.flow-path-rest { display: flex; align-items: baseline; flex: 1 1 0; min-width: 0; }
+.flow-path-rest > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.flow-path-rest > .flow-path-first { flex: 0 1000000 auto; min-width: 1.7ch; }
+.flow-path-last { flex: none; max-width: 100%; }
+.flow-path-first + .flow-path-last { max-width: calc(100% - 1.7ch); }
+.flow-path-host { flex: 0 1 auto; white-space: pre; color: var(--soft); }
+.flow-route .flow-path-last { color: var(--ink); }
+.flow-route b { margin-right: 6px; color: var(--ink); font-size: 11px; font-weight: 650; }
+.flow-in { position: absolute; left: -5px; width: 9px; height: 9px; margin-top: -4.5px; border: 1.5px solid var(--edge); border-radius: 50%; background: var(--surface); }
+.flow-or { position: absolute; left: -27px; padding: 1px 3px; border-radius: 4px; background: var(--page); color: var(--soft); font-size: 10.5px; font-weight: 650; line-height: 1; translate: 0 -50%; }
+/* `--reach` grows the two handles of a card when the drawing is shown smaller, so they stay 40 px on the screen. */
+.flow-out, .flow-next { position: absolute; display: grid; place-items: center; width: calc(40px * var(--reach, 1)); height: calc(40px * var(--reach, 1)); min-height: 0; padding: 0; border: 0; background: none; box-shadow: none; touch-action: none; }
+.flow-out:hover, .flow-next:hover, .flow-out:active, .flow-next:active { transform: none; box-shadow: none; }
+.flow-out { right: calc(-20px * var(--reach, 1)); top: calc(36px - 20px * var(--reach, 1)); cursor: crosshair; }
+.flow-out::before { content: ""; width: 12px; height: 12px; border: 2px solid var(--link); border-radius: 50%; background: var(--surface); transition: scale 0.12s var(--ease); }
+.flow-out:hover::before, .is-source .flow-out::before { scale: 1.35; background: var(--link); }
+.flow-next { left: calc(148px - 20px * var(--reach, 1)); top: calc(72px - 20px * var(--reach, 1)); opacity: 0; pointer-events: none; cursor: pointer; transition: opacity 0.12s var(--ease); }
+.flow-next .icon { width: 24px; height: 24px; padding: 4px; border: 1px solid var(--line); border-radius: 50%; background: var(--surface); box-shadow: var(--low); color: var(--link); stroke-width: 2.2; }
+.flow-card.is-selected .flow-next, .flow-card:focus-within .flow-next { opacity: 1; pointer-events: auto; }
+@media (hover: hover) { .flow-card:hover .flow-next { opacity: 1; pointer-events: auto; } }
+.is-wiring .flow-next, .is-wiring .flow-card:not(.is-source) .flow-out { visibility: hidden; }
+.flow-mark, .flow-status { position: absolute; display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px 0 5px; border: 1px solid var(--line); border-radius: 99px; background: var(--surface); font-size: 11.5px; font-weight: 600; line-height: 1; white-space: nowrap; }
+.flow-mark { top: -10px; right: 12px; border-color: var(--warn); color: var(--warn); }
+.flow-status { left: 12px; bottom: -10px; }
+.flow-status .icon { width: 13px; height: 13px; stroke-width: 2.6; }
+.flow-card.is-done, .flow-card.is-ended { border-color: var(--good); }
+.flow-card.is-done .flow-status, .flow-card.is-ended .flow-status { border-color: var(--good); }
+.flow-card.is-done .flow-status .icon, .flow-card.is-ended .flow-status .icon { color: var(--good); }
+.flow-card.is-ended { box-shadow: 0 0 0 3px var(--raised), 0 0 0 4px var(--good), var(--low); }
+.flow-card.is-refused { border-color: var(--block); border-style: dashed; }
+.flow-card.is-refused .flow-status { border-color: var(--block); }
+.flow-card.is-refused .flow-status .icon { color: var(--block); }
+
+/* While a wire is drawn */
+.is-wiring .flow-card { cursor: crosshair; }
+.flow-card.can-take { border-color: var(--link); }
+.flow-card.cannot-take { opacity: 0.5; }
+.flow-card.is-target { box-shadow: 0 0 0 2px var(--link), var(--mid); }
+.flow-card.is-denied { opacity: 1; border-color: var(--warn); box-shadow: 0 0 0 2px var(--warn); }
+.flow-zones { position: absolute; inset: 0; z-index: 2; display: grid; grid-template-rows: 3fr 2fr; overflow: hidden; border-radius: 13px; background: var(--raised); font-size: 11.5px; pointer-events: none; }
+.flow-zones > span { display: grid; place-items: center; color: var(--soft); }
+.flow-zones > .or { border-top: 1px dashed var(--edge); }
+.flow-zones[data-drop="and"] > .and, .flow-zones[data-drop="or"] > .or { background: color-mix(in srgb, var(--link) 16%, transparent); color: var(--ink); font-weight: 620; }
+
+/* Numbers on a card of the live view. A shape says which is which. */
+.flow-counts, .flow-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-variant-numeric: tabular-nums; }
+.flow-counts { margin-top: 4px; flex-wrap: nowrap; overflow: hidden; font-size: 12.5px; line-height: 18px; }
+.flow-legend { gap: 4px 18px; color: var(--soft); font-size: 0.9rem; }
+[data-count] { display: inline-flex; align-items: center; gap: 5px; }
+[data-count]::before { content: ""; flex: none; width: 8px; height: 8px; border: 2px solid var(--mark); }
+[data-count="pass"] { --mark: var(--good); }
+[data-count="refused"] { --mark: var(--block); }
+[data-count="would"] { --mark: var(--shadow); }
+[data-count="pass"]::before { border-radius: 50%; background: var(--mark); }
+[data-count="refused"]::before { background: var(--mark); }
+[data-count="would"]::before { border-radius: 50%; }
+
+
+/* The routes to drag in */
+.flow-ops { display: grid; gap: 0.45rem; }
+.flow-op { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0 0.5rem; align-items: center; padding: 0.5rem 0.55rem 0.55rem 0.7rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.flow-op.is-free { padding-left: 0.3rem; cursor: grab; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+.flow-op.is-free:hover { border-color: var(--edge); }
+.flow-op > * { grid-column: 2; min-width: 0; }
+.flow-op strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 620; }
+.flow-op-where { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px/1.5 var(--mono); }
+.flow-op-where b { margin-right: 6px; font-size: 11px; font-weight: 650; }
+.flow-op-to, .flow-op-note { font-size: 0.82rem; }
+.flow-op-note { margin-top: 0.15rem; color: var(--soft); }
+.flow-op.is-held { border-style: dashed; background: none; }
+.flow-op.is-held strong, .flow-op.is-held .flow-op-where { color: var(--soft); }
+.flow-op > .flow-grip { grid-column: 1; grid-row: 1 / span 3; display: grid; place-items: center; width: 40px; height: 40px; margin: 0 -7px; color: var(--soft); touch-action: none; }
+.flow-grip .icon { width: 18px; height: 18px; stroke-width: 2.6; }
+.flow-op > button { grid-column: 3; grid-row: 1 / span 3; }
+.flow-none { padding: 0.4rem 0.1rem; }
+.flow-ghost { position: fixed; left: 0; top: 0; z-index: 60; width: 180px; height: 72px; padding: 11px 14px; border: 1px solid var(--link); border-radius: 14px; background: var(--raised); box-shadow: var(--high); font-size: 14px; line-height: 20px; opacity: 0.75; pointer-events: none; }
+.flow-ghost.is-over { opacity: 0.95; }
+.flow-ghost strong, .flow-ghost span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flow-ghost span { margin-top: 4px; color: var(--soft); font: 12px/18px var(--mono); }
+.flow-picker { top: 0; left: 0; z-index: 14; width: 300px; gap: 0.5rem; max-height: 360px; overflow-y: auto; }
+.flow-picker .legend-text { margin: 0; }
+.flow-picks { display: grid; gap: 2px; }
+.flow-picks button { display: grid; justify-content: stretch; justify-items: start; gap: 0; width: 100%; min-height: 44px; padding: 0.3rem 0.6rem; border: 0; background: none; box-shadow: none; text-align: left; white-space: normal; font-weight: 400; }
+.flow-picks button:hover { background: var(--sunken); transform: none; box-shadow: none; }
+.flow-picks .soft { margin: 0; font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
+.flow-picks .is-held { display: grid; padding: 0.3rem 0.6rem; }
+.flow-picks .is-held strong { color: var(--soft); }
+
+
+/* Settings of the flow, of a step or of a requirement */
+.flow-inspector .segments { display: flex; }
+.flow-inspector .segments button { flex: 1; min-height: 38px; }
+.flow-inspector .notice { margin-top: 0.7rem; }
+.flow-inspector .label-line, .flow-tick { position: relative; }
+.flow-inspector .pop-wrap { position: static; }
+.flow-inspector .pop, .flow-inspector .pop.end { left: 0; right: 0; width: auto; max-width: none; }
+.flow-wrong { margin-top: 0.35rem; color: var(--block); font-size: 0.9rem; }
+.flow-back { margin: -0.4rem 0 0.7rem -0.4rem; min-height: 40px; }
+.flow-back .icon { width: 16px; height: 16px; }
+.flow-words { margin: 0 0 0.45rem; }
+.label-line > .flow-words { margin: 0; }
+.flow-after { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
+.flow-line { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; }
+.flow-chip { display: inline-flex; align-items: center; gap: 1px; min-height: 30px; padding: 0 9px; border-radius: 7px; background: var(--sunken); font: 0.84rem var(--mono); }
+.flow-chip:has(button) { padding-right: 1px; }
+.flow-chip button { position: relative; width: 28px; min-height: 28px; }
+.flow-chip button::after { content: ""; position: absolute; inset: -6px; }
+.flow-chip .icon { width: 13px; height: 13px; stroke-width: 2.2; }
+.flow-or-word { color: var(--soft); font-size: 0.8rem; font-weight: 650; }
+.flow-connect { display: flex; flex-wrap: wrap; gap: 0.4rem; width: 100%; }
+.flow-after > .flow-connect { margin-top: 0.15rem; }
+.flow-connect select { flex: 1 1 8rem; width: auto; min-width: 0; }
+.flow-connect button { min-height: 40px; }
+.flow-connect > .field { flex: 1 1 6rem; min-width: 0; margin: 0; }
+.flow-ticks { display: grid; gap: 0.2rem; margin-top: 1.1rem; }
+.flow-tick { display: flex; gap: 0.5rem; align-items: center; min-height: 40px; }
+.flow-tick input { flex: none; width: 18px; height: 18px; min-height: 0; margin: 0; accent-color: var(--accent); }
+.flow-tick label { margin: 0; cursor: pointer; }
+.flow-remove { margin-top: 1.1rem; }
+.row > .flow-remove { margin-top: 0; }
+.flow-remove .icon { width: 16px; height: 16px; }
+.flow-inspector details.more { margin-top: 1.1rem; }
+.flow-inspector details.more .field { margin-top: 0.4rem; }
+.is-readonly .flow-inspector :is(input, select):disabled { opacity: 1; color: var(--ink); background-color: transparent; background-image: none; border-color: transparent; padding-left: 0; }
+
+/* The flow as a table. On a narrow screen the shared stacked rows apply. */
+.flow-steps { outline: none; }
+.flow-steps td { vertical-align: top; }
+.flow-steps td > input[type="text"] { min-width: 8.5rem; }
+.flow-steps td > select { min-width: 10rem; }
+.flow-steps td .field { margin: 0; }
+.flow-steps .flow-after { min-width: 14rem; }
+.flow-order { display: flex; align-items: center; gap: 2px; min-height: 38px; }
+.flow-order span { min-width: 1.5em; color: var(--soft); font-variant-numeric: tabular-nums; }
+.flow-check { display: grid; place-items: center; width: 40px; height: 40px; margin: -1px 0 0 -10px; cursor: pointer; }
+.flow-check input { width: 18px; height: 18px; min-height: 0; accent-color: var(--accent); }
+.flow-new { margin-top: 0.7rem; max-width: 34rem; }
+@media (max-width: 640px) {
+  .flow-steps table.stack td { flex-wrap: wrap; text-align: left; }
+  .flow-steps table.stack td > :is(input, select, .field, .flow-after) { flex: 1 1 100%; min-width: 0; }
+}
+
+/* The simulator */
+.flow-sim { outline: none; }
+.flow-sim > * + * { margin-top: 0.8rem; }
+.flow-sim-steps { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.3rem; }
+.flow-sim-steps button { font-family: var(--mono); font-size: 0.88rem; min-height: 40px; }
+.flow-sim .row button { min-height: 40px; }
+.flow-sim [aria-pressed="true"] { border-color: var(--link); box-shadow: 0 0 0 1px var(--link); }
+.flow-script { display: grid; gap: 0.4rem; }
+.flow-event { display: grid; grid-template-columns: minmax(6.5rem, 0.6fr) auto minmax(0, 3fr) 40px; gap: 0.3rem 0.8rem; align-items: center; padding: 0.25rem 0.25rem 0.25rem 0.75rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.flow-event.is-current { border-color: var(--link); }
+.flow-event.is-pause { background: none; border-style: dashed; }
+.flow-event-what { display: flex; align-items: center; gap: 0.55rem; min-width: 0; }
+.flow-event-what i { flex: none; display: grid; place-items: center; min-width: 22px; height: 22px; padding: 0 5px; border-radius: var(--radius); background: var(--sunken); font-size: 0.8rem; font-style: normal; font-variant-numeric: tabular-nums; }
+.flow-event-what strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 620 0.9rem var(--mono); }
+.flow-event-answer { display: flex; gap: 0.45rem; align-items: center; min-width: 0; }
+.flow-event-answer select { width: auto; min-height: 36px; }
+.flow-event-answer input { width: 5.2rem; min-height: 36px; }
+.flow-event-result { display: flex; flex-wrap: wrap; gap: 0.2rem 0.7rem; align-items: center; justify-content: flex-start; min-width: 0; min-height: 40px; }
+button.flow-event-result { padding: 0.25rem 0.4rem; border: 0; background: none; box-shadow: none; font-weight: 400; text-align: left; white-space: normal; }
+button.flow-event-result:hover { background: var(--sunken); transform: none; box-shadow: none; }
+.flow-event > .quiet { width: 40px; min-height: 40px; }
+.flow-event > .quiet .icon { width: 15px; height: 15px; }
+.flow-sim-end { font-weight: 560; }
+.flow-event-what .icon { flex: none; width: 16px; height: 16px; color: var(--soft); }
+.flow-sim-end > * + * { margin-top: 0.5rem; }
+.flow-sim .row { gap: 0.4rem; }
+
+@keyframes flow-travel { from { offset-distance: 0%; } to { offset-distance: 100%; } }
+
+/* Less room: the routes lie in a row over the canvas. */
+@media (max-width: 1560px) {
+  .flow-editor { grid-template-columns: minmax(0, 1fr) 320px; grid-template-areas: "middle settings" "routes settings" "under settings"; }
+  .flow-routes { position: static; max-height: none; }
+  .flow-ops { grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); }
+  .flow-op { align-content: start; }
+}
+@media (max-width: 900px) {
+  .flow-editor { grid-template-columns: minmax(0, 1fr); grid-template-areas: "middle" "settings" "under" "routes"; }
+  .flow-inspector { position: static; max-height: none; }
+  .flow-ops { grid-template-columns: minmax(0, 1fr); }
+  .flow-routes > .panel-body { max-height: 24rem; }
+  .flow-canvas { height: 230px; cursor: default; }
+  .is-narrow .flow-tools, .is-narrow .flow-out, .is-narrow .flow-next, .is-narrow .flow-grip { display: none; }
+  .flow-op.is-free { padding-left: 0.7rem; cursor: default; }
+  .flow-event { grid-template-columns: minmax(0, 1fr) 40px; }
+  .flow-event > .flow-event-what { grid-column: 1; grid-row: 1; }
+  .flow-event > .quiet { grid-column: 2; grid-row: 1; }
+  .flow-event > .flow-event-answer, .flow-event > .flow-event-result { grid-column: 1 / -1; }
+  .flow-event > .flow-event-result:empty { display: none; }
+  .flow-chip button { width: 36px; min-height: 36px; }
+  .flow-chip button::after { inset: -2px; }
+}
+
+/* Every control of these pages is at least 40 px high, for a finger. */
+main:has(.flow-editor, .flow-canvas) :is(button, a.button, select, input:not([type="checkbox"])):not(.flow-chip button, .flow-out, .flow-next, .info, .quiet) { min-height: 40px; }
+main:has(.flow-editor, .flow-canvas) .quiet { min-width: 40px; min-height: 40px; }
+.flow-inspector details.more > summary { padding-block: 0.6rem; }
+
+/* Pins, values, ready scripts */
+.flow-mini { display: grid; gap: 0.2rem; min-width: 0; margin: 0; font-size: 0.82rem; font-weight: 560; color: var(--soft); }
+.flow-mini.grow { flex: 1 1 8rem; }
+.flow-mini input, .flow-mini select { width: 100%; color: var(--text); font-weight: 400; }
+.flow-pins, .flow-values { display: grid; gap: 0.5rem; margin: 0.3rem 0 0.5rem; padding: 0; list-style: none; }
+.flow-pin, .flow-value { display: flex; flex-wrap: wrap; gap: 0.4rem 0.6rem; align-items: flex-start; padding: 0.5rem 0.6rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.flow-pin > b { flex: 1 0 100%; font-size: 0.86rem; }
+.flow-pin > .field, .flow-value > .field { flex: 1 1 7rem; min-width: 0; margin: 0; }
+.flow-pin > .quiet, .flow-value > .quiet { margin-left: auto; }
+.flow-guards { display: grid; gap: 0.5rem; margin: 0.3rem 0 0.5rem; padding: 0; list-style: none; }
+.flow-guard { display: flex; flex-wrap: wrap; gap: 0.4rem 0.6rem; align-items: flex-start; padding: 0.5rem 0.6rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.flow-guard > .field { flex: 1 1 7rem; min-width: 0; margin: 0; }
+.flow-guard > .quiet { margin-left: auto; }
+.flow-open { display: flex; flex: 1 0 100%; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
+.flow-open select { flex: 1 1 9rem; width: auto; min-width: 0; }
+.flow-event-extra { display: flex; flex-wrap: wrap; gap: 0.4rem 0.8rem; grid-column: 1 / -1; align-items: flex-end; padding-bottom: 0.3rem; }
+.flow-event-extra .flow-mini input { min-width: 7rem; }
+.flow-ready { display: grid; gap: 0.2rem; }
+.flow-ready button:disabled { cursor: not-allowed; }
+.flow-did { display: inline-flex; flex: 1 1 14rem; align-items: center; gap: 0.2rem; }
+.flow-causes { margin: 0.3rem 0 0; padding-left: 1.1rem; font-weight: 400; }
+.flow-causes b { font: 620 0.88rem var(--mono); }
+.flow-wire-note { fill: var(--soft); font: 600 11px var(--mono); paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; pointer-events: none; }
+.flow-marquee { position: absolute; z-index: 3; border: 1px solid var(--link); background: color-mix(in srgb, var(--link) 12%, transparent); pointer-events: none; }
+.flow-card.is-multi { box-shadow: 0 0 0 2px var(--link); }
+.flow-map { position: absolute; right: 10px; bottom: 10px; z-index: 2; width: 160px; height: 100px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); box-shadow: var(--low); overflow: hidden; }
+.flow-map svg { display: block; width: 100%; height: 100%; cursor: pointer; }
+.flow-map rect.card { fill: var(--sunken); stroke: var(--edge); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.flow-map rect.view { fill: none; stroke: var(--link); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+@media (max-width: 720px) { .flow-map { display: none; } }
+.flow-tags { position: absolute; right: 12px; bottom: -10px; display: flex; gap: 4px; }
+.flow-tag { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border: 1px solid var(--line); border-radius: 99px; background: var(--surface); color: var(--soft); font: 600 11px/1 var(--mono); white-space: nowrap; max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
+.flow-map rect.card.on { fill: var(--link); fill-opacity: 0.5; }
+.flow-canvas.is-selecting { cursor: crosshair; }
+.flow-canvas.is-selecting .flow-card { cursor: pointer; }
+
+/* The live view: the funnel, the journeys and the timeline */
+.flow-bar-track { display: block; height: 6px; margin-top: 4px; border-radius: 3px; background: var(--sunken); overflow: hidden; }
+.flow-bar-fill { display: block; height: 100%; background: var(--link); }
+.flow-reached, .flow-verdicts { display: flex; flex-wrap: wrap; gap: 4px; }
+.flow-moments { display: grid; gap: 0.4rem; margin: 0; padding: 0; list-style: none; }
+.flow-moment { display: grid; grid-template-columns: 10rem 9rem auto minmax(0, 1fr); gap: 0.3rem 0.8rem; align-items: center; padding: 0.4rem 0.7rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.flow-moment[data-verdict="reject"] { border-style: dashed; }
+.flow-moment-time { display: grid; }
+@media (max-width: 720px) { .flow-moment { grid-template-columns: minmax(0, 1fr); } }
+.flow-suggest-graph { margin-bottom: 0.8rem; }
+.flow-suggest-text { width: 100%; min-height: 12rem; font: 0.88rem var(--mono); resize: vertical; }
+
+@media (prefers-reduced-motion: reduce) {
+  .flow-card.is-settling, .flow-next, .flow-out::before { transition: none; }
+  .flow-traveller.is-moving { animation: none; }
+}

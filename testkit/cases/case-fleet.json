@@ -1,0 +1,276 @@
+{
+  "about": "Two proxies that count together: a visitor and a script, each sent to the two proxies in turns. Needs the second proxy of the dev profile, -port2 18090. Behavior analysis is experimental.",
+  "steps": [
+    {
+      "name": "a visitor opens the shop at the first proxy",
+      "request": {
+        "method": "GET",
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "reads an item at the second",
+      "wait": 0.3,
+      "proxy": 2,
+      "request": {
+        "method": "GET",
+        "path": "/items/40",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the cart at the first",
+      "wait": 0.3,
+      "request": {
+        "method": "GET",
+        "path": "/cart",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "another item at the second",
+      "wait": 0.3,
+      "proxy": 2,
+      "request": {
+        "method": "GET",
+        "path": "/items/77",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the shop at the first",
+      "wait": 0.3,
+      "request": {
+        "method": "GET",
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the account at the second",
+      "wait": 0.3,
+      "proxy": 2,
+      "request": {
+        "method": "GET",
+        "path": "/account",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the export at the first, after the account that the second answered",
+      "wait": 0.3,
+      "request": {
+        "method": "GET",
+        "path": "/account/export",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "and the shop again at the second",
+      "wait": 0.3,
+      "proxy": 2,
+      "request": {
+        "method": "GET",
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "a script reads item 1 at the first proxy",
+      "wait": 0.3,
+      "request": {
+        "method": "GET",
+        "path": "/items/1",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "item 2 at the second",
+      "wait": 0.3,
+      "proxy": 2,
+      "request": {
+        "method": "GET",
+        "path": "/items/2",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "item 3 at the first",
+      "wait": 0.3,
+      "request": {
+        "method": "GET",
+        "path": "/items/3",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "item 4 at the second",
+      "wait": 0.3,
+      "proxy": 2,
+      "request": {
+        "method": "GET",
+        "path": "/items/4",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "item 5 at the first",
+      "wait": 0.3,
+      "request": {
+        "method": "GET",
+        "path": "/items/5",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "item 6 at the second: three items at each proxy, six for the two together",
+      "wait": 0.3,
+      "proxy": 2,
+      "request": {
+        "method": "GET",
+        "path": "/items/6",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "item 7 is answered at the first, and the walk of six is seen",
+      "wait": 0.3,
+      "request": {
+        "method": "GET",
+        "path": "/items/7",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "the second proxy holds the script, of which it saw three items itself",
+      "wait": 0.5,
+      "proxy": 2,
+      "request": {
+        "method": "GET",
+        "path": "/items/8",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 429
+      }
+    },
+    {
+      "name": "and so does the first",
+      "request": {
+        "method": "GET",
+        "path": "/items/9",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.66"
+        }
+      },
+      "expect": {
+        "status": 429
+      }
+    },
+    {
+      "name": "the visitor is still answered at both",
+      "proxy": 2,
+      "request": {
+        "method": "GET",
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    },
+    {
+      "name": "at the first as well",
+      "request": {
+        "method": "GET",
+        "path": "/items/40",
+        "headers": {
+          "X-Demo-Client": "198.21.${run}.10"
+        }
+      },
+      "expect": {
+        "status": 200
+      }
+    }
+  ]
+}

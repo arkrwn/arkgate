@@ -1,0 +1,189 @@
+{
+  "about": "Signed agents of the dev policy: a request that a listed agent signs is from that agent whatever its address, and the application is told so in a header that no client can write. The name of an agent without its signature is an impostor. A signature for another host, one that ended, one that says it is good for too long and one of a key that the policy does not list are none. Experimental.",
+  "steps": [
+    {
+      "name": "a request that the crawler signs is from the crawler, and the application is told so",
+      "request": {
+        "path": "/whoami",
+        "headers": {
+          "X-Demo-Client": "198.32.${run}.10",
+          "User-Agent": "TestkitCrawler/1.0"
+        },
+        "sign": {
+          "seed": "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "agent=testkit-crawler"
+      }
+    },
+    {
+      "name": "nobody tells the application that by writing the header",
+      "request": {
+        "path": "/whoami",
+        "headers": {
+          "X-Demo-Client": "198.32.${run}.10",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) arkgate-testkit",
+          "X-Verified-Agent": "testkit-crawler"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "agent=none"
+      }
+    },
+    {
+      "name": "nor with an underscore, which an application server reads as the same header",
+      "request": {
+        "path": "/whoami",
+        "headers": {
+          "X-Demo-Client": "198.32.${run}.10",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) arkgate-testkit",
+          "X_Verified_Agent": "testkit-crawler"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "agent=none"
+      }
+    },
+    {
+      "name": "a key that the policy does not list is nobody that it knows, and nothing is held against it",
+      "request": {
+        "path": "/whoami",
+        "headers": {
+          "X-Demo-Client": "198.32.${run}.10",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) arkgate-testkit"
+        },
+        "sign": {
+          "seed": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+          "agent": "https://unlisted.invalid"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "agent=none"
+      }
+    },
+    {
+      "name": "an agent that the policy does not want is refused although its signature is good",
+      "request": {
+        "path": "/whoami",
+        "headers": {
+          "X-Demo-Client": "198.32.${run}.12",
+          "User-Agent": "TestkitScraper/2.0"
+        },
+        "sign": {
+          "seed": "n4Ni-HpISpVObnQMW0wOhCKROaIKqKtW_2ZYb2p9KcU"
+        }
+      },
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "a signature that was made for another host is none here",
+      "request": {
+        "path": "/whoami",
+        "headers": {
+          "X-Demo-Client": "198.34.${run}.11",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) arkgate-testkit"
+        },
+        "sign": {
+          "seed": "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A",
+          "host": "other.invalid"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "agent=none"
+      }
+    },
+    {
+      "name": "nor is one that ended a quarter of an hour ago",
+      "request": {
+        "path": "/whoami",
+        "headers": {
+          "X-Demo-Client": "198.35.${run}.11",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) arkgate-testkit"
+        },
+        "sign": {
+          "seed": "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A",
+          "age": 1000,
+          "lifetime": 60
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "agent=none"
+      }
+    },
+    {
+      "name": "nor one that says it is good for an hour, where the policy lets one be good for ten minutes",
+      "request": {
+        "path": "/whoami",
+        "headers": {
+          "X-Demo-Client": "198.36.${run}.11",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) arkgate-testkit"
+        },
+        "sign": {
+          "seed": "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A",
+          "lifetime": 3600
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "agent=none"
+      }
+    },
+    {
+      "name": "the name of the crawler without its signature is an impostor, and is refused",
+      "request": {
+        "path": "/whoami",
+        "headers": {
+          "X-Demo-Client": "198.33.${run}.20",
+          "User-Agent": "TestkitCrawler/1.0"
+        }
+      },
+      "repeat": 2,
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "name": "two lies are 44 points, the first step of the ladder: the next request of that client is asked for work",
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.33.${run}.20",
+          "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) arkgate-testkit"
+        }
+      },
+      "expect": {
+        "status": 429,
+        "headers": {
+          "Arkgate-Work": "*",
+          "Arkgate-Work-Bits": "10"
+        }
+      }
+    },
+    {
+      "name": "the crawler itself is answered from that address: the client score is kept away from it",
+      "request": {
+        "path": "/whoami",
+        "headers": {
+          "X-Demo-Client": "198.33.${run}.20",
+          "User-Agent": "TestkitCrawler/1.0"
+        },
+        "sign": {
+          "seed": "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "agent=testkit-crawler"
+      }
+    }
+  ]
+}

@@ -1,0 +1,68 @@
+# A walker: 60 orders by number, one after the other, one a second.
+# sequential-id fires, and so does object-spread once 50 objects of 40
+# different IDs are in the window: a walk is also a spread.
+t=0 ip=walker status=200 role=object id=4100+ times=60 step=10
+# Twin 1: a person who opens the own orders, in no order of numbers,
+# and some of them again.
+t=2000 ip=owner status=200 role=object id=4711
+t=2040 ip=owner status=200 role=object id=4702
+t=2080 ip=owner status=200 role=object id=4711
+t=2120 ip=owner status=200 role=object id=4698
+t=2160 ip=owner status=200 role=object id=4705
+t=2200 ip=owner status=200 role=object id=4711
+t=2240 ip=owner status=200 role=object id=4702
+t=2280 ip=owner status=200 role=object id=4690
+t=2320 ip=owner status=200 role=object id=4711
+t=2360 ip=owner status=200 role=object id=4698
+t=2400 ip=owner status=200 role=object id=4705
+t=2440 ip=owner status=200 role=object id=4712
+# Twin 2: a list that is read in pages of ten, so the numbers go up
+# and no two of them are neighbours.
+t=3000 ip=pager status=200 role=object id=9000
+t=3010 ip=pager status=200 role=object id=9010
+t=3020 ip=pager status=200 role=object id=9020
+t=3030 ip=pager status=200 role=object id=9030
+t=3040 ip=pager status=200 role=object id=9040
+t=3050 ip=pager status=200 role=object id=9050
+t=3060 ip=pager status=200 role=object id=9060
+t=3070 ip=pager status=200 role=object id=9070
+t=3080 ip=pager status=200 role=object id=9080
+t=3090 ip=pager status=200 role=object id=9090
+t=3100 ip=pager status=200 role=object id=9100
+t=3110 ip=pager status=200 role=object id=9110
+t=3120 ip=pager status=200 role=object id=9120
+t=3130 ip=pager status=200 role=object id=9130
+t=3140 ip=pager status=200 role=object id=9140
+t=3150 ip=pager status=200 role=object id=9150
+t=3160 ip=pager status=200 role=object id=9160
+t=3170 ip=pager status=200 role=object id=9170
+t=3180 ip=pager status=200 role=object id=9180
+t=3190 ip=pager status=200 role=object id=9190
+t=3200 ip=pager status=200 role=object id=9200
+t=3210 ip=pager status=200 role=object id=9210
+t=3220 ip=pager status=200 role=object id=9220
+t=3230 ip=pager status=200 role=object id=9230
+t=3240 ip=pager status=200 role=object id=9240
+t=3250 ip=pager status=200 role=object id=9250
+t=3260 ip=pager status=200 role=object id=9260
+t=3270 ip=pager status=200 role=object id=9270
+t=3280 ip=pager status=200 role=object id=9280
+t=3290 ip=pager status=200 role=object id=9290
+# A prober: 40 IDs that are refused or do not exist, one a second.
+# object-probing fires at 20 answers over 10 different IDs.
+t=4000 ip=prober status=403 role=object id=u92823103-* times=20 step=10
+t=4200 ip=prober status=404 role=object id=v92823103-* times=20 step=10
+# Twin 3: a bookmark of an object that is gone, asked for 40 times.
+# One ID, so nobody is guessing.
+t=5000 ip=bookmark status=404 role=object id=gone2c40882d times=40 step=10
+# Twin 4: the same refusals on a route that names no object are no
+# object at all, and an answer of the kind 500 is not a refusal.
+t=5500 ip=elsewhere status=403 role=api id=w92823103-* times=40 step=10
+t=5500 ip=broken status=500 role=object id=x92823103-* times=40 step=10
+# A scraper: 120 different objects with names that are no numbers,
+# two a second. object-spread fires and sequential-id stays silent.
+t=6000 ip=scraper status=200 role=object id=doc8ca41d32-* times=120 step=5
+# Twin 5: a dashboard that asks for the same three objects 150 times.
+t=7000 ip=dashboard status=200 role=object id=cpu times=50 step=20
+t=7001 ip=dashboard status=200 role=object id=memory times=50 step=20
+t=7002 ip=dashboard status=200 role=object id=disk times=50 step=20

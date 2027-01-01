@@ -1,0 +1,26 @@
+// The policy that is approved in the web UI.
+managed store="/store" key="/trust/signing.pub"
+state "/state"
+// Read by the admin role over the control network, which nothing else joins.
+metrics "172.28.194.2:9090"
+listener bind="172.28.190.2:8080" mode="waf" fixed="app"
+listener bind="172.28.190.2:8081" mode="waf+gateway"
+listener bind="172.28.190.2:8082" mode="gateway"
+// A small country database for the demo traffic of the map, made when the
+// image is built. It knows the three documentation ranges and no real
+// address, see tools/demo/live-map-demo.py. Use a real Country database in
+// its place to see where real clients are.
+geo country="/geo/country.mmdb" max_age=315360000
+upstream_network "172.28.191.0/24"
+upstream name="app" {
+    endpoint "172.28.191.3:8000"
+    limit endpoint-requests=1
+}
+upstream name="decoy" address="172.28.192.3:8000" honeypot=#true
+// This proxy and proxy-b count together: the behavior and scoring blocks of
+// the policy have the scope global. The store carries what one of them saw
+// to the other, and the key, the same file on both, makes the hashes of the
+// clients and signs what is told. See "Several proxies" in docs/config-kdl.md.
+store "172.28.191.4:6379"
+behavior-key "/fleet/behavior.key"
+replicas 2

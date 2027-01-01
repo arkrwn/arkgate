@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Experimental route cors block",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "origins",
+    "methods"
+  ],
+  "properties": {
+    "origins": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 255,
+        "pattern": "^(\\*|https?://(\\[[a-f0-9:]+\\]|[a-z0-9.-]+)(:[0-9]+)?)$"
+      },
+      "maxItems": 32,
+      "minItems": 1
+    },
+    "methods": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 255,
+        "pattern": "^[A-Za-z]+$"
+      },
+      "maxItems": 32,
+      "minItems": 1
+    },
+    "headers": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 255
+      },
+      "maxItems": 32
+    },
+    "expose": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 255
+      },
+      "maxItems": 32
+    },
+    "credentials": {
+      "type": "boolean",
+      "default": false
+    },
+    "max-age": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 86400,
+      "default": 0
+    }
+  },
+  "if": {
+    "properties": {
+      "origins": {
+        "contains": {
+          "const": "*"
+        }
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "origins": {
+        "maxItems": 1
+      },
+      "credentials": {
+        "const": false
+      }
+    }
+  }
+}

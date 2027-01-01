@@ -1,0 +1,110 @@
+{
+  "about": "Given objects on two proxies that count together: what the application listed for a client on one proxy is known on the other. The client is answered there for its own documents, and another client that asks there for one of them is counted and slowed. Needs -port2. Experimental.",
+  "steps": [
+    {
+      "name": "frank lists his documents on the first proxy",
+      "request": {
+        "path": "/documents",
+        "headers": {
+          "X-Demo-Client": "198.43.${run}.10"
+        },
+        "cookies": {
+          "session": "frank-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body-contains": "\"items\""
+      }
+    },
+    {
+      "name": "the second proxy knows what he was given: his own documents cost him nothing there",
+      "proxy": 2,
+      "wait": 1,
+      "repeat": 3,
+      "request": {
+        "path": "/documents/frank-${run}-${n}",
+        "headers": {
+          "X-Demo-Client": "198.43.${run}.10"
+        },
+        "cookies": {
+          "session": "frank-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body-contains": "\"owner\""
+      }
+    },
+    {
+      "name": "and he is not slowed there",
+      "proxy": 2,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.43.${run}.10"
+        },
+        "cookies": {
+          "session": "frank-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app"
+      }
+    },
+    {
+      "name": "grace asks the second proxy for a document of frank: the application answers, and the proxy counts it",
+      "proxy": 2,
+      "request": {
+        "path": "/documents/frank-${run}-1",
+        "headers": {
+          "X-Demo-Client": "198.44.${run}.20"
+        },
+        "cookies": {
+          "session": "grace-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body-contains": "\"owner\""
+      }
+    },
+    {
+      "name": "grace is slowed there",
+      "proxy": 2,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.44.${run}.20"
+        },
+        "cookies": {
+          "session": "grace-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app",
+        "took-at-least": 0.5
+      }
+    },
+    {
+      "name": "and on the first proxy too, which was told of her score",
+      "wait": 1,
+      "request": {
+        "path": "/shop",
+        "headers": {
+          "X-Demo-Client": "198.44.${run}.20"
+        },
+        "cookies": {
+          "session": "grace-${run}"
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": "app",
+        "took-at-least": 0.5
+      }
+    }
+  ]
+}
