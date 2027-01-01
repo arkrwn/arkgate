@@ -8,8 +8,8 @@ traffic only. The first build downloads images, dependencies and the
 
 Docker has to run first. `docker info` shows no error then. On a Mac, open
 Docker Desktop or run `colima start`. The message "failed to connect to the
-docker API" means that it does not run, and `sudo` does not help. The
-README has [more for a Mac](../../README.md#on-a-mac).
+docker API" means that it does not run, and `sudo` does not help.
+[On a Mac](#on-a-mac) has more.
 
 ```sh
 cd deploy/compose
@@ -39,7 +39,7 @@ holds the roles admin, editor and approver here, so that one sign-in opens
 every page, also Members, Settings and Integrations, and can propose a
 change. In production the role admin is for the people who manage accounts,
 and it neither proposes nor approves by itself. The
-[README](../../README.md#change-the-policy-and-test-it) has the steps.
+[guide of the test kit](../../testkit/README.md#change-the-policy-and-test-it) has the steps.
 
 The image holds a small country database for the demo traffic of the
 Traffic map. It knows the three documentation ranges and no real address.
@@ -98,6 +98,30 @@ docker compose --profile dev down
 This keeps the accounts, the policies and the signing key in volumes. `down -v`
 removes them. `dev-smoke.py` runs these steps under another project name and
 removes everything again.
+
+## On a Mac
+
+Arkgate runs on Linux only. On a Mac it runs inside the Linux machine of
+Docker, which is how this profile works, and there is nothing to install
+besides Docker, Git and Python.
+
+- **Docker.** Docker Desktop or Colima. Both run a Linux machine with a
+  share of the CPUs and the memory of the Mac. The recommended share is
+  4 CPUs and 8 GB, see [What it needs](../../README.md#what-it-needs). With Colima that is
+  `colima start --cpu 4 --memory 8`.
+- **Apple silicon and Intel.** The image is built for the machine that
+  builds it, so nothing is emulated and there is nothing to set.
+- **Python.** `python3 --version` has to show 3.9 or later. The command line
+  tools of Xcode bring one, and so does Homebrew.
+- **Ports.** The web UI is on port 443 of loopback and the listeners are on
+  18080 to 18082, and the second proxy is on 18090. `ARKGATE_ADMIN_PORT`,
+  `ARKGATE_PORT` and `ARKGATE_PORT_B` move the web UI, 18080 and 18090 when
+  something else has them.
+- **The certificate.** It is self-signed, so Safari and Chrome warn once
+  for `https://localhost/`. `curl` needs `-k` for it.
+- **No native binary.** `cargo build` on macOS is not a supported way to
+  run Arkgate. To work on the code, see
+  [Run the tests of the project](../../README.md#run-the-tests-of-the-project).
 
 ## Prod profile
 

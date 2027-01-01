@@ -4,6 +4,19 @@ Arkgate reads policy in KDL 2.0.0, JSON, or TOML. All three map to the same mode
 
 Reading is strict. An unknown node, an unknown property, a repeated property, an unexpected argument, a type annotation, or a value of the wrong type is an error with a line and column. Nothing is silently ignored.
 
+## Where the files are
+
+Arkgate reads a process file, which says where the proxy listens and where
+the policy comes from, and a policy. Where they are in each way to run it:
+
+| How you run it | Process file | Policy | To change the policy |
+| --- | --- | --- | --- |
+| Built from source | `quickstart/arkgate.kdl` | `quickstart/policy.kdl` | Edit the file |
+| Compose `dev` | `deploy/compose/dev/arkgate.kdl`, read from that folder. After a change: `docker compose --profile dev restart proxy` | `deploy/compose/dev/policy.kdl`, built into the image and published as version 1 on the first start | Web UI. For the file again: `down -v`, then `up --build` |
+| Compose `prod` | `deploy/compose/prod/arkgate.kdl`, or your directory in `ARKGATE_CONFIG` | `policy.kdl` in the same directory | Edit the file |
+| Compose `prod` with the admin role | `deploy/compose/managed/arkgate.kdl` and `admin.kdl` | `managed/policy.kdl` is version 1 | Web UI |
+| Kubernetes | Made by the [Helm chart](../deploy/helm/arkgate/README.md) from its values | The value `policy` of the chart, or the admin role | A new value and a rolling update, or the web UI |
+
 ## Document
 
 ```kdl

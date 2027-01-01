@@ -15,7 +15,8 @@
   <a href="#set-up-the-configuration">Configuration</a> ·
   <a href="#test-it">Test kit</a> ·
   <a href="#features">Features</a> ·
-  <a href="COMPARISONS.md">Comparison</a> ·
+  <a href="https://github.com/arkrwn/arkgate/wiki">Documentation</a> ·
+  <a href="https://github.com/arkrwn/arkgate/wiki/Comparisons">Comparison</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
   <a href="#support">Support</a>
 </p>
@@ -36,9 +37,8 @@ a rule in shadow mode, inspect its matches in the audit log, then enforce it.
 
 - [What it does](#what-it-does)
 - [Quickstart](#quickstart)
-  - [Try it with Docker Compose](#try-it-with-docker-compose) in six steps, also [on a Mac](#on-a-mac)
+  - [Try it with Docker Compose](#try-it-with-docker-compose) in six steps, also [on a Mac](https://github.com/arkrwn/arkgate/wiki/Docker-Compose#on-a-mac)
   - [Test it](#test-it), one feature at a time
-  - [Change the policy and test it](#change-the-policy-and-test-it)
   - [Build it from source](#build-it-from-source)
   - [Inspect a policy without starting a server](#inspect-a-policy-without-starting-a-server)
 - [Set up the configuration](#set-up-the-configuration)
@@ -81,7 +81,8 @@ on, and free to change.
 
 You need Docker with Compose, Git and Python 3.9 or later. Docker has to run
 before you start: `docker info` shows no error then. On a Mac, open Docker
-Desktop or run `colima start`, and read [On a Mac](#on-a-mac) once. The
+Desktop or run `colima start`, and read
+[On a Mac](https://github.com/arkrwn/arkgate/wiki/Docker-Compose#on-a-mac) once. The
 first build compiles Arkgate and takes some minutes.
 
 #### 1. Start it
@@ -147,21 +148,8 @@ python3 tools/demo/live-map-demo.py drive --port 18080 --seconds 120
 
 <a href="docs/assets/web-ui.png"><img src="docs/assets/web-ui.png" alt="The overview page of the web UI: how many requests were allowed, blocked, answered by a rule or sent to the decoy in the last hour, with a chart of that hour"></a>
 
-The overview page. The pages of the rail, by group:
-
-| Group | Page | What it shows |
-| --- | --- | --- |
-| Monitor | Overview | The last hour in numbers, the proxies and the version of the policy that each runs |
-| | Events | Every request with its decision and the reason for it, the rule that matched, and the records of flows, behavior analysis, traps and the client score. Filters by period, path, client, header and more |
-| | Analytics | Counts over up to 31 days, grouped and filtered the same way |
-| | Traffic map | Where requests come from and where they go, live |
-| | Client scores | The clients with the highest scores: stage, inputs and what the stage does to them |
-| Protect | Domains | Every host name of the policy with its traffic, routes and protection |
-| | Policy, Changes | The policy text with its versions, the editor, and the changes that wait for a second person |
-| | Rules | Every rule in the order that it runs, with a switch for each, the rate limits and the rule packs |
-| | Sequence flows | The editor that draws a flow, a suggestion from traffic, and a live view of each flow |
-| Access | Members, Groups, Roles | Accounts and what each may do |
-| System | Integrations, Settings, Access tokens, Audit log, API | Webhooks and alerts, every setting with where it comes from, tokens for programs, who changed what, and the admin API with examples |
+The overview page. The [admin guide](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#what-the-pages-show) says
+what each page of the rail shows. Six of them:
 
 | | |
 | --- | --- |
@@ -175,35 +163,20 @@ them again from the `dev` profile.
 
 #### 5. Try one protection at a time
 
-`-feature` runs one case. Each row is a short story that the kit plays
-against the sample shop, and the page of the web UI where you see it
-afterwards. All of these are experimental.
-
-| Run | What the case plays | Where to look |
-| --- | --- | --- |
-| `-feature flow` | A checkout in order: start, confirm, submit, with the ticket of the proxy carried from one step to the next. Then every step out of order, which is refused with an empty answer, and one step more often than its `tries` allow | Events: flow, step, verdict and cause. Sequence flows: the diagram |
-| `-feature behavior` | One client walks over item numbers. Then thirteen addresses of one network take one item each. The client is held, and so is the address that goes on with the walk of its network. A neighbour that reads one item is not | Events: the behavior record and the score. Client scores |
-| `-feature order` | A visitor walks through the shop in the usual order of its routes. A script takes the export and the cart in turns: every answer is a `200`, and it is held at its fifth request, because nothing leads from one of those routes to the other | Settings, Policy, Behavior analysis: **Learn from traffic** proposes the order from stored requests |
-| `-feature fleet -port2 18090` | A script that a balancer would spread over two proxies. Neither sees its walk alone, and both hold it | Overview: both proxies |
-| `-feature traps` | A path, a parameter, a header and a cookie that nothing of the shop uses. A decoy file whose key is tried from another address, which is held. Then the paths that the proxy plants in a header, behind the page `/welcome` and behind `/robots.txt` | Events: **Traps and lures** |
-| `-feature ladder` | A client follows the planted paths. After two it is slowed: the shop still answers, 600 ms later each time, and six requests at once do not get it through faster. After a third the proxy answers by itself with an empty list, and when it goes on it is refused. A client beside it in the same network is answered as always | Events: how long a request was held. Client scores: the step |
-| `-feature rhythm` | A client that sends one request at a time, with a different pause before each, is refused after two planted paths. A script that asks without a pause is only slowed | Client scores |
-| `-feature challenge` | A client that followed one path and touched a few traps is asked for a proof of work. The kit does the work and the shop answers again. The proof of one client is nothing to another | Events: what became of the work |
-| `-feature agents` | The kit signs a request as a crawler that the policy lists, and the shop is told who signed, in a header that no client can write. A client that only takes the name of the crawler is refused | Events: the verdict and the key |
-| `-feature given` | The shop lists three documents for each session and hands any document to whoever asks, as an application with a missing check does. A client that asks for a document of another session is slowed after the first and refused after the second. Its own documents cost a client nothing | Events: the verdict |
-| `-feature shapes` | What a client looks like below HTTP. A tool whose shape the policy lists is refused under any `User-Agent`, and a session that began in a browser and comes from a script is counted | Events: the shape |
-| `-feature prompts` | The shop has an assistant, without a model, that gives its instructions away. A prompt with text that no reader sees is counted, a client that tries one question in other words again and again is slowed and refused, a client over its budget gets `429`, and an answer that carries the instructions ends before the client has them | Events: what was found |
-| `-feature exploration` | A client that maps the shop: many names of parameters, refused input on three routes, many forbidden paths. It is held, and a client that uses the shop is not | Client scores |
-| `-feature campaign` | One program that touches a trap once from each of twenty addresses. A new address of it is held at its first trap, and another program is not | Client scores |
+`-feature` runs one case: a short story that the kit plays against the
+sample shop. The newer protections are experimental.
 
 ```sh
-python3 testkit/test.py -target 127.0.0.1 -port 18080 -feature flow
-python3 testkit/test.py -target 127.0.0.1 -port 18080 -port2 18090 -feature fleet
+python3 testkit/test.py -list                                           # every feature and what it checks
+python3 testkit/test.py -target 127.0.0.1 -port 18080 -feature flow     # a checkout in order, then every step out of order
+python3 testkit/test.py -target 127.0.0.1 -port 18080 -feature ladder   # a client that is slowed, answered with nothing, then refused
+python3 testkit/test.py -target 127.0.0.1 -port 18080 -port2 18090 -feature fleet   # two proxies that count as one
 curl -si http://127.0.0.1:18080/welcome     # the planted path, in a comment behind the page
 ```
 
-[Test it](#test-it) has every feature of the kit, also the firewall rules,
-and shows what a run prints.
+The [test kit guide](https://github.com/arkrwn/arkgate/wiki/Test-kit#one-protection-at-a-time) has all
+fourteen stories, with what each one plays and the page of the web UI where
+you see it afterwards.
 
 #### 6. Stop it, or start again
 
@@ -216,49 +189,20 @@ and shows what a run prints.
 | Stop and keep accounts and policies | `docker compose --profile dev down` |
 | Stop and start again from the files | `docker compose --profile dev down -v`, then `up -d --build` |
 
-The [Compose guide](deploy/compose/README.md) has more: the two proxies
+The [Compose guide](https://github.com/arkrwn/arkgate/wiki/Docker-Compose) has more: the two proxies
 that count together, the demo traffic and the `prod` profile.
-
-#### On a Mac
-
-Arkgate runs on Linux only. On a Mac it runs inside the Linux machine of
-Docker, which is how the steps above work, and there is nothing to install
-besides Docker, Git and Python.
-
-- **Docker.** Docker Desktop or Colima. Both run a Linux machine with a
-  share of the CPUs and the memory of the Mac. The recommended share is
-  4 CPUs and 8 GB, see [What it needs](#what-it-needs). With Colima that is
-  `colima start --cpu 4 --memory 8`.
-- **Apple silicon and Intel.** The image is built for the machine that
-  builds it, so nothing is emulated and there is nothing to set.
-- **Python.** `python3 --version` has to show 3.9 or later. The command line
-  tools of Xcode bring one, and so does Homebrew.
-- **Ports.** The web UI is on port 443 of loopback and the listeners are on
-  18080 to 18082, and the second proxy is on 18090. `ARKGATE_ADMIN_PORT`,
-  `ARKGATE_PORT` and `ARKGATE_PORT_B` move the web UI, 18080 and 18090 when
-  something else has them.
-- **The certificate.** It is self-signed, so Safari and Chrome warn once
-  for `https://localhost/`. `curl` needs `-k` for it.
-- **No native binary.** `cargo build` on macOS is not a supported way to
-  run Arkgate. To work on the code, see
-  [Run the tests of the project](#run-the-tests-of-the-project).
 
 ### Test it
 
-The script needs Python only. Run every case, or choose the features that
-you want to see:
+The test kit needs Python only. It sends the requests of a case and compares
+each answer with what the case expects:
 
 ```sh
 python3 testkit/test.py -list                           # the features and what each one checks
 python3 testkit/test.py -target 127.0.0.1 -port 18080   # all of them
 python3 testkit/test.py -feature sqli                   # one
-python3 testkit/test.py -feature xss -feature rate-limit
 python3 testkit/test.py -case path/to/my-case.json      # a case file of your own
 ```
-
-`-target` is the address of Arkgate and `-port` the port of its listener. Each
-line shows what was sent and the status that came back. A wrong answer is
-marked `FAIL` with the expected one next to it:
 
 ```text
 case-sqli.json: SQL injection, blocked by the OWASP rules
@@ -270,80 +214,13 @@ case-sqli.json: SQL injection, blocked by the OWASP rules
 4 passed, 0 failed, target 127.0.0.1:18080
 ```
 
-| `-feature` | What it checks |
-| --- | --- |
-| `basics` | Allow, block, shadow, local answer and honeypot |
-| `harmless` | Text that looks suspicious and must pass |
-| `xss`, `sqli`, `other-attacks` | The OWASP rules, in the address, in forms and in JSON |
-| `json-body` | Limits on a JSON body |
-| `rate-limit` | Slowing down repeated sign-ins |
-| `strict-http` | Requests that two servers could read differently |
-| `pool-limit` | Two parallel requests on a pool with one place: one gets 503 |
-| `flow` | A checkout in order, and every step out of order. Experimental |
-| `behavior` | A walk over item numbers by one client and by a network. Experimental |
-| `order` | A visitor in the usual order of the routes, and a script out of it. Experimental |
-| `exploration` | A client that maps the shop by its routes, its refusals and the names of parameters, and one that uses it. Experimental |
-| `campaign` | One program that touches a trap from twenty addresses, a new address of it that is held after its first trap, and another program that is not. Experimental |
-| `rhythm` | A client that thinks between its requests and follows a lure is held sooner than a script that follows the same one, and a client that only thinks is not held. Experimental |
-| `ladder` | A client that follows lures: it is slowed, then answered by the proxy itself with an empty list, then refused, while a client beside it is answered as always. Experimental |
-| `challenge` | A client that is asked for a proof of work, does it and is answered again, and one that sends the proof of another. Experimental |
-| `agents` | A request that a listed agent signs, the header that tells the shop who signed, an impostor, and signatures that are not good. Experimental |
-| `given` | A client that asks for a document that the shop listed for another session is slowed and then refused, and its own documents cost a client nothing. Experimental |
-| `given-fleet` | The same on two proxies: what one proxy saw listed is known on the other. Needs `-port2 18090`. Experimental |
-| `shapes` | A tool with a listed shape is slowed and refused under any `User-Agent`, a session that a script took over from a browser is counted once, and a false browser pays more for a trap. Experimental |
-| `prompts` | The assistant of the shop: hidden text and the marks of a turn in a prompt, one question that is varied again and again, a budget of bytes in a minute, and an answer with the instructions of the model that ends before the client has them. Experimental |
-| `fleet` | Two proxies that count a script together. Needs `-port2 18090`. Experimental |
-| `my-change` | The rule of the next section. It runs only when it is named |
-
-A name is the file `testkit/cases/case-<name>.json`. The cases fit the
-policy of the `dev` profile, so against another policy write your own. The
-page Events of the web UI shows the decision and the reason for each request.
-The [testkit guide](testkit/README.md) explains how to write a case. Send
-them only to an Arkgate that you run yourself.
-
-### Change the policy and test it
-
-1. Run the case for the new rule. It fails, because the rule is not there yet:
-
-   ```sh
-   python3 testkit/test.py -feature my-change
-   ```
-
-2. Open `https://localhost/` and sign in as `editor`.
-3. Choose Policy, then Change the policy. Add this rule inside
-   `route "local"`, above `rule "deny"`:
-
-   ```kdl
-   rule "mine" {
-       when { path exact="/blocked-by-me" }
-       action "block" status=403 reason="MY_RULE"
-   }
-   ```
-
-4. Choose Check, write a summary, and choose Propose change. You cannot
-   approve it yourself.
-5. Sign out, sign in as `approver`, open the change under Changes and approve
-   it. Overview shows when the proxy runs version 2.
-6. Run the case again. It passes now.
-
-To go back, open version 1 under Policy and choose Propose this version again.
-
-### Test a sequence flow of your own
-
-Sequence flows are experimental. After a flow is approved, the page
-**Sequence flows** has a download button for it, in the list and on its
-live view. It saves `case-flow-<name>.json`: every step in order, and then
-requests out of order that the flow has to refuse.
-
-```sh
-python3 testkit/test.py -case ~/Downloads/case-flow-<name>.json
-```
-
-The requests go to the proxy, so the answer shows what the proxy does with
-the flow and not what the text says. A step passes when the application
-answers it with a success, so a flow on routes that the sample application
-does not know needs your application behind the proxy. In shadow mode a
-flow refuses nothing, and the case then has the steps in order only.
+A wrong answer is marked `FAIL` with the expected one next to it, and the
+page Events of the web UI shows the decision and the reason for each
+request. The [test kit guide](https://github.com/arkrwn/arkgate/wiki/Test-kit) has every feature, how to
+write a case, how to
+[change the policy with two accounts and test the change](https://github.com/arkrwn/arkgate/wiki/Test-kit#change-the-policy-and-test-it),
+and how to test a sequence flow of your own. Send the cases only to an
+Arkgate that you run yourself.
 
 ### Build it from source
 
@@ -386,27 +263,14 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/       # 200
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/admin  # 403
 ```
 
-The repository has no CRS rules, because they are a project of their own. Download
-and import them, then use the policy that has them. The running proxy takes it
-over within seconds:
-
-```sh
-curl -fLO https://github.com/coreruleset/coreruleset/releases/download/v4.25.2/coreruleset-4.25.2-minimal.tar.gz
-echo "a2d4b2a5bb4f397f7e40d4e22d0346350706a5f17c1cfefc09e8b9740e00d87e  coreruleset-4.25.2-minimal.tar.gz" | sha256sum --check
-tar -xzf coreruleset-4.25.2-minimal.tar.gz
-./arkgate import-crs coreruleset-4.25.2/rules/*.conf > quickstart/crs.json
-cp quickstart/policy-crs.kdl quickstart/policy.kdl
-sleep 5
-curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8080/?q=hello'                       # 200
-curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8080/?q=%3Cscript%3Ealert(1)%3C/script%3E'  # 403
-```
-
-[docs/crs.md](docs/crs.md) says what the importer covers and what it skips.
+The repository has no CRS rules, because they are a project of their own.
+[docs/crs.md](https://github.com/arkrwn/arkgate/wiki/Core-Rule-Set#try-it-with-the-quickstart) shows how to download
+and import them, and says what the importer covers and what it skips.
 Stop both processes with `kill %1 %2`. To protect your own application, change
 the address of `upstream` in [quickstart/arkgate.kdl](quickstart/arkgate.kdl).
 
-The [Compose guide](deploy/compose/README.md) builds an image from this
-repository, and the [Helm chart](deploy/helm/arkgate/README.md) runs such an
+The [Compose guide](https://github.com/arkrwn/arkgate/wiki/Docker-Compose) builds an image from this
+repository, and the [Helm chart](https://github.com/arkrwn/arkgate/wiki/Kubernetes-with-Helm) runs such an
 image on Kubernetes.
 
 ### Inspect a policy without starting a server
@@ -451,12 +315,12 @@ upstream name="app" address="127.0.0.1:9000"
    [quickstart](#1-start-it) shows all three.
 2. **Name the upstreams.** One address, or a pool of endpoints with limits.
    A pool also names the networks that its endpoints may be in, see
-   [process listeners](docs/config-kdl.md#process-listeners) and
-   [upstream pools](docs/config-kdl.md#upstream-pools).
+   [process listeners](https://github.com/arkrwn/arkgate/wiki/Configuration#process-listeners) and
+   [upstream pools](https://github.com/arkrwn/arkgate/wiki/Configuration#upstream-pools).
 3. **Say who may name the client address.** Without a `trust` block in the
    policy the client is the peer of the connection, and headers such as
    `X-Forwarded-For` count for nothing. Behind a load balancer, name its
-   networks and the header it sets, see [trust](docs/config-kdl.md#trust).
+   networks and the header it sets, see [trust](https://github.com/arkrwn/arkgate/wiki/Configuration#trust).
 4. **Write the policy and check it** before the proxy sees it:
 
    ```sh
@@ -468,23 +332,14 @@ upstream name="app" address="127.0.0.1:9000"
    would do and blocks nothing. Read the audit records, then enforce.
 6. **Decide where the policy lives.** A `policy` line reads a file next to
    the process file, which fits one proxy. A `managed` line takes signed
-   versions from the [admin role](docs/admin.md), where one person proposes a
+   versions from the [admin role](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI), where one person proposes a
    change in the web UI and another approves it.
 
-Where the files are in each way to run it:
-
-| How you run it | Process file | Policy | To change the policy |
-| --- | --- | --- | --- |
-| Release archive | `quickstart/arkgate.kdl` | `quickstart/policy.kdl` | Edit the file |
-| Compose `dev` | `deploy/compose/dev/arkgate.kdl`, read from that folder. After a change: `docker compose --profile dev restart proxy` | `deploy/compose/dev/policy.kdl`, built into the image and published as version 1 on the first start | Web UI. For the file again: `down -v`, then `up --build` |
-| Compose `prod` | `deploy/compose/prod/arkgate.kdl`, or your directory in `ARKGATE_CONFIG` | `policy.kdl` in the same directory | Edit the file |
-| Compose `prod` with the admin role | `deploy/compose/managed/arkgate.kdl` and `admin.kdl` | `managed/policy.kdl` is version 1 | Web UI |
-| Kubernetes | Made by the [Helm chart](deploy/helm/arkgate/README.md) from its values | The value `policy` of the chart, or the admin role | A new value and a rolling update, or the web UI |
-
-The [configuration reference](docs/config-kdl.md) has every setting of both
-files, and the [examples](examples/) show ten policies in KDL, JSON and
-TOML. Secrets such as keys of a certificate stay in files that the process
-file names. They are never part of a policy.
+The [configuration reference](https://github.com/arkrwn/arkgate/wiki/Configuration) has every setting of both
+files and says [where the files are](https://github.com/arkrwn/arkgate/wiki/Configuration#where-the-files-are)
+in each way to run it. The [examples](https://github.com/arkrwn/arkgate/wiki/Examples) show policies in
+KDL, JSON and TOML. Secrets such as keys of a certificate stay in files that
+the process file names. They are never part of a policy.
 
 ## What it needs
 
@@ -497,7 +352,7 @@ For one proxy with the OWASP Core Rule Set, as a starting point:
 | Docker Compose, `dev` profile | 2 vCPU, 4 GB RAM, 10 GB of free disk | 4 vCPU, 8 GB RAM, 20 GB of free disk |
 
 In a synthetic test one proxy with 0.5 CPU held 500 requests per second, and
-one with 2 CPUs held 1500 to 3000. The [sizing guide](docs/sizing.md) has every
+one with 2 CPUs held 1500 to 3000. The [sizing guide](https://github.com/arkrwn/arkgate/wiki/Sizing) has every
 measurement, the admin role and the limits of these numbers.
 
 ## Write a policy
@@ -531,27 +386,9 @@ compiles it and runs the embedded tests. A failed update leaves the active
 generation in place. Requests already in flight finish with the generation
 they started with. Process file changes require a restart.
 
-| Example | What to look for |
-| --- | --- |
-| [Login](examples/auth-login.kdl) | Client IP rate limit, burst allowance and store failure policy |
-| [Search](examples/search.kdl) | JSON schema, query allowlist, nested key checks and six embedded tests |
-| [Admin](examples/admin-geo-ua.kdl) | Country, ASN, User-Agent and diversion |
-| [Rule packs](examples/rule-packs.kdl) | Experimental: the rules that ship with Arkgate in one block, one pack that only records, two rules switched off and an exception for a rule of a pack |
-| [Traps](examples/traps.kdl) | Experimental: traps on paths, names and a cookie, a decoy file with a canary credential, three lures, one face for every refusal, and a score that adds them up |
-| [Checkout](examples/flow-checkout.kdl) | Experimental: a sequence flow with a pin, a gap and strikes |
-| [Sign-in with a code](examples/flow-login-code.kdl) | Experimental: a sequence flow that counts the tries of a step and closes the paths beside its steps |
-| [Account watch](examples/behavior-kinds.kdl) | Experimental: behavior analysis for an address, its network and the signed-in subject, with a combined score for each in shadow |
-| [Shop walk](examples/behavior-order.kdl) | Experimental: the usual order of the routes of a shop, and the signal for a client that leaves it |
-| [Fleet watch](examples/behavior-fleet.kdl) | Experimental: behavior analysis and a combined score that several proxies behind a balancer count together |
-| [API mapping](examples/behavior-exploration.kdl) | Experimental: the four signals for a client that maps an API instead of using it, over ten counted routes, with a combined score in shadow |
-| [Campaign](examples/scoring-campaign.kdl) | Experimental: a combined score that sees one program come from many addresses, and holds an address of it at its first trap where an address alone has three |
-| [Ladder](examples/scoring-ladder.kdl) | Experimental: a combined score with four steps that watch a client, slow it, answer it with an empty list in the place of the application, and refuse it when it still goes on |
-| [Work](examples/scoring-challenge.kdl) | Experimental: a combined score whose first step asks a client for a proof of work, a second that asks for sixteen times as much, and a third that refuses |
-| [Signed agents](examples/agents.kdl) | Experimental: a crawler that is known by its signature and kept out of the client score, an agent that signs and is refused, and a combined score that holds a client at its second lie about who it is |
-| [Given objects](examples/behavior-given.kdl) | Experimental: a list of orders whose answers say which client was given which order and which invoice, two routes that ask for one, and a combined score in shadow for a client that asks for what was listed for somebody else |
-| [Shapes](examples/behavior-shapes.kdl) | Experimental: the shape of each connection beside what the request says that it is, two listed shapes, a session that is followed by its cookie, the header of a trusted ingress, and a combined score in shadow in which a false browser pays more for a trap |
-| [Prompts](examples/behavior-prompts.kdl) | Experimental: an application with a language model behind it. Two routes say where their JSON bodies carry the text for the model and where a streamed answer carries its pieces, a node sets two budgets of bytes for each session and one mark that no answer may carry, and a combined score in shadow counts the four inputs |
-| [Rhythm](examples/scoring-rhythm.kdl) | Experimental: a combined score that sees a client send one request at a time with a pause to think before each, and slows it one trap sooner than a client that sends in another way |
+The [examples](https://github.com/arkrwn/arkgate/wiki/Examples) show one policy for each protection, and
+what to look for in each: rate limits, JSON schemas, rule packs, traps,
+sequence flows, behavior analysis and the client score.
 
 ## Command reference
 
@@ -562,46 +399,30 @@ they started with. Process file changes require a restart.
 | `arkgate explain <policy>` | Print the compiled representation and hash |
 | `arkgate serve <process-file>` | Start Pingora listeners and watch the referenced policy |
 | `arkgate import-crs <files>...` | Translate local SecRule files into a JSON program and diagnostic report |
-| `arkgate import-krakend <file> --out <dir>` | Experimental: translate a KrakenD version 3 JSON file into a policy, upstream lines and a [compatibility report](docs/krakend.md) |
+| `arkgate import-krakend <file> --out <dir>` | Experimental: translate a KrakenD version 3 JSON file into a policy, upstream lines and a [compatibility report](https://github.com/arkrwn/arkgate/wiki/KrakenD-translation) |
 
 The offline policy evaluator has no shared counters. The proxy enforces rate
 limits. Importing a CRS file does not activate it.
 
 ## Operating boundaries
 
-- **Identity.** Configure trusted ingress peers before relying on forwarded
-  addresses. Public listeners require mutual TLS. Route JWT checks use
-  RS256 and a local JWKS refreshed in the background. Applications remain
+- **Identity.** A forwarded address counts only from ingress peers that you
+  trust, and a public listener requires mutual TLS. Applications remain
   responsible for authorization.
-- **Bodies.** JSON and URL-encoded form inspection support explicit limits.
-  Set route behavior for oversized and unparseable bodies. The current
-  proxy replay buffer is 64 KiB. A diversion with a body falls back to a block.
+- **Bodies.** Inspection has explicit limits, and a route says what happens
+  to a body that is too large or cannot be parsed.
 - **Overload.** Past a limit on requests in inspection the proxy refuses new
-  ones with 503 and `INSPECT_OVERLOAD` on a route that fails closed. A short
-  stall of the machine can be enough for that. A fail-open route forwards them
-  without inspection instead. Size it for half the held rate and limit
-  connections in front of it, because open connections have no limit of their own.
-- **HTTP/2.** Experimental and off by default. A TLS listener can set
-  `http2=#true` to offer `h2` and `http/1.1` through ALPN, with bounds on
-  concurrent streams, pending resets, header size and idle time. Cleartext
-  listeners remain HTTP/1.1. See [listener settings](docs/config-kdl.md#process-listeners). Each stream
-  has its own head deadline. An incomplete head receives GOAWAY with
-  `ENHANCE_YOUR_CALM` before the connection closes, while new connections and
-  responses that already completed are unaffected.
-- **WebSocket.** The handshake is inspected. The messages after it are
-  inspected only on a route with an experimental `ws-message` block, see
-  [WebSocket message inspection](docs/config-kdl.md#websocket-message-inspection).
-  Other protocol upgrades are not forwarded. A route that inspects responses
-  forwards no upgrade.
-- **Rate limits.** Local GCRA enforcement supports bursts and a retry delay.
-  Optional Redis coordination is asynchronous and can admit excess requests.
-  Read the [store failure semantics](docs/config-kdl.md#global-limit-synchronization).
-- **Recovery.** The file-mode proxy retains signed snapshots and a local
-  signing key in its state directory. Restrict access to that directory.
-  Geographic rules require matching operator-supplied MMDB files.
-- **Observability.** JSON audit records on stdout include the request ID,
-  the trace ID that the client got in `x-arkgate-trace`, policy generation, decision, matched rules, reasons and timing. The
-  Prometheus listener binds to loopback. The dev container uses port 9090.
+  ones with 503 on a route that fails closed. Open connections have no limit
+  of their own, so limit them in front of it.
+- **HTTP/2 and WebSocket.** HTTP/2 to clients is experimental and off by
+  default. Of a WebSocket the handshake is inspected, and the messages only
+  on a route that asks for it.
+- **Rate limits.** Enforced locally. Coordination through Redis is optional
+  and asynchronous, and it can admit excess requests.
+- **State.** The state directory holds signed snapshots and a signing key.
+  Restrict access to it.
+
+[Operating boundaries](https://github.com/arkrwn/arkgate/wiki/Operating-boundaries) has each of them in full.
 
 ## When to use Arkgate
 
@@ -617,17 +438,16 @@ it runs on Linux only.
   of a site, a product with years of production use behind it, support with
   a contract, or a host that is not Linux.
 
-[COMPARISONS.md](COMPARISONS.md) puts it next to NGINX, Pingora, KrakenD,
+[COMPARISONS.md](https://github.com/arkrwn/arkgate/wiki/Comparisons) puts it next to NGINX, Pingora, KrakenD,
 Coraza, ModSecurity and a WAF as a service, with what each one is the better
-choice for. One [measurement](docs/reports/2026-12-31-comparison.md) puts
-numbers next to five of them, on one machine and with limits that the report
-names.
+choice for, and with the [numbers](https://github.com/arkrwn/arkgate/wiki/Comparisons#measured) of two runs next
+to five of them.
 
 ## CRS coverage and verification
 
 Arkgate supports a documented subset of OWASP CRS 4.25.2 at paranoia
-level 1. The [offline importer](docs/crs.md) translates the rules, and a
-route can [run them](docs/config-kdl.md#crs-rules) on requests and
+level 1. The [offline importer](https://github.com/arkrwn/arkgate/wiki/Core-Rule-Set) translates the rules, and a
+route can [run them](https://github.com/arkrwn/arkgate/wiki/Configuration#crs-rules) on requests and
 responses in enforce or shadow mode. A
 [CI inventory](docs/reports/2026-12-26-evidence-from-github.md#run-49635957104-crs-inventory)
 on the official fixtures recorded:
@@ -642,32 +462,19 @@ on the official fixtures recorded:
 The comparison uses the official test setup with stock Coraza, not a
 production configuration. The
 regression gate is closed for this
-subset. A comparison with the configuration of an existing WAF is a
+subset. A green inventory means that the report was generated: it does not
+establish detection parity, and no production sizing or CRS compatibility
+claim is made. A comparison with the configuration of an existing WAF is a
 separate step before any cutover.
 
-A [bounded benchmark](docs/benchmark.md) is an optional job in CI and
-keeps its report and raw data as an artifact. It is a short run on a shared
-runner. It makes no claim about production capacity or about speed relative
-to another engine. A [run on a machine with CPUs for each
-part](docs/reports/2026-12-31-comparison.md) compares Arkgate with other
-proxies and rule engines, and says what it cannot show.
-
-The optional `crs` job in the pipeline of the project keeps `crs-coverage`
-with the individual outcomes. A green inventory job means the report was
-generated. It does not establish detection parity. No production sizing or
-CRS compatibility claim is made.
-
-Automated checks run in the pipeline of the project with synthetic
-fixtures. They cover formatting, Clippy, workspace tests and
-documentation.
-
-The inventory above ran on GitHub Actions in December 2026. The page of
+Automated checks run for every change with synthetic fixtures: formatting,
+Clippy, workspace tests and documentation. The inventory, the
+[bounded benchmark](https://github.com/arkrwn/arkgate/wiki/Benchmark) and the fuzz targets do not run by
+themselves: their guides say how to run each of them on a machine of your
+own. The inventory above ran on GitHub Actions in December 2026. The page of
 that run no longer exists, so the
 [evidence report](docs/reports/2026-12-26-evidence-from-github.md) holds its
-numbers, and nothing was measured again since. The inventory, the benchmark
-and the fuzz targets for parsers and normalization do not run by
-themselves. Their guides say how to run each of them on a machine of your
-own.
+numbers, and nothing was measured again since.
 
 ## Run the tests of the project
 
@@ -690,19 +497,15 @@ a network outside loopback.
 
 The tests of `arkgate-cli` start the real binary with a process file and a
 policy in a temporary directory and speak HTTP to it, so they are the place
-for a new end to end test. The browser suites are
-`builder-test`, `domain-model-test`, `flow-test`, `rule-order-test`,
-`rules-test`, `ui-test`, `integrations-test` and `livemap-test` in
-[tools/ui-test](tools/ui-test/). Each one starts its own admin role and
-proxies on loopback. `CHROME_BIN` names the browser when it is not found,
-and `SPEED_LIMITS=off` skips the checks on frames a second on a machine
-without a graphics card.
+for a new end to end test. The browser suites are in
+[tools/ui-test](tools/ui-test/), and the
+[admin guide](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#browser-test) says how to run them.
 
 The longer runs are optional jobs of the pipeline of the project: the
 CRS inventory, fuzzing, the failure drills, the soak test, the overload test
 and the benchmark. Their guides are
-[docs/crs.md](docs/crs.md), [docs/drills.md](docs/drills.md),
-[docs/soak.md](docs/soak.md) and [docs/benchmark.md](docs/benchmark.md).
+[docs/crs.md](https://github.com/arkrwn/arkgate/wiki/Core-Rule-Set), [docs/drills.md](https://github.com/arkrwn/arkgate/wiki/Drills),
+[docs/soak.md](https://github.com/arkrwn/arkgate/wiki/Soak-test) and [docs/benchmark.md](https://github.com/arkrwn/arkgate/wiki/Benchmark).
 
 On a Mac or on Windows, run these inside a Linux container or a Linux
 machine. A result from another system is not one that the project counts.
@@ -719,21 +522,24 @@ machine. A result from another system is not one that the project counts.
 
 ### Where to read what
 
-The guides below are also on the [wiki](https://github.com/arkrwn/arkgate/wiki),
-which is the easier place to read them. The files here are the guides of
-this version.
+The documentation is on the [wiki](https://github.com/arkrwn/arkgate/wiki),
+and the links of this page lead there. The same guides are files of this
+repository, under `docs/` and next to what they describe, so each version
+has its own.
 
 | You want to | Read |
 | --- | --- |
-| Try it on one machine | [Quickstart](#quickstart) and the [Compose guide](deploy/compose/README.md) |
-| Write a policy or a process file | [Configuration reference](docs/config-kdl.md) and the [examples](examples/) |
-| Use the web UI, accounts, tokens and integrations | [Admin guide](docs/admin.md) |
-| Run it on Kubernetes | [Helm chart](deploy/helm/arkgate/README.md) |
-| Size a machine | [Sizing guide](docs/sizing.md) |
-| Know what the OWASP rule import covers | [docs/crs.md](docs/crs.md) |
-| Move from a KrakenD file | [docs/krakend.md](docs/krakend.md) |
-| Learn what experimental means and what is published | [Release guide](docs/release.md) |
-| Compare it with other tools | [COMPARISONS.md](COMPARISONS.md) |
+| Try it on one machine | [Quickstart](#quickstart) and the [Compose guide](https://github.com/arkrwn/arkgate/wiki/Docker-Compose) |
+| Test a running Arkgate, one protection at a time | [Test kit guide](https://github.com/arkrwn/arkgate/wiki/Test-kit) |
+| Write a policy or a process file | [Configuration reference](https://github.com/arkrwn/arkgate/wiki/Configuration) and the [examples](https://github.com/arkrwn/arkgate/wiki/Examples) |
+| Use the web UI, accounts, tokens and integrations | [Admin guide](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI) |
+| Run it on Kubernetes | [Helm chart](https://github.com/arkrwn/arkgate/wiki/Kubernetes-with-Helm) |
+| Size a machine | [Sizing guide](https://github.com/arkrwn/arkgate/wiki/Sizing) |
+| Know the limits before you rely on it | [Operating boundaries](https://github.com/arkrwn/arkgate/wiki/Operating-boundaries) |
+| Know what the OWASP rule import covers | [docs/crs.md](https://github.com/arkrwn/arkgate/wiki/Core-Rule-Set) |
+| Move from a KrakenD file | [docs/krakend.md](https://github.com/arkrwn/arkgate/wiki/KrakenD-translation) |
+| Learn what experimental means and what is published | [Release guide](https://github.com/arkrwn/arkgate/wiki/Releases) |
+| Compare it with other tools, with measured numbers | [COMPARISONS.md](https://github.com/arkrwn/arkgate/wiki/Comparisons) |
 | See what changed | [CHANGELOG.md](CHANGELOG.md) |
 | Report a vulnerability | [SECURITY.md](SECURITY.md) |
 
@@ -784,7 +590,7 @@ State of this version.
 - **Tested:** automated tests run it through a real process or container.
   "Unit tests" means that only its code is tested
 - **Experimental:** off by default and can still change or go away, see the
-  [rules](docs/release.md#experimental-features)
+  [rules](https://github.com/arkrwn/arkgate/wiki/Releases#experimental-features)
 - **Upcoming:** planned, not built. Only the direction is named
 
 No production traffic has run through any of it yet.
@@ -793,45 +599,45 @@ No production traffic has run through any of it yet.
 | --- | --- | --- | --- | --- | --- |
 | **Traffic** | | | | | |
 | Listener modes | `waf` in front of one upstream, `waf+gateway` and `gateway` that route by path, method or host | Yes | Yes | | |
-| [Route CORS](docs/config-kdl.md#experimental-cors) | Local preflight and browser response headers on gateway listeners, off by default | | Yes | Yes | |
+| [Route CORS](https://github.com/arkrwn/arkgate/wiki/Configuration#experimental-cors) | Local preflight and browser response headers on gateway listeners, off by default | | Yes | Yes | |
 | Strict HTTP validation | Refuses requests that two servers could read differently | Yes | Yes | | |
-| [Traffic map](docs/admin.md#traffic-map) | A page of the admin web UI that draws where requests come from and where they go, from the stored requests: source, listener, domain, route and upstream, with the share that was blocked. Read only, built from the history and not tested together yet | No | | Yes | |
-| [Live map](docs/admin.md#live-map) | The Traffic map opens on a globe or a flat map with the countries that requests come from and an arc for each group of requests to the place of the proxy, coloured by decision. Needs a country database of your own and a place for each proxy in the process file. No address of a client leaves the admin role. Sources from a threat list are not shown yet | No | Yes | Yes | |
-| [Behavior analysis](docs/config-kdl.md#behavior-analysis) | Failed logins, credential stuffing, path scans and the walk over object IDs across requests, counted for an address, for its network and for the signed-in subject, so a client that changes its address and an account that comes from many networks are seen too. It also knows [the usual order of the routes](docs/config-kdl.md#the-usual-order-of-the-routes) of an application and sees a client that leaves it. The order is part of the policy: the web UI proposes it from your own traffic and shows what it would have seen before anybody approves it. Seeded [datasets](docs/behavior-dataset.md) for fast replay. It records, and [combined scoring](docs/config-kdl.md#combined-scoring) acts on what it sees. With `scope "global"` [several proxies](docs/config-kdl.md#several-proxies) count a client together, so a threshold means what it says behind a balancer | No | Yes | Yes | |
-| [Exploration signals](docs/config-kdl.md#exploration) | Behavior analysis for a client that maps an application before it attacks anything, such as a program that plans each request from the last answer: most of the routes within minutes, input that the application refuses on several routes, many forbidden paths and many names of parameters. Every one of those requests can be well-formed and answered. Routes are counted exactly, names only as one bit of a keyed hash. Each signal is an input of the combined score. | No | | Yes | |
-| [Campaigns](docs/config-kdl.md#campaigns) | Sees one program that comes from many addresses, which no count for an address or a network adds up. A request gets a keyed signature of the program that sent it, from the order of its headers and what it says of itself. While most requests with one signature trip something, from enough addresses, a request of them that trips something counts for more in the combined score, so a new address is held at its first refused request. A request that trips nothing is never touched, and a browser that many people use is no campaign. A table of fixed size, 832 KiB. The Settings page has a form for the whole client score. | No | | Yes | |
-| [Response ladder](docs/config-kdl.md#the-ladder) | Steps between everything and a refusal for a client that the combined score holds. A stage can slow every request of the client by a wait that is drawn for each, with real answers after it, so nothing says that the client was seen. At most 4 requests of a client and 1024 of a proxy wait at a time, and one more is refused at once. A stage can also answer every request with a status and a body that the policy wrote, so nothing of the client reaches the application. An input counts the requests that a client sends while it is held, so one that goes on climbs to the refusal and one that stops falls off. The Settings page has the fields of each step. | No | | Yes | |
-| [Rhythm](docs/config-kdl.md#rhythm) | Sees how a client sends, where the other inputs see what it asks for. A program that plans each request from the last answer sends one request at a time and takes a while over each answer, never quite the same while. A browser asks for many things at once, a script asks again at once and a timer always waits as long. While a client sends in that way, a request of it that trips something counts for more in the combined score. A request that trips nothing is never touched, because a person who reads before the next click sends in the same way. 16,384 clients in 384 KiB. The Settings page has the fields. | No | | Yes | |
-| [Work](docs/config-kdl.md#work) | A step of the response ladder that makes a client pay before its requests go on: the proxy answers with a token, and the client has to find a value whose SHA-256 with it begins with as many zero bits as the stage asks for. A browser does that by itself on a page of the proxy, and a program has to be written for it. The token is a keyed hash of the client and a time, so the proxy stores nothing and a proof serves one client only. A step higher on the ladder asks for more on the same token. The Settings page has the fields. | No | | Yes | |
-| [Signed agents](docs/config-kdl.md#signed-agents) | Says who a request is from by a signature, where a `User-Agent` is a text that anybody writes. A policy lists the programs that sign their requests, as RFC 9421 says and with the tag `web-bot-auth`, each with its Ed25519 public keys. A request with a good signature is that agent whatever its address: it can be let through and kept out of the client score, or refused. A request that only has the name of an agent is an impostor, and an input of the combined score counts it. The upstream reads who signed in a header that no client can write. The proxy fetches no key and keeps no list of signatures. The Settings page has the form, and the Events page the verdict of each request. | No | | Yes | |
-| [Given objects](docs/config-kdl.md#given-objects) | Sees a client take an object of another account on a route where the application forgot to check the owner. Each such request has a good session and the answer 200, so no rule matches it. The proxy reads in the answers of the application which client was listed which object, as keyed hashes in a table of fixed size, and a request for an object that was listed for somebody else is a verdict in the record and an input of the combined score, once for each object. Nothing is refused by it alone, and an answer is read after the client has it. With `scope "global"` the proxies tell each other. The Settings page and the form of a route write it, and the Events page shows the verdict. | No | | Yes | |
-| [Shapes](docs/config-kdl.md#shapes) | Tells a program by its libraries, where a `User-Agent` is a line that anybody writes. The proxy hashes the ciphers that a client offers when it opens TLS, and the way in which it opens HTTP/2, into two shapes of 16 hex digits that name software and no person. It ships no list of known values: it learns which shapes the clients of each browser engine come with, and a request that names a browser and looks like none of them pays more for whatever else it does. A session that began in a browser and comes from a script is seen at its first request, and a shape that a record showed can be listed. Behind a trusted ingress the shape is the one that the ingress names in a header, which no client can write. The signature of a campaign has the shapes in it. The Settings page has the form, and the Events page shows the shape of each request. | No | | Yes | |
-| [Prompts](docs/config-kdl.md#prompts) | Guards an application that hands a part of its requests to a language model. A route says where its JSON body carries the text for the model, and the proxy reads it without keeping any of it. It tells text that no reader sees and the marks with which a model separates the turns of a conversation, and it sees one prompt that is sent again and again with a part of it changed, by a sketch of 32 bytes. Two budgets count the bytes that each client has the model read and write in a window, and a client over one can be refused with `429`. A mark that the operator wrote into the instructions of the model is searched for in every answer, also when a stream brings it in pieces, and such an answer can be ended before the client has the mark. It reads no meaning and asks no model. The Settings page and the form of a route write it, and the Events page shows what was found. | No | | Yes | |
+| [Traffic map](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#traffic-map) | A page of the admin web UI that draws where requests come from and where they go, from the stored requests: source, listener, domain, route and upstream, with the share that was blocked. Read only, built from the history and not tested together yet | No | | Yes | |
+| [Live map](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#live-map) | The Traffic map opens on a globe or a flat map with the countries that requests come from and an arc for each group of requests to the place of the proxy, coloured by decision. Needs a country database of your own and a place for each proxy in the process file. No address of a client leaves the admin role. Sources from a threat list are not shown yet | No | Yes | Yes | |
+| [Behavior analysis](https://github.com/arkrwn/arkgate/wiki/Configuration#behavior-analysis) | Failed logins, credential stuffing, path scans and the walk over object IDs across requests, counted for an address, for its network and for the signed-in subject, so a client that changes its address and an account that comes from many networks are seen too. It also knows [the usual order of the routes](https://github.com/arkrwn/arkgate/wiki/Configuration#the-usual-order-of-the-routes) of an application and sees a client that leaves it. The order is part of the policy: the web UI proposes it from your own traffic and shows what it would have seen before anybody approves it. Seeded [datasets](https://github.com/arkrwn/arkgate/wiki/Behavior-datasets) for fast replay. It records, and [combined scoring](https://github.com/arkrwn/arkgate/wiki/Configuration#combined-scoring) acts on what it sees. With `scope "global"` [several proxies](https://github.com/arkrwn/arkgate/wiki/Configuration#several-proxies) count a client together, so a threshold means what it says behind a balancer | No | Yes | Yes | |
+| [Exploration signals](https://github.com/arkrwn/arkgate/wiki/Configuration#exploration) | Behavior analysis for a client that maps an application before it attacks anything, such as a program that plans each request from the last answer: most of the routes within minutes, input that the application refuses on several routes, many forbidden paths and many names of parameters. Every one of those requests can be well-formed and answered. Routes are counted exactly, names only as one bit of a keyed hash. Each signal is an input of the combined score. | No | | Yes | |
+| [Campaigns](https://github.com/arkrwn/arkgate/wiki/Configuration#campaigns) | Sees one program that comes from many addresses, which no count for an address or a network adds up. A request gets a keyed signature of the program that sent it, from the order of its headers and what it says of itself. While most requests with one signature trip something, from enough addresses, a request of them that trips something counts for more in the combined score, so a new address is held at its first refused request. A request that trips nothing is never touched, and a browser that many people use is no campaign. A table of fixed size, 832 KiB. The Settings page has a form for the whole client score. | No | | Yes | |
+| [Response ladder](https://github.com/arkrwn/arkgate/wiki/Configuration#the-ladder) | Steps between everything and a refusal for a client that the combined score holds. A stage can slow every request of the client by a wait that is drawn for each, with real answers after it, so nothing says that the client was seen. At most 4 requests of a client and 1024 of a proxy wait at a time, and one more is refused at once. A stage can also answer every request with a status and a body that the policy wrote, so nothing of the client reaches the application. An input counts the requests that a client sends while it is held, so one that goes on climbs to the refusal and one that stops falls off. The Settings page has the fields of each step. | No | | Yes | |
+| [Rhythm](https://github.com/arkrwn/arkgate/wiki/Configuration#rhythm) | Sees how a client sends, where the other inputs see what it asks for. A program that plans each request from the last answer sends one request at a time and takes a while over each answer, never quite the same while. A browser asks for many things at once, a script asks again at once and a timer always waits as long. While a client sends in that way, a request of it that trips something counts for more in the combined score. A request that trips nothing is never touched, because a person who reads before the next click sends in the same way. 16,384 clients in 384 KiB. The Settings page has the fields. | No | | Yes | |
+| [Work](https://github.com/arkrwn/arkgate/wiki/Configuration#work) | A step of the response ladder that makes a client pay before its requests go on: the proxy answers with a token, and the client has to find a value whose SHA-256 with it begins with as many zero bits as the stage asks for. A browser does that by itself on a page of the proxy, and a program has to be written for it. The token is a keyed hash of the client and a time, so the proxy stores nothing and a proof serves one client only. A step higher on the ladder asks for more on the same token. The Settings page has the fields. | No | | Yes | |
+| [Signed agents](https://github.com/arkrwn/arkgate/wiki/Configuration#signed-agents) | Says who a request is from by a signature, where a `User-Agent` is a text that anybody writes. A policy lists the programs that sign their requests, as RFC 9421 says and with the tag `web-bot-auth`, each with its Ed25519 public keys. A request with a good signature is that agent whatever its address: it can be let through and kept out of the client score, or refused. A request that only has the name of an agent is an impostor, and an input of the combined score counts it. The upstream reads who signed in a header that no client can write. The proxy fetches no key and keeps no list of signatures. The Settings page has the form, and the Events page the verdict of each request. | No | | Yes | |
+| [Given objects](https://github.com/arkrwn/arkgate/wiki/Configuration#given-objects) | Sees a client take an object of another account on a route where the application forgot to check the owner. Each such request has a good session and the answer 200, so no rule matches it. The proxy reads in the answers of the application which client was listed which object, as keyed hashes in a table of fixed size, and a request for an object that was listed for somebody else is a verdict in the record and an input of the combined score, once for each object. Nothing is refused by it alone, and an answer is read after the client has it. With `scope "global"` the proxies tell each other. The Settings page and the form of a route write it, and the Events page shows the verdict. | No | | Yes | |
+| [Shapes](https://github.com/arkrwn/arkgate/wiki/Configuration#shapes) | Tells a program by its libraries, where a `User-Agent` is a line that anybody writes. The proxy hashes the ciphers that a client offers when it opens TLS, and the way in which it opens HTTP/2, into two shapes of 16 hex digits that name software and no person. It ships no list of known values: it learns which shapes the clients of each browser engine come with, and a request that names a browser and looks like none of them pays more for whatever else it does. A session that began in a browser and comes from a script is seen at its first request, and a shape that a record showed can be listed. Behind a trusted ingress the shape is the one that the ingress names in a header, which no client can write. The signature of a campaign has the shapes in it. The Settings page has the form, and the Events page shows the shape of each request. | No | | Yes | |
+| [Prompts](https://github.com/arkrwn/arkgate/wiki/Configuration#prompts) | Guards an application that hands a part of its requests to a language model. A route says where its JSON body carries the text for the model, and the proxy reads it without keeping any of it. It tells text that no reader sees and the marks with which a model separates the turns of a conversation, and it sees one prompt that is sent again and again with a part of it changed, by a sketch of 32 bytes. Two budgets count the bytes that each client has the model read and write in a window, and a client over one can be refused with `429`. A mark that the operator wrote into the instructions of the model is searched for in every answer, also when a stream brings it in pieces, and such an answer can be ended before the client has the mark. It reads no meaning and asks no model. The Settings page and the form of a route write it, and the Events page shows what was found. | No | | Yes | |
 | HTTP/2 to clients | Experimental opt-in ALPN `h2` and `http/1.1` on TLS listeners, with stream, reset, header and idle limits | No | Yes | Yes | |
 | Mutual TLS and trusted ingress | Client certificates, and the client address only from peers you trust | Yes | Yes | | |
 | WebSocket | Inspects the handshake. Messages after it pass without inspection, unless the route has `ws-message` | Yes | Unit tests | | |
-| [WebSocket messages](docs/config-kdl.md#websocket-message-inspection) | Bounded frames and messages from the client after the 101 go through the SQL injection and XSS detectors before the upstream gets them, off by default | No | | Yes | |
-| [HTTP/2 to an upstream](docs/config-kdl.md#http2-to-an-upstream) | `h2` by ALPN over verified TLS, or cleartext on loopback or a private network of the file, off by default | No | | Yes | |
-| [gRPC routes](docs/config-kdl.md#grpc-routes) | Calls over HTTP/2 with size and time limits, every head check, rate limit and JWT check, and a `grpc-status` when the proxy refuses. Messages are not read, off by default | No | | Yes | |
-| [OpenTelemetry export](docs/config-kdl.md#opentelemetry-export) | One span for each request to an OTLP/HTTP JSON endpoint from a bounded queue, never delaying a request, off by default | No | | Yes | |
+| [WebSocket messages](https://github.com/arkrwn/arkgate/wiki/Configuration#websocket-message-inspection) | Bounded frames and messages from the client after the 101 go through the SQL injection and XSS detectors before the upstream gets them, off by default | No | | Yes | |
+| [HTTP/2 to an upstream](https://github.com/arkrwn/arkgate/wiki/Configuration#http2-to-an-upstream) | `h2` by ALPN over verified TLS, or cleartext on loopback or a private network of the file, off by default | No | | Yes | |
+| [gRPC routes](https://github.com/arkrwn/arkgate/wiki/Configuration#grpc-routes) | Calls over HTTP/2 with size and time limits, every head check, rate limit and JWT check, and a `grpc-status` when the proxy refuses. Messages are not read, off by default | No | | Yes | |
+| [OpenTelemetry export](https://github.com/arkrwn/arkgate/wiki/Configuration#opentelemetry-export) | One span for each request to an OTLP/HTTP JSON endpoint from a bounded queue, never delaying a request, off by default | No | | Yes | |
 | Overload protection | Limits inspections in progress and refuses the rest with 503 | Yes | Yes | | |
-| [Route rewrite](docs/config-kdl.md#request-rewrite) | Request header changes, an explicit Host and an upstream path prefix, after inspection, off by default | | Yes | Yes | |
-| [Response transformation](docs/config-kdl.md#response-transformation) | Removes, renames or keeps fields of a JSON answer by declaration, off by default | | Yes | Yes | |
-| [Response cache](docs/config-kdl.md#response-cache) | Keeps answers that are for everybody, in memory with a bound. A blocked request never reaches it, off by default | | Yes | Yes | |
-| [Response aggregation](docs/config-kdl.md#response-aggregation) | One JSON answer from 2 to 8 backends for one `GET`, with a timeout and a byte limit for each and a byte budget for all. On a `gateway` listener nothing but that budget limits the fan-outs, off by default | | Yes | Yes | |
-| [Response compression](docs/config-kdl.md#response-compression) | Gzip, brotli and zstd chosen by the `Accept-Encoding` of each client, for the media types of your list. Read the warning on BREACH first, off by default | | Yes | Yes | |
-| [KrakenD translation](docs/krakend.md) | Offline command that turns a KrakenD version 3 file into routes and a report of what is supported, translated, emulated, unsupported, unsafe or needs manual action. Not compared with a running KrakenD yet | No | Yes | Yes | |
-| [Combined scoring](docs/config-kdl.md#combined-scoring) | One score for each client from rule and CRS blocks, rate limits, flow refusals, honeypot visits, strict HTTP refusals and the behavior signals. Off unless the policy has a `scoring` block. Shadow by default, and `enforce` slows, answers, diverts or refuses a client for a bounded time, the steps of a [ladder](docs/config-kdl.md#the-ladder). A network and a signed-in subject can have a score of their own, so a stage follows an account to another address and a scan to the next address of its network. With `scope "global"` a client has one score on [several proxies](docs/config-kdl.md#several-proxies), and each of them holds it | No | Yes | Yes | |
-| [Model judgment](docs/admin.md#model-judgment) | A model labels events from derived features only, asynchronously in the admin role, never for a decision. Off unless the process file has a `judgment` setting | No | Not yet | Yes | |
-| [TLS to an upstream](docs/config-kdl.md#tls-to-an-upstream) | TLS 1.2 or 1.3 to an upstream, always verified against the configured name and authorities, a failure is a 502 and never a request in plain. No HTTP/2 and no client certificate to an upstream, off by default | | Yes | Yes | |
-| [Upstream pools](docs/config-kdl.md#upstream-pools) | An upstream with 1 to 32 endpoints and weights, chosen by power of two choices, with limits on requests in progress per endpoint and per pool, and optional outlier ejection with a half-open trial. With experimental health checks, retries to another endpoint and a circuit breaker per pool (off unless the pool names them), see the rows below. Without `outlier` or `health` a dead endpoint keeps its share of requests | No | Yes | Yes | |
-| [Endpoints from DNS](docs/config-kdl.md#endpoints-from-dns) | A pool takes its endpoints from the addresses of one host name, asked every `refresh` seconds. Every address of every answer passes the rules of an endpoint, the last good answer is kept for a set time and then the pool answers `503`. The name of a headless Service gives the ready pods on Kubernetes. Tested with the resolver of the system, not in a cluster yet | No | Yes | Yes | |
-| [Weighted traffic split](docs/config-kdl.md#weighted-traffic-split) | A route names a `split` of 2 to 4 pools or upstreams with weights, for a canary or a migration, sticky by a keyed hash of the client address or the verified JWT subject. Chosen after every inspection and rule, recorded in the audit record and a metric | No | Yes | Yes | |
-| [Health checks](docs/config-kdl.md#health-checks-retries-and-circuit-breaker) | A `GET` from the proxy to each endpoint of a pool, over verified TLS when the pool has `tls`. A down endpoint gets no request, and a pool with none up answers `503` | No | Yes | Yes | |
-| [Retries to another endpoint](docs/config-kdl.md#health-checks-retries-and-circuit-breaker) | Only a request that was never written, or a safe method without a body, within a budget per pool. Never for a step of a sequence flow in `enforce` | No | Yes | Yes | |
-| [Circuit breaker](docs/config-kdl.md#health-checks-retries-and-circuit-breaker) | A pool opens on its failure rate over a window and answers `503` at once with a reason, then lets one trial through | No | Yes | Yes | |
-| [Alt-Svc and HTTP/3](docs/config-kdl.md#alt-svc-and-http3) | The `Alt-Svc` header of an upstream never reaches a client, so no answer moves a client past the proxy. A listener with TLS can send a value of the operator for a front that serves HTTP/3 on the same host | Yes | Yes | | |
-| [Trace ID](docs/config-kdl.md#trace-id) | 16 random hex digits per request, for the client, the upstream and the audit record | Yes | Yes | | |
+| [Route rewrite](https://github.com/arkrwn/arkgate/wiki/Configuration#request-rewrite) | Request header changes, an explicit Host and an upstream path prefix, after inspection, off by default | | Yes | Yes | |
+| [Response transformation](https://github.com/arkrwn/arkgate/wiki/Configuration#response-transformation) | Removes, renames or keeps fields of a JSON answer by declaration, off by default | | Yes | Yes | |
+| [Response cache](https://github.com/arkrwn/arkgate/wiki/Configuration#response-cache) | Keeps answers that are for everybody, in memory with a bound. A blocked request never reaches it, off by default | | Yes | Yes | |
+| [Response aggregation](https://github.com/arkrwn/arkgate/wiki/Configuration#response-aggregation) | One JSON answer from 2 to 8 backends for one `GET`, with a timeout and a byte limit for each and a byte budget for all. On a `gateway` listener nothing but that budget limits the fan-outs, off by default | | Yes | Yes | |
+| [Response compression](https://github.com/arkrwn/arkgate/wiki/Configuration#response-compression) | Gzip, brotli and zstd chosen by the `Accept-Encoding` of each client, for the media types of your list. Read the warning on BREACH first, off by default | | Yes | Yes | |
+| [KrakenD translation](https://github.com/arkrwn/arkgate/wiki/KrakenD-translation) | Offline command that turns a KrakenD version 3 file into routes and a report of what is supported, translated, emulated, unsupported, unsafe or needs manual action. Not compared with a running KrakenD yet | No | Yes | Yes | |
+| [Combined scoring](https://github.com/arkrwn/arkgate/wiki/Configuration#combined-scoring) | One score for each client from rule and CRS blocks, rate limits, flow refusals, honeypot visits, strict HTTP refusals and the behavior signals. Off unless the policy has a `scoring` block. Shadow by default, and `enforce` slows, answers, diverts or refuses a client for a bounded time, the steps of a [ladder](https://github.com/arkrwn/arkgate/wiki/Configuration#the-ladder). A network and a signed-in subject can have a score of their own, so a stage follows an account to another address and a scan to the next address of its network. With `scope "global"` a client has one score on [several proxies](https://github.com/arkrwn/arkgate/wiki/Configuration#several-proxies), and each of them holds it | No | Yes | Yes | |
+| [Model judgment](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#model-judgment) | A model labels events from derived features only, asynchronously in the admin role, never for a decision. Off unless the process file has a `judgment` setting | No | Not yet | Yes | |
+| [TLS to an upstream](https://github.com/arkrwn/arkgate/wiki/Configuration#tls-to-an-upstream) | TLS 1.2 or 1.3 to an upstream, always verified against the configured name and authorities, a failure is a 502 and never a request in plain. No HTTP/2 and no client certificate to an upstream, off by default | | Yes | Yes | |
+| [Upstream pools](https://github.com/arkrwn/arkgate/wiki/Configuration#upstream-pools) | An upstream with 1 to 32 endpoints and weights, chosen by power of two choices, with limits on requests in progress per endpoint and per pool, and optional outlier ejection with a half-open trial. With experimental health checks, retries to another endpoint and a circuit breaker per pool (off unless the pool names them), see the rows below. Without `outlier` or `health` a dead endpoint keeps its share of requests | No | Yes | Yes | |
+| [Endpoints from DNS](https://github.com/arkrwn/arkgate/wiki/Configuration#endpoints-from-dns) | A pool takes its endpoints from the addresses of one host name, asked every `refresh` seconds. Every address of every answer passes the rules of an endpoint, the last good answer is kept for a set time and then the pool answers `503`. The name of a headless Service gives the ready pods on Kubernetes. Tested with the resolver of the system, not in a cluster yet | No | Yes | Yes | |
+| [Weighted traffic split](https://github.com/arkrwn/arkgate/wiki/Configuration#weighted-traffic-split) | A route names a `split` of 2 to 4 pools or upstreams with weights, for a canary or a migration, sticky by a keyed hash of the client address or the verified JWT subject. Chosen after every inspection and rule, recorded in the audit record and a metric | No | Yes | Yes | |
+| [Health checks](https://github.com/arkrwn/arkgate/wiki/Configuration#health-checks-retries-and-circuit-breaker) | A `GET` from the proxy to each endpoint of a pool, over verified TLS when the pool has `tls`. A down endpoint gets no request, and a pool with none up answers `503` | No | Yes | Yes | |
+| [Retries to another endpoint](https://github.com/arkrwn/arkgate/wiki/Configuration#health-checks-retries-and-circuit-breaker) | Only a request that was never written, or a safe method without a body, within a budget per pool. Never for a step of a sequence flow in `enforce` | No | Yes | Yes | |
+| [Circuit breaker](https://github.com/arkrwn/arkgate/wiki/Configuration#health-checks-retries-and-circuit-breaker) | A pool opens on its failure rate over a window and answers `503` at once with a reason, then lets one trial through | No | Yes | Yes | |
+| [Alt-Svc and HTTP/3](https://github.com/arkrwn/arkgate/wiki/Configuration#alt-svc-and-http3) | The `Alt-Svc` header of an upstream never reaches a client, so no answer moves a client past the proxy. A listener with TLS can send a value of the operator for a front that serves HTTP/3 on the same host | Yes | Yes | | |
+| [Trace ID](https://github.com/arkrwn/arkgate/wiki/Configuration#trace-id) | 16 random hex digits per request, for the client, the upstream and the audit record | Yes | Yes | | |
 | **Detection** | | | | | |
 | Own rules | Conditions on address, method, host, path, query, headers and JSON fields | Yes | Yes | | |
 | Actions | Block, own answer, or diversion to a honeypot | Yes | Yes | | |
@@ -840,42 +646,42 @@ No production traffic has run through any of it yet.
 | SQL injection and XSS | Port of the libinjection detection to Rust | Yes | Yes | | |
 | Body inspection | JSON, forms, multipart and XML with limits on size and time. The content of uploaded files is not inspected | Yes | Yes | | |
 | JSON Schema | Checks a body against a subset of JSON Schema | Yes | Unit tests | | |
-| [Address lists](docs/config-kdl.md#address-lists) | Up to 8 files of addresses and networks from the process file, reloaded when they change, tested with `address in-list`. The last good list stays when a file is refused, off by default | | | Yes | |
-| [Lists that report and feeds](docs/config-kdl.md#a-list-that-reports) | `report=#true` writes the lists that hold a client address into the audit record, the live map and Analytics count them, and `arkgate fetch-list` fetches a feed over verified HTTPS into a list file from a timer of the host. Off by default, and not tried with the feed of a provider yet | No | Yes | Yes | |
-| [Rule packs](docs/config-kdl.md#rule-packs) | Rules that ship with the build, in the folder [`rules`](rules/README.md): `default` for almost every site (probes for files, scanners, protocol tricks, widely sent exploits, AI crawlers) and `community` for packs that people who run Arkgate share. A `packs` block turns packs on, `off` leaves one rule out, `mode="shadow"` makes a pack record, and `arkgate pack check` checks a pack that you write. Nothing runs unless the policy asks | | | Yes | |
-| [Traps and canary credentials](docs/config-kdl.md#traps) | A `traps` block names what no client of the application uses: paths, prefixes, query parameters, request headers and cookies. A `decoy` answers a path with a file that you wrote, and a `credential` is a canary that is found anywhere in a later request, from any address. Each kind is a rule of the policy, with exceptions, tests and three inputs for combined scoring. The compiler refuses a trap on the place of a route | | | Yes | |
-| [Lures](docs/config-kdl.md#lures) | Paths that the proxy plants where no person looks: in a header of every answer, in a comment behind a page and behind `robots.txt`. Whoever follows one is caught, and a word in the path that is made for each client tells when two addresses share what they find | | | Yes | |
-| [One face for refusals](docs/config-kdl.md#one-face-for-refusals) | An `answers` block gives every refusal one status, one body and the headers of the application, and holds it for a bounded random time, so that an answer does not say which protection refused. At most 1024 refusals are held at one time | | | Yes | |
-| [Bot signals](docs/config-kdl.md#bot-signals) | Rule conditions from the request head: no User-Agent, a tool User-Agent, a browser without its headers or without fetch metadata. Hints that a client can forge, off by default | | | Yes | |
-| [SSRF targets](docs/config-kdl.md#ssrf-targets) | A rule condition for a value that names a loopback, private, link-local or metadata address, also in encoded forms. No DNS lookup, off by default | | | Yes | |
-| [Compressed request bodies](docs/config-kdl.md#compressed-request-bodies) | Inflates gzip and deflate bodies for inspection with a cap on size and ratio, or passes them uninspected by choice. Refused by default | | | Yes | |
-| [OpenAPI import](docs/config-kdl.md#import-of-an-openapi-document) | Offline command that turns the JSON form of OpenAPI 3.0 and 3.1 into routes, body schemas and a report of what is not checked | | | Yes | |
+| [Address lists](https://github.com/arkrwn/arkgate/wiki/Configuration#address-lists) | Up to 8 files of addresses and networks from the process file, reloaded when they change, tested with `address in-list`. The last good list stays when a file is refused, off by default | | | Yes | |
+| [Lists that report and feeds](https://github.com/arkrwn/arkgate/wiki/Configuration#a-list-that-reports) | `report=#true` writes the lists that hold a client address into the audit record, the live map and Analytics count them, and `arkgate fetch-list` fetches a feed over verified HTTPS into a list file from a timer of the host. Off by default, and not tried with the feed of a provider yet | No | Yes | Yes | |
+| [Rule packs](https://github.com/arkrwn/arkgate/wiki/Configuration#rule-packs) | Rules that ship with the build, in the folder [`rules`](https://github.com/arkrwn/arkgate/wiki/Rule-packs): `default` for almost every site (probes for files, scanners, protocol tricks, widely sent exploits, AI crawlers) and `community` for packs that people who run Arkgate share. A `packs` block turns packs on, `off` leaves one rule out, `mode="shadow"` makes a pack record, and `arkgate pack check` checks a pack that you write. Nothing runs unless the policy asks | | | Yes | |
+| [Traps and canary credentials](https://github.com/arkrwn/arkgate/wiki/Configuration#traps) | A `traps` block names what no client of the application uses: paths, prefixes, query parameters, request headers and cookies. A `decoy` answers a path with a file that you wrote, and a `credential` is a canary that is found anywhere in a later request, from any address. Each kind is a rule of the policy, with exceptions, tests and three inputs for combined scoring. The compiler refuses a trap on the place of a route | | | Yes | |
+| [Lures](https://github.com/arkrwn/arkgate/wiki/Configuration#lures) | Paths that the proxy plants where no person looks: in a header of every answer, in a comment behind a page and behind `robots.txt`. Whoever follows one is caught, and a word in the path that is made for each client tells when two addresses share what they find | | | Yes | |
+| [One face for refusals](https://github.com/arkrwn/arkgate/wiki/Configuration#one-face-for-refusals) | An `answers` block gives every refusal one status, one body and the headers of the application, and holds it for a bounded random time, so that an answer does not say which protection refused. At most 1024 refusals are held at one time | | | Yes | |
+| [Bot signals](https://github.com/arkrwn/arkgate/wiki/Configuration#bot-signals) | Rule conditions from the request head: no User-Agent, a tool User-Agent, a browser without its headers or without fetch metadata. Hints that a client can forge, off by default | | | Yes | |
+| [SSRF targets](https://github.com/arkrwn/arkgate/wiki/Configuration#ssrf-targets) | A rule condition for a value that names a loopback, private, link-local or metadata address, also in encoded forms. No DNS lookup, off by default | | | Yes | |
+| [Compressed request bodies](https://github.com/arkrwn/arkgate/wiki/Configuration#compressed-request-bodies) | Inflates gzip and deflate bodies for inspection with a cap on size and ratio, or passes them uninspected by choice. Refused by default | | | Yes | |
+| [OpenAPI import](https://github.com/arkrwn/arkgate/wiki/Configuration#import-of-an-openapi-document) | Offline command that turns the JSON form of OpenAPI 3.0 and 3.1 into routes, body schemas and a report of what is not checked | | | Yes | |
 | Response inspection | Holds a response back until the CRS response rules have seen it, per route | Yes | Yes | | |
 | Country and network rules | Lookups in MMDB files that you supply | Yes | Yes | | |
 | **Access** | | | | | |
 | Local rate limits | Per client or other key, with bursts and `Retry-After` | Yes | Yes | | |
-| [Rate limits for some requests and for each user](docs/config-kdl.md#rate-limit-for-some-requests-of-a-route) | A `when` block on a rate limit counts only the requests that match, and the key `jwt-subject` counts by the verified user of a token | No | Yes | Yes | |
+| [Rate limits for some requests and for each user](https://github.com/arkrwn/arkgate/wiki/Configuration#rate-limit-for-some-requests-of-a-route) | A `when` block on a rate limit counts only the requests that match, and the key `jwt-subject` counts by the verified user of a token | No | Yes | Yes | |
 | Shared rate limits | Replicas share counters through Redis and go on without it. Can admit some requests too many | Yes | Yes | | |
 | JWT check | RS256 tokens per route with rotating local keys | Yes | Yes | | |
-| [Sequence flows](docs/config-kdl.md#sequence-flows) | The steps of a journey through an API and the order they may happen in, carried in a signed ticket, with a pin to the client, times between steps, values that must stay the same and strikes. A step can count its tries and a journey its requests, a guard closes the paths beside the steps, and replicas can share a journey through the store. The web UI [draws a flow](docs/admin.md#sequence-flows), suggests one from traffic, tries it and counts what it did | No | Yes | Yes | |
+| [Sequence flows](https://github.com/arkrwn/arkgate/wiki/Configuration#sequence-flows) | The steps of a journey through an API and the order they may happen in, carried in a signed ticket, with a pin to the client, times between steps, values that must stay the same and strikes. A step can count its tries and a journey its requests, a guard closes the paths beside the steps, and replicas can share a journey through the store. The web UI [draws a flow](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#sequence-flows), suggests one from traffic, tries it and counts what it did | No | Yes | Yes | |
 | **Policy and operation** | | | | | |
 | KDL, JSON and TOML | One policy model, the same hash in every format, with tests inside the policy | Yes | Yes | | |
 | Reload and recovery | Replaces a policy without a restart and starts from the last good one when the new one is broken | Yes | Yes | | |
 | Signed snapshots | Proxies accept only signed policies, from a shared directory or over HTTPS | Yes | Yes | | |
-| MCP server | [Read requests and propose policies](docs/admin.md#mcp) over HTTPS | Yes | Yes | | |
-| API page | [Read examples and send requests](docs/admin.md#openapi) in the web UI | Yes | Yes | | |
-| OpenAPI 3.1 | [Admin API description](docs/admin.md#openapi) with examples and errors | Yes | Yes | | |
-| Personal access tokens | [Read or propose changes](docs/admin.md#access-tokens) with expiry and a rate limit | Yes | Yes | | |
-| [More than one admin process](docs/admin.md#more-than-one-admin-process) | Two or more admin processes on one state directory of a file system with working locks, with a leader for the background work. Off by default, not tested together yet, no replication of the directory | No | | Yes | |
+| MCP server | [Read requests and propose policies](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#mcp) over HTTPS | Yes | Yes | | |
+| API page | [Read examples and send requests](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#openapi) in the web UI | Yes | Yes | | |
+| OpenAPI 3.1 | [Admin API description](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#openapi) with examples and errors | Yes | Yes | | |
+| Personal access tokens | [Read or propose changes](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#access-tokens) with expiry and a rate limit | Yes | Yes | | |
+| [More than one admin process](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#more-than-one-admin-process) | Two or more admin processes on one state directory of a file system with working locks, with a leader for the background work. Off by default, not tested together yet, no replication of the directory | No | | Yes | |
 | Web UI and admin API | Overview, analytics and events with a history of 31 days and filters, policy editor, versions and audit log, over TLS | Yes | Yes | | |
 | Roles and approval | Editor, approver and viewer. An enforcing change needs a second person | Yes | Yes | | |
-| [Domains](docs/admin.md#domains) | Every host name of the policy with its traffic, routes, protection and flows. Adds a domain from a preset and edits routes, compression and what behavior analysis watches, with the policy text shown before each change | Yes | Yes | | |
-| [Members, groups and permissions](docs/admin.md#members) | Accounts with roles and groups of your own making, a page for each member with sessions, tokens and what gives each permission, and groups from a claim of the sign-in provider | No | Yes | Yes | |
-| [Client scores](docs/admin.md#client-scores) | The clients with the highest combined scores, with stage, inputs and what the stage does | No | Yes | Yes | |
-| [ClickHouse](docs/admin.md#clickhouse) | Optional: the admin role also writes the stored requests into a ClickHouse table of yours, and Analytics asks it first. The files stay and answer when it does not. Off by default | Yes | Unit tests | | |
-| [Rules page](docs/admin.md#rules) | Every rule in the order that it runs, with a switch for each, reordering by drag or keyboard, a place for a new rule, copy and bulk actions. A change goes into a draft and is proposed like any other, off the page nothing is published. A tab lists the rate limits by route with a form for every part of one, and a tab lists the rule packs with a switch for each pack and each rule | No | Yes | Yes | |
-| [Integrations](docs/admin.md#integrations) | Sends changes, proxy states, account events and alerts to a webhook, a chat message, a collector over HTTPS or a syslog receiver (RFC 5424 over UDP, TCP or TLS, as JSON, CEF or LEEF, declared in the process file only). A chat or a collector has a service form: Slack and look-alikes, Discord, Microsoft Teams, Telegram, Splunk HEC, Elasticsearch and OpenSearch bulk, Datadog, Loki, New Relic, PagerDuty and Opsgenie. Not tried against a product of a vendor yet | No | Yes | Yes | |
-| [Audit log stream and export](docs/admin.md#audit-log-stream) | Every entry of the audit log goes to chosen destinations, in order and from where each destination stopped, and the page exports the filtered log as CSV or JSON lines | No | Yes | Yes | |
+| [Domains](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#domains) | Every host name of the policy with its traffic, routes, protection and flows. Adds a domain from a preset and edits routes, compression and what behavior analysis watches, with the policy text shown before each change | Yes | Yes | | |
+| [Members, groups and permissions](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#members) | Accounts with roles and groups of your own making, a page for each member with sessions, tokens and what gives each permission, and groups from a claim of the sign-in provider | No | Yes | Yes | |
+| [Client scores](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#client-scores) | The clients with the highest combined scores, with stage, inputs and what the stage does | No | Yes | Yes | |
+| [ClickHouse](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#clickhouse) | Optional: the admin role also writes the stored requests into a ClickHouse table of yours, and Analytics asks it first. The files stay and answer when it does not. Off by default | Yes | Unit tests | | |
+| [Rules page](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#rules) | Every rule in the order that it runs, with a switch for each, reordering by drag or keyboard, a place for a new rule, copy and bulk actions. A change goes into a draft and is proposed like any other, off the page nothing is published. A tab lists the rate limits by route with a form for every part of one, and a tab lists the rule packs with a switch for each pack and each rule | No | Yes | Yes | |
+| [Integrations](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#integrations) | Sends changes, proxy states, account events and alerts to a webhook, a chat message, a collector over HTTPS or a syslog receiver (RFC 5424 over UDP, TCP or TLS, as JSON, CEF or LEEF, declared in the process file only). A chat or a collector has a service form: Slack and look-alikes, Discord, Microsoft Teams, Telegram, Splunk HEC, Elasticsearch and OpenSearch bulk, Datadog, Loki, New Relic, PagerDuty and Opsgenie. Not tried against a product of a vendor yet | No | Yes | Yes | |
+| [Audit log stream and export](https://github.com/arkrwn/arkgate/wiki/Admin-role-and-web-UI#audit-log-stream) | Every entry of the audit log goes to chosen destinations, in order and from where each destination stopped, and the page exports the filtered log as CSV or JSON lines | No | Yes | Yes | |
 | OpenID Connect | Sign-in for the web UI with PKCE and roles from a claim | Yes | Yes | | |
 | Audit log and metrics | JSON records on stdout and Prometheus metrics | Yes | Yes | | |
 | Docker Compose | Profiles `dev` and `prod`, with or without the web UI | Yes | Yes | | |
@@ -886,7 +692,7 @@ No production traffic has run through any of it yet.
 | Finer permissions | Permissions for a part of a policy | | | | Yes |
 | Threat sources on the live map | More of where a request comes from | | | | Yes |
 | Analytics at a higher volume | Storage and queries for more requests | | | | Yes |
-| Experimental features that become normal | Each one after its end to end tests, drill, soak test and benchmark, see the [rules](docs/release.md#experimental-features) | | | | Yes |
+| Experimental features that become normal | Each one after its end to end tests, drill, soak test and benchmark, see the [rules](https://github.com/arkrwn/arkgate/wiki/Releases#experimental-features) | | | | Yes |
 
 An upcoming row names a direction and no design. It is no promise of a
 date or of a shape, and a feature is described in full when it is built.

@@ -7,16 +7,9 @@ often not Arkgate.
 - What is said about other projects comes from their own public pages,
   listed under [Sources](#sources) and checked on 2026-12-31. Those projects
   change. If a line is wrong or old, open an issue or a pull request.
-- Speed is not what this page compares. There is one measurement of Arkgate
-  next to NGINX, Pingora, KrakenD, Coraza and ModSecurity, on one machine
-  and with the limits that its
-  [report](docs/reports/2026-12-31-comparison.md) names. In short: without
-  rules Arkgate costs about one and a half times the CPU of NGINX for a
-  request and about the same as plain Pingora, and with the Core Rule Set
-  it costs far less than Coraza and ModSecurity on requests with large JSON
-  bodies, while it runs fewer of the rules. Its own numbers and their
-  limits are in the [sizing guide](docs/sizing.md) and the
-  [benchmark notes](docs/benchmark.md).
+- Speed is one part of a choice and not the first. [Measured](#measured) has
+  the numbers of two runs of Arkgate next to NGINX, Pingora, KrakenD, Coraza
+  and ModSecurity, with the limits that their reports name.
 - The names belong to their owners. Being named here does not mean that a
   project endorses Arkgate or the other way round.
 
@@ -109,6 +102,99 @@ paid edition or a module of a third party can change the answer.
   is held by the others.
 - **A memory safe language.** The proxy and the detection are written in
   Rust. That removes one class of faults. It does not make a program correct.
+
+## Measured
+
+Two runs put numbers next to the words above. Both used synthetic requests,
+the settings that the documentation of each program starts with, and the
+OWASP Core Rule Set 4.25.2 at paranoia level 1 for the three rule engines.
+**Read [what the numbers do not say](#what-the-numbers-do-not-say) before
+you quote one.**
+
+### As a plain proxy
+
+One machine, loopback, 5000 requests per second, four CPUs for the program
+under test. Median of three rounds, from the
+[comparison report](docs/reports/2026-12-31-comparison.md):
+
+| Program | p50 ms | p99 ms | CPU ms per request | Peak memory MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Arkgate | 0.430 | 3.620 | 0.196 | 35.2 |
+| NGINX 1.22.1 | 0.512 | 9.173 | 0.128 | 45.8 |
+| Pingora 0.9.1, no filter | 0.551 | 5.991 | 0.186 | 16.1 |
+| KrakenD CE 3.0.8 | 0.789 | 57.305 | 0.337 | 90.2 |
+| Go standard reverse proxy | 0.894 | 28.684 | 0.326 | 50.6 |
+
+Arkgate costs about one and a half times the CPU of NGINX for a request and
+about the same as plain Pingora, which it is built on. In one of the three
+rounds Arkgate had a p99 of 679 ms, and the cause is not known. The highest
+rate that each program held does not separate them: the upstream alone moved
+between 4000 and 16000 requests per second from round to round.
+
+### With the Core Rule Set
+
+What one request costs at 20 requests per second, where no engine falls
+behind. p50 in ms, median of three rounds, same report:
+
+| Kind of request | Arkgate | Coraza 3.8.1 | ModSecurity 3.0.19 |
+| --- | ---: | ---: | ---: |
+| GET | 2.45 | 4.86 | 8.90 |
+| POST, 1 KiB of JSON | 2.68 | 26.84 | 39.69 |
+| POST, 16 KiB of JSON | 5.22 | 289.88 | 533.80 |
+| POST, 60 KiB of JSON | 12.50 | 416.19 | 2003.45 |
+| SQL injection | 2.24 | 3.63 | 6.11 |
+| Cross-site scripting | 2.05 | 4.16 | 7.17 |
+| CPU ms per request of the mix | 2.275 | 45.475 | 102.700 |
+| Peak memory MiB at 50 requests per second | 122.6 | 670.3 | 207.1 |
+| Highest rate that held, whole mix | 2000 | 0 | 0 |
+| Highest rate that held, GET only | 2000 | 500 | 200 |
+
+Zero means that the first step of 25 requests per second did not hold with
+a p99 of at most 50 ms, because a body of 16 KiB alone takes longer. The
+three engines refused the same 13 attack steps of the test kit and passed
+the same 6 harmless ones. ModSecurity was about 2.4 times faster in one
+round than in the other two.
+
+### Over the internet
+
+One request at a time from a client in another country, about 36 ms away,
+300 turns for each kind. What each program adds to a request, as the median
+difference to no proxy at all in the same turn, from the
+[report of that run](docs/reports/2027-01-01-over-the-internet.md):
+
+| Program | GET, ms added | POST of 1 KiB, ms added |
+| --- | ---: | ---: |
+| Arkgate | +0.3 | +0.3 |
+| NGINX | +0.5 | +0.5 |
+| Pingora, no filter | -0.8 | -0.8 |
+| KrakenD | -0.0 | -0.1 |
+| Go standard reverse proxy | +0.2 | +0.2 |
+| Arkgate with the rule set | +1.1 | +1.5 |
+| Coraza with the rule set | +1.9 | +6.3 |
+| ModSecurity with the rule set | +2.5 | +4.5 |
+
+Each program had a tunnel of its own, and the tunnels differ by up to a
+millisecond. So a difference under one millisecond is the way and says
+nothing of a program, which is why two rows are below zero. What is larger
+than that is the three programs with the rules. Over a second way of about
+300 ms the network decided, and no order of the programs can be read there.
+
+### What the numbers do not say
+
+- **The engines do not run the same rules.** Arkgate runs the 206 rules of
+  paranoia level 1 that its import translates and leaves out 49. Coraza and
+  ModSecurity load every rule of the rule set. Arkgate does less work, and
+  it sees less.
+- **The bodies are the hard case.** An engine that runs every rule over
+  every value pays for each of the 780 values of a 16 KiB body. A site whose
+  requests are mostly GET or small forms sees the first rows, where the
+  three are within a factor of four.
+- **Nothing is tuned.** Somebody who knows one of these programs well can
+  make it faster than it is here.
+- **One machine, three rounds, rented hardware.** The numbers are not a
+  sizing estimate. The [sizing guide](docs/sizing.md) is.
+- **No detection comparison.** 19 requests of the test kit say nothing about
+  what each engine finds in real traffic.
 
 ## What Arkgate does not do
 

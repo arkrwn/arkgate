@@ -9,6 +9,24 @@ translated. Unreadable inputs return exit code 2. Import does not activate a pol
 Translation is distinct from verified detection. See the
 regression requirements.
 
+## Try it with the quickstart
+
+The quickstart of the [README](../README.md#quickstart) starts a proxy with
+`quickstart/arkgate.kdl` and a policy without rules of the rule set, because
+those are a project of their own. Download and import them, then use the
+policy that has them. The running proxy takes it over within seconds:
+
+```sh
+curl -fLO https://github.com/coreruleset/coreruleset/releases/download/v4.25.2/coreruleset-4.25.2-minimal.tar.gz
+echo "a2d4b2a5bb4f397f7e40d4e22d0346350706a5f17c1cfefc09e8b9740e00d87e  coreruleset-4.25.2-minimal.tar.gz" | sha256sum --check
+tar -xzf coreruleset-4.25.2-minimal.tar.gz
+./arkgate import-crs coreruleset-4.25.2/rules/*.conf > quickstart/crs.json
+cp quickstart/policy-crs.kdl quickstart/policy.kdl
+sleep 5
+curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8080/?q=hello'                       # 200
+curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8080/?q=%3Cscript%3Ealert(1)%3C/script%3E'  # 403
+```
+
 ## What is translated
 
 A rule is translated only when every part of it can be represented.

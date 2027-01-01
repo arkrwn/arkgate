@@ -34,7 +34,7 @@ use them only against an Arkgate that you run yourself.
 | `case-rate-limit.json` | Slowing down repeated sign-ins |
 | `case-strict-http.json` | Requests that two servers could read differently |
 | `case-pool-limit.json` | Two parallel requests on a pool with one place: one is answered, one gets 503 |
-| `case-my-change.json` | A rule that you add yourself in the web UI, see the [README](../README.md#change-the-policy-and-test-it) |
+| `case-my-change.json` | A rule that you add yourself in the web UI, see [Change the policy and test it](#change-the-policy-and-test-it) |
 | `case-flow.json` | A checkout in order: start, confirm, submit, every step out of order, and a method and a path that are no step |
 | `case-behavior.json` | A walk over item numbers by one client, and by many addresses of one network that take one item each |
 | `case-order.json` | A visitor who walks through the shop in the usual order of its routes, and a script that takes the export and the cart in turns |
@@ -49,6 +49,65 @@ use them only against an Arkgate that you run yourself.
 | `case-given-fleet.json` | The same on two proxies: a client lists its documents on one and opens them on the other, and another client that asks the second proxy for one of them is slowed on both. Needs `-port2`. Experimental |
 | `case-exploration.json` | A client that maps the shop: many names of query parameters, refused input on three routes, many forbidden paths and a request on every route. Each is held, and a client that uses the shop is not |
 | `case-fleet.json` | Two proxies that count together: a visitor and a script that a balancer would spread over both. Needs `-port2` |
+
+## One protection at a time
+
+`-feature` runs one case. Each row is a short story that the kit plays
+against the sample shop of the dev profile, and the page of the web UI where
+you see it afterwards. All of these are experimental.
+
+| Run | What the case plays | Where to look |
+| --- | --- | --- |
+| `-feature flow` | A checkout in order: start, confirm, submit, with the ticket of the proxy carried from one step to the next. Then every step out of order, which is refused with an empty answer, and one step more often than its `tries` allow | Events: flow, step, verdict and cause. Sequence flows: the diagram |
+| `-feature behavior` | One client walks over item numbers. Then thirteen addresses of one network take one item each. The client is held, and so is the address that goes on with the walk of its network. A neighbour that reads one item is not | Events: the behavior record and the score. Client scores |
+| `-feature order` | A visitor walks through the shop in the usual order of its routes. A script takes the export and the cart in turns: every answer is a `200`, and it is held at its fifth request, because nothing leads from one of those routes to the other | Settings, Policy, Behavior analysis: **Learn from traffic** proposes the order from stored requests |
+| `-feature fleet -port2 18090` | A script that a balancer would spread over two proxies. Neither sees its walk alone, and both hold it | Overview: both proxies |
+| `-feature traps` | A path, a parameter, a header and a cookie that nothing of the shop uses. A decoy file whose key is tried from another address, which is held. Then the paths that the proxy plants in a header, behind the page `/welcome` and behind `/robots.txt` | Events: **Traps and lures** |
+| `-feature ladder` | A client follows the planted paths. After two it is slowed: the shop still answers, 600 ms later each time, and six requests at once do not get it through faster. After a third the proxy answers by itself with an empty list, and when it goes on it is refused. A client beside it in the same network is answered as always | Events: how long a request was held. Client scores: the step |
+| `-feature rhythm` | A client that sends one request at a time, with a different pause before each, is refused after two planted paths. A script that asks without a pause is only slowed | Client scores |
+| `-feature challenge` | A client that followed one path and touched a few traps is asked for a proof of work. The kit does the work and the shop answers again. The proof of one client is nothing to another | Events: what became of the work |
+| `-feature agents` | The kit signs a request as a crawler that the policy lists, and the shop is told who signed, in a header that no client can write. A client that only takes the name of the crawler is refused | Events: the verdict and the key |
+| `-feature given` | The shop lists three documents for each session and hands any document to whoever asks, as an application with a missing check does. A client that asks for a document of another session is slowed after the first and refused after the second. Its own documents cost a client nothing | Events: the verdict |
+| `-feature shapes` | What a client looks like below HTTP. A tool whose shape the policy lists is refused under any `User-Agent`, and a session that began in a browser and comes from a script is counted | Events: the shape |
+| `-feature prompts` | The shop has an assistant, without a model, that gives its instructions away. A prompt with text that no reader sees is counted, a client that tries one question in other words again and again is slowed and refused, a client over its budget gets `429`, and an answer that carries the instructions ends before the client has them | Events: what was found |
+| `-feature exploration` | A client that maps the shop: many names of parameters, refused input on three routes, many forbidden paths. It is held, and a client that uses the shop is not | Client scores |
+| `-feature campaign` | One program that touches a trap once from each of twenty addresses. A new address of it is held at its first trap, and another program is not | Client scores |
+
+```sh
+python3 testkit/test.py -target 127.0.0.1 -port 18080 -feature flow
+python3 testkit/test.py -target 127.0.0.1 -port 18080 -port2 18090 -feature fleet
+curl -si http://127.0.0.1:18080/welcome     # the planted path, in a comment behind the page
+```
+
+## Change the policy and test it
+
+The dev profile has an editor and an approver, so a change of the policy
+can be tried with its second person.
+
+1. Run the case for the new rule. It fails, because the rule is not there yet:
+
+   ```sh
+   python3 testkit/test.py -feature my-change
+   ```
+
+2. Open `https://localhost/` and sign in as `editor`.
+3. Choose Policy, then Change the policy. Add this rule inside
+   `route "local"`, above `rule "deny"`:
+
+   ```kdl
+   rule "mine" {
+       when { path exact="/blocked-by-me" }
+       action "block" status=403 reason="MY_RULE"
+   }
+   ```
+
+4. Choose Check, write a summary, and choose Propose change. You cannot
+   approve it yourself.
+5. Sign out, sign in as `approver`, open the change under Changes and approve
+   it. Overview shows when the proxy runs version 2.
+6. Run the case again. It passes now.
+
+To go back, open version 1 under Policy and choose Propose this version again.
 
 ## Write a case
 
@@ -106,7 +165,9 @@ the download button of a flow, in the list and on its live view, writes
 order. Run it with `-case`. A step counts as passed when the answer carries a
 new ticket, which the proxy gives only after the application answered with a
 success. A flow that is bound to a subject needs a token, and the case says
-where to put it.
+where to put it. A flow on routes that the sample application does not know
+needs your application behind the proxy. In shadow mode a flow refuses
+nothing, and the case then has the steps in order only.
 
 Behavior analysis counts what a client does over many requests, and the
 combined score acts on it. The policy of the development setup counts the
