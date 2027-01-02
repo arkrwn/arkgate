@@ -37,9 +37,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Install what the build needs
+        timeout-minutes: 10
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends build-essential cmake pkg-config libssl-dev perl make redis-server openssl procps
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -q
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dpkg::Use-Pty=0 install -y -q --no-install-recommends build-essential cmake pkg-config libssl-dev perl make redis-server openssl procps
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_TOOLCHAIN"
           rustc -V | grep -F "rustc $RUST_TOOLCHAIN "
@@ -55,7 +58,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      CHROME_BIN: /usr/local/bin/chrome-ci
       # The runner has no graphics card, so the checks on frames a second
       # say nothing there.
       SPEED_LIMITS: "off"
@@ -66,19 +68,26 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - name: Install what the build needs
+      # The image of the runner has the C toolchain, CMake and the headers
+      # of OpenSSL, and the suites need no other package. So this job asks
+      # the package manager for nothing.
+      - name: The compiler
+        timeout-minutes: 10
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends build-essential cmake pkg-config libssl-dev perl make redis-server openssl procps
+          cmake --version | head -n 1
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
       - name: A browser without its sandbox, which the runner does not allow
+        timeout-minutes: 5
         run: |
-          printf '#!/bin/sh\nexec "%s" --no-sandbox "$@"\n' "$(command -v google-chrome)" | sudo tee "$CHROME_BIN" > /dev/null
-          sudo chmod 0755 "$CHROME_BIN"
-          "$CHROME_BIN" --version
+          printf '#!/bin/sh\nexec "%s" --no-sandbox "$@"\n' "$(command -v google-chrome)" > "$RUNNER_TEMP/chrome-ci"
+          chmod 0755 "$RUNNER_TEMP/chrome-ci"
+          "$RUNNER_TEMP/chrome-ci" --version
+          echo "CHROME_BIN=$RUNNER_TEMP/chrome-ci" >> "$GITHUB_ENV"
       - run: cargo build --locked -p arkgate-cli
+        timeout-minutes: 30
       - name: The suites of the web UI
+        timeout-minutes: 40
         run: |
           node --version
           failed=""
